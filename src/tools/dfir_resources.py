@@ -151,9 +151,7 @@ def _build_ioc_reference_data() -> dict:
 
     return {
         "pyramid_of_pain": pyramid,
-        "mitre_event_mapping": {
-            eid: dict(mapping) for eid, mapping in MITRE_EVENT_MAPPING.items()
-        },
+        "mitre_event_mapping": {eid: dict(mapping) for eid, mapping in MITRE_EVENT_MAPPING.items()},
         "ioc_types": [t.value for t in IoCType],
         "source_types": [s.value for s in SourceType],
     }

@@ -28,6 +28,7 @@ from src.tools.register import ToolsRegister
 from src.tools.rule_management import RuleManagementTools
 from src.tools.schema_resources import SchemaTools
 from src.tools.smart_search import SmartSearchTools
+from src.tools.status_tools import StatusTools
 from src.tools.threat_hunting import ThreatHuntingTools
 from src.tools.threat_intel import ThreatIntelTools
 from src.tools.wireshark_tools import WiresharkTools
@@ -126,6 +127,14 @@ class SearchMCPServer:
         """Register all MCP tools."""
         # Create a tools register
         register = ToolsRegister(self.logger, self.search_client, self.mcp)
+        from src.clients.exceptions import with_exception_handling
+
+        # Register system status tools early so clients can inspect local
+        # readiness before choosing deeper investigation tools.
+        self.logger.info("Registering system status tools")
+        status_tools = StatusTools(engine_type=self.engine_type)
+        status_tools.logger = self.logger
+        with_exception_handling(status_tools, self.mcp)
 
         # Define all tool classes to register
         tool_classes = [
@@ -155,8 +164,6 @@ class SearchMCPServer:
             rule_tools.rule_loader = self.rule_loader
 
             # Use the same registration pattern
-            from src.clients.exceptions import with_exception_handling
-
             with_exception_handling(rule_tools, self.mcp)
         else:
             self.logger.warning("Rule management tools not registered (no rules loaded)")
@@ -166,8 +173,6 @@ class SearchMCPServer:
         investigation_tools = InvestigationPromptsTools(self.search_client)
         investigation_tools.logger = self.logger
         investigation_tools.search_client = self.search_client
-
-        from src.clients.exceptions import with_exception_handling
 
         with_exception_handling(investigation_tools, self.mcp)
 

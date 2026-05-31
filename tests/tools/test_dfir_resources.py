@@ -27,6 +27,7 @@ class TestDFIRResourcesRegistration:
             def decorator(func):
                 registered_uris.append(uri)
                 return func
+
             return decorator
 
         mcp.resource = mock_resource

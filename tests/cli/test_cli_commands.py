@@ -63,6 +63,20 @@ class TestCLIBasics:
         assert "--type" in out
         assert "--tactic" in out
 
+    def test_doctor_help(self):
+        code, out, _ = run_cli("doctor", "--help")
+        assert code == 0
+        assert "Validate CrowdSentinel connector readiness" in out
+        assert "--engine" in out
+
+    def test_doctor_json_does_not_require_elasticsearch(self):
+        code, out, _ = run_cli("doctor", "-o", "json")
+        assert code == 0
+        parsed = json.loads(out)
+        assert parsed["server"]["name"] == "crowdsentinel-mcp-server"
+        assert "connectors" in parsed
+        assert "search" in parsed["connectors"]
+
 
 class TestCLIAuth:
     def test_auth_status(self):

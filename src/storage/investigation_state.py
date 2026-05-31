@@ -917,7 +917,9 @@ class InvestigationStateClient:
         """Export IoCs as a MISP event dict (offline JSON, no server needed)."""
         from src.clients.common.misp_client import build_misp_event
 
-        severity = investigation.manifest.severity.value if hasattr(investigation.manifest.severity, "value") else "medium"
+        severity = (
+            investigation.manifest.severity.value if hasattr(investigation.manifest.severity, "value") else "medium"
+        )
 
         event_dict = build_misp_event(
             investigation_name=investigation.manifest.name,

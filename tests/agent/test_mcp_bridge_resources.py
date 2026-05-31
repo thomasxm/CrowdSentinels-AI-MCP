@@ -61,10 +61,12 @@ class TestMCPBridgeResourceDiscovery:
 
     def test_discovers_resources_on_start(self):
         """Bridge should discover resources during start()."""
-        server = _make_mock_server_with_resources({
-            "crowdsentinel://data-sources": "# Data Sources\n...",
-            "crowdsentinel://ioc-reference": "# IoC Reference\n...",
-        })
+        server = _make_mock_server_with_resources(
+            {
+                "crowdsentinel://data-sources": "# Data Sources\n...",
+                "crowdsentinel://ioc-reference": "# IoC Reference\n...",
+            }
+        )
 
         bridge = MCPBridge(server, [])
         bridge.start()
@@ -76,9 +78,11 @@ class TestMCPBridgeResourceDiscovery:
 
     def test_list_resources_returns_metadata(self):
         """list_resources should return URI, server name, and description."""
-        server = _make_mock_server_with_resources({
-            "crowdsentinel://test-resource": "test content",
-        })
+        server = _make_mock_server_with_resources(
+            {
+                "crowdsentinel://test-resource": "test content",
+            }
+        )
 
         bridge = MCPBridge(server, [])
         bridge.start()
@@ -105,9 +109,11 @@ class TestMCPBridgeResourceReading:
     def test_read_resource_returns_content(self):
         """Should return the resource content as string."""
         content = "# IoC Reference\nPriority 6: TTPs"
-        server = _make_mock_server_with_resources({
-            "crowdsentinel://ioc-reference": content,
-        })
+        server = _make_mock_server_with_resources(
+            {
+                "crowdsentinel://ioc-reference": content,
+            }
+        )
 
         bridge = MCPBridge(server, [])
         bridge.start()
@@ -128,9 +134,11 @@ class TestMCPBridgeResourceReading:
 
     def test_read_resource_caches_result(self):
         """Second read should use cache, not call server again."""
-        server = _make_mock_server_with_resources({
-            "crowdsentinel://test": "cached content",
-        })
+        server = _make_mock_server_with_resources(
+            {
+                "crowdsentinel://test": "cached content",
+            }
+        )
 
         bridge = MCPBridge(server, [])
         bridge.start()
@@ -142,9 +150,11 @@ class TestMCPBridgeResourceReading:
     def test_read_resource_handles_dict_content(self):
         """Should JSON-serialize dict content."""
         dict_content = {"key": "value", "nested": {"a": 1}}
-        server = _make_mock_server_with_resources({
-            "crowdsentinel://data": dict_content,
-        })
+        server = _make_mock_server_with_resources(
+            {
+                "crowdsentinel://data": dict_content,
+            }
+        )
         bridge = MCPBridge(server, [])
         bridge.start()
 

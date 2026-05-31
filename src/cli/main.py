@@ -1182,6 +1182,15 @@ def _cmd_analyse_mcp(args, search_results):
     return 0
 
 
+def _cmd_doctor(args):
+    """Validate local CrowdSentinel connector readiness."""
+    from src.config.connectors import get_system_status
+
+    result = get_system_status(engine_type=args.engine, include_details=not args.no_details)
+    _emit(result, args.output)
+    return 0
+
+
 # ---------------------------------------------------------------------------
 # Argument parser
 # ---------------------------------------------------------------------------
@@ -1491,6 +1500,29 @@ def _build_parser() -> argparse.ArgumentParser:
         "--provider", choices=["openai", "anthropic"], default="anthropic", help="LLM provider (default: anthropic)"
     )
     sp.set_defaults(func=_cmd_auth)
+
+    # --- doctor ----------------------------------------------------------
+    sp = subparsers.add_parser(
+        "doctor",
+        parents=[output_parent],
+        help="Validate CrowdSentinel connector readiness",
+        description="Validate CrowdSentinel connector readiness without contacting external services.",
+        epilog=(
+            "Examples:\n"
+            "  crowdsentinel doctor\n"
+            "  crowdsentinel doctor -o json\n"
+            "  crowdsentinel doctor --engine opensearch"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    sp.add_argument(
+        "--engine",
+        choices=["elasticsearch", "opensearch"],
+        default="elasticsearch",
+        help="Search backend to evaluate (default: elasticsearch)",
+    )
+    sp.add_argument("--no-details", action="store_true", help="Omit connector detail metadata")
+    sp.set_defaults(func=_cmd_doctor)
 
     return parser
 

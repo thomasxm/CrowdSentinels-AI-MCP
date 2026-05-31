@@ -24,6 +24,16 @@ VERIFY_CERTS = os.environ.get("VERIFY_CERTS", "true")
 # ---------------------------------------------------------------------------
 
 
+def _verify_certs_setting() -> bool | str:
+    """Return httpx-compatible TLS verification setting from VERIFY_CERTS."""
+    verify_raw = VERIFY_CERTS.strip()
+    if verify_raw.lower() == "false":
+        return False
+    if verify_raw.lower() == "true":
+        return True
+    return verify_raw
+
+
 def check_es_reachable(
     hosts: str | None = None,
     username: str | None = None,
@@ -47,7 +57,7 @@ def check_es_reachable(
 
     auth = (u, p) if u else None
     try:
-        resp = httpx.get(h, auth=auth, verify=False, timeout=5)
+        resp = httpx.get(h, auth=auth, verify=_verify_certs_setting(), timeout=5)
         resp.raise_for_status()
     except Exception as exc:
         raise ConnectionError(f"Elasticsearch not reachable at {h}: {exc}") from exc
