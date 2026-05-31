@@ -6,7 +6,9 @@
 # Claude Code
 .claude/
 CLAUDE.md
-docs/plans/
+# Internal plans stay local — EXCEPT the range plan, deliberately tracked
+docs/plans/*
+!docs/plans/2026-05-31-crowdsentinel-range-plan.md
 
 # Python
 .venv
