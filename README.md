@@ -1113,7 +1113,7 @@ cd .. && ./range-mcp.sh
 
 ### Future range (v2) — enterprise AD environment
 
-The next range generation targets **full Active Directory kill-chain coverage**: initial access → lateral movement → domain compromise, with a network security monitor layer and deception infrastructure. Inspired by [DetectionLab](https://github.com/clong/DetectionLab), [Ludus](https://docs.ludus.cloud/), and [SimuLand](https://github.com/Azure/SimuLand).
+The next range generation targets **full Active Directory kill-chain coverage**: initial access → lateral movement → domain compromise, with a network security monitor layer, runtime security instrumentation, centralised vulnerability management, and deception infrastructure. Inspired by [DetectionLab](https://github.com/clong/DetectionLab), [Ludus](https://docs.ludus.cloud/), and [SimuLand](https://github.com/Azure/SimuLand).
 
 ```
 ┌───────────────────────────────────── AWS / Multi-VPC ───────────────────────────────────────────────────┐
@@ -1137,9 +1137,18 @@ The next range generation targets **full Active Directory kill-chain coverage**:
 │                                  │  │  Kibana (SIEM)       │   │  (NSM — full packet + alerts) │   │    │
 │                                  │  └─────────────────────┘   └───────────────────────────────┘   │    │
 │                                  │  ┌─────────────────────┐   ┌───────────────────────────────┐   │    │
-│                                  │  │  Velociraptor        │   │  Honeypots + Canary tokens     │   │    │
-│                                  │  │  (live EDR/forensics)│   │  (deception layer)             │   │    │
+│                                  │  │  Velociraptor        │   │  Falco (runtime security)     │   │    │
+│                                  │  │  (live EDR/forensics)│   │  eBPF probe (CO-RE, default)  │   │    │
+│                                  │  └─────────────────────┘   │  + kernel module fallback     │   │    │
+│                                  │  ┌─────────────────────┐   └───────────────────────────────┘   │    │
+│                                  │  │  DefectDojo          │   ┌───────────────────────────────┐   │    │
+│                                  │  │  (vuln management)   │   │  Honeypots + Canary tokens     │   │    │
+│                                  │  │  Falco·Zeek·scanners │   │  (deception layer)             │   │    │
 │                                  │  └─────────────────────┘   └───────────────────────────────┘   │    │
+│                                  │  ┌─────────────────────────────────────────────────────────┐   │    │
+│                                  │  │  Grafana — centralized dashboards + alerting             │   │    │
+│                                  │  │  ES · Falco · Suricata · Velociraptor · DefectDojo       │   │    │
+│                                  │  └─────────────────────────────────────────────────────────┘   │    │
 │                                  └───────────────────────────────────────────────────────────────┘    │
 │                                         VyOS router — inter-subnet ACLs + egress filter               │
 └───────────────────────────────────────────────────────────────────────────────────────────────────────┘
@@ -1156,13 +1165,16 @@ The next range generation targets **full Active Directory kill-chain coverage**:
 | Active Directory | — | Full AD DS domain + GPO + Kerberos |
 | Lateral movement coverage | Limited | Pass-the-Hash, Kerberoasting, DCSync |
 | Network detection | — | Zeek (NSM) + Suricata IDS |
+| Runtime security | — | Falco; modern eBPF probe (CO-RE, bundled, default) + kernel module fallback; syscall-level host + container detection |
 | Endpoint forensics | — | Velociraptor live triage |
+| Vuln management | — | DefectDojo; aggregates Falco alerts, Zeek/Suricata findings, scanner results (OpenVAS, Trivy) into unified tracking + remediation workflow |
+| Dashboards | — | Grafana; centralised metrics + alert visualisation across ES, Falco, Suricata, Velociraptor, and DefectDojo |
 | Deception layer | — | Honeypot + canary tokens |
 | C2 infrastructure | ART atomics only | Caldera + Metasploit + Covenant |
 | Attack scenarios | Windows atomics + EVTX replay | Full kill-chain: initial access → domain compromise |
-| CrowdSentinel coverage | ES hunt + IR | ES + Zeek/Suricata + Velociraptor cross-source correlation |
+| CrowdSentinel coverage | ES hunt + IR | ES + Zeek/Suricata + Falco + Velociraptor cross-source correlation; DefectDojo/Grafana as upstream context |
 
-**Design references:** [DetectionLab](https://github.com/clong/DetectionLab) (Sysmon+WEF+Splunk convergence), [Ludus](https://docs.ludus.cloud/) (modular Proxmox/Ansible, VLAN segmentation), [SimuLand](https://github.com/Azure/SimuLand) (multi-domain AD forest, cloud-native), [SANS FOR508](https://www.sans.org/cyber-security-courses/advanced-incident-response-threat-hunting-training/) (artifact-first DFIR workflow).
+**Design references:** [DetectionLab](https://github.com/clong/DetectionLab) (Sysmon+WEF+Splunk convergence), [Ludus](https://docs.ludus.cloud/) (modular Proxmox/Ansible, VLAN segmentation), [SimuLand](https://github.com/Azure/SimuLand) (multi-domain AD forest, cloud-native), [SANS FOR508](https://www.sans.org/cyber-security-courses/advanced-incident-response-threat-hunting-training/) (artifact-first DFIR workflow), [Falco](https://falco.org/docs/concepts/falco-kernel-testing/) (CO-RE eBPF probe architecture, kernel module fallback).
 
 ## Acknowledgements
 
