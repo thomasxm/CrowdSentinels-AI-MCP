@@ -251,9 +251,14 @@ Assert intent without spending:
 | **1** | Network + 2 bare EC2 + SSM + S3 artifact bucket | `terraform apply` brings up both hosts; pytest confirms SSM reachability; `destroy` clean |
 | **2** | Linux instrumentation + ES (single-node docker) | DoD = CrowdSentinel **`hunt`** returns ECS docs on a known field (e.g. `event.module:auditd`) — **not** just `health` (which passes with zero data, review H6); ES TLS+auth enforced |
 | **3** | Windows instrumentation (Sysmon + Winlogbeat **modules+setup** + audit + PS logging) | DoD = a planted **PowerShell script-block event is queryable via its ECS field `powershell.file.script_block_text`** (proves modules+pipelines work, review M6) — not merely raw Sysmon EID 1 |
-| **4** | Vendored attack engine (ART + PurpleSharp + Caldera) + 1 scenario manifest | Atomic T1059.001 (ART only) fires → event in ES → **CrowdSentinel detects it**, asserted by E2E test |
+| **4** | Vendored attack engine (ART + PurpleSharp; **Caldera deferred to Phase 7** per the Tier-1/Tier-2 split, §14) + 1 scenario manifest | Atomic T1059.001 (ART only) fires → event in ES → **CrowdSentinel detects it**, asserted by E2E test |
 | **5** | `task demo <scenario>` runner (deploy → attack → handoff → assert) + 2–3 more scenarios | one-command reproducible demo; CI nightly green |
 | **6 (later)** | Velociraptor server + agents; PCAP capture; then Proxmox/pfSense/VyOS/multi-domain expansion | — |
+| **7 (later)** | **Tier-2 autonomous APT emulation** — Caldera + `atomic` + `human` plugins, Sandcat C2 on 443 (§14) | adversary profile runs autonomously → CrowdSentinel detects each kill-chain stage + positions the chain |
+
+> **Attack-emulation tiers (§14):** the **Tier-1** Linux kill-chain (Atomic Red Team) + a lightweight
+> standalone benign-activity generator extend Phases 4–5 and **start now** (efficient, no Caldera infra).
+> **Tier-2** (Caldera autonomous APT + full `human` obfuscation) is Phase 7, future.
 
 ---
 
@@ -359,6 +364,156 @@ Two sub-agents reviewed this plan against the codebase: an **architecture/functi
 
 ---
 
+## 14. Attack emulation — cyber kill chain / APT simulation (Tier 1 now, Tier 2 future)
+
+Decision (research-backed, 2026-06-06): use **Atomic Red Team (ART)** as the technique
+*content* and **MITRE Caldera** as the *orchestrator / C2 / noise* — complementary, not
+either/or. Caldera's [`atomic` plugin](https://github.com/mitre/atomic) imports **all** ART
+tests as Caldera abilities, so we never maintain two attack engines: **ART = content, Caldera
+= chaining + live C2 + human noise.**
+
+| | Atomic Red Team | MITRE Caldera |
+|---|---|---|
+| Model | ~1,225 atomic tests / 261 techniques; operator sequences them | autonomous adversary *profiles* (chained, decision logic) |
+| Infra | **agentless, zero infra** — trivially baked-in | server + Sandcat agent |
+| APT realism | sequence of techniques; **no live C2** | **live C2 beacon** + autonomy = believable APT |
+| Victim log noise | runs on victim (noisier) | server-side isolation (cleaner victim logs) |
+| Obfuscation | — | **`human` plugin**: continuous randomized benign activity |
+| ATT&CK content | richest library | imports ART via the `atomic` plugin |
+
+### Tier 1 — START NOW (efficient, baked into spin-up, no Caldera infra)
+
+**1. ART curated Linux kill-chain** — a one-shot scenario run after spin-up:
+- Runner: Invoke-AtomicRedTeam on PowerShell Core (consistent with the Windows-phase
+  Invoke-Atomic adoption); ART atomics version **pinned** in the S3 bundle (vendored-tool drift risk).
+- Curated, **non-destructive**, ATT&CK-mapped ordered set; each technique aligned to an existing
+  range detection (auditd rule key / sysmon-for-linux event):
+
+  | Kill-chain stage | Atomics (examples) | Detected by |
+  |---|---|---|
+  | Execution | T1059.004 bash, T1059.006 python | auditd `exec`, sysmon ProcessCreate |
+  | Persistence | T1053.003 cron, T1543.002 systemd service, T1546.004 .bashrc | auditd `cron`/`systemd`, sysmon |
+  | Priv-esc | T1548.003 sudo, T1548.001 setuid | auditd `privesc`/`identity` |
+  | Credential access | T1003.008 /etc/passwd+shadow, T1552.001 creds-in-files | auditd `identity`, sysmon FileRead |
+  | Defense evasion | T1070.002/.004 log+file deletion, T1222.002 chmod | auditd, sysmon |
+  | Discovery | T1087 accounts, T1082 system, T1057 process, T1046 net-scan | auditd `exec`, sysmon |
+  | C2 (simulated) | T1071.001 web, T1105 ingress tool transfer (wget/curl) | sysmon Network, filebeat |
+  | Collection/Exfil | T1560 archive, T1048 exfil-over-protocol | sysmon, auditd |
+
+- Each scenario ends with a CrowdSentinel `hunt`/`detect` assertion + `analyze_kill_chain_stage`
+  (extends the Phase-4 sentinel E2E pattern to Linux).
+- **Cleanup:** run ART `-Cleanup` after each scenario so the box stays reusable; provide a
+  cleanup-only mode. **Safety:** destructive atomics excluded; box is disposable + egress-restricted
+  (NAT 80/443/53).
+
+**2. Real MITRE `human` (`pyhuman`) for benign noise — the Tier-1 addition:**
+
+> **STATUS (current): `pyhuman` is DISABLED at spin-up.** It is vendored but `install_human`
+> is commented out in `install.sh` (it overloaded the box alongside ES+Beats+Sysmon+ART).
+> The active Tier-1 emulation is the ART kill-chain only; the benign-noise generator below is
+> the design intent, to be re-enabled once right-sized. This matches §15 ("pyhuman is NOT baked").
+- We use the **actual [`mitre/human`](https://github.com/mitre/human) agent**, not a stand-in. Its
+  behaviour engine `pyhuman/human.py` runs **fully standalone** — argparse takes only
+  `--clustersize`, `--taskinterval`, `--taskgroupinterval`, `--extra`; **no Caldera server, no C2
+  callback**. Caldera's GUI merely *generates* a start command — it is required neither at build nor
+  at runtime. (Verified against the repo, 2026-06-06.)
+- **Vendor a version-pinned copy of `pyhuman/`** into the range bundle (`provisioning/linux/human/`),
+  run it via **systemd** as a low-priv user, headless. No Caldera in Tier 1.
+- Host deps (install.sh): `python3` + `virtualenv`; `pip install -r pyhuman/requirements.txt`
+  (selenium, webdriver-manager, beautifulsoup4, pyautogui, lxml…); **Google Chrome** (headless) —
+  `webdriver-manager` auto-fetches the matching chromedriver.
+- Behaviours (real pyhuman workflows, Linux-relevant): `browse_web`, `google_search`,
+  `browse_youtube`, `download_files`, `execute_command`, `spawn_shell` (desktop-only ms_paint/office
+  skipped on the headless host). Tunable via `--taskinterval` / `--clustersize`.
+- Telemetry: real Chrome + shell processes + outbound web → auditd execve + sysmon-for-linux
+  ProcessCreate/Network + filebeat → ES — i.e. more **baseline** activity to detect against.
+- Tier-1 vs Tier-2: Tier 1 runs this `pyhuman` engine **standalone** (zero infra). Tier 2's Caldera
+  `human` plugin runs the **same engine** but *centrally managed* by the Caldera server — so they
+  share the engine; Tier 2 only adds orchestration + red-ops integration.
+
+Baked-in: the benign generator runs continuously (systemd timer) from spin-up; the ART kill-chain is
+a triggered one-shot scenario via the `task demo` / scenario runner (Phase 5).
+
+### Tier 2 — FUTURE PHASES (high-fidelity autonomous APT + full obfuscation)
+
+- **Caldera server** operator-side (never on the victim — server-side isolation keeps victim logs
+  clean). **C2 over 443** to fit the range's NAT egress (80/443/53); otherwise an SG/NACL/NAT change
+  is required — this C2 path is the key new infra item.
+- **Sandcat agent** baked into the Linux spin-up; beacons to the C2 → live C2 telemetry
+  (sysmon-for-linux Network events + the range's PCAP/beaconing detection — the dimension ART can't give).
+- **`atomic` plugin**: import the Tier-1 ART Linux atomics as Caldera abilities → reuse the same
+  content inside autonomous, chained adversary profiles (APT narrative with decision logic).
+- **`human` plugin (Caldera-managed)**: the **same `pyhuman` engine Tier 1 already runs**, but
+  orchestrated by the Caldera server — a fleet of humans, GUI tuning, and integration with the
+  adversary ops (humans active *during* the red operation for obfuscation). Tier 2 adds central
+  management + red-ops integration on top of the Tier-1 standalone human.
+- **Adversary profiles** emulating named APT kill chains; assert CrowdSentinel detects each stage and
+  positions the chain (`analyze_kill_chain_stage`).
+- Slot into Phase 6+ (with Velociraptor/PCAP) or a dedicated **Phase 7 — autonomous APT emulation**.
+
+### Alternatives considered (and why ART + Caldera win)
+- **Stratus Red Team** — cloud/k8s attack emulation, not host-level Linux APT.
+- **Sliver / Mythic / Havoc** — real C2 frameworks: higher C2 fidelity but no ATT&CK-mapped TTP
+  library and more operational/dual-use; Caldera's emulation model fits a *detection* range better.
+- **PurpleSharp** — Windows-only (already in the Windows phase).
+
+### Detection alignment (both tiers)
+Host TTPs → auditbeat (auditd execve/identity/privesc/cron/systemd rules) + sysmon-for-linux
+(ProcessCreate/Network/File) + filebeat. C2/beaconing (Tier 2) → sysmon-for-linux Network events +
+PCAP beaconing tools. Every scenario ends with a CrowdSentinel hunt/detect assertion + kill-chain
+positioning (the mandatory analysis workflow).
+
+---
+
+## 15. Golden image (Packer) — bake once, spin up in minutes
+
+> **STATUS: DEFERRED — technical debt. Do NOT build (tracked in
+> [crowdsentinel-range#4](https://github.com/thomasxm/crowdsentinel-range/issues/4)).**
+> A baked AMI is a standing EBS snapshot that bills *outside* the `make destroy` lifecycle, and
+> the range must stay fully ephemeral. The slow/fragile spin-up that motivated this is largely
+> solved (PowerShell dropped → atomics rendered to bash; apt pinned to IPv4; S3 race fixed; ES
+> `.env` hardening). Revisit only with an ephemeral-friendly approach (build+deregister within
+> one lifecycle, or S3-prestaged `.deb`s) — a persistent manually-managed AMI is rejected. The
+> section below is retained as the design reference for that future, ephemeral-only revisit.
+
+**Problem:** every `make up` re-installs Docker + the ES image, Sysmon, pwsh + ART (~100s of MB),
+Chrome, and Beats at boot → ~30 min, opaque (SSM RunCommand is request/response, not a live log
+stream), and fragile under load. Windows would double it.
+
+**Fix:** build **golden AMIs** with Packer so spin-up = boot → start services → seed ≈ **3–5 min**.
+**Rule: validate the current runtime build FIRST** — a real `make up` proving every collector, the
+logs, and the seed work — then bake the image *from a known-good build*. Never bake from an
+unverified build.
+
+**Secure pattern (adopted from `dm-images/linux/aws_ubuntu_generic.pkr.hcl`):**
+- Pinned Packer plugins + pinned source AMI (Canonical owner-ID, `most_recent`).
+- Build in a **dedicated, tagged build VPC/subnet** (`isDefault:false`), with an **ephemeral temp SG
+  scoped to the operator /32** (never `0.0.0.0/0`).
+- **`install.sh` is the bake provisioner** — the *same* script, run **once at bake** instead of every
+  spin-up; the `packer build` streams its output live (the real-time logs we want).
+- **InSpec/validation pass before + after** provisioning (security baseline + "did the services come
+  up?") → fail the build if not.
+- **Provenance**: build tags + a `manifest` post-processor (source AMI id, version, git SHA).
+- **`promote-ami.py` / `clean-ami.py`** lifecycle (promote a validated AMI to a stable tag; prune old).
+
+**Range-specific hardening (stricter than dm's generic image — it carries offensive tooling):**
+- **Encrypt the AMI** (`encrypt_boot=true` + KMS) and keep it **private** (no `ami_users` sharing) —
+  per §9/§10 "no public AMI/snapshot".
+- **IMDSv2 required** on the builder.
+- Bake: Docker + ES 8.15.3 image, Sysmon-for-Linux + config, pwsh + Invoke-AtomicRedTeam + a
+  **curated atomics subset** (not the whole repo clone — saves size/time), Beats. **pyhuman is NOT
+  baked** (disabled until right-sized; a separate opt-in toggle later).
+- `install.sh` must be **idempotent** (it already guards with `command -v` / dir checks): on a baked
+  AMI it SKIPS installs and just starts services + extracts the ES CA + beat keystore + seeds.
+
+**Sizing:** t3.large for the running range (ES + Beats + Sysmon + ART; + pyhuman once re-enabled).
+**Windows:** same approach later — Phase-3 `bootstrap.ps1` as the bake provisioner → Windows golden AMI.
+**Phasing:** validate current build (now) → Packer Linux AMI → Windows AMI (Phase 3+).
+**Cost:** one builder instance ~30 min/bake (~$0.03) + ~$0.50/mo AMI snapshot storage; saves ~25 min
+per spin-up thereafter.
+
+---
+
 ## References
 
 - Splunk Attack Range — https://github.com/splunk/attack_range ; v5 guide https://www.splunk.com/en_us/blog/security/splunk-attack-range-v5-security-lab-guide.html
@@ -369,4 +524,6 @@ Two sub-agents reviewed this plan against the codebase: an **architecture/functi
 - Ludus — https://gitlab.com/badsectorlabs/ludus ; GOAD on Ludus https://docs.ludus.cloud/docs/environment-guides/goad/
 - DetectionLab (unmaintained since 2023-01-01) — https://github.com/clong/DetectionLab
 - VyOS-on-Proxmox Terraform module — https://github.com/dmbrownlee/proxmox-vyos-router
-- Atomic Red Team — https://github.com/redcanaryco/atomic-red-team ; MITRE Caldera — https://github.com/apache/caldera
+- Atomic Red Team — https://github.com/redcanaryco/atomic-red-team ; Invoke-AtomicRedTeam — https://github.com/redcanaryco/invoke-atomicredteam
+- MITRE Caldera — https://github.com/apache/caldera ; `atomic` plugin (ART import) — https://github.com/mitre/atomic ; `human` plugin (benign noise) — https://github.com/mitre/human
+- Open-source adversary-emulation comparison — https://arxiv.org/html/2408.15645v1 ; https://www.picussecurity.com/resource/blog/data-driven-comparison-between-open-source-adversary-emulation-tools
