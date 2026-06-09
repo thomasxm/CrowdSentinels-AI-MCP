@@ -187,10 +187,10 @@ class SmartSearchTools:
             extract_iocs: bool = True,
             map_mitre: bool = True,
             max_sample_events: int = 5,
-            analysis_size: int = 50,
+            analysis_size: int = 100,
             offset: int = 0,
             search_after: list | None = None,
-            agg_bucket_size: int = 20,
+            agg_bucket_size: int = 50,
         ) -> dict:
             """
             IR-focused search with automatic IoC extraction, MITRE mapping, and PAGINATION.
@@ -208,10 +208,12 @@ class SmartSearchTools:
                 extract_iocs: Extract IPs, users, processes, commands (default: True)
                 map_mitre: Map events to MITRE ATT&CK (default: True)
                 max_sample_events: Number of sample events to include (default: 5)
-                analysis_size: Number of events to fetch for analysis (default: 50, max: 200)
+                analysis_size: Number of events to fetch for per-event analysis (default: 100, max: 200)
                 offset: Skip first N results for pagination (default: 0)
                 search_after: Sort values from previous page for efficient pagination
-                agg_bucket_size: Size of aggregation buckets for IoC extraction (default: 20)
+                agg_bucket_size: Aggregation bucket size for IoC extraction — these aggs cover
+                    ALL matched events, not just the sample, so this is the real coverage knob
+                    for IP/host/user/process/command IoCs (default: 50)
 
             Returns:
                 IR-focused summary with:
@@ -516,10 +518,10 @@ class SmartSearchTools:
         extract_iocs: bool,
         map_mitre: bool,
         max_sample_events: int,
-        analysis_size: int = 50,
+        analysis_size: int = 100,
         offset: int = 0,
         search_after: list | None = None,
-        agg_bucket_size: int = 20,
+        agg_bucket_size: int = 50,
     ) -> dict:
         """Execute threat hunting search with automatic analysis and PAGINATION."""
         # Clamp analysis_size to reasonable range
@@ -597,9 +599,12 @@ class SmartSearchTools:
         coverage_warning = None
         if coverage_pct < 10 and total_hits > 100:
             coverage_warning = (
-                f"WARNING: Only analyzed {len(hits)} of {total_hits} events ({coverage_pct:.1f}%). "
-                f"IoCs may be INCOMPLETE. Use pagination (search_after) to analyze all events, "
-                f"and store IoCs using add_iocs_to_investigation() for comprehensive coverage."
+                f"PARTIAL SAMPLE: per-event analysis covered {len(hits)} of {total_hits} events "
+                f"({coverage_pct:.1f}%). NOTE: the IP/host/user/process/command IoCs come from "
+                f"aggregations over ALL {total_hits} events (full coverage, capped at top "
+                f"{agg_bucket_size} per field — raise agg_bucket_size for a longer tail). Only "
+                f"per-event detail and rare long-tail values are sampled — page with search_after "
+                f"and add_iocs_to_investigation() if you need exhaustive per-event enumeration."
             )
 
         response = {
