@@ -1,6 +1,6 @@
 """IoC Analysis and Decision-Making Client for incident response."""
 
-from datetime import datetime
+from datetime import datetime, timezone
 
 from src.clients.base import SearchClientBase
 
@@ -102,7 +102,7 @@ class IoCAnalysisClient(SearchClientBase):
             3. Smart search: {"hits": [...], "total_hits": N}
         """
         analysis = {
-            "timestamp": datetime.utcnow().isoformat(),
+            "timestamp": datetime.now(timezone.utc).isoformat(),
             "context": context,
             "summary": {},
             "iocs_found": [],
@@ -515,8 +515,8 @@ class IoCAnalysisClient(SearchClientBase):
             Comprehensive investigation report
         """
         report = {
-            "report_id": f"IR-{datetime.utcnow().strftime('%Y%m%d-%H%M%S')}",
-            "generated_at": datetime.utcnow().isoformat(),
+            "report_id": f"IR-{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}",
+            "generated_at": datetime.now(timezone.utc).isoformat(),
             "investigation_context": investigation_context,
             "executive_summary": "",
             "total_queries_executed": len(analysis_results),

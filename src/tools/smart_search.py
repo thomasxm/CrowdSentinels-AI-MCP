@@ -524,8 +524,11 @@ class SmartSearchTools:
         agg_bucket_size: int = 50,
     ) -> dict:
         """Execute threat hunting search with automatic analysis and PAGINATION."""
-        # Clamp analysis_size to reasonable range
+        # Clamp analysis_size and agg_bucket_size to reasonable ranges. agg_bucket_size
+        # flows into seven ES terms aggregations as `size`, so an unbounded value would
+        # make a very heavy aggregation request.
         analysis_size = min(max(analysis_size, 10), 200)
+        agg_bucket_size = min(max(agg_bucket_size, 1), 1000)
 
         # Build adaptive time filter (auto-detects if no recent data)
         time_filter, time_info = self._build_adaptive_time_filter(
