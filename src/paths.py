@@ -70,13 +70,19 @@ def _resolve_data_dir(
     return None
 
 
-def get_user_data_dir() -> Path:
+def get_user_data_dir(create: bool = True) -> Path:
     """Return the writable user data directory (~/.crowdsentinel/).
 
     Used by ``crowdsentinel setup`` and other commands that need to
     download or persist data outside the installed package.
+
+    Args:
+        create: When True (default) the directory is created if missing.
+            Pass False for read-only probes (e.g. status/doctor checks)
+            that must not mutate the filesystem.
     """
-    _USER_DATA_DIR.mkdir(parents=True, exist_ok=True)
+    if create:
+        _USER_DATA_DIR.mkdir(parents=True, exist_ok=True)
     return _USER_DATA_DIR
 
 

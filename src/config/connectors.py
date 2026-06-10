@@ -440,7 +440,9 @@ def _check_misp() -> ConnectorStatus:
 
 
 def _check_investigation_storage() -> ConnectorStatus:
-    data_dir = get_user_data_dir()
+    # Read-only probe: never create the directory during a status/doctor check.
+    # It is created on first real use (setup, client init, first investigation).
+    data_dir = get_user_data_dir(create=False)
     return ConnectorStatus(
         id="investigation_storage",
         name="Investigation state storage",

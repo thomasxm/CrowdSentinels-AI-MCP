@@ -1186,6 +1186,16 @@ def _cmd_doctor(args):
     """Validate local CrowdSentinel connector readiness."""
     from src.config.connectors import get_system_status
 
+    # Load the same dotenv sources the search-client path uses, so doctor sees
+    # connector config kept in a project .env or ~/.crowdsentinel/.env rather
+    # than only the process environment. Mirrors src/clients/__init__.py.
+    load_dotenv()  # current dir / parent dirs
+    from src.paths import get_user_data_dir
+
+    user_env = get_user_data_dir(create=False) / ".env"
+    if user_env.is_file():
+        load_dotenv(user_env, override=False)  # don't override already-set vars
+
     result = get_system_status(engine_type=args.engine, include_details=not args.no_details)
     _emit(result, args.output)
     return 0
