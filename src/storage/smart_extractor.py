@@ -4,6 +4,7 @@ import logging
 from datetime import datetime
 from typing import Any
 
+from src.clients.common import attack_mapping
 from src.storage.models import (
     IoC,
     IoCSource,
@@ -35,22 +36,13 @@ PYRAMID_PRIORITY = {
     IoCType.OTHER: 3,
 }
 
-# MITRE ATT&CK mapping for Windows Event IDs
+# MITRE ATT&CK mapping for Windows Event IDs.
+# Re-pointed to the authoritative attack_mapping layer (Gap 4) — the name and the
+# {technique, tactic, name} dict shape are preserved for existing consumers
+# (dfir_resources resource, summarize_events, timeline extraction).
 MITRE_EVENT_MAPPING = {
-    "4624": {"technique": "T1078", "tactic": "Defense Evasion", "name": "Valid Accounts"},
-    "4625": {"technique": "T1110", "tactic": "Credential Access", "name": "Brute Force"},
-    "4672": {"technique": "T1078.002", "tactic": "Privilege Escalation", "name": "Admin Account"},
-    "4688": {"technique": "T1059", "tactic": "Execution", "name": "Command Interpreter"},
-    "4697": {"technique": "T1543.003", "tactic": "Persistence", "name": "Windows Service"},
-    "4698": {"technique": "T1053.005", "tactic": "Persistence", "name": "Scheduled Task"},
-    "4720": {"technique": "T1136.001", "tactic": "Persistence", "name": "Create Account"},
-    "4732": {"technique": "T1098", "tactic": "Persistence", "name": "Account Manipulation"},
-    "5140": {"technique": "T1021.002", "tactic": "Lateral Movement", "name": "SMB Shares"},
-    "1": {"technique": "T1059", "tactic": "Execution", "name": "Process Creation (Sysmon)"},
-    "3": {"technique": "T1071", "tactic": "Command and Control", "name": "Network Connection"},
-    "7": {"technique": "T1055", "tactic": "Defense Evasion", "name": "Image Loaded"},
-    "11": {"technique": "T1105", "tactic": "Command and Control", "name": "File Created"},
-    "13": {"technique": "T1112", "tactic": "Defense Evasion", "name": "Registry Value Set"},
+    code: {"technique": ref.technique, "tactic": ref.tactic, "name": ref.name}
+    for code, ref in attack_mapping.EVENT_CODE_MAP.items()
 }
 
 
@@ -242,6 +234,7 @@ class SmartExtractor:
         results: dict[str, Any],
         source_tool: str = "velociraptor",
         investigation_id: str | None = None,
+        artifact: str | None = None,
     ) -> list[IoC]:
         """
         Extract IoCs from Velociraptor artifact collection results.
@@ -254,11 +247,17 @@ class SmartExtractor:
             results: Velociraptor collection results
             source_tool: Name of the tool that ran the query
             investigation_id: Associated investigation ID
+            artifact: Canonical Velociraptor artefact name (e.g.
+                "Windows.System.TaskScheduler") for ATT&CK mapping; falls back
+                to results["artifact"] when present
 
         Returns:
             List of extracted IoCs
         """
         iocs: list[IoC] = []
+
+        if artifact is None and isinstance(results, dict):
+            artifact = results.get("artifact")
 
         # Normalize: results may be a list or a dict wrapping a list
         events: list[dict[str, Any]] = []
@@ -301,6 +300,8 @@ class SmartExtractor:
             if not isinstance(event, dict):
                 continue
 
+            event_code = event.get("EventID") or event.get("EventId")
+
             for fields, ioc_type, context_tag in vr_field_map:
                 for field in fields:
                     value = event.get(field)
@@ -314,6 +315,12 @@ class SmartExtractor:
                     if not self._is_valid_ioc(value, ioc_type):
                         continue
 
+                    context: dict[str, Any] = {"field": field, "artifact_type": context_tag}
+                    if artifact:
+                        context["artifact"] = artifact
+                    if event_code:
+                        context["event_code"] = str(event_code)
+
                     iocs.append(
                         self._create_ioc(
                             value,
@@ -321,7 +328,7 @@ class SmartExtractor:
                             SourceType.VELOCIRAPTOR,
                             source_tool,
                             investigation_id,
-                            {"field": field, "artifact_type": context_tag},
+                            context,
                         )
                     )
 
@@ -336,6 +343,31 @@ class SmartExtractor:
     ) -> list[IoC]:
         """Extract IoCs from a single event."""
         iocs = []
+
+        # Event-level mapping signals: looked up once and folded into every
+        # IoC's context so attack_mapping.enrich can tag at create time.
+        event_code = (
+            self._get_nested(event, "event.code")
+            or event.get("code")
+            or self._get_nested(event, "winlog.event_id")
+        )
+        content = " ".join(
+            part
+            for part in (
+                event.get("message"),
+                self._get_nested(event, "process.command_line"),
+                self._get_nested(event, "winlog.event_data.CommandLine"),
+            )
+            if part and isinstance(part, str)
+        )
+
+        def _ctx(field: str) -> dict[str, Any]:
+            ctx: dict[str, Any] = {"field": field}
+            if event_code:
+                ctx["event_code"] = str(event_code)
+            if content:
+                ctx["content"] = content
+            return ctx
 
         # IP addresses
         for ip_field in [
@@ -359,7 +391,7 @@ class SmartExtractor:
                     if ip and self._is_valid_ioc(str(ip), IoCType.IP):
                         iocs.append(
                             self._create_ioc(
-                                str(ip), IoCType.IP, source_type, source_tool, investigation_id, {"field": ip_field}
+                                str(ip), IoCType.IP, source_type, source_tool, investigation_id, _ctx(ip_field)
                             )
                         )
 
@@ -377,7 +409,7 @@ class SmartExtractor:
             if user and self._is_valid_ioc(user, IoCType.USER):
                 iocs.append(
                     self._create_ioc(
-                        user, IoCType.USER, source_type, source_tool, investigation_id, {"field": user_field}
+                        user, IoCType.USER, source_type, source_tool, investigation_id, _ctx(user_field)
                     )
                 )
 
@@ -387,7 +419,7 @@ class SmartExtractor:
             if host and self._is_valid_ioc(host, IoCType.HOSTNAME):
                 iocs.append(
                     self._create_ioc(
-                        host, IoCType.HOSTNAME, source_type, source_tool, investigation_id, {"field": host_field}
+                        host, IoCType.HOSTNAME, source_type, source_tool, investigation_id, _ctx(host_field)
                     )
                 )
 
@@ -402,7 +434,7 @@ class SmartExtractor:
             if proc and self._is_valid_ioc(proc, IoCType.PROCESS):
                 iocs.append(
                     self._create_ioc(
-                        proc, IoCType.PROCESS, source_type, source_tool, investigation_id, {"field": proc_field}
+                        proc, IoCType.PROCESS, source_type, source_tool, investigation_id, _ctx(proc_field)
                     )
                 )
 
@@ -416,7 +448,7 @@ class SmartExtractor:
             if cmd and self._is_valid_ioc(cmd, IoCType.COMMANDLINE):
                 iocs.append(
                     self._create_ioc(
-                        cmd, IoCType.COMMANDLINE, source_type, source_tool, investigation_id, {"field": cmd_field}
+                        cmd, IoCType.COMMANDLINE, source_type, source_tool, investigation_id, _ctx(cmd_field)
                     )
                 )
 
@@ -426,7 +458,7 @@ class SmartExtractor:
             if hash_val and self._is_valid_ioc(hash_val, IoCType.HASH):
                 iocs.append(
                     self._create_ioc(
-                        hash_val, IoCType.HASH, source_type, source_tool, investigation_id, {"field": hash_field}
+                        hash_val, IoCType.HASH, source_type, source_tool, investigation_id, _ctx(hash_field)
                     )
                 )
 
@@ -436,7 +468,7 @@ class SmartExtractor:
             if path and self._is_valid_ioc(path, IoCType.FILE_PATH):
                 iocs.append(
                     self._create_ioc(
-                        path, IoCType.FILE_PATH, source_type, source_tool, investigation_id, {"field": path_field}
+                        path, IoCType.FILE_PATH, source_type, source_tool, investigation_id, _ctx(path_field)
                     )
                 )
 
@@ -446,7 +478,7 @@ class SmartExtractor:
             if reg and self._is_valid_ioc(reg, IoCType.REGISTRY_KEY):
                 iocs.append(
                     self._create_ioc(
-                        reg, IoCType.REGISTRY_KEY, source_type, source_tool, investigation_id, {"field": reg_field}
+                        reg, IoCType.REGISTRY_KEY, source_type, source_tool, investigation_id, _ctx(reg_field)
                     )
                 )
 
@@ -468,12 +500,25 @@ class SmartExtractor:
             investigation_id=investigation_id,
         )
 
-        # Get MITRE techniques if applicable
+        # Get MITRE techniques if applicable (legacy event_code path wins)
         mitre_techniques = []
         event_code = context.get("event_code")
         if event_code and str(event_code) in MITRE_EVENT_MAPPING:
             mapping = MITRE_EVENT_MAPPING[str(event_code)]
             mitre_techniques.append(mapping["technique"])
+
+        # Phase 0 (Gap 1): full technique/tactic/kill-chain tagging via the
+        # authoritative mapping layer. Content is matching-only — popped so the
+        # raw message never bloats the stored IoC context.
+        content = context.pop("content", None)
+        techniques, tactics, kill_chain_phases = attack_mapping.enrich(
+            event_code=event_code,
+            artefact=context.get("artifact"),
+            ioc_type=ioc_type.value,
+            content=content,
+        )
+        if not mitre_techniques:
+            mitre_techniques = techniques
 
         return IoC(
             type=ioc_type,
@@ -482,6 +527,8 @@ class SmartExtractor:
             sources=[source],
             context=context,
             mitre_techniques=mitre_techniques,
+            tactics=tactics,
+            kill_chain_phases=kill_chain_phases,
         )
 
     def _is_valid_ioc(self, value: Any, ioc_type: IoCType) -> bool:

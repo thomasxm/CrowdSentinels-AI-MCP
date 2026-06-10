@@ -1,4 +1,5 @@
 import functools
+import inspect
 import logging
 import os
 import time
@@ -135,10 +136,40 @@ def _extract_result_summary(result: Any) -> str:
     return " | ".join(parts) if parts else "ok"
 
 
+def _log_tool_call(tool_name: str, kwargs: dict) -> None:
+    """Log a tool invocation to file and terminal."""
+    params_str = _format_params(kwargs)
+    call_msg = f">>> CALL: {tool_name} | {params_str}"
+    _tool_logger.info(call_msg)
+    # Direct write to terminal using os.write() - bypasses all redirection
+    _direct_terminal_write(call_msg, _CYAN)
+
+
+def _log_tool_done(tool_name: str, start_time: float, result: Any) -> None:
+    """Log a successful tool completion with a result summary."""
+    elapsed = time.time() - start_time
+    summary = _extract_result_summary(result)
+    done_msg = f"<<< DONE: {tool_name} | {elapsed:.2f}s | {summary}"
+    _tool_logger.info(done_msg)
+    _direct_terminal_write(done_msg, _GREEN)
+
+
+def _log_tool_fail(tool_name: str, start_time: float, error: Exception) -> list[TextContent]:
+    """Log a tool failure and return the error payload for the client."""
+    elapsed = time.time() - start_time
+    fail_msg = f"!!! FAIL: {tool_name} | {elapsed:.2f}s | {type(error).__name__}: {error}"
+    _tool_logger.error(fail_msg)
+    _direct_terminal_write(fail_msg, _RED)
+    return [TextContent(type="text", text=f"Unexpected error in {tool_name}: {str(error)}")]
+
+
 def handle_search_exceptions(func: Callable[..., T]) -> Callable[..., list[TextContent]]:
     """
     Decorator to handle exceptions in search client operations.
     Also logs tool invocation, timing, and results.
+
+    Async-aware: coroutine functions get an async wrapper that awaits the
+    result, so FastMCP receives a real value rather than a coroutine object.
 
     Args:
         func: The function to decorate
@@ -146,42 +177,33 @@ def handle_search_exceptions(func: Callable[..., T]) -> Callable[..., list[TextC
     Returns:
         Decorated function that handles exceptions and logs calls
     """
+    if inspect.iscoroutinefunction(func):
+
+        @functools.wraps(func)
+        async def async_wrapper(*args, **kwargs):
+            tool_name = func.__name__
+            start_time = time.time()
+            _log_tool_call(tool_name, kwargs)
+            try:
+                result = await func(*args, **kwargs)
+                _log_tool_done(tool_name, start_time, result)
+                return result
+            except Exception as e:
+                return _log_tool_fail(tool_name, start_time, e)
+
+        return async_wrapper
 
     @functools.wraps(func)
     def wrapper(*args, **kwargs):
         tool_name = func.__name__
         start_time = time.time()
-
-        # Log tool invocation
-        params_str = _format_params(kwargs)
-        call_msg = f">>> CALL: {tool_name} | {params_str}"
-
-        # Log via Python logging (goes to file)
-        _tool_logger.info(call_msg)
-
-        # Direct write to terminal using os.write() - bypasses all redirection
-        _direct_terminal_write(call_msg, _CYAN)
-
+        _log_tool_call(tool_name, kwargs)
         try:
             result = func(*args, **kwargs)
-            elapsed = time.time() - start_time
-
-            # Log success with detailed summary
-            summary = _extract_result_summary(result)
-            done_msg = f"<<< DONE: {tool_name} | {elapsed:.2f}s | {summary}"
-
-            _tool_logger.info(done_msg)
-            _direct_terminal_write(done_msg, _GREEN)
-
+            _log_tool_done(tool_name, start_time, result)
             return result
         except Exception as e:
-            elapsed = time.time() - start_time
-            fail_msg = f"!!! FAIL: {tool_name} | {elapsed:.2f}s | {type(e).__name__}: {e}"
-
-            _tool_logger.error(fail_msg)
-            _direct_terminal_write(fail_msg, _RED)
-
-            return [TextContent(type="text", text=f"Unexpected error in {tool_name}: {str(e)}")]
+            return _log_tool_fail(tool_name, start_time, e)
 
     return wrapper
 
@@ -202,7 +224,22 @@ def _is_response_limited(value: object) -> bool:
 def limit_tool_response(func: Callable[..., T]) -> Callable[..., T]:
     """
     Apply response size limiting only when outputs exceed the configured limits.
+
+    Async-aware: coroutine functions stay coroutine functions so the outer
+    exception wrapper (and FastMCP) can detect and await them.
     """
+    if inspect.iscoroutinefunction(func):
+
+        @functools.wraps(func)
+        async def async_wrapper(*args, **kwargs):
+            result = await func(*args, **kwargs)
+
+            if _is_text_content_list(result) or _is_response_limited(result):
+                return result
+
+            return limit_response_size_if_needed(result)
+
+        return async_wrapper
 
     @functools.wraps(func)
     def wrapper(*args, **kwargs):

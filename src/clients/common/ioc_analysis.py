@@ -3,6 +3,8 @@
 from datetime import datetime, timezone
 
 from src.clients.base import SearchClientBase
+from src.clients.common.attack_mapping import CONTENT_PATTERNS as _CONTENT_PATTERNS
+from src.clients.common.attack_mapping import EVENT_CODE_MAP as _EVENT_CODE_MAP
 
 
 class IoCAnalysisClient(SearchClientBase):
@@ -18,71 +20,22 @@ class IoCAnalysisClient(SearchClientBase):
         "ttps": {"priority": 6, "difficulty": "Tough", "description": "Fundamental behavior patterns"},
     }
 
-    # MITRE ATT&CK mapping for common Windows events
+    # MITRE ATT&CK mapping for common Windows events.
+    # Re-pointed to the authoritative attack_mapping layer (Gap 4) — name and
+    # {technique, tactic, name} dict shape preserved for analyze_search_results
+    # output (tactic strings stay Title Case; 4624 deliberately corrected to
+    # "Initial Access").
     MITRE_ATTACK_MAPPING = {
-        # Authentication
-        "4624": {"technique": "T1078", "tactic": "Defense Evasion", "name": "Valid Accounts"},
-        "4625": {"technique": "T1110", "tactic": "Credential Access", "name": "Brute Force"},
-        "4648": {"technique": "T1078", "tactic": "Credential Access", "name": "Explicit Credential Logon"},
-        "4672": {"technique": "T1078.002", "tactic": "Privilege Escalation", "name": "Admin Account"},
-        # Process execution
-        "1": {"technique": "T1059", "tactic": "Execution", "name": "Process Creation (Sysmon)"},
-        "4688": {"technique": "T1059", "tactic": "Execution", "name": "Command and Scripting Interpreter"},
-        # PowerShell
-        "4103": {"technique": "T1059.001", "tactic": "Execution", "name": "PowerShell Module Logging"},
-        "4104": {"technique": "T1059.001", "tactic": "Execution", "name": "PowerShell ScriptBlock Logging"},
-        "40961": {"technique": "T1059.001", "tactic": "Execution", "name": "PowerShell Console Start"},
-        "40962": {"technique": "T1059.001", "tactic": "Execution", "name": "PowerShell Console Ready"},
-        "53504": {"technique": "T1059.001", "tactic": "Execution", "name": "PowerShell IPC Channel"},
-        # Persistence
-        "4697": {"technique": "T1543.003", "tactic": "Persistence", "name": "Windows Service"},
-        "4698": {"technique": "T1053.005", "tactic": "Persistence", "name": "Scheduled Task"},
-        "4720": {"technique": "T1136.001", "tactic": "Persistence", "name": "Create Account"},
-        "4732": {"technique": "T1098", "tactic": "Persistence", "name": "Account Manipulation"},
-        "7045": {"technique": "T1543.003", "tactic": "Persistence", "name": "Service Install"},
-        # Discovery
-        "4799": {"technique": "T1069.001", "tactic": "Discovery", "name": "Local Group Enumeration"},
-        # Lateral movement
-        "5140": {"technique": "T1021.002", "tactic": "Lateral Movement", "name": "SMB/Windows Admin Shares"},
-        "5145": {"technique": "T1021.002", "tactic": "Lateral Movement", "name": "SMB Share Access"},
-        # Credential access
-        "10": {"technique": "T1003.001", "tactic": "Credential Access", "name": "LSASS Process Access (Sysmon)"},
-        "4663": {"technique": "T1003.003", "tactic": "Credential Access", "name": "NTDS.dit Access"},
-        # Defense evasion
-        "1102": {"technique": "T1070.001", "tactic": "Defense Evasion", "name": "Security Log Cleared"},
-        "4657": {"technique": "T1112", "tactic": "Defense Evasion", "name": "Registry Modification"},
-        # Network
-        "3": {"technique": "T1071", "tactic": "Command and Control", "name": "Network Connection (Sysmon)"},
-        "5156": {
-            "technique": "T1071",
-            "tactic": "Command and Control",
-            "name": "Windows Filtering Platform Connection",
-        },
+        code: {"technique": ref.technique, "tactic": ref.tactic, "name": ref.name}
+        for code, ref in _EVENT_CODE_MAP.items()
     }
 
     # Content-based patterns for MITRE mapping when event codes alone are insufficient.
-    # Checked against event message/command_line content.
+    # Checked against event message/command_line content (case-insensitive).
+    # Re-pointed to attack_mapping.CONTENT_PATTERNS; keys preserved byte-identically.
     MITRE_CONTENT_PATTERNS = {
-        "MiniDumpWriteDump": {"technique": "T1003.001", "tactic": "Credential Access", "name": "LSASS Memory Dump"},
-        "lsass": {"technique": "T1003.001", "tactic": "Credential Access", "name": "LSASS Access"},
-        "mimikatz": {"technique": "T1003.001", "tactic": "Credential Access", "name": "Mimikatz"},
-        "sekurlsa": {"technique": "T1003.001", "tactic": "Credential Access", "name": "Sekurlsa Module"},
-        "Invoke-Mimikatz": {"technique": "T1003.001", "tactic": "Credential Access", "name": "Invoke-Mimikatz"},
-        "-EncodedCommand": {"technique": "T1027", "tactic": "Defense Evasion", "name": "Encoded PowerShell"},
-        "-enc ": {"technique": "T1027", "tactic": "Defense Evasion", "name": "Encoded PowerShell"},
-        "FromBase64String": {"technique": "T1027", "tactic": "Defense Evasion", "name": "Base64 Decode"},
-        "Net.WebClient": {"technique": "T1105", "tactic": "Command and Control", "name": "PowerShell Download"},
-        "DownloadString": {"technique": "T1105", "tactic": "Command and Control", "name": "Remote Download"},
-        "DownloadFile": {"technique": "T1105", "tactic": "Command and Control", "name": "Remote Download"},
-        "Invoke-WebRequest": {"technique": "T1105", "tactic": "Command and Control", "name": "Web Request Download"},
-        "psexec": {"technique": "T1021.002", "tactic": "Lateral Movement", "name": "PsExec"},
-        "wmic": {"technique": "T1047", "tactic": "Execution", "name": "WMI Command"},
-        "whoami": {"technique": "T1033", "tactic": "Discovery", "name": "System Owner Discovery"},
-        "net user": {"technique": "T1087.001", "tactic": "Discovery", "name": "Local Account Discovery"},
-        "reg save": {"technique": "T1003.002", "tactic": "Credential Access", "name": "SAM Registry Dump"},
-        "ntdsutil": {"technique": "T1003.003", "tactic": "Credential Access", "name": "NTDS.dit Dump"},
-        "vssadmin": {"technique": "T1003.003", "tactic": "Credential Access", "name": "Volume Shadow Copy"},
-        "procdump": {"technique": "T1003.001", "tactic": "Credential Access", "name": "ProcDump LSASS"},
+        pattern: {"technique": ref.technique, "tactic": ref.tactic, "name": ref.name}
+        for pattern, ref in _CONTENT_PATTERNS.items()
     }
 
     def analyze_search_results(self, search_results: dict, context: str = "") -> dict:

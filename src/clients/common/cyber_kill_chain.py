@@ -353,6 +353,19 @@ class CyberKillChainClient:
         "ransomware": [KillChainStage.ACTIONS_ON_OBJECTIVES],
     }
 
+    # IoCType.value-aligned alias keys (Gap 2) so identify_stage_from_iocs hits
+    # the vocabulary SmartExtractor actually produces. Loose legacy keys above
+    # are kept untouched — additive only.
+    IOC_TO_STAGES.update(
+        {
+            "hash": IOC_TO_STAGES["file_hash"],
+            "user": IOC_TO_STAGES["user_account"],
+            "service": IOC_TO_STAGES["service_name"],
+            "process": [KillChainStage.EXPLOITATION, KillChainStage.INSTALLATION],
+            "commandline": [KillChainStage.EXPLOITATION],
+        }
+    )
+
     # Mapping of MITRE ATT&CK tactics to Kill Chain stages
     MITRE_TO_KILL_CHAIN = {
         "reconnaissance": [KillChainStage.RECONNAISSANCE],

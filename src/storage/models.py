@@ -86,6 +86,8 @@ class IoC(BaseModel):
     tags: list[str] = Field(default_factory=list)
     related_iocs: list[str] = Field(default_factory=list)
     mitre_techniques: list[str] = Field(default_factory=list)
+    tactics: list[str] = Field(default_factory=list)
+    kill_chain_phases: list[str] = Field(default_factory=list)
     confidence: float = Field(ge=0.0, le=1.0, default=0.5)
     is_malicious: bool | None = None
 
@@ -115,6 +117,8 @@ class IoC(BaseModel):
         self.tags = list(set(self.tags + other.tags))
         self.related_iocs = list(set(self.related_iocs + other.related_iocs))
         self.mitre_techniques = list(set(self.mitre_techniques + other.mitre_techniques))
+        self.tactics = list(set(self.tactics + other.tactics))
+        self.kill_chain_phases = list(set(self.kill_chain_phases + other.kill_chain_phases))
 
         # Update priority (keep highest)
         self.pyramid_priority = max(self.pyramid_priority, other.pyramid_priority)

@@ -5,6 +5,7 @@ import logging
 from datetime import datetime
 from typing import Any
 
+from src.clients.common.cyber_kill_chain import CyberKillChainClient
 from src.storage.config import StorageConfig, get_config
 from src.storage.models import (
     IndexEntry,
@@ -615,6 +616,23 @@ class InvestigationStateClient:
         # Populate related_iocs based on co-occurrence
         related_links = self._populate_related_iocs(investigation)
         summary["related_iocs_linked"] = related_links
+
+        # Automatic kill-chain stage inference (Gap 3). Mutates the held
+        # investigation object in place BEFORE the single save_state() below —
+        # never loops add_kill_chain_stage (which saves the active investigation
+        # on every call). A mapping failure must never lose findings.
+        try:
+            all_tactics = sorted({t for ioc in investigation.iocs.iocs for t in ioc.tactics})
+            ioc_dicts = [{"type": ioc.type.value, "value": ioc.value} for ioc in investigation.iocs.iocs]
+            stage_result = CyberKillChainClient.identify_stage_from_iocs(ioc_dicts)
+            mitre_stages = CyberKillChainClient.identify_stage_from_mitre_tactics(all_tactics)
+            inferred = {*stage_result["identified_stages"].keys(), *(s.name for s in mitre_stages)}
+            for stage_name in sorted(inferred):
+                if stage_name not in investigation.manifest.kill_chain_stages:
+                    investigation.manifest.kill_chain_stages.append(stage_name)
+            summary["kill_chain_stages"] = list(investigation.manifest.kill_chain_stages)
+        except Exception as exc:
+            logger.warning("Kill-chain inference failed (findings preserved): %s", exc)
 
         investigation.manifest.update_timestamp()
         self.save_state()
