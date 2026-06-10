@@ -104,14 +104,16 @@ class CrossCorrelationTools:
                     )
                     checked["processes"] += 1
                     if results:
-                        correlations.append({
-                            "ioc_type": "process",
-                            "ioc_value": ioc.value,
-                            "confirmed": True,
-                            "endpoint_matches": len(results),
-                            "details": results[:5],
-                            "pyramid_priority": ioc.pyramid_priority,
-                        })
+                        correlations.append(
+                            {
+                                "ioc_type": "process",
+                                "ioc_value": ioc.value,
+                                "confirmed": True,
+                                "endpoint_matches": len(results),
+                                "details": results[:5],
+                                "pyramid_priority": ioc.pyramid_priority,
+                            }
+                        )
                 except ValueError as e:
                     logger.warning("Skipping IoC %s: %s", ioc.value, e)
                 except RuntimeError as e:
@@ -131,14 +133,16 @@ class CrossCorrelationTools:
                     )
                     checked["ips"] += 1
                     if results:
-                        correlations.append({
-                            "ioc_type": "ip",
-                            "ioc_value": ioc.value,
-                            "confirmed": True,
-                            "endpoint_matches": len(results),
-                            "details": results[:5],
-                            "pyramid_priority": ioc.pyramid_priority,
-                        })
+                        correlations.append(
+                            {
+                                "ioc_type": "ip",
+                                "ioc_value": ioc.value,
+                                "confirmed": True,
+                                "endpoint_matches": len(results),
+                                "details": results[:5],
+                                "pyramid_priority": ioc.pyramid_priority,
+                            }
+                        )
                 except ValueError as e:
                     logger.warning("Skipping IoC %s: %s", ioc.value, e)
                 except RuntimeError as e:
@@ -158,14 +162,16 @@ class CrossCorrelationTools:
                     checked["services"] += 1
                     matching = [r for r in results if ioc.value.lower() in str(r).lower()]
                     if matching:
-                        correlations.append({
-                            "ioc_type": "service",
-                            "ioc_value": ioc.value,
-                            "confirmed": True,
-                            "endpoint_matches": len(matching),
-                            "details": matching[:5],
-                            "pyramid_priority": ioc.pyramid_priority,
-                        })
+                        correlations.append(
+                            {
+                                "ioc_type": "service",
+                                "ioc_value": ioc.value,
+                                "confirmed": True,
+                                "endpoint_matches": len(matching),
+                                "details": matching[:5],
+                                "pyramid_priority": ioc.pyramid_priority,
+                            }
+                        )
                 except RuntimeError as e:
                     errors.append(f"gRPC error checking service {ioc.value}: {e}")
                     logger.error("gRPC error checking service %s: %s", ioc.value, e)
@@ -324,17 +330,19 @@ class CrossCorrelationTools:
                 if event.mitre_technique:
                     mitre_seen.add(event.mitre_technique)
 
-                events_serialized.append({
-                    "timestamp": event.timestamp.isoformat(),
-                    "source": source_key,
-                    "tool": event.tool,
-                    "event_type": event.event_type,
-                    "summary": event.summary,
-                    "severity": severity_key,
-                    "host": event.host,
-                    "user": event.user,
-                    "mitre_technique": event.mitre_technique,
-                })
+                events_serialized.append(
+                    {
+                        "timestamp": event.timestamp.isoformat(),
+                        "source": source_key,
+                        "tool": event.tool,
+                        "event_type": event.event_type,
+                        "summary": event.summary,
+                        "severity": severity_key,
+                        "host": event.host,
+                        "user": event.user,
+                        "mitre_technique": event.mitre_technique,
+                    }
+                )
 
             first_event = timeline[0].timestamp
             last_event = timeline[-1].timestamp

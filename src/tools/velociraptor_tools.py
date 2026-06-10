@@ -121,8 +121,7 @@ class VelociraptorTools:
         config_path = os.environ.get("VELOCIRAPTOR_API_CONFIG")
         if not config_path:
             raise RuntimeError(
-                "VELOCIRAPTOR_API_CONFIG environment variable not set. "
-                "Set it to the path of your api_client.yaml file."
+                "VELOCIRAPTOR_API_CONFIG environment variable not set. Set it to the path of your api_client.yaml file."
             )
 
         from src.clients.velociraptor_client import VelociraptorClient

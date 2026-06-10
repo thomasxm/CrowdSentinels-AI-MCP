@@ -6,7 +6,9 @@
 # Claude Code
 .claude/
 CLAUDE.md
-docs/plans/
+# Internal plans stay local — EXCEPT the range plan, deliberately tracked
+docs/plans/*
+!docs/plans/2026-05-31-crowdsentinel-range-plan.md
 
 # Python
 .venv
@@ -48,3 +50,11 @@ detection-rules/
 # Git worktrees
 .worktrees/
 worktrees/
+.trees/
+
+# Local session + generated artifacts (do not commit)
+.coverage
+*.pyc
+resume-claude-session
+demo_small.mp4
+ffmpeg2pass-*

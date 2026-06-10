@@ -37,8 +37,7 @@ def _ensure_imports() -> None:
         _yaml = yaml_mod
     except ImportError as e:
         raise ImportError(
-            "Velociraptor dependencies not installed. "
-            "Install with: pip install crowdsentinel-mcp-server[velociraptor]"
+            "Velociraptor dependencies not installed. Install with: pip install crowdsentinel-mcp-server[velociraptor]"
         ) from e
 
 
@@ -127,10 +126,7 @@ def _sanitize_parameters(value: str) -> str:
         if not pair:
             continue
         if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*='[^']*'$", pair):
-            raise ValueError(
-                f"Invalid parameter format: {pair!r}. "
-                "Expected key='value' with no embedded quotes."
-            )
+            raise ValueError(f"Invalid parameter format: {pair!r}. Expected key='value' with no embedded quotes.")
     return value
 
 
@@ -182,9 +178,7 @@ class VelociraptorClient:
             certificate_chain=self._config["client_cert"].encode("utf-8"),
         )
         channel_opts = (("grpc.ssl_target_name_override", "VelociraptorServer"),)
-        channel = _grpc.secure_channel(
-            self._config["api_connection_string"], creds, options=channel_opts
-        )
+        channel = _grpc.secure_channel(self._config["api_connection_string"], creds, options=channel_opts)
         self._stub = _api_pb2_grpc.APIStub(channel)
         logger.info(f"Connected to Velociraptor at {self._config['api_connection_string']}")
 
@@ -192,9 +186,7 @@ class VelociraptorClient:
         """Execute a VQL query synchronously. Call from async via to_thread."""
         self._ensure_connected()
 
-        request = _api_pb2.VQLCollectorArgs(
-            Query=[_api_pb2.VQLRequest(VQL=vql)]
-        )
+        request = _api_pb2.VQLCollectorArgs(Query=[_api_pb2.VQLRequest(VQL=vql)])
         results: list[dict[str, Any]] = []
 
         for resp in self._stub.Query(request):
@@ -335,11 +327,7 @@ class VelociraptorClient:
         client_id = _sanitize_client_id(client_id)
         flow_id = _sanitize_flow_id(flow_id)
 
-        vql = (
-            f"SELECT state FROM flows("
-            f"client_id='{client_id}',flow_id='{flow_id}') "
-            f"LIMIT 1"
-        )
+        vql = f"SELECT state FROM flows(client_id='{client_id}',flow_id='{flow_id}') LIMIT 1"
 
         results = await self.run_vql(vql)
         if not results:
@@ -376,12 +364,7 @@ class VelociraptorClient:
         artifact = _sanitize_artifact(artifact)
         fields = _sanitize_fields(fields)
 
-        vql = (
-            f"SELECT {fields} FROM source("
-            f"client_id='{client_id}',"
-            f"flow_id='{flow_id}',"
-            f"artifact='{artifact}')"
-        )
+        vql = f"SELECT {fields} FROM source(client_id='{client_id}',flow_id='{flow_id}',artifact='{artifact}')"
 
         return await self.run_vql(vql)
 

@@ -1,6 +1,6 @@
 """IoC Analysis and Decision-Making Client for incident response."""
 
-from datetime import datetime
+from datetime import datetime, timezone
 
 from src.clients.base import SearchClientBase
 
@@ -102,7 +102,7 @@ class IoCAnalysisClient(SearchClientBase):
             3. Smart search: {"hits": [...], "total_hits": N}
         """
         analysis = {
-            "timestamp": datetime.utcnow().isoformat(),
+            "timestamp": datetime.now(timezone.utc).isoformat(),
             "context": context,
             "summary": {},
             "iocs_found": [],
@@ -472,6 +472,37 @@ class IoCAnalysisClient(SearchClientBase):
                 return None
         return value
 
+    @staticmethod
+    def _coerce_ioc_list(raw) -> list[dict]:
+        """Flatten IoCs from either schema into a list of dicts.
+
+        Accepts the canonical flat list (``[{"type","value",...}]`` or ``["1.2.3.4"]``)
+        AND the condensed threat_hunt_search shape, where IoCs are grouped by type
+        (``{"ip": [{"value": "1.2.3.4"}], "hostname": [...]}``). Returns ``[]`` for
+        anything else so a malformed analysis can never crash report generation.
+        """
+        result: list[dict] = []
+        if not raw:
+            return result
+        if isinstance(raw, dict):
+            for ioc_type, items in raw.items():
+                if not isinstance(items, list):
+                    continue
+                for item in items:
+                    if isinstance(item, dict):
+                        entry = dict(item)
+                        entry.setdefault("type", ioc_type)
+                        result.append(entry)
+                    elif isinstance(item, str):
+                        result.append({"type": ioc_type, "value": item})
+        elif isinstance(raw, list):
+            for ioc in raw:
+                if isinstance(ioc, dict):
+                    result.append(ioc)
+                elif isinstance(ioc, str):
+                    result.append({"type": "unknown", "value": ioc})
+        return result
+
     def generate_investigation_report(self, analysis_results: list[dict], investigation_context: str) -> dict:
         """
         Generate a comprehensive investigation report from multiple analyses.
@@ -484,8 +515,8 @@ class IoCAnalysisClient(SearchClientBase):
             Comprehensive investigation report
         """
         report = {
-            "report_id": f"IR-{datetime.utcnow().strftime('%Y%m%d-%H%M%S')}",
-            "generated_at": datetime.utcnow().isoformat(),
+            "report_id": f"IR-{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}",
+            "generated_at": datetime.now(timezone.utc).isoformat(),
             "investigation_context": investigation_context,
             "executive_summary": "",
             "total_queries_executed": len(analysis_results),
@@ -498,59 +529,71 @@ class IoCAnalysisClient(SearchClientBase):
             "recommendations": [],
         }
 
-        # Aggregate all IoCs
+        # Normalize each analysis, tolerating BOTH the canonical analyze_search_results
+        # schema (iocs_found / mitre_attack_techniques / severity_assessment /
+        # recommended_followup) AND the condensed threat_hunt_search schema (iocs grouped
+        # by type / mitre_techniques / summary.severity / recommended_followups). Without
+        # this, passing hunt output straight in produced an empty, LOW-severity report.
+        severities: list[str] = []
         for analysis in analysis_results:
-            for ioc in analysis.get("iocs_found", []):
-                # Handle both dict IoCs and simple values
-                if isinstance(ioc, dict):
-                    if ioc not in report["all_iocs"]:
-                        report["all_iocs"].append(ioc)
-                elif isinstance(ioc, str):
-                    # Convert string IoC to dict format
-                    ioc_dict = {"type": "unknown", "value": ioc}
-                    if ioc_dict not in report["all_iocs"]:
-                        report["all_iocs"].append(ioc_dict)
+            if not isinstance(analysis, dict):
+                continue
 
-            # Collect affected hosts/users
-            for ioc in analysis.get("iocs_found", []):
-                if isinstance(ioc, dict):
-                    if ioc.get("type") == "hostname":
-                        report["affected_hosts"].add(ioc.get("value", ""))
-                    elif ioc.get("type") == "user":
-                        report["affected_users"].add(ioc.get("value", ""))
+            # IoCs — accept iocs_found (flat), iocs / piped_iocs (grouped-by-type).
+            iocs = self._coerce_ioc_list(
+                analysis.get("iocs_found") or analysis.get("iocs") or analysis.get("piped_iocs")
+            )
+            for ioc in iocs:
+                if ioc not in report["all_iocs"]:
+                    report["all_iocs"].append(ioc)
+                if ioc.get("type") == "hostname":
+                    report["affected_hosts"].add(ioc.get("value", ""))
+                elif ioc.get("type") == "user":
+                    report["affected_users"].add(ioc.get("value", ""))
 
-            # Aggregate MITRE techniques
-            for technique in analysis.get("mitre_attack_techniques", []):
-                # Handle both dict techniques and string technique IDs
+            # MITRE techniques — accept the canonical key or the hunt's mitre_techniques.
+            techniques = (
+                analysis.get("mitre_attack_techniques")
+                or analysis.get("mitre_techniques")
+                or analysis.get("piped_mitre")
+                or []
+            )
+            for technique in techniques:
                 if isinstance(technique, str):
-                    # Convert string to dict format
                     technique = {
                         "technique_id": technique,
                         "technique_name": technique,
                         "tactic": "Unknown",
                         "count": 1,
                     }
-
                 if not isinstance(technique, dict):
                     continue
-
                 technique_id = technique.get("technique_id", "")
                 existing = next((t for t in report["all_techniques"] if t.get("technique_id") == technique_id), None)
                 if existing:
                     existing["count"] = existing.get("count", 0) + technique.get("count", 1)
                 else:
-                    # Safe copy - handle both dict and other types
-                    if hasattr(technique, "copy"):
-                        report["all_techniques"].append(technique.copy())
-                    else:
-                        report["all_techniques"].append(dict(technique))
+                    report["all_techniques"].append(dict(technique))
+
+            # Severity — canonical key, top-level severity, or nested summary.severity.
+            summary = analysis.get("summary") if isinstance(analysis.get("summary"), dict) else {}
+            severities.append(
+                analysis.get("severity_assessment") or analysis.get("severity") or summary.get("severity") or "low"
+            )
+
+            # Recommendations — canonical or the hunt's pluralized key.
+            report["recommendations"].extend(
+                analysis.get("recommended_followup")
+                or analysis.get("recommended_followups")
+                or analysis.get("recommendations")
+                or []
+            )
 
         # Convert sets to lists for JSON serialization
         report["affected_hosts"] = list(report["affected_hosts"])
         report["affected_users"] = list(report["affected_users"])
 
         # Determine overall severity
-        severities = [a.get("severity_assessment", "low") for a in analysis_results]
         if "critical" in severities:
             report["severity"] = "critical"
         elif "high" in severities:
@@ -560,12 +603,8 @@ class IoCAnalysisClient(SearchClientBase):
         else:
             report["severity"] = "low"
 
-        # Generate executive summary
+        # Generate executive summary (after recommendations are aggregated)
         report["executive_summary"] = self._generate_executive_summary(report)
-
-        # Aggregate recommendations
-        for analysis in analysis_results:
-            report["recommendations"].extend(analysis.get("recommended_followup", []))
 
         return report
 
@@ -594,7 +633,8 @@ class IoCAnalysisClient(SearchClientBase):
 
         # MITRE ATT&CK summary
         if report["all_techniques"]:
-            tactics = set(t["tactic"] for t in report["all_techniques"])
-            summary_parts.append(f"MITRE ATT&CK Tactics: {', '.join(tactics)}")
+            # Tolerate techniques that lack a tactic (e.g. condensed/string-derived ones).
+            tactics = {t.get("tactic", "Unknown") for t in report["all_techniques"] if isinstance(t, dict)}
+            summary_parts.append(f"MITRE ATT&CK Tactics: {', '.join(sorted(tactics))}")
 
         return " | ".join(summary_parts)

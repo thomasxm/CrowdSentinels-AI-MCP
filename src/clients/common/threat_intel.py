@@ -194,9 +194,7 @@ def enrich_abuseipdb(ioc_value: str, api_key: str | None = None) -> EnrichmentRe
             tags=["high-abuse"] if score >= 80 else (["moderate-abuse"] if score >= 50 else []),
         )
     except (httpx.HTTPStatusError, httpx.TimeoutException, httpx.ConnectError, OSError) as exc:
-        return EnrichmentResult(
-            provider="abuseipdb", ioc_type="ip", ioc_value=ioc_value, error=str(exc)
-        )
+        return EnrichmentResult(provider="abuseipdb", ioc_type="ip", ioc_value=ioc_value, error=str(exc))
 
 
 # ---------------------------------------------------------------------------
@@ -313,9 +311,7 @@ def enrich_virustotal(ioc_type: str, ioc_value: str, api_key: str | None = None)
         )
     except (httpx.HTTPStatusError, httpx.TimeoutException, httpx.ConnectError, OSError) as exc:
         _vt_last_call = time.time()
-        return EnrichmentResult(
-            provider="virustotal", ioc_type=ioc_type, ioc_value=ioc_value, error=str(exc)
-        )
+        return EnrichmentResult(provider="virustotal", ioc_type=ioc_type, ioc_value=ioc_value, error=str(exc))
 
 
 # ---------------------------------------------------------------------------
@@ -396,9 +392,7 @@ def enrich_threatfox(ioc_type: str, ioc_value: str, api_key: str | None = None) 
             mitre_techniques=mitre,
         )
     except (httpx.HTTPStatusError, httpx.TimeoutException, httpx.ConnectError, OSError) as exc:
-        return EnrichmentResult(
-            provider="threatfox", ioc_type=ioc_type, ioc_value=ioc_value, error=str(exc)
-        )
+        return EnrichmentResult(provider="threatfox", ioc_type=ioc_type, ioc_value=ioc_value, error=str(exc))
 
 
 # ---------------------------------------------------------------------------

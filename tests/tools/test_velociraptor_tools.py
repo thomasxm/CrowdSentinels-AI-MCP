@@ -64,6 +64,7 @@ class TestVelociraptorToolsRegistration:
             def decorator(func):
                 registered.append(func.__name__)
                 return func
+
             return decorator
 
         mcp.tool = mock_tool
