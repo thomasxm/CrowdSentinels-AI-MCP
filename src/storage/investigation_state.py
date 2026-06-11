@@ -561,9 +561,15 @@ class InvestigationStateClient:
                 events = [e.get("_source", {}) for e in events]
             else:
                 events = []
-            # Fall through to "events" key for normalised formats (e.g. smart_search)
+            # Fall through to "events" key for normalised formats (e.g. smart_search,
+            # hunt_for_ioc). hunt_for_ioc returns raw ES hits ({_source:{...}}), so unwrap
+            # _source here too — else the timeline/summary extractors (which read
+            # @timestamp at the top level) silently drop every event.
             if not events:
-                events = results.get("events", [])
+                events = [
+                    e.get("_source", e) if isinstance(e, dict) else e
+                    for e in results.get("events", [])
+                ]
         elif source_type == SourceType.CHAINSAW:
             events = results.get("detections", [])
         elif source_type == SourceType.VELOCIRAPTOR:

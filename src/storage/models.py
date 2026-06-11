@@ -1,11 +1,11 @@
 """Pydantic models for investigation state storage."""
 
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from enum import Enum
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 class InvestigationStatus(str, Enum):
@@ -96,15 +96,19 @@ class IoC(BaseModel):
         if self.value != other.value or self.type != other.type:
             raise ValueError("Cannot merge IoCs with different type/value")
 
-        # Merge sources
-        existing_tools = {s.tool for s in self.sources}
+        # Merge sources, keyed by (source_type, tool) — NOT tool alone. The
+        # bidirectional pivot persists both legs under the same source_tool
+        # ('endpoint_to_siem_pivot'), so deduping by tool alone would drop the
+        # ELASTICSEARCH leg and a same-value IoC seen on endpoint + SIEM would
+        # carry only one source. The composite key preserves both provenances.
+        existing_keys = {(s.source_type, s.tool) for s in self.sources}
         for source in other.sources:
-            if source.tool not in existing_tools:
+            if (source.source_type, source.tool) not in existing_keys:
                 self.sources.append(source)
             else:
-                # Update existing source
+                # Update the existing source with the same (source_type, tool)
                 for existing in self.sources:
-                    if existing.tool == source.tool:
+                    if existing.source_type == source.source_type and existing.tool == source.tool:
                         existing.last_seen = max(existing.last_seen, source.last_seen)
                         existing.occurrence_count += source.occurrence_count
 
@@ -201,6 +205,14 @@ class TimelineEvent(BaseModel):
     host: str | None = None
     user: str | None = None
     raw_event_id: str | None = None
+
+    @field_validator("timestamp")
+    @classmethod
+    def _tz_aware(cls, v: datetime) -> datetime:
+        """Normalise to tz-aware UTC so sorting a mixed timeline (naive ES vs
+        aware VR timestamps) can't raise 'can't compare offset-naive and
+        offset-aware datetimes'."""
+        return v.replace(tzinfo=timezone.utc) if v.tzinfo is None else v
 
 
 class SourceFindings(BaseModel):

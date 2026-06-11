@@ -418,26 +418,31 @@ class CrossCorrelationTools:
                 state_client = get_client()
                 siem_matches: list[dict[str, Any]] = []
                 for ioc in unique_iocs[:30]:
+                    # hunt_for_ioc raises ValueError for an unknown type AND re-raises
+                    # any Elasticsearch/transport error. A single failed search must not
+                    # abort the whole pivot (which would discard the endpoint leg already
+                    # in `result`) — record it per-IoC and continue (mirrors the sibling
+                    # correlate_siem_with_endpoint resilience pattern).
                     try:
                         hunt = tools_instance.search_client.hunt_for_ioc(
                             search_index, ioc["value"], ioc["type"], timeframe_minutes
                         )
-                    except ValueError as e:
-                        logger.warning("hunt_for_ioc skipped %s=%s: %s", ioc["type"], ioc["value"], e)
-                        continue
-                    added = state_client.add_findings(
-                        SourceType.ELASTICSEARCH,
-                        "endpoint_to_siem_pivot",
-                        hunt,
-                        f"SIEM pivot {ioc['type']}={ioc['value']}",
-                    )
-                    siem_matches.append(
-                        {
-                            "ioc": ioc,
-                            "siem_hits": hunt.get("total_hits", 0),
-                            "iocs_added": (added or {}).get("iocs_added", 0),
-                        }
-                    )
+                        added = state_client.add_findings(
+                            SourceType.ELASTICSEARCH,
+                            "endpoint_to_siem_pivot",
+                            hunt,
+                            f"SIEM pivot {ioc['type']}={ioc['value']}",
+                        )
+                        siem_matches.append(
+                            {
+                                "ioc": ioc,
+                                "siem_hits": hunt.get("total_hits", 0),
+                                "iocs_added": (added or {}).get("iocs_added", 0),
+                            }
+                        )
+                    except Exception as e:  # noqa: BLE001 — surface, don't abort the pivot
+                        logger.warning("SIEM search failed for %s=%s: %s", ioc["type"], ioc["value"], e)
+                        siem_matches.append({"ioc": ioc, "error": str(e)})
                 result["siem_matches"] = siem_matches
 
             return result

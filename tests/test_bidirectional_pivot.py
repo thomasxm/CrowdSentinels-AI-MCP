@@ -164,6 +164,19 @@ def test_pivot_auto_search_runs_hunt_and_adds_findings():
     assert result["siem_matches"][0]["siem_hits"] == 3
 
 
+def test_pivot_auto_search_one_failed_search_does_not_abort():
+    # A transient ES error on one IoC must be recorded, not crash the whole pivot
+    # (the endpoint leg / result must still return).
+    sc = MagicMock()
+    sc.hunt_for_ioc.side_effect = ConnectionError("ES unreachable")
+    tools, caps = _register(search_client=sc)
+    fn = caps["endpoint_to_siem_pivot"]
+    result, _, _ = _run_pivot(fn, tools, [{"SHA1": "e" * 40}], auto_search=True)
+    assert "siem_matches" in result  # pivot completed
+    assert result["siem_matches"][0].get("error"), "per-IoC error must be recorded"
+    assert "capture_info" in result  # endpoint leg preserved
+
+
 # ---------------------------------------------------------------------------
 # correlate_by_time
 # ---------------------------------------------------------------------------
@@ -220,14 +233,17 @@ def test_endpoint_and_siem_hash_merge_into_one_ioc(tmp_path):
     client.create_investigation(name="pivot", description="dedup", severity=Severity.MEDIUM)
 
     sha = "d" * 40
-    # endpoint leg (VELOCIRAPTOR): a VR row carrying the SHA1
-    client.add_findings(SourceType.VELOCIRAPTOR, "endpoint_hunt_from_ioc",
-                        {"events": [{"SHA1": sha}]}, "endpoint")
-    # SIEM leg (ELASTICSEARCH): an ES hit carrying the same SHA1
-    client.add_findings(SourceType.ELASTICSEARCH, "endpoint_to_siem_pivot",
+    # BOTH legs persist under the SAME source_tool in production
+    # ('endpoint_to_siem_pivot') — this is the realistic scenario. Deduping sources
+    # by tool alone would drop the ELASTICSEARCH leg here (the bug the review caught).
+    tool = "endpoint_to_siem_pivot"
+    client.add_findings(SourceType.VELOCIRAPTOR, tool, {"events": [{"SHA1": sha}]}, "endpoint")
+    client.add_findings(SourceType.ELASTICSEARCH, tool,
                         {"hits": {"hits": [{"_source": {"file": {"hash": {"sha1": sha}}}}]}}, "siem")
 
     hash_iocs = [i for i in client.active_investigation.iocs.iocs if i.value == sha]
     assert len(hash_iocs) == 1, "endpoint+SIEM hash must dedup to a single IoC"
     sources = {s.source_type for s in hash_iocs[0].sources}
-    assert SourceType.VELOCIRAPTOR in sources and SourceType.ELASTICSEARCH in sources
+    assert SourceType.VELOCIRAPTOR in sources and SourceType.ELASTICSEARCH in sources, (
+        f"both legs must survive the merge; got {sources}"
+    )
