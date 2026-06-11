@@ -249,6 +249,32 @@ Step-by-step workflows that pivot between data sources for complete investigatio
 
 ---
 
+## Playbook 6: Bidirectional Pivot — One IoC, Both Worlds
+
+**Trigger**: Any confirmed IoC where you want to know "is this elsewhere?" in both the
+SIEM and on the endpoint. Requires an ACTIVE investigation (`create_investigation` first)
+so both legs persist and merge in the shared store.
+
+**Elastic -> endpoint**:
+1. From a SIEM hit, take the IoC (hash/process/ip/file_path).
+2. `endpoint_hunt_from_ioc` — run the matching Velociraptor artefact on the endpoint;
+   matches are captured to the active investigation.
+
+**Endpoint -> Elastic**:
+3. `endpoint_to_siem_pivot(auto_search=true)` — collect an endpoint artefact, extract
+   IoCs, and auto-search Elastic for each across all hosts; both legs persist.
+4. A hash seen on the endpoint AND in the SIEM now lives as ONE IoC carrying both
+   `velociraptor` + `elasticsearch` sources (see `get_shared_iocs`).
+
+**Confirm + time-correlate**:
+5. `osquery_processes` / `osquery_sockets` — second, live confirmation source.
+6. `correlate_by_time` — find co-occurring SIEM + endpoint activity in a window,
+   grouped by host/user (cross-source rows first).
+7. `export_iocs -f stix` / `export_to_misp` — every IoC carries its ATT&CK techniques,
+   kill-chain phase, and per-source attribution for handoff.
+
+---
+
 ## Kill Chain -> Data Source Mapping
 
 | Kill Chain Stage | Primary Sources | Secondary Sources | Key Event Codes |

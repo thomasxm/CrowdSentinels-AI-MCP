@@ -886,7 +886,30 @@ class InvestigationStateClient:
             labels = ioc.tags[:5] if ioc.tags else ["malicious-activity"]
             confidence_int = max(1, min(100, int(ioc.confidence * 100)))
 
+            # Embed ATT&CK techniques as STIX external_references and kill-chain phases
+            # as kill_chain_phases (Phase 6 — previously the Indicator carried neither).
+            external_references = [
+                stix2.ExternalReference(
+                    source_name="mitre-attack",
+                    external_id=tech,
+                    url=f"https://attack.mitre.org/techniques/{tech.replace('.', '/')}",
+                )
+                for tech in (ioc.mitre_techniques or [])
+            ]
+            kill_chain_phases = [
+                stix2.KillChainPhase(
+                    kill_chain_name="lockheed-martin-cyber-kill-chain",
+                    phase_name=phase.lower().replace("_", "-"),
+                )
+                for phase in (ioc.kill_chain_phases or [])
+            ]
+
             try:
+                extra: dict[str, Any] = {}
+                if external_references:
+                    extra["external_references"] = external_references
+                if kill_chain_phases:
+                    extra["kill_chain_phases"] = kill_chain_phases
                 indicator = stix2.Indicator(
                     name=f"{ioc_type}: {ioc.value}",
                     pattern=pattern,
@@ -896,6 +919,7 @@ class InvestigationStateClient:
                     created_by_ref=identity.id,
                     labels=labels,
                     description=f"Priority {ioc.pyramid_priority}/6, seen {ioc.total_occurrences} times",
+                    **extra,
                 )
                 stix_objects.append(indicator)
             except Exception as exc:
