@@ -587,9 +587,21 @@ class InvestigationStateClient:
             findings.iocs_extracted = iocs_added
             summary["iocs_added"] = iocs_added
 
-        # Extract and add timeline events
+        # Extract and add timeline events. Velociraptor artefacts carry
+        # artefact-specific timestamp columns (not @timestamp), so route them to
+        # the VR timeline extractor when the artefact is recognised.
         if extract_timeline and events:
-            timeline_events = self.extractor.extract_timeline_events(events, source_type, source_tool)
+            vr_artefact = (
+                self.extractor.detect_vr_artefact(events)
+                if source_type == SourceType.VELOCIRAPTOR
+                else None
+            )
+            if vr_artefact:
+                timeline_events = self.extractor.extract_timeline_events_from_velociraptor(
+                    events, source_tool, vr_artefact
+                )
+            else:
+                timeline_events = self.extractor.extract_timeline_events(events, source_type, source_tool)
             for event in timeline_events:
                 investigation.add_timeline_event(event)
             summary["timeline_events_added"] = len(timeline_events)

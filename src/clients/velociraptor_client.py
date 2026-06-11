@@ -238,6 +238,7 @@ class VelociraptorClient:
         parameters: str = "",
         fields: str = "*",
         result_scope: str = "",
+        timeout: float | None = None,
     ) -> list[dict[str, Any]]:
         """
         Collect an artifact in real-time and return results.
@@ -248,6 +249,11 @@ class VelociraptorClient:
             parameters: Comma-separated key='value' pairs
             fields: Comma-separated field names or '*'
             result_scope: Sub-scope within artifact results (e.g. '/Analysis')
+            timeout: Optional max seconds to wait for the collection to complete.
+                None (default) preserves the original unbounded long-poll on
+                ``watch_monitoring(System.Flow.Completion)``. When set, a slow or
+                hung collection returns ``[]`` gracefully instead of blocking
+                forever (the orphaned gRPC stream finishes in its own thread).
 
         Returns:
             List of result dicts
@@ -274,7 +280,20 @@ class VelociraptorClient:
             f"row=get_monitoring,query=get_results)"
         )
 
-        return await self.run_vql(vql)
+        if timeout is None:
+            return await self.run_vql(vql)
+
+        try:
+            return await asyncio.wait_for(self.run_vql(vql), timeout=timeout)
+        except (asyncio.TimeoutError, TimeoutError):
+            logger.warning(
+                "collect_realtime timed out after %ss (artifact=%s, client=%s); "
+                "returning empty result.",
+                timeout,
+                artifact,
+                client_id,
+            )
+            return []
 
     async def start_collection(
         self,

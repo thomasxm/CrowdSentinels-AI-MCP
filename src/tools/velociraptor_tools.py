@@ -50,6 +50,7 @@ client_id = result["client_id"]  # e.g. "C.abc123def456"
 |------|----------|-------------------|----------|
 | `velociraptor_services` | Windows.System.Services | Suspicious services installed? | service, hash, file_path |
 | `velociraptor_scheduled_tasks` | Windows.System.TaskScheduler | Suspicious scheduled tasks? | commandline, file_path |
+| `velociraptor_autoruns` | Windows.Sysinternals.Autoruns | All auto-start entries (run keys, services, tasks)? | file_path, hash |
 
 ### Live State
 | Tool | Artifact | Forensic Question | Key IoCs |
@@ -66,11 +67,18 @@ client_id = result["client_id"]  # e.g. "C.abc123def456"
 | `velociraptor_shellbags` | Windows.Forensics.Shellbags | What folders did the user browse? | file_path, registry_key |
 | `velociraptor_recentdocs` | Windows.Registry.RecentDocs | What documents were recently accessed? | file_path |
 | `velociraptor_evidence_of_download` | Windows.Analysis.EvidenceOfDownload | What files were downloaded? | url, hash, file_path |
+| `velociraptor_lnk` | Windows.Forensics.Lnk | What did the user/attacker launch (shortcuts)? | file_path |
+| `velociraptor_srum` | Windows.Forensics.SRUM | Per-app network/exec history (~30 days)? exfil/beaconing? | process, ip |
 
 ### Filesystem Forensics
 | Tool | Artifact | Forensic Question | Key IoCs |
 |------|----------|-------------------|----------|
 | `velociraptor_ntfs_mft` | Windows.NTFS.MFT | Does this file exist? Timeline? Timestomped? | file_path, hash |
+
+### Event Logs
+| Tool | Artifact | Forensic Question | Key IoCs |
+|------|----------|-------------------|----------|
+| `velociraptor_evtx` | Windows.EventLogs.Evtx | On-host event-log records (when central forwarding is incomplete)? | user, ip, process |
 
 ### Generic Collection
 | Tool | Purpose |
@@ -78,6 +86,10 @@ client_id = result["client_id"]  # e.g. "C.abc123def456"
 | `velociraptor_collect_artifact` | Start any artifact collection (returns flow_id) |
 | `velociraptor_get_collection_results` | Retrieve results from async collection |
 | `velociraptor_list_artifacts` | Discover all available artifacts for Windows/Linux |
+
+**Triage presets:** for broad KAPE-style file triage, use `velociraptor_collect_artifact`
+with `Generic.Collectors.File` (a real built-in collector) and a glob/target list — not
+`Windows.KapeFiles.Targets` (an example string, not a built-in artefact).
 
 ---
 
@@ -545,6 +557,85 @@ class VelociraptorTools:
             )
             results = await client.collect_realtime(client_id, "Windows.NTFS.MFT", parameters, Fields)
             return tools_instance._wrap_results(results, "velociraptor_ntfs_mft", f"MFT search: {FileRegex}")
+
+        @mcp.tool()
+        async def velociraptor_autoruns(client_id: str, Fields: str = "*") -> dict:
+            """
+            Enumerate Windows auto-start persistence (Autoruns / Run keys / services).
+
+            Maps to ATT&CK Persistence (T1547.001 Run Keys, T1543 services). Use this
+            when SIEM findings suggest persistence and you need on-endpoint confirmation.
+
+            Args:
+                client_id: Velociraptor client ID (from velociraptor_client_info).
+                Fields: Comma-separated fields to return, or '*' for all.
+
+            Returns:
+                Autoruns entries with auto-captured IoCs.
+            """
+            client = tools_instance._get_client()
+            results = await client.collect_realtime(client_id, "Windows.Sysinternals.Autoruns", "", Fields)
+            return tools_instance._wrap_results(results, "velociraptor_autoruns", "Autoruns persistence")
+
+        @mcp.tool()
+        async def velociraptor_lnk(client_id: str, Fields: str = "*") -> dict:
+            """
+            Parse Windows .lnk shortcut files for execution evidence.
+
+            Maps to ATT&CK Execution (T1204.002 Malicious File). Reveals what a user
+            or attacker launched, including the target path and arguments.
+
+            Args:
+                client_id: Velociraptor client ID.
+                Fields: Comma-separated fields to return, or '*' for all.
+
+            Returns:
+                Parsed .lnk entries with auto-captured IoCs.
+            """
+            client = tools_instance._get_client()
+            results = await client.collect_realtime(client_id, "Windows.Forensics.Lnk", "", Fields)
+            return tools_instance._wrap_results(results, "velociraptor_lnk", "LNK execution evidence")
+
+        @mcp.tool()
+        async def velociraptor_evtx(client_id: str, IdRegex: str = ".", Fields: str = "*") -> dict:
+            """
+            Collect Windows event-log (EVTX) records from an endpoint.
+
+            Use to pull on-host event logs when central forwarding is incomplete or
+            you need the raw record. IdRegex filters by event ID (e.g. '4624|4688').
+
+            Args:
+                client_id: Velociraptor client ID.
+                IdRegex: Regex matched against event IDs (default '.' = all).
+                Fields: Comma-separated fields to return, or '*' for all.
+
+            Returns:
+                EVTX records with auto-captured IoCs.
+            """
+            IdRegex = _sanitize_regex(IdRegex)
+            client = tools_instance._get_client()
+            parameters = f"IdRegex='{IdRegex}'" if IdRegex and IdRegex != "." else ""
+            results = await client.collect_realtime(client_id, "Windows.EventLogs.Evtx", parameters, Fields)
+            return tools_instance._wrap_results(results, "velociraptor_evtx", "EVTX records")
+
+        @mcp.tool()
+        async def velociraptor_srum(client_id: str, Fields: str = "*") -> dict:
+            """
+            Collect the Windows SRUM database (resource-usage / network history).
+
+            SRUM records per-application network bytes and execution over ~30 days —
+            useful for spotting exfiltration or beaconing processes after the fact.
+
+            Args:
+                client_id: Velociraptor client ID.
+                Fields: Comma-separated fields to return, or '*' for all.
+
+            Returns:
+                SRUM rows with auto-captured IoCs.
+            """
+            client = tools_instance._get_client()
+            results = await client.collect_realtime(client_id, "Windows.Forensics.SRUM", "", Fields)
+            return tools_instance._wrap_results(results, "velociraptor_srum", "SRUM resource usage")
 
         @mcp.tool()
         async def velociraptor_collect_artifact(

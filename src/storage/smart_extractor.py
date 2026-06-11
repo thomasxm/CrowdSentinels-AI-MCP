@@ -836,6 +836,99 @@ class SmartExtractor:
         timeline.sort(key=lambda x: x.timestamp)
         return timeline[:max_events]
 
+    # Velociraptor artefact -> (timestamp column, activity tag). Column names are
+    # PROVISIONAL: validated against live artefact output in the Phase 2 live stage.
+    # Each maps to a technique via attack_mapping.ARTEFACT_TO_TECHNIQUE.
+    VR_TIMESTAMP_FIELDS: dict[str, tuple[str, str]] = {
+        "Windows.Forensics.Prefetch": ("LastRunTimes", "execution"),
+        "Windows.System.TaskScheduler": ("Mtime", "persistence"),
+        "Windows.System.Services": ("Created", "persistence"),
+        "Windows.Registry.UserAssist": ("LastExecution", "execution"),
+        "Windows.Registry.RecentDocs": ("LastWriteTime", "discovery"),
+        "Windows.Registry.AppCompatCache": ("ModificationTime", "execution"),
+    }
+
+    def detect_vr_artefact(self, events: list[dict[str, Any]]) -> str | None:
+        """Infer the VR artefact from the timestamp column present in the rows.
+
+        Each artefact in VR_TIMESTAMP_FIELDS uses a distinct timestamp column, so
+        the first matching column unambiguously identifies the artefact. Returns
+        None when no known VR artefact column is present (falls back to ECS).
+        """
+        for event in events:
+            if not isinstance(event, dict):
+                continue
+            for artefact, (ts_field, _activity) in self.VR_TIMESTAMP_FIELDS.items():
+                if ts_field in event:
+                    return artefact
+            return None
+        return None
+
+    @staticmethod
+    def _parse_timestamp(value: Any) -> datetime | None:
+        """Parse a VR timestamp (ISO string or epoch int/float) to datetime."""
+        if value is None:
+            return None
+        try:
+            if isinstance(value, (int, float)):
+                return datetime.utcfromtimestamp(float(value))
+            if isinstance(value, str):
+                return datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except (ValueError, OverflowError, OSError):
+            return None
+        return None
+
+    def extract_timeline_events_from_velociraptor(
+        self,
+        events: list[dict[str, Any]],
+        source_tool: str,
+        artefact: str,
+        max_events: int | None = None,
+    ) -> list[TimelineEvent]:
+        """Build timeline events from a Velociraptor artefact's per-row timestamps.
+
+        Unlike the ECS extractor, VR artefacts carry artefact-specific timestamp
+        columns (e.g. Prefetch ``LastRunTimes`` is an array → one event per run).
+        Technique is sourced from ``attack_mapping.ARTEFACT_TO_TECHNIQUE``.
+        """
+        spec = self.VR_TIMESTAMP_FIELDS.get(artefact)
+        if not spec:
+            return []
+        ts_field, activity = spec
+        max_events = max_events or self.max_events
+
+        technique = None
+        refs = attack_mapping.ARTEFACT_TO_TECHNIQUE.get(artefact)
+        if refs:
+            technique = refs[0].technique
+
+        timeline: list[TimelineEvent] = []
+        for event in events:
+            if not isinstance(event, dict):
+                continue
+            raw = event.get(ts_field)
+            ts_values = raw if isinstance(raw, list) else [raw]
+            label = event.get("Name") or event.get("OSPath") or event.get("FullPath") or artefact
+            for ts in ts_values:
+                parsed = self._parse_timestamp(ts)
+                if not parsed:
+                    continue
+                timeline.append(
+                    TimelineEvent(
+                        timestamp=parsed,
+                        event_type=artefact,
+                        source=SourceType.VELOCIRAPTOR,
+                        tool=source_tool,
+                        summary=f"{activity}: {label}",
+                        severity=Severity.INFO,
+                        mitre_technique=technique,
+                        details={"artefact": artefact, "activity": activity},
+                    )
+                )
+                if len(timeline) >= max_events:
+                    return timeline
+        return timeline
+
     def estimate_tokens(self, data: Any) -> int:
         """
         Estimate token count for data.
