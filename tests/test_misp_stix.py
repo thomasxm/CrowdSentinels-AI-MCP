@@ -70,6 +70,20 @@ def test_stix_indicator_without_techniques_still_valid(tmp_path):
     assert indicators and indicators[0].get("type") == "indicator"
 
 
+def test_stix_techniques_only_no_kill_chain_key(tmp_path):
+    ioc = IoC(type=IoCType.PROCESS, value="evil.exe", mitre_techniques=["T1059.001"])
+    ind = next(o for o in _build_stix([ioc], tmp_path)["objects"] if o.get("type") == "indicator")
+    assert ind.get("external_references")
+    assert "kill_chain_phases" not in ind  # omitted, not empty
+
+
+def test_stix_phases_only_no_external_refs_key(tmp_path):
+    ioc = IoC(type=IoCType.IP, value="10.1.1.1", kill_chain_phases=["DELIVERY"])
+    ind = next(o for o in _build_stix([ioc], tmp_path)["objects"] if o.get("type") == "indicator")
+    assert ind.get("kill_chain_phases")
+    assert "external_references" not in ind
+
+
 # ---------------------------------------------------------------------------
 # MISP — per-IoC source attribution (mitre tags already worked)
 # ---------------------------------------------------------------------------

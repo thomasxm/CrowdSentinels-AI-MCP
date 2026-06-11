@@ -886,25 +886,28 @@ class InvestigationStateClient:
             labels = ioc.tags[:5] if ioc.tags else ["malicious-activity"]
             confidence_int = max(1, min(100, int(ioc.confidence * 100)))
 
-            # Embed ATT&CK techniques as STIX external_references and kill-chain phases
-            # as kill_chain_phases (Phase 6 — previously the Indicator carried neither).
-            external_references = [
-                stix2.ExternalReference(
-                    source_name="mitre-attack",
-                    external_id=tech,
-                    url=f"https://attack.mitre.org/techniques/{tech.replace('.', '/')}",
-                )
-                for tech in (ioc.mitre_techniques or [])
-            ]
-            kill_chain_phases = [
-                stix2.KillChainPhase(
-                    kill_chain_name="lockheed-martin-cyber-kill-chain",
-                    phase_name=phase.lower().replace("_", "-"),
-                )
-                for phase in (ioc.kill_chain_phases or [])
-            ]
-
             try:
+                # Embed ATT&CK techniques as STIX external_references and kill-chain
+                # phases as kill_chain_phases (Phase 6). Built INSIDE the try so a
+                # malformed value drops just this indicator (continue), never the whole
+                # bundle; str()-coerce + skip falsies as belt-and-suspenders.
+                external_references = [
+                    stix2.ExternalReference(
+                        source_name="mitre-attack",
+                        external_id=str(tech),
+                        url=f"https://attack.mitre.org/techniques/{str(tech).replace('.', '/')}",
+                    )
+                    for tech in (ioc.mitre_techniques or [])
+                    if tech
+                ]
+                kill_chain_phases = [
+                    stix2.KillChainPhase(
+                        kill_chain_name="lockheed-martin-cyber-kill-chain",
+                        phase_name=str(phase).lower().replace("_", "-"),
+                    )
+                    for phase in (ioc.kill_chain_phases or [])
+                    if phase
+                ]
                 extra: dict[str, Any] = {}
                 if external_references:
                     extra["external_references"] = external_references
