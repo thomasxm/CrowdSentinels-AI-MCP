@@ -19,10 +19,16 @@ class SmartSearchTools:
             "winlog.event_data.CommandLine",
             "message",
         ],
-        "auditbeat": ["@timestamp", "event.action", "host.name", "user.name", "source.ip", "process.name", "message"],
-        "filebeat": ["@timestamp", "event.module", "host.name", "source.ip", "message"],
+        "auditbeat": [
+            "@timestamp", "event.code", "event.action", "host.name", "user.name",
+            "source.ip", "process.name", "message",
+        ],
+        "filebeat": ["@timestamp", "event.code", "event.module", "host.name", "source.ip", "message"],
         "cef": ["@timestamp", "name", "severity", "sourceAddress", "destinationAddress", "deviceAddress", "message"],
-        "default": ["@timestamp", "host.name", "message", "event.action"],
+        # event.code is mapping-critical for ATT&CK enrichment — keep it in the
+        # default projection so hunt|analyse surfaces techniques on any Windows
+        # index (e.g. flat-key EVTX ingests) that doesn't match a named type.
+        "default": ["@timestamp", "event.code", "host.name", "user.name", "message", "event.action"],
     }
 
     def __init__(self, search_client):
@@ -323,7 +329,16 @@ class SmartSearchTools:
         return {"range": {"@timestamp": {"gte": f"now-{timeframe_minutes}m", "lte": "now"}}}
 
     def _extract_field_value(self, source: dict, field: str):
-        """Extract nested field value using dot notation."""
+        """Extract a field value, supporting flat dotted keys AND nested objects.
+
+        Some indices store ECS fields flat (``{"event.code": "1"}``), others
+        nested (``{"event": {"code": "1"}}``). Try the flat key first so the
+        projection keeps mapping-critical fields (event.code) on either layout.
+        """
+        if not isinstance(source, dict):
+            return None
+        if field in source:
+            return source[field]
         keys = field.split(".")
         value = source
         for key in keys:

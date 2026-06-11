@@ -104,3 +104,46 @@ def test_empty_message_no_crash():
     ex = SmartExtractor()
     assert ex._extract_iocs_from_message("") == []
     assert ex._extract_iocs_from_message(None) == []
+
+
+# ---------------------------------------------------------------------------
+# C. Hunt sample_events projection retains the mapping-critical fields
+# ---------------------------------------------------------------------------
+
+
+def _smart():
+    from src.tools.smart_search import SmartSearchTools
+
+    return SmartSearchTools(search_client=None)
+
+
+def test_extract_field_value_handles_flat_dotted_key():
+    smart = _smart()
+    assert smart._extract_field_value({"event.code": "4688"}, "event.code") == "4688"
+
+
+def test_extract_field_value_still_nested():
+    smart = _smart()
+    assert smart._extract_field_value({"event": {"code": "4688"}}, "event.code") == "4688"
+
+
+def test_default_projection_includes_event_code():
+    smart = _smart()
+    # An index that falls to the "default" field set (not winlogbeat/auditbeat/...)
+    fields = smart._get_default_fields("evtx-attack-samples")
+    assert "event.code" in fields, f"default projection must keep event.code: {fields}"
+
+
+def test_projected_flat_key_event_round_trips_into_analyse():
+    """A hunt-projected sample_event from a flat-key index must let analyse map MITRE."""
+    smart = _smart()
+    hit = {"_source": {"event.code": "4688", "host.name": "WIN-01", "message": ""}}
+    simplified = smart._simplify_hit(hit, smart._get_default_fields("evtx-attack-samples"))
+    assert simplified.get("code") == "4688", simplified
+
+    an = IoCAnalysisClient.__new__(IoCAnalysisClient)
+    res = an.analyze_search_results(
+        {"sample_events": [simplified], "summary": {"total_hits": 1}}, context="pipe"
+    )
+    techs = res.get("mitre_attack_techniques", [])
+    assert any(t["technique_id"] == "T1059" for t in techs), techs
