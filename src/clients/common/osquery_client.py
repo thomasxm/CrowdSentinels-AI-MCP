@@ -13,10 +13,12 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import shutil
 import subprocess
 from typing import Any
+
+import sqlglot
+from sqlglot import exp
 
 # osquery virtual tables the free-form osquery_query tool may read. Allowlist, not
 # denylist — anything not here is rejected. High-signal IR/telemetry tables only.
@@ -32,70 +34,60 @@ OSQUERY_TABLE_ALLOWLIST: set[str] = {
     "appcompat_shims", "drivers", "certificates", "programs",
 }
 
-_BLOCK_COMMENT = re.compile(r"/\*.*?\*/", re.DOTALL)
-_LINE_COMMENT = re.compile(r"--[^\n]*")
-_LEADING_VERB = re.compile(r"^\s*([A-Za-z]+)")
-# A FROM clause up to the next clause keyword. The body may be a comma-separated
-# table list (an implicit cross join) — each part must be allowlist-checked, so
-# matching only the first table after FROM (the old bug) let `FROM a, secret` through.
-_FROM_CLAUSE = re.compile(
-    r"\bFROM\b(.*?)(?=\bWHERE\b|\bGROUP\b|\bORDER\b|\bLIMIT\b|\bHAVING\b|\bUNION\b|"
-    r"\bJOIN\b|\bON\b|\bUSING\b|$)",
-    re.IGNORECASE | re.DOTALL,
-)
-_JOIN_TABLE = re.compile(r"\bJOIN\s+([A-Za-z_][A-Za-z0-9_.]*)", re.IGNORECASE)
-_LEADING_IDENT = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_.]*)")
-
-
-def _strip_comments(sql: str) -> str:
-    """Remove block + line comments so they can't smuggle past the verb/table checks."""
-    return _LINE_COMMENT.sub(" ", _BLOCK_COMMENT.sub(" ", sql))
-
-
-def _extract_tables(stmt: str) -> list[str]:
-    """Every table referenced by the statement — FROM (incl. comma lists + subquery
-    FROMs) and JOIN. A dotted/quoted name is returned whole so it fails the allowlist."""
-    tables: list[str] = []
-    for clause in _FROM_CLAUSE.findall(stmt):
-        for part in clause.split(","):
-            ident = _LEADING_IDENT.match(part)
-            if ident:
-                tables.append(ident.group(1))
-    tables.extend(_JOIN_TABLE.findall(stmt))
-    return tables
+# Functions that turn a "read-only" SELECT into file write / file read / native-code
+# load. Rejected anywhere in the AST regardless of where they appear. osquery's own
+# authorizer is a second line of defence; we enforce here too (defence in depth).
+DANGEROUS_FUNCTIONS: set[str] = {
+    "writefile", "readfile", "load_extension", "load_module", "edit_distance",
+    "system", "eval", "fileiterator", "carve",
+}
 
 
 def validate_readonly_sql(sql: str) -> str:
     """Validate ``sql`` as a SINGLE read-only SELECT over allowlisted osquery tables.
 
-    Returns the original SQL when valid; raises ValueError otherwise. This is the
-    security boundary for the free-form osquery_query tool. Checks, in order:
-      1. comments are stripped first (no comment-based bypass);
-      2. exactly one top-level statement (no stacked/';'-separated queries);
-      3. the leading verb is SELECT (rejects ATTACH/PRAGMA/INSERT/UPDATE/DELETE/
-         CREATE/DROP/ALTER/etc — they cannot be the statement);
-      4. every FROM/JOIN table reference is in OSQUERY_TABLE_ALLOWLIST.
+    Returns the original SQL when valid; raises ValueError otherwise. THE security
+    boundary for the free-form osquery_query tool. Uses a real SQLite-dialect parser
+    (sqlglot) — NOT regex — so string literals, comments, subqueries, CTEs and every
+    join form are understood structurally (no parser-differential / comment-smuggling
+    bypass). Fails CLOSED on any parse error. Checks:
+      1. parses as exactly ONE statement (no stacked/';'-separated queries);
+      2. the statement root is a SELECT (rejects ATTACH/PRAGMA/INSERT/UPDATE/DELETE/
+         CREATE/DROP/ALTER/UNION/CTE-of-non-select/etc);
+      3. every real table (incl. subqueries, comma-joins, JOIN …) is in the allowlist
+         (CTE aliases are excluded from the table check);
+      4. no DANGEROUS_FUNCTIONS appear anywhere in the AST.
     """
     if not sql or not sql.strip():
         raise ValueError("empty SQL")
-    stripped = _strip_comments(sql).strip()
-    statements = [s for s in stripped.split(";") if s.strip()]
+    try:
+        statements = [s for s in sqlglot.parse(sql, dialect="sqlite") if s is not None]
+    except Exception as exc:  # noqa: BLE001 — fail closed on any parse error
+        raise ValueError(f"unparseable SQL: {exc}") from exc
     if len(statements) != 1:
         raise ValueError("only a single SQL statement is allowed (no stacked queries)")
-    stmt = statements[0].strip()
+    stmt = statements[0]
+    if not isinstance(stmt, exp.Select):
+        raise ValueError("only a single SELECT statement is allowed (read-only)")
 
-    verb = _LEADING_VERB.match(stmt)
-    if not verb or verb.group(1).upper() != "SELECT":
-        raise ValueError("only SELECT statements are allowed (read-only)")
-
-    tables = _extract_tables(stmt)
-    # Drop subquery-leading artefacts (a '(' part yields no ident); require a real table.
-    tables = [t for t in tables if t]
+    # CTE alias names are not real tables — exclude them from the allowlist check.
+    cte_names = {cte.alias_or_name.lower() for cte in stmt.find_all(exp.CTE)}
+    tables = [t.name for t in stmt.find_all(exp.Table) if t.name.lower() not in cte_names]
     if not tables:
         raise ValueError("a FROM clause referencing an osquery table is required")
     for table in tables:
         if table.lower() not in OSQUERY_TABLE_ALLOWLIST:
             raise ValueError(f"table not in the osquery allowlist: {table!r}")
+
+    for fn in stmt.find_all(exp.Func, exp.Anonymous):
+        # Unknown funcs parse as exp.Anonymous (.name = the function name); known funcs
+        # expose sql_name(). Check both so writefile/readfile/load_extension are caught.
+        candidates = {str(getattr(fn, "name", "") or "").lower()}
+        if hasattr(fn, "sql_name"):
+            candidates.add(fn.sql_name().lower())
+        bad = candidates & DANGEROUS_FUNCTIONS
+        if bad:
+            raise ValueError(f"disallowed function: {sorted(bad)[0]}")
     return sql
 
 

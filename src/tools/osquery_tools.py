@@ -106,8 +106,15 @@ class OsqueryTools:
             Run an ad-hoc READ-ONLY osquery SQL query.
 
             Only a single SELECT over known osquery virtual tables is permitted — stacked
-            statements, non-SELECT verbs, and non-allowlisted tables are rejected. See the
-            osquery schema at https://osquery.io/schema for table/column names.
+            statements, non-SELECT verbs, non-allowlisted tables, and file-write/read/
+            extension-load functions are rejected (validated with a real SQL parser).
+            See the osquery schema at https://osquery.io/schema for table/column names.
+
+            Capability note: allowlisted tables such as ``file``, ``hash``, ``registry``,
+            ``sudoers`` and ``authorized_keys`` can read sensitive host data (e.g. file
+            hashes under any path, SSH keys, sudo rules). This is intended DFIR capability
+            (e.g. spotting attacker-added keys/persistence), but it is an information-
+            disclosure surface — use on systems you are authorised to investigate.
 
             Args:
                 sql: A single SELECT statement over allowlisted osquery tables.

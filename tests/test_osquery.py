@@ -55,6 +55,15 @@ REJECTED = [
     ("SELECT * FROM processes p, secret s", "comma-join aliased"),
     ("SELECT * FROM main.secret", "schema-qualified"),
     ("SELECT * FROM processes WHERE pid IN (SELECT pid FROM secret)", "subquery table"),
+    # Vectors the red-team review found against the old regex validator (now sqlglot):
+    ("SELECT '/*' AS a FROM processes ; ATTACH DATABASE '/tmp/e' AS e ; SELECT '*/' AS b FROM processes",
+     "string-literal comment smuggling stacked ATTACH"),
+    ("SELECT writefile('/tmp/pwned','x') FROM processes", "writefile function"),
+    ("SELECT readfile('/etc/shadow') AS s FROM processes", "readfile function"),
+    ("SELECT load_extension('/tmp/evil.so') FROM processes", "load_extension function"),
+    ("SELECT s.username FROM processes JOIN users ON 1=1, shadow s", "comma table after JOIN..ON"),
+    ("SELECT x.hash FROM processes, (SELECT hash FROM shadow) x", "subquery as comma-FROM item"),
+    ("SELECT * FROM processes JOIN users USING(uid), curl WHERE curl.url='x'", "fail-open trailing table"),
 ]
 
 
