@@ -334,6 +334,29 @@ class SmartExtractor:
 
         return self._deduplicate_and_prioritize(iocs)
 
+    # Windows Security "message" text patterns -> IoC type. The localised event
+    # text carries fields not always present as structured columns on legacy
+    # (non-ECS) indices, so we mine it as a fallback.
+    _MESSAGE_PATTERNS: list[tuple[str, IoCType]] = [
+        (r"Source Network Address:\s*([0-9a-fA-F:.]+)", IoCType.IP),
+        (r"Account Name:\s*([^\s\\]+)", IoCType.USER),
+        (r"New Process Name:\s*(.+?)(?:\r?\n|$)", IoCType.FILE_PATH),
+    ]
+
+    def _extract_iocs_from_message(self, message: str | None) -> list[tuple[IoCType, str]]:
+        """Mine IoCs from a Windows Security event 'message' blob (legacy fallback)."""
+        import re
+
+        if not message or not isinstance(message, str):
+            return []
+        out: list[tuple[IoCType, str]] = []
+        for pattern, ioc_type in self._MESSAGE_PATTERNS:
+            for match in re.finditer(pattern, message):
+                value = match.group(1).strip()
+                if value and self._is_valid_ioc(value, ioc_type):
+                    out.append((ioc_type, value))
+        return out
+
     def _extract_from_event(
         self,
         event: dict[str, Any],
@@ -481,6 +504,16 @@ class SmartExtractor:
                         reg, IoCType.REGISTRY_KEY, source_type, source_tool, investigation_id, _ctx(reg_field)
                     )
                 )
+
+        # Fallback: mine the localised 'message' text for fields that legacy
+        # (non-ECS) indices don't expose as structured columns. Deduped downstream
+        # by _deduplicate_and_prioritize / _seen_values, so no double-counting.
+        for ioc_type, value in self._extract_iocs_from_message(event.get("message")):
+            iocs.append(
+                self._create_ioc(
+                    value, ioc_type, source_type, source_tool, investigation_id, _ctx(f"message:{ioc_type.value}")
+                )
+            )
 
         return iocs
 

@@ -415,7 +415,17 @@ class IoCAnalysisClient(SearchClientBase):
         return recommendations
 
     def _get_nested_value(self, data: dict, path: str) -> str | None:
-        """Get value from nested dictionary using dot notation."""
+        """Get a value by dotted path, supporting BOTH layouts.
+
+        Some shippers store ECS fields nested (``{"event": {"code": "1"}}``);
+        others (e.g. the evtx ingest) store them as flat dotted keys
+        (``{"event.code": "1"}``). Try the flat key first, then nested traversal,
+        so MITRE mapping works on either index layout.
+        """
+        if not isinstance(data, dict):
+            return None
+        if path in data:
+            return data[path]
         keys = path.split(".")
         value = data
         for key in keys:
