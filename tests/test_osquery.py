@@ -24,6 +24,7 @@ VALID = [
     "SELECT * FROM processes /* inline */ WHERE name = 'evil'",
     "SELECT COUNT(*) FROM users",
     "SELECT * FROM processes;",  # single trailing semicolon ok
+    "SELECT p.name, u.username FROM processes p, users u",  # comma-join, both allowlisted
 ]
 
 
@@ -48,6 +49,12 @@ REJECTED = [
     ("SELECT * FROM secret_table", "allowlist"),
     ("SELECT * FROM processes UNION SELECT * FROM not_allowed", "allowlist"),
     ("SELECT load_extension('evil.so')", "from"),  # no FROM/table
+    # comma-join bypass: a disallowed table hidden after a comma in the FROM list
+    ("SELECT * FROM processes, secret_table", "comma-join allowlist"),
+    ("SELECT * FROM processes,secret", "comma-join no space"),
+    ("SELECT * FROM processes p, secret s", "comma-join aliased"),
+    ("SELECT * FROM main.secret", "schema-qualified"),
+    ("SELECT * FROM processes WHERE pid IN (SELECT pid FROM secret)", "subquery table"),
 ]
 
 

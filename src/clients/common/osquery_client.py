@@ -35,12 +35,34 @@ OSQUERY_TABLE_ALLOWLIST: set[str] = {
 _BLOCK_COMMENT = re.compile(r"/\*.*?\*/", re.DOTALL)
 _LINE_COMMENT = re.compile(r"--[^\n]*")
 _LEADING_VERB = re.compile(r"^\s*([A-Za-z]+)")
-_TABLE_REF = re.compile(r"\b(?:FROM|JOIN)\s+([A-Za-z_][A-Za-z0-9_]*)", re.IGNORECASE)
+# A FROM clause up to the next clause keyword. The body may be a comma-separated
+# table list (an implicit cross join) — each part must be allowlist-checked, so
+# matching only the first table after FROM (the old bug) let `FROM a, secret` through.
+_FROM_CLAUSE = re.compile(
+    r"\bFROM\b(.*?)(?=\bWHERE\b|\bGROUP\b|\bORDER\b|\bLIMIT\b|\bHAVING\b|\bUNION\b|"
+    r"\bJOIN\b|\bON\b|\bUSING\b|$)",
+    re.IGNORECASE | re.DOTALL,
+)
+_JOIN_TABLE = re.compile(r"\bJOIN\s+([A-Za-z_][A-Za-z0-9_.]*)", re.IGNORECASE)
+_LEADING_IDENT = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_.]*)")
 
 
 def _strip_comments(sql: str) -> str:
     """Remove block + line comments so they can't smuggle past the verb/table checks."""
     return _LINE_COMMENT.sub(" ", _BLOCK_COMMENT.sub(" ", sql))
+
+
+def _extract_tables(stmt: str) -> list[str]:
+    """Every table referenced by the statement — FROM (incl. comma lists + subquery
+    FROMs) and JOIN. A dotted/quoted name is returned whole so it fails the allowlist."""
+    tables: list[str] = []
+    for clause in _FROM_CLAUSE.findall(stmt):
+        for part in clause.split(","):
+            ident = _LEADING_IDENT.match(part)
+            if ident:
+                tables.append(ident.group(1))
+    tables.extend(_JOIN_TABLE.findall(stmt))
+    return tables
 
 
 def validate_readonly_sql(sql: str) -> str:
@@ -66,7 +88,9 @@ def validate_readonly_sql(sql: str) -> str:
     if not verb or verb.group(1).upper() != "SELECT":
         raise ValueError("only SELECT statements are allowed (read-only)")
 
-    tables = _TABLE_REF.findall(stmt)
+    tables = _extract_tables(stmt)
+    # Drop subquery-leading artefacts (a '(' part yields no ident); require a real table.
+    tables = [t for t in tables if t]
     if not tables:
         raise ValueError("a FROM clause referencing an osquery table is required")
     for table in tables:
