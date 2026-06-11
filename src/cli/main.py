@@ -442,12 +442,16 @@ def _emit(data: Any, output_mode: str) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _create_client():
-    """Create a SearchClient using the same infrastructure as the MCP server."""
+def _create_client(verify_connection: bool = True):
+    """Create a SearchClient using the same infrastructure as the MCP server.
+
+    ``verify_connection=False`` skips the eager connectivity ping for commands
+    that only process data already provided (e.g. ``analyse`` over piped stdin).
+    """
     load_dotenv()
     from src.clients import create_search_client
 
-    return create_search_client("elasticsearch")
+    return create_search_client("elasticsearch", verify_connection=verify_connection)
 
 
 def _get_data_dir() -> Path:
@@ -1088,7 +1092,9 @@ def _cmd_analyse(args):
     if getattr(args, "mcp", False):
         return _cmd_analyse_mcp(args, search_results)
 
-    client = _create_client()
+    # analyse only processes the piped JSON — it never queries ES, so skip the
+    # connectivity ping (works offline / without a reachable cluster).
+    client = _create_client(verify_connection=False)
     result = client.analyze_search_results(
         search_results=search_results,
         context=args.context or "",

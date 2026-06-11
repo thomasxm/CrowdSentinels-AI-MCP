@@ -100,12 +100,16 @@ def _build_config(engine_type: str):
     return config
 
 
-def create_search_client(engine_type: str) -> SearchClient:
+def create_search_client(engine_type: str, verify_connection: bool = True) -> SearchClient:
     """
     Create a search client for the specified engine type.
 
     All connection settings are configurable via environment variables.
     Defaults to https://localhost:9200 for easy local/CI testing.
+
+    Set ``verify_connection=False`` to construct the client WITHOUT the eager
+    connectivity ping — for commands that only process data already in hand
+    (e.g. ``analyse`` reading piped JSON from stdin) and never query the engine.
 
     When using the default host (user hasn't set HOSTS), if HTTPS fails
     with a TLS error the client automatically retries with HTTP — so both
@@ -132,6 +136,11 @@ def create_search_client(engine_type: str) -> SearchClient:
 
     prefix = engine_type.upper()
     user_set_hosts = os.environ.get(f"{prefix}_HOSTS") is not None
+
+    # Data-only callers (e.g. `analyse`) skip the ping/HTTP-fallback entirely —
+    # they never touch the engine, so an unreachable ES must not block them.
+    if not verify_connection:
+        return SearchClient(config, engine_type)
 
     try:
         client = SearchClient(config, engine_type)
