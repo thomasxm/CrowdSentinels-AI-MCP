@@ -229,7 +229,9 @@ class SearchMCPServer:
             self.logger.info("Registering cross-correlation tools")
             from src.tools.cross_correlation import CrossCorrelationTools
 
-            cross_tools = CrossCorrelationTools()
+            # Pass the SearchClient so endpoint_to_siem_pivot(auto_search=True) can
+            # search Elastic for endpoint-origin IoCs (the endpoint->Elastic leg).
+            cross_tools = CrossCorrelationTools(search_client=self.search_client)
             cross_tools.logger = self.logger
 
             with_exception_handling(cross_tools, self.mcp)

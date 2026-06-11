@@ -10,8 +10,8 @@ from typing import Any
 
 from fastmcp import FastMCP
 
-from src.storage.auto_capture import get_client
-from src.storage.models import IoCType
+from src.storage.auto_capture import auto_capture_velociraptor_results, get_client
+from src.storage.models import IoCType, SourceType
 
 logger = logging.getLogger(__name__)
 
@@ -32,9 +32,17 @@ def _sanitize_ioc_for_vql(value: str) -> str:
 class CrossCorrelationTools:
     """MCP tools for cross-correlating SIEM and endpoint forensic data."""
 
-    def __init__(self):
+    def __init__(self, search_client=None):
+        """
+        Args:
+            search_client: Optional SearchClient. When provided,
+                endpoint_to_siem_pivot(auto_search=True) searches Elastic for the
+                endpoint-origin IoCs and persists the matches (the endpoint->Elastic
+                leg). Defaults to None to keep the existing no-arg instantiation working.
+        """
         self.logger = logger
         self._vr_client = None
+        self.search_client = search_client
 
     def _get_vr_client(self):
         """Lazily get the Velociraptor client."""
@@ -308,19 +316,28 @@ class CrossCorrelationTools:
             artifact_type: str = "prefetch",
             search_index: str = "winlogbeat-*",
             timeframe_minutes: int = 1440,
+            auto_search: bool = False,
         ) -> dict:
             """
             Collect an endpoint artifact, extract IoCs, then search SIEM for those IoCs across all hosts.
 
             This is the reverse of correlate_siem_with_endpoint — it starts from
             endpoint forensics and pivots to SIEM to find the same indicators on
-            other machines (lateral movement detection).
+            other machines (lateral movement detection). The endpoint-origin IoCs
+            are persisted to the ACTIVE investigation (call create_investigation
+            first). With auto_search=True (and the server-provided SearchClient),
+            it also searches Elastic for each IoC and persists the matches, so a
+            hash seen on the endpoint and in the SIEM merges into a single IoC
+            carrying both VELOCIRAPTOR and ELASTICSEARCH sources.
 
             Args:
                 client_id: Velociraptor client ID to collect from.
                 artifact_type: Type of artifact — 'prefetch', 'netstat', 'services', 'amcache'.
                 search_index: Elasticsearch index to search in SIEM.
                 timeframe_minutes: How far back to search in SIEM (default: 24 hours).
+                auto_search: When True, search Elastic for each extracted IoC and
+                    persist matches. Degrades to the next_step hint if no SearchClient
+                    is wired (server instantiates with one when Velociraptor is enabled).
 
             Returns:
                 Pivot results showing which endpoint IoCs appear across SIEM data.
@@ -372,7 +389,15 @@ class CrossCorrelationTools:
                     seen.add(key)
                     unique_iocs.append(ioc)
 
-            return {
+            # Persist the endpoint-origin IoCs (the VELOCIRAPTOR leg) to the active
+            # investigation so they exist in the shared store before any auto-search.
+            captured = auto_capture_velociraptor_results(
+                {"events": endpoint_results, "tool": "endpoint_to_siem_pivot"},
+                "endpoint_to_siem_pivot",
+                f"endpoint->SIEM pivot ({artifact_type})",
+            )
+
+            result = {
                 "source_client_id": client_id,
                 "artifact_type": artifact_type,
                 "endpoint_results_count": len(endpoint_results),
@@ -380,10 +405,157 @@ class CrossCorrelationTools:
                 "pivot_iocs": unique_iocs[:30],
                 "search_index": search_index,
                 "timeframe_minutes": timeframe_minutes,
+                "capture_info": captured.get("capture_info"),
                 "next_step": (
                     "Use hunt_for_ioc() with each pivot IoC to search SIEM for lateral movement. "
                     "Focus on IoCs appearing on multiple hosts."
                 ),
+            }
+
+            # endpoint->Elastic leg: search Elastic for each IoC and persist matches so the
+            # two legs merge into one IoC (merge_with dedups by type:value, unions sources).
+            if auto_search and tools_instance.search_client is not None:
+                state_client = get_client()
+                siem_matches: list[dict[str, Any]] = []
+                for ioc in unique_iocs[:30]:
+                    try:
+                        hunt = tools_instance.search_client.hunt_for_ioc(
+                            search_index, ioc["value"], ioc["type"], timeframe_minutes
+                        )
+                    except ValueError as e:
+                        logger.warning("hunt_for_ioc skipped %s=%s: %s", ioc["type"], ioc["value"], e)
+                        continue
+                    added = state_client.add_findings(
+                        SourceType.ELASTICSEARCH,
+                        "endpoint_to_siem_pivot",
+                        hunt,
+                        f"SIEM pivot {ioc['type']}={ioc['value']}",
+                    )
+                    siem_matches.append(
+                        {
+                            "ioc": ioc,
+                            "siem_hits": hunt.get("total_hits", 0),
+                            "iocs_added": (added or {}).get("iocs_added", 0),
+                        }
+                    )
+                result["siem_matches"] = siem_matches
+
+            return result
+
+        @mcp.tool()
+        async def endpoint_hunt_from_ioc(ioc_value: str, ioc_type: str, client_id: str = "") -> dict:
+            """
+            Pivot an Elastic IoC into a targeted Velociraptor hunt (Elastic -> endpoint).
+
+            Takes one SIEM IoC and runs the matching Velociraptor artefact on the
+            endpoint, capturing any matches to the ACTIVE investigation (call
+            create_investigation first). An empty client_id targets the fleet (4b).
+
+            Args:
+                ioc_value: The IoC value (hash, process name, IP, or file path).
+                ioc_type: One of 'hash', 'process', 'ip', 'file_path'.
+                client_id: Velociraptor client ID; empty = fleet-wide hunt.
+
+            Returns:
+                Endpoint matches for the IoC, captured to the active investigation.
+            """
+            try:
+                safe = _sanitize_ioc_for_vql(ioc_value)
+            except ValueError as e:
+                return {"error": f"Unsafe IoC value: {e}"}
+            artefact_map = {
+                "hash": ("Windows.Detection.Amcache", f"SHA1Regex='{safe}'", "EntryName,EntryPath,SHA1"),
+                "process": ("Windows.System.Pslist", f"ProcessRegex='{safe}'", "Pid,Name,Exe,CommandLine"),
+                "ip": ("Windows.Network.NetstatEnriched/Netstat", f"IPRegex='{safe}'", "Laddr,Raddr,Name"),
+                "file_path": ("Windows.NTFS.MFT", f"PathRegex='{safe}'", "OSPath,Created,Modified"),
+            }
+            if ioc_type not in artefact_map:
+                return {"error": f"Unsupported ioc_type for endpoint hunt: {ioc_type}. Use: {list(artefact_map)}"}
+            artefact, param, fields = artefact_map[ioc_type]
+            client = tools_instance._get_vr_client()
+            try:
+                rows = await client.collect_realtime(client_id, artefact, param, fields)
+            except RuntimeError as e:
+                return {"error": f"gRPC error during endpoint hunt: {e}"}
+            captured = auto_capture_velociraptor_results(
+                {"events": rows, "tool": "endpoint_hunt_from_ioc"},
+                "endpoint_hunt_from_ioc",
+                f"endpoint hunt {ioc_type}={ioc_value}",
+            )
+            return {
+                "direction": "elastic->endpoint",
+                "ioc": {"type": ioc_type, "value": ioc_value},
+                "artefact": artefact,
+                "endpoint_matches": len(rows),
+                "details": rows[:10],
+                "capture_info": captured.get("capture_info"),
+            }
+
+        @mcp.tool()
+        def correlate_by_time(start: str, end: str, investigation_id: str | None = None) -> dict:
+            """
+            Find co-occurring SIEM + endpoint activity in a time window.
+
+            Reads the investigation's unified timeline (ES + Velociraptor events),
+            filters to [start, end], and groups by host/user — flagging groups where
+            activity spans more than one source (correlated SIEM<->endpoint behaviour).
+
+            Args:
+                start: ISO 8601 window start (e.g. '2026-06-10T09:00:00Z').
+                end: ISO 8601 window end.
+                investigation_id: Investigation to read (uses active if None).
+
+            Returns:
+                Co-occurring activity grouped by host/user, cross-source groups first.
+            """
+            from datetime import datetime, timezone
+
+            state_client = get_client()
+            investigation = state_client._get_investigation(investigation_id)
+            if not investigation:
+                return {"error": "No active investigation. Use create_investigation() first."}
+
+            def _parse(ts: str):
+                try:
+                    d = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+                    return d if d.tzinfo else d.replace(tzinfo=timezone.utc)
+                except (ValueError, AttributeError):
+                    return None
+
+            start_dt, end_dt = _parse(start), _parse(end)
+            if not start_dt or not end_dt:
+                return {"error": "Invalid start/end timestamp (use ISO 8601)."}
+
+            groups: dict[tuple[str, str], dict[str, Any]] = {}
+            for event in investigation.timeline:
+                ts = event.timestamp
+                if ts.tzinfo is None:
+                    ts = ts.replace(tzinfo=timezone.utc)
+                if not (start_dt <= ts <= end_dt):
+                    continue
+                key = (event.host or "unknown", event.user or "unknown")
+                grp = groups.setdefault(
+                    key, {"host": key[0], "user": key[1], "sources": set(), "events": 0}
+                )
+                src = event.source.value if hasattr(event.source, "value") else str(event.source)
+                grp["sources"].add(src)
+                grp["events"] += 1
+
+            co_occurring = [
+                {
+                    "host": g["host"],
+                    "user": g["user"],
+                    "sources": sorted(g["sources"]),
+                    "events": g["events"],
+                    "cross_source": len(g["sources"]) > 1,
+                }
+                for g in groups.values()
+            ]
+            co_occurring.sort(key=lambda x: (not x["cross_source"], -x["events"]))
+            return {
+                "investigation_id": investigation.manifest.id,
+                "window": {"start": start, "end": end},
+                "co_occurring": co_occurring,
             }
 
         @mcp.tool()
