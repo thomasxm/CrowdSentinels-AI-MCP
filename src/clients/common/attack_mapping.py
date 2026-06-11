@@ -35,7 +35,7 @@ EVENT_CODE_MAP: dict[str, TechniqueRef] = {
     # Authentication
     "4624": TechniqueRef("T1078", "Initial Access", "Valid Accounts"),
     "4625": TechniqueRef("T1110", "Credential Access", "Brute Force"),
-    "4648": TechniqueRef("T1078", "Credential Access", "Explicit Credential Logon"),
+    "4648": TechniqueRef("T1078", "Privilege Escalation", "Explicit Credential Logon"),
     "4672": TechniqueRef("T1078.002", "Privilege Escalation", "Admin Account"),
     # Process execution
     "1": TechniqueRef("T1059", "Execution", "Process Creation (Sysmon)"),
