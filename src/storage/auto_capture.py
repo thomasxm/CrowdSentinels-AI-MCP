@@ -271,6 +271,44 @@ def auto_capture_velociraptor_results(
     return results
 
 
+def auto_capture_osquery_results(
+    results: dict[str, Any],
+    tool_name: str,
+    query_description: str = "",
+) -> dict[str, Any]:
+    """Capture IoCs from osquery results to the active investigation (SourceType.OSQUERY).
+
+    Mirrors auto_capture_velociraptor_results; writes only to the active investigation
+    and returns the results dict with capture_info attached (captured:False when none).
+    """
+    client = get_client()
+    if client.active_investigation is None:
+        results["capture_info"] = {
+            "captured": False,
+            "reason": "No active investigation. Use create_investigation() first.",
+        }
+        return results
+    try:
+        summary = client.add_findings(
+            source_type=SourceType.OSQUERY,
+            source_tool=tool_name,
+            results=results,
+            query_description=query_description,
+        )
+        results["capture_info"] = {
+            "captured": True,
+            "investigation_id": client.active_investigation_id,
+            "investigation_name": client.active_investigation.manifest.name,
+            "iocs_added": summary.get("iocs_added", 0),
+            "total_iocs": client.active_investigation.iocs.total_count,
+        }
+        logger.info(f"Auto-captured {summary.get('iocs_added', 0)} IoCs from {tool_name} (osquery)")
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"Failed to auto-capture osquery IoCs: {e}")
+        results["capture_info"] = {"captured": False, "reason": f"Error: {str(e)}"}
+    return results
+
+
 def has_active_investigation() -> bool:
     """Check if there's an active investigation."""
     client = get_client()

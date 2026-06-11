@@ -168,6 +168,55 @@ class SmartExtractor:
 
         return self._deduplicate_and_prioritize(iocs)
 
+    def extract_iocs_from_osquery(
+        self,
+        results: dict[str, Any],
+        source_tool: str = "osquery",
+        investigation_id: str | None = None,
+    ) -> list[IoC]:
+        """Extract IoCs from osquery rows ({"data": [{col: val}, ...]} or a bare list).
+
+        osquery column names map cleanly to IoC types; routes through _create_ioc so
+        the Phase 0 ATT&CK enrich() fires (content from cmdline, etc.).
+        """
+        if isinstance(results, list):
+            rows = results
+        elif isinstance(results, dict):
+            rows = results.get("data") or results.get("events") or []
+        else:
+            rows = []
+
+        # osquery column -> (IoCType, context tag). First non-empty wins per row.
+        col_map: list[tuple[list[str], IoCType, str]] = [
+            (["sha256", "sha1", "md5"], IoCType.HASH, "hash"),
+            (["remote_address", "address", "destination"], IoCType.IP, "network"),
+            (["username", "user"], IoCType.USER, "user"),
+            (["cmdline", "command"], IoCType.COMMANDLINE, "commandline"),
+            (["path", "binary_path"], IoCType.FILE_PATH, "filepath"),
+            (["name"], IoCType.PROCESS, "process"),
+        ]
+        iocs: list[IoC] = []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            content = row.get("cmdline") or row.get("command") or ""
+            for cols, ioc_type, tag in col_map:
+                for col in cols:
+                    value = row.get(col)
+                    if not value or not isinstance(value, str):
+                        continue
+                    value = value.strip()
+                    if not value or not self._is_valid_ioc(value, ioc_type):
+                        continue
+                    ctx: dict[str, Any] = {"field": col, "artifact_type": tag}
+                    if content:
+                        ctx["content"] = content
+                    iocs.append(
+                        self._create_ioc(value, ioc_type, SourceType.OSQUERY, source_tool, investigation_id, ctx)
+                    )
+                    break  # one IoC per column-group per row
+        return self._deduplicate_and_prioritize(iocs)
+
     def extract_iocs_from_wireshark(
         self,
         results: dict[str, Any],

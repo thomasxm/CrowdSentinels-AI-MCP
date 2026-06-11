@@ -54,6 +54,7 @@ class SourceType(str, Enum):
     CHAINSAW = "chainsaw"
     WIRESHARK = "wireshark"
     VELOCIRAPTOR = "velociraptor"
+    OSQUERY = "osquery"
     THREAT_INTEL = "threat_intel"
     MANUAL = "manual"
     OTHER = "other"

@@ -238,6 +238,24 @@ class SearchMCPServer:
         else:
             self.logger.info("Velociraptor tools not registered (VELOCIRAPTOR_API_CONFIG not set)")
 
+        # Register osquery side tool (optional, feature-flagged) — Fleet env or local osqueryi.
+        import shutil as _shutil
+
+        osquery_enabled = (
+            os.environ.get("OSQUERY_FLEET_CONFIG")
+            or (os.environ.get("OSQUERY_FLEET_URL") and os.environ.get("OSQUERY_FLEET_TOKEN"))
+            or _shutil.which(os.environ.get("OSQUERY_BIN", "osqueryi"))
+        )
+        if osquery_enabled:
+            self.logger.info("Registering osquery tools")
+            from src.tools.osquery_tools import OsqueryTools
+
+            osquery_tools = OsqueryTools()
+            osquery_tools.logger = self.logger
+            with_exception_handling(osquery_tools, self.mcp)
+        else:
+            self.logger.info("osquery tools not registered (no Fleet config and no osqueryi binary)")
+
         # Register Workflow Guidance (resources, prompts, and tools)
         # This ensures ALL connected AI agents know the investigation workflow
         self.logger.info("Registering Workflow Guidance (resources, prompts, tools)")

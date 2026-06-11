@@ -106,7 +106,15 @@ ARTEFACT_TO_TECHNIQUE: dict[str, list[TechniqueRef]] = {
     "Windows.Forensics.Prefetch": [TechniqueRef("T1059", "Execution", "Execution Evidence")],
     "Windows.Detection.Amcache": [TechniqueRef("T1059", "Execution", "Execution Evidence")],
     "Windows.NTFS.MFT": [TechniqueRef("T1105", "Command and Control", "File Artifact")],
-    # osquery virtual tables are added in Phase 5
+    # osquery virtual tables (Phase 5) — keyed by table name so enrich(artefact=<table>)
+    # tags osquery findings when the collecting tool passes its table.
+    "scheduled_tasks": [TechniqueRef("T1053.005", "Persistence", "Scheduled Task")],
+    "crontab": [TechniqueRef("T1053.003", "Persistence", "Cron")],
+    "services": [TechniqueRef("T1543.003", "Persistence", "Windows Service")],
+    "startup_items": [TechniqueRef("T1547", "Persistence", "Boot or Logon Autostart")],
+    "shell_history": [TechniqueRef("T1059", "Execution", "Command Interpreter")],
+    "process_open_sockets": [TechniqueRef("T1071", "Command and Control", "Network Connection")],
+    "chrome_extensions": [TechniqueRef("T1176", "Persistence", "Browser Extensions")],
 }
 
 # Light IoCType-level hints, used at extraction only when no stronger signal hit.

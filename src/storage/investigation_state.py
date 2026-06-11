@@ -508,6 +508,8 @@ class InvestigationStateClient:
             iocs = self.extractor.extract_iocs_from_wireshark(results, source_tool, investigation.manifest.id)
         elif source_type == SourceType.VELOCIRAPTOR:
             iocs = self.extractor.extract_iocs_from_velociraptor(results, source_tool, investigation.manifest.id)
+        elif source_type == SourceType.OSQUERY:
+            iocs = self.extractor.extract_iocs_from_osquery(results, source_tool, investigation.manifest.id)
         else:
             # Generic extraction from hits
             iocs = self.extractor.extract_iocs_from_elasticsearch(results, source_tool, investigation.manifest.id)
@@ -580,6 +582,12 @@ class InvestigationStateClient:
                 events = results.get("events", []) or results.get("response", [])
                 if isinstance(events, str):
                     events = []
+        elif source_type == SourceType.OSQUERY:
+            # osquery rows: {"data": [...]} or {"events": [...]} or a bare list
+            if isinstance(results, list):
+                events = results
+            else:
+                events = results.get("data") or results.get("events") or []
         else:
             events = results.get("events", []) or results.get("hits", {}).get("hits", [])
 
