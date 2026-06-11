@@ -71,8 +71,9 @@ class CrossCorrelationTools:
             Args:
                 client_id: Velociraptor client ID of the endpoint to check.
                 investigation_id: Investigation to pull IoCs from (uses active if None).
-                os_type: Endpoint OS — 'windows' or 'linux'. Selects process/user
-                    artefacts; hash/scheduled-task/service checks are Windows-only.
+                os_type: Endpoint OS — 'windows' or 'linux'. On 'linux' only the
+                    process and user checks run (OS-appropriate artefacts/params);
+                    hash, scheduled-task, service and IP checks are Windows-only.
 
             Returns:
                 Correlation results showing which SIEM IoCs were confirmed on the endpoint.
@@ -89,6 +90,9 @@ class CrossCorrelationTools:
 
             is_linux = os_type.lower() == "linux"
             proc_artefact = "Linux.Sys.Pslist" if is_linux else "Windows.System.Pslist"
+            # VQL env param names are case-sensitive: Linux.Sys.Pslist uses 'processRegex',
+            # Windows.System.Pslist uses 'ProcessRegex'.
+            proc_param = "processRegex" if is_linux else "ProcessRegex"
             users_artefact = "Linux.Sys.Users" if is_linux else "Windows.Sys.Users"
 
             correlations: list[dict[str, Any]] = []
@@ -112,7 +116,7 @@ class CrossCorrelationTools:
                     results = await vr_client.collect_realtime(
                         client_id,
                         proc_artefact,
-                        f"ProcessRegex='{safe_value}'",
+                        f"{proc_param}='{safe_value}'",
                         "Pid,Name,Exe,CommandLine,Username",
                     )
                     checked["processes"] += 1
@@ -134,61 +138,63 @@ class CrossCorrelationTools:
                     logger.error("gRPC error checking process %s: %s", ioc.value, e)
                     break  # Connection-level error — stop trying
 
-            # Check suspicious IPs in network connections
-            for ioc in ip_iocs[:20]:
-                try:
-                    safe_value = _sanitize_ioc_for_vql(ioc.value)
-                    results = await vr_client.collect_realtime(
-                        client_id,
-                        "Windows.Network.NetstatEnriched/Netstat",
-                        f"IPRegex='{safe_value}'",
-                        "Pid,Name,Status,Raddr,Rport,Laddr,Lport",
-                    )
-                    checked["ips"] += 1
-                    if results:
-                        correlations.append(
-                            {
-                                "ioc_type": "ip",
-                                "ioc_value": ioc.value,
-                                "confirmed": True,
-                                "endpoint_matches": len(results),
-                                "details": results[:5],
-                                "pyramid_priority": ioc.pyramid_priority,
-                            }
+            # Check suspicious IPs in network connections (Windows artefact; Windows-only).
+            if not is_linux:
+                for ioc in ip_iocs[:20]:
+                    try:
+                        safe_value = _sanitize_ioc_for_vql(ioc.value)
+                        results = await vr_client.collect_realtime(
+                            client_id,
+                            "Windows.Network.NetstatEnriched/Netstat",
+                            f"IPRegex='{safe_value}'",
+                            "Pid,Name,Status,Raddr,Rport,Laddr,Lport",
                         )
-                except ValueError as e:
-                    logger.warning("Skipping IoC %s: %s", ioc.value, e)
-                except RuntimeError as e:
-                    errors.append(f"gRPC error checking IP {ioc.value}: {e}")
-                    logger.error("gRPC error checking IP %s: %s", ioc.value, e)
-                    break
+                        checked["ips"] += 1
+                        if results:
+                            correlations.append(
+                                {
+                                    "ioc_type": "ip",
+                                    "ioc_value": ioc.value,
+                                    "confirmed": True,
+                                    "endpoint_matches": len(results),
+                                    "details": results[:5],
+                                    "pyramid_priority": ioc.pyramid_priority,
+                                }
+                            )
+                    except ValueError as e:
+                        logger.warning("Skipping IoC %s: %s", ioc.value, e)
+                    except RuntimeError as e:
+                        errors.append(f"gRPC error checking IP {ioc.value}: {e}")
+                        logger.error("gRPC error checking IP %s: %s", ioc.value, e)
+                        break
 
-            # Check suspicious services (no regex param — filter client-side)
-            for ioc in service_iocs[:10]:
+            # Check suspicious services (Windows artefact; Windows-only). One collection,
+            # then filter all service IoCs client-side against it (no per-IoC re-collect).
+            if not is_linux and service_iocs:
                 try:
-                    results = await vr_client.collect_realtime(
+                    svc_results = await vr_client.collect_realtime(
                         client_id,
                         "Windows.System.Services",
                         "",
                         "DisplayName,AbsoluteExePath,UserAccount,HashServiceExe",
                     )
-                    checked["services"] += 1
-                    matching = [r for r in results if ioc.value.lower() in str(r).lower()]
-                    if matching:
-                        correlations.append(
-                            {
-                                "ioc_type": "service",
-                                "ioc_value": ioc.value,
-                                "confirmed": True,
-                                "endpoint_matches": len(matching),
-                                "details": matching[:5],
-                                "pyramid_priority": ioc.pyramid_priority,
-                            }
-                        )
+                    for ioc in service_iocs[:10]:
+                        checked["services"] += 1
+                        matching = [r for r in svc_results if ioc.value.lower() in str(r).lower()]
+                        if matching:
+                            correlations.append(
+                                {
+                                    "ioc_type": "service",
+                                    "ioc_value": ioc.value,
+                                    "confirmed": True,
+                                    "endpoint_matches": len(matching),
+                                    "details": matching[:5],
+                                    "pyramid_priority": ioc.pyramid_priority,
+                                }
+                            )
                 except RuntimeError as e:
-                    errors.append(f"gRPC error checking service {ioc.value}: {e}")
-                    logger.error("gRPC error checking service %s: %s", ioc.value, e)
-                    break
+                    errors.append(f"gRPC error checking services: {e}")
+                    logger.error("gRPC error checking services: %s", e)
 
             # Check file hashes against Amcache (execution evidence) — regex param match.
             # Windows-only artefact; skipped on Linux endpoints.
@@ -223,20 +229,19 @@ class CrossCorrelationTools:
                         logger.error("gRPC error checking hash %s: %s", ioc.value, e)
                         break
 
-            # Check scheduled tasks (no regex param — filter client-side by name).
-            if not is_linux:
-                for ioc in task_iocs[:10]:
-                    try:
-                        results = await vr_client.collect_realtime(
-                            client_id,
-                            "Windows.System.TaskScheduler/Analysis",
-                            "",
-                            # Analysis source emits OSPath (holds the task path/name, used by
-                            # the client-side match) + Command/Mtime (validated v0.76.6).
-                            "OSPath,Command,Arguments,Mtime",
-                        )
+            # Check scheduled tasks (Windows-only). One collection, filter all task IoCs
+            # client-side by name against it (Analysis source: OSPath holds the task path).
+            if not is_linux and task_iocs:
+                try:
+                    task_results = await vr_client.collect_realtime(
+                        client_id,
+                        "Windows.System.TaskScheduler/Analysis",
+                        "",
+                        "OSPath,Command,Arguments,Mtime",
+                    )
+                    for ioc in task_iocs[:10]:
                         checked["scheduled_tasks"] += 1
-                        matching = [r for r in results if ioc.value.lower() in str(r).lower()]
+                        matching = [r for r in task_results if ioc.value.lower() in str(r).lower()]
                         if matching:
                             correlations.append(
                                 {
@@ -248,39 +253,33 @@ class CrossCorrelationTools:
                                     "pyramid_priority": ioc.pyramid_priority,
                                 }
                             )
-                    except RuntimeError as e:
-                        errors.append(f"gRPC error checking scheduled task {ioc.value}: {e}")
-                        logger.error("gRPC error checking scheduled task %s: %s", ioc.value, e)
-                        break
-
-            # Check user accounts (no regex param — filter client-side by name).
-            for ioc in user_iocs[:10]:
-                try:
-                    results = await vr_client.collect_realtime(
-                        client_id,
-                        users_artefact,
-                        "",
-                        # Windows.Sys.Users emits Uid (not UUID), Name, Description, Directory
-                        # (validated against the v0.76.6 artefact definition).
-                        "Name,Uid,Description,Directory",
-                    )
-                    checked["users"] += 1
-                    matching = [r for r in results if ioc.value.lower() in str(r).lower()]
-                    if matching:
-                        correlations.append(
-                            {
-                                "ioc_type": "user",
-                                "ioc_value": ioc.value,
-                                "confirmed": True,
-                                "endpoint_matches": len(matching),
-                                "details": matching[:5],
-                                "pyramid_priority": ioc.pyramid_priority,
-                            }
-                        )
                 except RuntimeError as e:
-                    errors.append(f"gRPC error checking user {ioc.value}: {e}")
-                    logger.error("gRPC error checking user %s: %s", ioc.value, e)
-                    break
+                    errors.append(f"gRPC error checking scheduled tasks: {e}")
+                    logger.error("gRPC error checking scheduled tasks: %s", e)
+
+            # Check user accounts. One collection, filter all user IoCs client-side. Fields
+            # '*' so the login column (Windows 'Name' vs Linux 'User') is always present for
+            # the substring match regardless of OS.
+            if user_iocs:
+                try:
+                    user_results = await vr_client.collect_realtime(client_id, users_artefact, "", "*")
+                    for ioc in user_iocs[:10]:
+                        checked["users"] += 1
+                        matching = [r for r in user_results if ioc.value.lower() in str(r).lower()]
+                        if matching:
+                            correlations.append(
+                                {
+                                    "ioc_type": "user",
+                                    "ioc_value": ioc.value,
+                                    "confirmed": True,
+                                    "endpoint_matches": len(matching),
+                                    "details": matching[:5],
+                                    "pyramid_priority": ioc.pyramid_priority,
+                                }
+                            )
+                except RuntimeError as e:
+                    errors.append(f"gRPC error checking users: {e}")
+                    logger.error("gRPC error checking users: %s", e)
 
             confirmed = [c for c in correlations if c["confirmed"]]
             result = {

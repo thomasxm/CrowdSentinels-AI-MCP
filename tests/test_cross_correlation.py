@@ -38,7 +38,7 @@ def _fake_investigation(iocs):
     return inv
 
 
-def _run_correlate(correlate, tools, iocs, collect_return):
+def _run_correlate(correlate, tools, iocs, collect_return, os_type="windows"):
     """Drive correlate with a mocked investigation + VR client."""
     vr = MagicMock()
     vr.collect_realtime = AsyncMock(return_value=collect_return)
@@ -48,7 +48,7 @@ def _run_correlate(correlate, tools, iocs, collect_return):
         patch("src.tools.cross_correlation.get_client", return_value=state),
         patch.object(tools, "_get_vr_client", return_value=vr),
     ):
-        result = asyncio.run(correlate(client_id="C.123"))
+        result = asyncio.run(correlate(client_id="C.123", os_type=os_type))
     return result, vr
 
 
@@ -140,3 +140,63 @@ def test_no_investigation_error():
     with patch("src.tools.cross_correlation.get_client", return_value=state):
         result = asyncio.run(correlate(client_id="C.123"))
     assert "error" in result
+
+
+# ---------------------------------------------------------------------------
+# Linux path (os_type="linux") — caught by the adversarial review
+# ---------------------------------------------------------------------------
+
+
+def test_linux_process_uses_lowercase_param_and_artefact():
+    tools, correlate = _register_correlate()
+    _, vr = _run_correlate(correlate, tools, [IoC(type=IoCType.PROCESS, value="evil")],
+                           [{"Name": "evil"}], os_type="linux")
+    call = vr.collect_realtime.call_args_list[0]
+    assert call.args[1] == "Linux.Sys.Pslist", call.args
+    # VQL param is case-sensitive: Linux uses lowercase 'processRegex'
+    assert call.args[2].startswith("processRegex="), call.args[2]
+
+
+def test_linux_user_matches_via_wildcard_on_User_column():
+    tools, correlate = _register_correlate()
+    # Linux.Sys.Users emits the login in 'User' (not 'Name'); '*' fields keep it present
+    rows = [{"User": "attacker", "Uid": "1001", "Shell": "/bin/bash"}]
+    result, vr = _run_correlate(correlate, tools, [IoC(type=IoCType.USER, value="attacker")],
+                                rows, os_type="linux")
+    call = next(c for c in vr.collect_realtime.call_args_list if c.args[1] == "Linux.Sys.Users")
+    assert call.args[3] == "*", "user lookup must request '*' so the login column is present"
+    corr = [c for c in result["correlations"] if c["ioc_type"] == "user"]
+    assert corr and corr[0]["confirmed"], "username IoC must confirm on Linux via the User column"
+
+
+def test_linux_skips_windows_only_checks():
+    tools, correlate = _register_correlate()
+    iocs = [
+        IoC(type=IoCType.HASH, value=HASH),
+        IoC(type=IoCType.SCHEDULED_TASK, value="t"),
+        IoC(type=IoCType.SERVICE, value="s"),
+        IoC(type=IoCType.IP, value="10.0.0.5"),
+    ]
+    result, vr = _run_correlate(correlate, tools, iocs, [{"x": "y"}], os_type="linux")
+    checked = result["checks_by_type"]
+    assert checked["hashes"] == 0 and checked["scheduled_tasks"] == 0
+    assert checked["services"] == 0 and checked["ips"] == 0
+    artefacts = [c.args[1] for c in vr.collect_realtime.call_args_list]
+    assert not any("Windows" in a for a in artefacts), artefacts
+
+
+def test_scheduled_task_and_user_caps_honoured():
+    tools, correlate = _register_correlate()
+    tasks = [IoC(type=IoCType.SCHEDULED_TASK, value=f"task{i}") for i in range(15)]
+    users = [IoC(type=IoCType.USER, value=f"user{i}") for i in range(15)]
+    result, _ = _run_correlate(correlate, tools, tasks + users, [{"x": "y"}])
+    assert result["checks_by_type"]["scheduled_tasks"] == 10
+    assert result["checks_by_type"]["users"] == 10
+
+
+def test_clientside_blocks_collect_once_not_per_ioc():
+    tools, correlate = _register_correlate()
+    services = [IoC(type=IoCType.SERVICE, value=f"svc{i}") for i in range(5)]
+    _, vr = _run_correlate(correlate, tools, services, [{"DisplayName": "svc0"}])
+    svc_calls = [c for c in vr.collect_realtime.call_args_list if c.args[1] == "Windows.System.Services"]
+    assert len(svc_calls) == 1, f"expected 1 services collection for 5 IoCs, got {len(svc_calls)}"
