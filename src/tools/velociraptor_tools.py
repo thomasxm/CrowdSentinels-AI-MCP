@@ -27,11 +27,17 @@ VELOCIRAPTOR_GUIDE = """
 - `VELOCIRAPTOR_API_CONFIG` env var must point to your `api_client.yaml`
 - Target endpoint must have a Velociraptor agent installed and connected
 
-## Workflow: Always Start with velociraptor_client_info
-Every investigation starts by resolving a hostname to a `client_id`:
+## Workflow: Always Start with velociraptor_list_clients
+Discover the enrolled fleet first — never guess hostnames. Pick the endpoint
+you want and copy its `client_id`:
+```
+fleet = velociraptor_list_clients()        # {"clients": [...], "total": N}
+client_id = fleet["clients"][0]["client_id"]  # e.g. "C.abc123def456"
+```
+If you already know the exact hostname/FQDN, you can resolve it directly:
 ```
 result = velociraptor_client_info(hostname="WORKSTATION01")
-client_id = result["client_id"]  # e.g. "C.abc123def456"
+client_id = result["client_id"]
 ```
 
 ## Artifact Reference
@@ -168,13 +174,38 @@ class VelociraptorTools:
             return VELOCIRAPTOR_GUIDE
 
         @mcp.tool()
+        async def velociraptor_list_clients(limit: int = 200) -> dict:
+            """
+            List every enrolled Velociraptor endpoint (the fleet) — START HERE.
+
+            This is the Velociraptor discovery entry point. Every other
+            velociraptor_* tool requires a client_id, so call this FIRST to see
+            which endpoints are enrolled and copy the client_id of the host you
+            want to investigate. Takes no required arguments — do NOT guess
+            hostnames.
+
+            Args:
+                limit: Max clients to return, most-recently-seen first (1..1000).
+
+            Returns:
+                {"clients": [...], "total": N}. Each client has client_id,
+                Hostname, Fqdn, OSType, OS, Machine, AgentVersion, FirstSeen,
+                LastSeen. An empty list means no endpoints are currently enrolled
+                (deploy/connect an agent first).
+            """
+            client = tools_instance._get_client()
+            results = await client.list_clients(limit)
+            return {"clients": results, "total": len(results)}
+
+        @mcp.tool()
         async def velociraptor_client_info(hostname: str) -> dict:
             """
             Find a Velociraptor endpoint by hostname or FQDN.
 
             Returns client metadata including client_id, OS type, agent version,
             and last-seen timestamp. The client_id is required for all other
-            Velociraptor tools.
+            Velociraptor tools. If you don't already know the hostname, call
+            velociraptor_list_clients first to enumerate enrolled endpoints.
 
             Args:
                 hostname: Hostname or FQDN of the target endpoint.

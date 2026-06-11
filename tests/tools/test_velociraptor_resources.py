@@ -63,6 +63,8 @@ class TestVelociraptorGuideContent:
         assert "High" in VELOCIRAPTOR_GUIDE
         assert "Medium" in VELOCIRAPTOR_GUIDE
 
-    def test_workflow_starts_with_client_info(self):
-        """Guide should emphasize starting with client_info."""
-        assert "Always Start with velociraptor_client_info" in VELOCIRAPTOR_GUIDE
+    def test_workflow_starts_with_client_discovery(self):
+        """Guide should emphasize discovering the fleet first (no hostname guessing)."""
+        assert "Always Start with velociraptor_list_clients" in VELOCIRAPTOR_GUIDE
+        # client_info remains documented as the known-hostname shortcut
+        assert "velociraptor_client_info" in VELOCIRAPTOR_GUIDE
