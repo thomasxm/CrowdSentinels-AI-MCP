@@ -104,6 +104,15 @@ def slim_event(event: dict) -> dict:
     if not isinstance(event, dict):
         return event
 
+    # Only Elasticsearch hits carry a "_source" envelope. Velociraptor / osquery and
+    # other tool rows are already flat dicts (e.g. {"EntryPath": ..., "SHA1": ...}) with
+    # their OWN field names. The ECS projection below maps by fixed ES field names, so on
+    # a non-ES row every field resolves to None and the row collapses to an empty
+    # _source — silently destroying forensic data. Preserve such rows verbatim (they are
+    # already compact); only ES hits get slimmed.
+    if "_source" not in event:
+        return event
+
     # Get source data (handle both wrapped and unwrapped formats)
     source = event.get("_source", event)
 
@@ -256,26 +265,31 @@ def limit_response_size(response: Any, max_chars: int = MAX_RESPONSE_CHARS) -> d
             # Still too large - truncate further
             response_str = summarized_str
 
-        # Handle MCP tool format with "events" array
+        # Handle MCP tool format with "events" array. Step the event cap down until the
+        # payload fits, but ALWAYS keep events STRUCTURED — never fall through to string
+        # truncation, which renders the rows unparseable (and was silently destroying
+        # large Velociraptor/osquery forensic results).
         elif isinstance(response, dict) and "events" in response:
-            summarized = summarize_events_response(response, max_events=50)
-            summarized_str = json.dumps(summarized, default=str, indent=2)
-
-            # Check if summarization was enough
-            if len(summarized_str) <= max_chars:
-                return {
-                    "response": summarized,
-                    "metadata": {
-                        "size_bytes": len(summarized_str),
-                        "estimated_tokens": estimate_tokens(summarized_str),
-                        "truncated": True,
-                        "original_size_bytes": len(response_str),
-                        "message": "Response automatically summarized due to size",
-                    },
-                }
-
-            # Still too large - truncate further
-            response_str = summarized_str
+            total_events = len(response["events"])
+            for cap in (50, 25, 10, 5, 2, 1):
+                summarized = summarize_events_response(response, max_events=cap)
+                summarized_str = json.dumps(summarized, default=str, indent=2)
+                if len(summarized_str) <= max_chars or cap == 1:
+                    return {
+                        "response": summarized,
+                        "metadata": {
+                            "size_bytes": len(summarized_str),
+                            "estimated_tokens": estimate_tokens(summarized_str),
+                            "truncated": cap < total_events,
+                            "original_size_bytes": len(response_str),
+                            "events_returned": min(cap, total_events),
+                            "total_events": total_events,
+                            "message": (
+                                f"Response summarized to {min(cap, total_events)} of {total_events} events "
+                                f"due to size — narrow Fields or paginate for the rest"
+                            ),
+                        },
+                    }
 
         # Last resort: hard truncate
         truncated = truncate_text(response_str, max_chars)
