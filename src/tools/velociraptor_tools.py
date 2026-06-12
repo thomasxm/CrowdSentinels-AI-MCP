@@ -438,7 +438,7 @@ class VelociraptorTools:
         @mcp.tool()
         async def velociraptor_amcache(
             client_id: str,
-            Fields: str = "FullPath,SHA1,ProgramID,FileDescription,FileVersion,Publisher,CompileTime,LastModified,LastRunTime",
+            Fields: str = "EntryName,EntryPath,OriginalFileName,SHA1,Publisher,Version,BinaryType,KeyMTime",
         ) -> dict:
             """
             Collect evidence of execution from Amcache on a Windows endpoint.
