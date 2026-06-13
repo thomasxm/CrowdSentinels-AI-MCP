@@ -557,17 +557,21 @@ class SmartSearchTools:
             "query": {"bool": {"must": [{"query_string": {"query": query}}]}},
             "sort": [{"@timestamp": {"order": "desc", "unmapped_type": "date"}}],  # Simple sort for pagination
             # Add aggregations for complete IoC coverage - configurable bucket size
+            # winlogbeat/auditbeat are ECS: user.name/host.name/process.name are `keyword` and
+            # process.command_line is `wildcard` — none have a `.keyword` subfield, so the old
+            # `<field>.keyword` agg fields returned EMPTY buckets (no top users/hosts/processes).
+            # Aggregate on the raw ECS fields.
             "aggs": {
                 "top_ips": {"terms": {"field": "source.ip", "size": agg_bucket_size}},
                 "top_dest_ips": {"terms": {"field": "destination.ip", "size": agg_bucket_size}},
-                "top_users": {"terms": {"field": "user.name.keyword", "size": agg_bucket_size, "missing": "N/A"}},
-                "top_hosts": {"terms": {"field": "host.name.keyword", "size": agg_bucket_size}},
+                "top_users": {"terms": {"field": "user.name", "size": agg_bucket_size, "missing": "N/A"}},
+                "top_hosts": {"terms": {"field": "host.name", "size": agg_bucket_size}},
                 "top_events": {"terms": {"field": "event.code", "size": agg_bucket_size}},
                 "top_processes": {
-                    "terms": {"field": "process.name.keyword", "size": agg_bucket_size, "missing": "N/A"}
+                    "terms": {"field": "process.name", "size": agg_bucket_size, "missing": "N/A"}
                 },
                 "top_commands": {
-                    "terms": {"field": "process.command_line.keyword", "size": agg_bucket_size, "missing": "N/A"}
+                    "terms": {"field": "process.command_line", "size": agg_bucket_size, "missing": "N/A"}
                 },
             },
         }

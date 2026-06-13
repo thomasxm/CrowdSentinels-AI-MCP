@@ -169,7 +169,7 @@ class ThreatHuntingClient(SearchClientBase):
 
         # Host filter
         if host:
-            must_clauses.append({"term": {"host.name.keyword": host}})
+            must_clauses.append(self._kw_match("host.name", host))
 
         # Process name filter
         if "processes" in pattern:
@@ -219,15 +219,17 @@ class ThreatHuntingClient(SearchClientBase):
                 }
             },
             "size": 0,
+            # ECS keyword fields (no .keyword subfield) — aggregating on *.keyword returned
+            # EMPTY buckets on winlogbeat/auditbeat. Use the raw ECS keyword field.
             "aggs": {
                 "by_user": {
-                    "terms": {"field": "user.name.keyword", "size": 50, "min_doc_count": threshold},
+                    "terms": {"field": "user.name", "size": 50, "min_doc_count": threshold},
                     "aggs": {
-                        "by_host": {"terms": {"field": "host.name.keyword", "size": 10}},
+                        "by_host": {"terms": {"field": "host.name", "size": 10}},
                         "by_source_ip": {"terms": {"field": "source.ip", "size": 10}},
                     },
                 },
-                "by_host": {"terms": {"field": "host.name.keyword", "size": 50, "min_doc_count": threshold}},
+                "by_host": {"terms": {"field": "host.name", "size": 50, "min_doc_count": threshold}},
             },
         }
 
@@ -327,8 +329,8 @@ class ThreatHuntingClient(SearchClientBase):
         # Build query
         should_clauses = []
         for field in fields:
-            # Try both exact match and wildcard
-            should_clauses.append({"term": {f"{field}.keyword": ioc}})
+            # Try both exact match (ECS keyword or text+.keyword) and wildcard
+            should_clauses.append(self._kw_match(field, ioc))
             should_clauses.append({"wildcard": {field: f"*{ioc}*"}})
 
         must_clauses = [{"bool": {"should": should_clauses, "minimum_should_match": 1}}]
@@ -373,7 +375,7 @@ class ThreatHuntingClient(SearchClientBase):
             "query": {
                 "bool": {
                     "must": [
-                        {"term": {"host.name.keyword": hostname}},
+                        self._kw_match("host.name", hostname),
                         {"range": {"@timestamp": {"gte": start_time, "lte": end_time}}},
                     ]
                 }
@@ -479,6 +481,24 @@ class ThreatHuntingClient(SearchClientBase):
             self.logger.error(f"Lucene search failed: {e}")
             raise
 
+    @staticmethod
+    def _kw_match(field: str, value):
+        """Exact-match a keyword-typed field ROBUSTLY across index mappings.
+
+        winlogbeat/auditbeat are ECS: host.name / user.name / process.name are mapped as
+        `keyword` with NO `.keyword` subfield. Blindly querying `<field>.keyword` therefore
+        matched ZERO documents — the deterministic root cause of quick_triage's false "CLEAR",
+        an empty get_host_activity_timeline, and 0-result IoC/host hunts. Match whether the
+        field is keyword (ECS) OR text with a `.keyword` subfield (classic non-ECS).
+        """
+        op = "terms" if isinstance(value, list) else "term"
+        return {
+            "bool": {
+                "should": [{op: {field: value}}, {op: {f"{field}.keyword": value}}],
+                "minimum_should_match": 1,
+            }
+        }
+
     def execute_investigation_prompt(
         self,
         prompt_id: str,
@@ -524,13 +544,10 @@ class ThreatHuntingClient(SearchClientBase):
         # Add time range filter
         must_clauses.append({"range": {"@timestamp": {"gte": f"now-{timeframe_minutes}m"}}})
 
-        # Add additional filters
+        # Add additional filters (robust to ECS keyword vs text+.keyword — see _kw_match).
         if additional_filters:
             for field, value in additional_filters.items():
-                if isinstance(value, list):
-                    must_clauses.append({"terms": {f"{field}.keyword": value}})
-                else:
-                    must_clauses.append({"term": {f"{field}.keyword": value}})
+                must_clauses.append(self._kw_match(field, value))
 
         query = {"query": {"bool": {"must": must_clauses}}, "size": size, "sort": [{"@timestamp": "desc"}]}
 
