@@ -93,10 +93,10 @@ prompt_input() {
     fi
 
     if [ "$is_password" = "true" ]; then
-        read -sp "$prompt: " input
+        read -rsp "$prompt: " input
         echo ""  # New line after password input
     else
-        read -p "$prompt: " input
+        read -rp "$prompt: " input
     fi
 
     if [ -z "$input" ] && [ -n "$default" ]; then
@@ -112,10 +112,10 @@ confirm() {
     local response
 
     if [ "$default" = "y" ]; then
-        read -p "$prompt (Y/n): " response
+        read -rp "$prompt (Y/n): " response
         [[ -z "$response" || "$response" =~ ^[Yy]$ ]]
     else
-        read -p "$prompt (y/N): " response
+        read -rp "$prompt (y/N): " response
         [[ "$response" =~ ^[Yy]$ ]]
     fi
 }
@@ -229,6 +229,7 @@ detect_os() {
     print_info "Detecting operating system..."
 
     if [ -f /etc/os-release ]; then
+        # shellcheck source=/dev/null
         . /etc/os-release
         case "$ID" in
             ubuntu|debian|kali|linuxmint|pop)
@@ -293,7 +294,8 @@ install_package() {
 
                 # Try to fix missing GPG keys (common on Kali/Debian)
                 if sudo apt-get update 2>&1 | grep -q "NO_PUBKEY"; then
-                    local missing_key=$(sudo apt-get update 2>&1 | grep "NO_PUBKEY" | tail -1 | awk '{print $NF}')
+                    local missing_key
+                    missing_key=$(sudo apt-get update 2>&1 | grep "NO_PUBKEY" | tail -1 | awk '{print $NF}')
                     if [ -n "$missing_key" ]; then
                         print_info "Attempting to fix missing GPG key: $missing_key"
                         sudo apt-key adv --keyserver keyserver.ubuntu.com --recv-keys "$missing_key" 2>/dev/null || true
@@ -383,7 +385,8 @@ check_and_install_prerequisites() {
 
     # uv (Python package manager) - exact version required
     if command -v uv &> /dev/null; then
-        local uv_version=$(uv --version | awk '{print $2}')
+        local uv_version
+        uv_version=$(uv --version | awk '{print $2}')
         if [ "$uv_version" = "$REQUIRED_UV_VERSION" ]; then
             print_success "uv $uv_version found ✓"
         else
@@ -576,7 +579,8 @@ ensure_python_version() {
 
     # Check if system Python already matches
     if command -v python3 &> /dev/null; then
-        local system_py=$(python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}")')
+        local system_py
+        system_py=$(python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}")')
         if [ "$system_py" = "$REQUIRED_PYTHON_VERSION" ]; then
             print_success "System Python $system_py matches required version ✓"
             return 0
@@ -656,7 +660,8 @@ install_dependencies() {
 
     # Verify the Python version in the venv
     if [ -f ".venv/bin/python" ]; then
-        local venv_py_version=$(.venv/bin/python -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}")')
+        local venv_py_version
+        venv_py_version=$(.venv/bin/python -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}")')
         if [ "$venv_py_version" = "$REQUIRED_PYTHON_VERSION" ]; then
             print_success "Virtual environment uses Python $venv_py_version ✓"
         else
@@ -721,15 +726,18 @@ setup_detection_rules() {
 
     # Count ES|QL hunting rules
     if [ -d "detection-rules/hunting" ]; then
-        local esql_count=$(find detection-rules/hunting -name "*.toml" 2>/dev/null | wc -l)
+        local esql_count
+        esql_count=$(find detection-rules/hunting -name "*.toml" 2>/dev/null | wc -l)
         print_success "ES|QL hunting rules: $esql_count rule files"
     fi
 
     # 2. Verify pre-converted rules
     print_info "Verifying pre-converted detection rules..."
 
-    local eql_count=$(find rules/ -name "*.eql" 2>/dev/null | wc -l)
-    local lucene_count=$(find rules/ -name "*.lucene" 2>/dev/null | wc -l)
+    local eql_count
+    eql_count=$(find rules/ -name "*.eql" 2>/dev/null | wc -l)
+    local lucene_count
+    lucene_count=$(find rules/ -name "*.lucene" 2>/dev/null | wc -l)
 
     if [ "$eql_count" -gt 1000 ]; then
         print_success "EQL rules: $eql_count rules"
@@ -785,8 +793,10 @@ setup_chainsaw() {
         print_info "Installing Chainsaw..."
 
         # Detect OS and architecture
-        local OS=$(uname -s | tr '[:upper:]' '[:lower:]')
-        local ARCH=$(uname -m)
+        local OS
+        OS=$(uname -s | tr '[:upper:]' '[:lower:]')
+        local ARCH
+        ARCH=$(uname -m)
 
         case "$ARCH" in
             x86_64) ARCH="x86_64" ;;
@@ -875,7 +885,8 @@ setup_chainsaw() {
 
     # Setup Sigma rules
     if [ -d "sigma" ] && [ "$(ls -A sigma 2>/dev/null)" ]; then
-        local sigma_count=$(find sigma -name "*.yml" 2>/dev/null | wc -l)
+        local sigma_count
+        sigma_count=$(find sigma -name "*.yml" 2>/dev/null | wc -l)
         print_success "Sigma rules directory found: $sigma_count rules"
     else
         print_info "Cloning Sigma rules repository..."
@@ -903,7 +914,8 @@ setup_chainsaw() {
 
     # Setup EVTX attack samples (for testing)
     if [ -d "EVTX-ATTACK-SAMPLES" ] && [ "$(ls -A EVTX-ATTACK-SAMPLES 2>/dev/null)" ]; then
-        local evtx_count=$(find EVTX-ATTACK-SAMPLES -name "*.evtx" 2>/dev/null | wc -l)
+        local evtx_count
+        evtx_count=$(find EVTX-ATTACK-SAMPLES -name "*.evtx" 2>/dev/null | wc -l)
         print_success "EVTX-ATTACK-SAMPLES found: $evtx_count files"
     else
         if confirm "Clone EVTX-ATTACK-SAMPLES for testing? (optional)"; then
@@ -945,7 +957,8 @@ verify_tshark() {
         return 1
     fi
 
-    local tshark_version=$(tshark --version 2>&1 | head -1)
+    local tshark_version
+    tshark_version=$(tshark --version 2>&1 | head -1)
     print_success "TShark found: $tshark_version"
 
     # Check if user can capture without root
@@ -979,7 +992,8 @@ configure_data_source() {
 
     for host in "http://localhost:9200" "https://localhost:9200" "http://localhost:9201"; do
         if curl -s -k --connect-timeout 2 "$host" &>/dev/null; then
-            local response=$(curl -s -k --connect-timeout 2 "$host" 2>/dev/null)
+            local response
+            response=$(curl -s -k --connect-timeout 2 "$host" 2>/dev/null)
             if echo "$response" | grep -q "cluster_name"; then
                 detected_host="$host"
                 if echo "$response" | grep -q "opensearch"; then
@@ -1009,7 +1023,7 @@ configure_data_source() {
     echo "Authentication Method:"
     echo "  1) Username & Password"
     echo "  2) API Key"
-    read -p "Select authentication method (1 or 2) [1]: " AUTH_METHOD
+    read -rp "Select authentication method (1 or 2) [1]: " AUTH_METHOD
     AUTH_METHOD="${AUTH_METHOD:-1}"
 
     if [ "$AUTH_METHOD" = "2" ]; then
@@ -1025,7 +1039,7 @@ configure_data_source() {
     # SSL verification
     echo ""
     if [[ "$ES_HOST" == https://* ]]; then
-        read -p "Verify SSL certificates? (y/N, use N for self-signed): " VERIFY_SSL_RESPONSE
+        read -rp "Verify SSL certificates? (y/N, use N for self-signed): " VERIFY_SSL_RESPONSE
         if [[ "$VERIFY_SSL_RESPONSE" =~ ^[Yy]$ ]]; then
             VERIFY_CERTS="true"
         else
@@ -1038,7 +1052,7 @@ configure_data_source() {
     # Read-only mode (recommended for IR)
     echo ""
     print_info "Read-only mode disables write operations for security"
-    read -p "Enable read-only mode? (Y/n, recommended): " READONLY_RESPONSE
+    read -rp "Enable read-only mode? (Y/n, recommended): " READONLY_RESPONSE
     if [[ -z "$READONLY_RESPONSE" || "$READONLY_RESPONSE" =~ ^[Yy]$ ]]; then
         DISABLE_HIGH_RISK="true"
     else
@@ -1075,15 +1089,18 @@ validate_connection() {
 
     curl_cmd="$curl_cmd '$ES_HOST'"
 
-    local response=$(eval "$curl_cmd" 2>&1)
+    local response
+    response=$(eval "$curl_cmd" 2>&1)
     local exit_code=$?
 
     if [ $exit_code -eq 0 ] && echo "$response" | grep -q "cluster_name"; then
         print_success "Connection successful!"
 
         if command -v jq &> /dev/null; then
-            local cluster_name=$(echo "$response" | jq -r '.cluster_name' 2>/dev/null || echo "unknown")
-            local version=$(echo "$response" | jq -r '.version.number' 2>/dev/null || echo "unknown")
+            local cluster_name
+            cluster_name=$(echo "$response" | jq -r '.cluster_name' 2>/dev/null || echo "unknown")
+            local version
+            version=$(echo "$response" | jq -r '.version.number' 2>/dev/null || echo "unknown")
             print_info "Cluster: $cluster_name"
             print_info "Version: $version"
         fi
@@ -1171,7 +1188,7 @@ setup_claude_auth() {
 
     if confirm "Configure API key now? (No = authenticate later via 'claude login')"; then
         echo ""
-        read -sp "Paste your Anthropic API key: " api_key
+        read -rsp "Paste your Anthropic API key: " api_key
         echo ""
 
         if [ -z "$api_key" ]; then
@@ -1233,7 +1250,7 @@ configure_threat_intel() {
     # VirusTotal
     echo ""
     echo -e "${CYAN}VirusTotal${NC} — Get a free key at: https://www.virustotal.com/gui/join-us"
-    read -sp "  Paste VirusTotal API key (or Enter to skip): " vt_key
+    read -rsp "  Paste VirusTotal API key (or Enter to skip): " vt_key
     echo ""
     if [ -n "$vt_key" ]; then
         VIRUSTOTAL_API_KEY="$vt_key"
@@ -1245,7 +1262,7 @@ configure_threat_intel() {
     # AbuseIPDB
     echo ""
     echo -e "${CYAN}AbuseIPDB${NC} — Get a free key at: https://www.abuseipdb.com/account/api"
-    read -sp "  Paste AbuseIPDB API key (or Enter to skip): " abuse_key
+    read -rsp "  Paste AbuseIPDB API key (or Enter to skip): " abuse_key
     echo ""
     if [ -n "$abuse_key" ]; then
         ABUSEIPDB_API_KEY="$abuse_key"
@@ -1257,7 +1274,7 @@ configure_threat_intel() {
     # ThreatFox
     echo ""
     echo -e "${CYAN}ThreatFox (abuse.ch)${NC} — Get a free key at: https://auth.abuse.ch/"
-    read -sp "  Paste ThreatFox API key (or Enter to skip): " tf_key
+    read -rsp "  Paste ThreatFox API key (or Enter to skip): " tf_key
     echo ""
     if [ -n "$tf_key" ]; then
         THREATFOX_API_KEY="$tf_key"
@@ -1300,14 +1317,17 @@ find_mcp_config() {
 configure_mcp_server() {
     print_header "Configuring MCP Server"
 
-    local MCP_CONFIG=$(find_mcp_config)
-    local MCP_CONFIG_DIR=$(dirname "$MCP_CONFIG")
+    local MCP_CONFIG
+    MCP_CONFIG=$(find_mcp_config)
+    local MCP_CONFIG_DIR
+    MCP_CONFIG_DIR=$(dirname "$MCP_CONFIG")
 
     print_info "MCP config location: $MCP_CONFIG"
 
     # Backup existing config
     if [ -f "$MCP_CONFIG" ] && [ "$DRY_RUN" = false ]; then
-        local backup="$MCP_CONFIG.backup.$(date +%Y%m%d_%H%M%S)"
+        local backup
+        backup="$MCP_CONFIG.backup.$(date +%Y%m%d_%H%M%S)"
         cp "$MCP_CONFIG" "$backup"
         print_info "Backed up existing config to: $backup"
     fi
@@ -1336,7 +1356,7 @@ configure_mcp_server() {
         echo "Where should CrowdSentinel be available?"
         echo "  1) This project only (default)"
         echo "  2) All projects (user level)"
-        read -p "Select option [1]: " scope_choice
+        read -rp "Select option [1]: " scope_choice
         scope_choice="${scope_choice:-1}"
 
         local scope_flag=""
@@ -1452,7 +1472,8 @@ configure_mcp_server() {
             if [ -f "$MCP_CONFIG" ]; then
                 if command -v jq &> /dev/null; then
                     # Use jq to merge
-                    local merged=$(jq -s '.[0] * .[1]' "$MCP_CONFIG" <(echo "$config_content"))
+                    local merged
+                    merged=$(jq -s '.[0] * .[1]' "$MCP_CONFIG" <(echo "$config_content"))
                     echo "$merged" > "$MCP_CONFIG"
                 else
                     # Simple overwrite (not ideal but works)
@@ -1544,6 +1565,25 @@ configure_mcp_server() {
 install_crowdsentinel_skills() {
     print_header "CrowdSentinel Agent Skills Installation"
 
+    # Always (re)install the investigation-workflow skill. It is the MANDATORY enforcement
+    # skill the CrowdSentinel MCP relies on (create_investigation -> analyze -> close-the-loop
+    # -> generate_investigation_report), ships with the server, and is a single SKILL.md — so
+    # copy it unconditionally on every setup run, independent of the interactive choices below.
+    local INV_SRC="$SCRIPT_DIR/skills/crowdsentinel-investigation"
+    local INV_DEST="$HOME/.claude/skills/crowdsentinel-investigation"
+    if [ -f "$INV_SRC/SKILL.md" ]; then
+        if [ "$DRY_RUN" = true ]; then
+            print_dry_run "Would install crowdsentinel-investigation skill to $INV_DEST"
+        else
+            mkdir -p "$(dirname "$INV_DEST")"
+            rm -rf "$INV_DEST"
+            cp -r "$INV_SRC" "$INV_DEST"
+            print_success "crowdsentinel-investigation skill installed to $INV_DEST"
+        fi
+    else
+        print_warning "crowdsentinel-investigation skill not found at $INV_SRC"
+    fi
+
     # Skills are bundled with this project
     local SKILL_SOURCE="$SCRIPT_DIR/skills/crowdsentinel-skills"
     local SKILL_DEST="$HOME/.claude/skills/crowdsentinel-skills"
@@ -1586,7 +1626,7 @@ install_crowdsentinel_skills() {
     echo "  b) Create symlink to source location"
     echo "  c) Skip skill installation"
     echo ""
-    read -p "Select option [a]: " skill_choice
+    read -rp "Select option [a]: " skill_choice
     skill_choice="${skill_choice:-a}"
 
     case "$skill_choice" in
@@ -1629,8 +1669,10 @@ install_crowdsentinel_skills() {
         print_success "Skills installed successfully"
 
         # Count scripts
-        local script_count=$(find "$SKILL_DEST/scripts" -type f -name "*.sh" -o -name "*.py" 2>/dev/null | wc -l)
-        local ref_count=$(find "$SKILL_DEST/references" -type f -name "*.md" 2>/dev/null | wc -l)
+        local script_count
+        script_count=$(find "$SKILL_DEST/scripts" -type f -name "*.sh" -o -name "*.py" 2>/dev/null | wc -l)
+        local ref_count
+        ref_count=$(find "$SKILL_DEST/references" -type f -name "*.md" 2>/dev/null | wc -l)
 
         echo ""
         echo "Installed components:"
@@ -1667,9 +1709,11 @@ uninstall() {
         if [ "$DRY_RUN" = true ]; then
             print_dry_run "Would run: claude mcp remove crowdsentinel"
         else
-            claude mcp remove crowdsentinel 2>/dev/null && \
-                print_success "Removed MCP server configuration" || \
+            if claude mcp remove crowdsentinel 2>/dev/null; then
+                print_success "Removed MCP server configuration"
+            else
                 print_warning "Could not remove via CLI (may not exist)"
+            fi
         fi
     fi
 
@@ -1723,9 +1767,12 @@ print_summary() {
 
     echo "Detection Rules:"
     echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-    local eql_count=$(find rules/ -name "*.eql" 2>/dev/null | wc -l)
-    local lucene_count=$(find rules/ -name "*.lucene" 2>/dev/null | wc -l)
-    local sigma_count=$(find chainsaw/sigma -name "*.yml" 2>/dev/null | wc -l)
+    local eql_count
+    eql_count=$(find rules/ -name "*.eql" 2>/dev/null | wc -l)
+    local lucene_count
+    lucene_count=$(find rules/ -name "*.lucene" 2>/dev/null | wc -l)
+    local sigma_count
+    sigma_count=$(find chainsaw/sigma -name "*.yml" 2>/dev/null | wc -l)
     echo "  EQL Rules: $eql_count"
     echo "  Lucene Rules: $lucene_count"
     echo "  Sigma Rules: $sigma_count"
@@ -1814,8 +1861,10 @@ print_summary() {
     if [ -d "$skill_path" ] && [ -f "$skill_path/SKILL.md" ]; then
         echo "  ✓ CrowdSentinel Skills installed"
         echo "    Location: $skill_path"
-        local script_count=$(find "$skill_path/scripts" -name "*.sh" -o -name "*.py" 2>/dev/null | wc -l)
-        local ref_count=$(find "$skill_path/references" -name "*.md" 2>/dev/null | wc -l)
+        local script_count
+        script_count=$(find "$skill_path/scripts" -name "*.sh" -o -name "*.py" 2>/dev/null | wc -l)
+        local ref_count
+        ref_count=$(find "$skill_path/references" -name "*.md" 2>/dev/null | wc -l)
         echo "    Scripts: $script_count | References: $ref_count"
     else
         echo "  ✗ Skills not installed"
