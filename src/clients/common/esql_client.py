@@ -4,7 +4,7 @@ import json
 import logging
 import re
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 
 from src.clients.base import SearchClientBase
@@ -734,7 +734,7 @@ class ESQLClient(SearchClientBase):
             result_tokens=result.get("tokens_used", 0),
             hits_count=result.get("hits_count", 0),
             execution_time_ms=result.get("execution_time_ms", 0),
-            timestamp=datetime.utcnow(),
+            timestamp=datetime.now(timezone.utc),
         )
 
         # Keep last 100 executions

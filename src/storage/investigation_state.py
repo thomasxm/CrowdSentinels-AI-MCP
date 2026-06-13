@@ -2,7 +2,7 @@
 
 import json
 import logging
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 
 from src.clients.common.cyber_kill_chain import CyberKillChainClient
@@ -224,7 +224,7 @@ class InvestigationStateClient:
         if investigation:
             # Update session info
             investigation.manifest.session_count += 1
-            investigation.manifest.last_session_at = datetime.utcnow()
+            investigation.manifest.last_session_at = datetime.now(timezone.utc)
             investigation.manifest.update_timestamp()
 
             # Save updated manifest
@@ -830,7 +830,7 @@ class InvestigationStateClient:
         if format == "json":
             return {
                 "investigation_id": investigation.manifest.id,
-                "exported_at": datetime.utcnow().isoformat(),
+                "exported_at": datetime.now(timezone.utc).isoformat(),
                 "total_iocs": len(iocs),
                 "iocs": [ioc.model_dump() for ioc in iocs],
             }
@@ -1006,7 +1006,7 @@ class InvestigationStateClient:
         return {
             "format": "misp",
             "investigation_id": investigation.manifest.id,
-            "exported_at": datetime.utcnow().isoformat(),
+            "exported_at": datetime.now(timezone.utc).isoformat(),
             "total_iocs": len(iocs),
             "event": event_dict,
         }
@@ -1091,7 +1091,7 @@ class InvestigationStateClient:
         ]
 
         for i, entry in enumerate(recent, 1):
-            age = datetime.utcnow() - entry.updated_at
+            age = datetime.now(timezone.utc) - entry.updated_at
             if age.days > 0:
                 age_str = f"{age.days} day(s) ago"
             elif age.seconds > 3600:
@@ -1127,7 +1127,7 @@ class InvestigationStateClient:
         if not investigation:
             return False
 
-        timestamp = datetime.utcnow().strftime("%Y-%m-%d %H:%M")
+        timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M")
         investigation.manifest.analyst_notes.append(f"[{timestamp}] {note}")
         investigation.manifest.update_timestamp()
         self.save_state()

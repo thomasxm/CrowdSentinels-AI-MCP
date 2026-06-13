@@ -1,7 +1,7 @@
 """Asset Discovery Client for extracting and storing index metadata."""
 
 import json
-from datetime import datetime
+from datetime import datetime, timezone
 
 from src.clients.base import SearchClientBase
 from src.paths import get_assets_dir
@@ -23,7 +23,7 @@ class AssetDiscoveryClient(SearchClientBase):
             Dictionary containing all discovered assets
         """
         assets = {
-            "discovery_timestamp": datetime.utcnow().isoformat(),
+            "discovery_timestamp": datetime.now(timezone.utc).isoformat(),
             "cluster_name": self._get_cluster_name(),
             "indices": self._discover_indices(),
             "data_streams": self._discover_data_streams(),

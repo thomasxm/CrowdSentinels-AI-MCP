@@ -3,9 +3,27 @@
 import uuid
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Any
+from typing import Annotated, Any
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import AfterValidator, BaseModel, Field
+
+
+def _utcnow() -> datetime:
+    """Timezone-aware UTC now (replaces the deprecated datetime.utcnow())."""
+    return datetime.now(timezone.utc)
+
+
+def _ensure_utc(value: datetime) -> datetime:
+    """Coerce a naive datetime (legacy persisted state or a naive ISO string)
+    to UTC-aware so mixed naive/aware comparisons can't raise TypeError."""
+    return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value
+
+
+# Timezone-aware datetime field: pydantic parses the value as usual, then this
+# normalises any naive result to UTC. Use for every stored instant so sorting a
+# timeline or comparing persisted timestamps never hits "can't compare
+# offset-naive and offset-aware datetimes".
+UtcDateTime = Annotated[datetime, AfterValidator(_ensure_utc)]
 
 
 class InvestigationStatus(str, Enum):
@@ -66,8 +84,8 @@ class IoCSource(BaseModel):
     tool: str
     source_type: SourceType = SourceType.OTHER
     investigation_id: str | None = None
-    first_seen: datetime = Field(default_factory=datetime.utcnow)
-    last_seen: datetime = Field(default_factory=datetime.utcnow)
+    first_seen: UtcDateTime = Field(default_factory=_utcnow)
+    last_seen: UtcDateTime = Field(default_factory=_utcnow)
     query_context: str | None = None
     occurrence_count: int = 1
 
@@ -80,8 +98,8 @@ class IoC(BaseModel):
     value: str
     pyramid_priority: int = Field(ge=1, le=6, default=3)
     sources: list[IoCSource] = Field(default_factory=list)
-    first_seen: datetime = Field(default_factory=datetime.utcnow)
-    last_seen: datetime = Field(default_factory=datetime.utcnow)
+    first_seen: UtcDateTime = Field(default_factory=_utcnow)
+    last_seen: UtcDateTime = Field(default_factory=_utcnow)
     total_occurrences: int = 1
     context: dict[str, Any] = Field(default_factory=dict)
     tags: list[str] = Field(default_factory=list)
@@ -141,7 +159,7 @@ class IoCCollection(BaseModel):
     """Collection of IoCs for an investigation."""
 
     investigation_id: str
-    extracted_at: datetime = Field(default_factory=datetime.utcnow)
+    extracted_at: UtcDateTime = Field(default_factory=_utcnow)
     total_count: int = 0
     by_type: dict[str, int] = Field(default_factory=dict)
     by_source: dict[str, int] = Field(default_factory=dict)
@@ -194,7 +212,7 @@ class TimelineEvent(BaseModel):
     """A significant event in the investigation timeline."""
 
     id: str = Field(default_factory=lambda: f"evt-{uuid.uuid4().hex[:8]}")
-    timestamp: datetime
+    timestamp: UtcDateTime
     event_type: str
     source: SourceType
     tool: str
@@ -207,21 +225,13 @@ class TimelineEvent(BaseModel):
     user: str | None = None
     raw_event_id: str | None = None
 
-    @field_validator("timestamp")
-    @classmethod
-    def _tz_aware(cls, v: datetime) -> datetime:
-        """Normalise to tz-aware UTC so sorting a mixed timeline (naive ES vs
-        aware VR timestamps) can't raise 'can't compare offset-naive and
-        offset-aware datetimes'."""
-        return v.replace(tzinfo=timezone.utc) if v.tzinfo is None else v
-
 
 class SourceFindings(BaseModel):
     """Findings from a specific source/tool."""
 
     source: SourceType
     tool: str
-    query_time: datetime = Field(default_factory=datetime.utcnow)
+    query_time: UtcDateTime = Field(default_factory=_utcnow)
     query_description: str | None = None
     total_events: int = 0
     summary: dict[str, Any] = Field(default_factory=dict)
@@ -250,8 +260,8 @@ class InvestigationManifest(BaseModel):
     id: str
     name: str
     description: str = ""
-    created_at: datetime = Field(default_factory=datetime.utcnow)
-    updated_at: datetime = Field(default_factory=datetime.utcnow)
+    created_at: UtcDateTime = Field(default_factory=_utcnow)
+    updated_at: UtcDateTime = Field(default_factory=_utcnow)
     status: InvestigationStatus = InvestigationStatus.ACTIVE
     severity: Severity = Severity.UNKNOWN
     tags: list[str] = Field(default_factory=list)
@@ -260,13 +270,13 @@ class InvestigationManifest(BaseModel):
     kill_chain_stages: list[str] = Field(default_factory=list)
     size_bytes: int = 0
     session_count: int = 1
-    last_session_at: datetime = Field(default_factory=datetime.utcnow)
+    last_session_at: UtcDateTime = Field(default_factory=_utcnow)
     resolution: str | None = None
     analyst_notes: list[str] = Field(default_factory=list)
 
     def update_timestamp(self) -> None:
         """Update the updated_at timestamp."""
-        self.updated_at = datetime.utcnow()
+        self.updated_at = _utcnow()
 
 
 class Investigation(BaseModel):
@@ -280,7 +290,7 @@ class Investigation(BaseModel):
     @classmethod
     def create(cls, name: str, description: str = "", tags: list[str] = None) -> "Investigation":
         """Create a new investigation."""
-        inv_id = f"INV-{datetime.utcnow().strftime('%Y%m%d-%H%M%S')}"
+        inv_id = f"INV-{_utcnow().strftime('%Y%m%d-%H%M%S')}"
         manifest = InvestigationManifest(
             id=inv_id,
             name=name,
@@ -321,8 +331,8 @@ class IndexEntry(BaseModel):
 
     id: str
     name: str
-    created_at: datetime
-    updated_at: datetime
+    created_at: UtcDateTime
+    updated_at: UtcDateTime
     status: InvestigationStatus
     severity: Severity
     size_bytes: int
@@ -335,7 +345,7 @@ class MasterIndex(BaseModel):
     """Master index of all investigations."""
 
     version: str = "1.0.0"
-    last_updated: datetime = Field(default_factory=datetime.utcnow)
+    last_updated: UtcDateTime = Field(default_factory=_utcnow)
     total_investigations: int = 0
     total_size_bytes: int = 0
     max_size_bytes: int = 8 * 1024 * 1024 * 1024  # 8GB default
@@ -379,7 +389,7 @@ class MasterIndex(BaseModel):
         """Update total counts."""
         self.total_investigations = len(self.investigations)
         self.total_size_bytes = sum(inv.size_bytes for inv in self.investigations)
-        self.last_updated = datetime.utcnow()
+        self.last_updated = _utcnow()
 
     def get_recent(self, limit: int = 10, status: InvestigationStatus | None = None) -> list[IndexEntry]:
         """Get recent investigations, optionally filtered by status."""

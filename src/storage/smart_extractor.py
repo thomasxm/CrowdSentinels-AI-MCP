@@ -1,7 +1,7 @@
 """Smart extraction engine for token-efficient IoC and event extraction."""
 
 import logging
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 
 from src.clients.common import attack_mapping
@@ -835,7 +835,7 @@ class SmartExtractor:
                     # Handle various timestamp formats
                     timestamp = datetime.fromisoformat(timestamp_str.replace("Z", "+00:00"))
                 else:
-                    timestamp = datetime.utcnow()
+                    timestamp = datetime.now(timezone.utc)
             except ValueError:
                 continue
 

@@ -3,7 +3,7 @@
 import json
 import logging
 import shutil
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -219,7 +219,7 @@ class StorageManager:
                         "first_events": all_events[:10],
                         "last_events": all_events[-10:] if len(all_events) > 10 else [],
                         "compacted": True,
-                        "compacted_at": datetime.utcnow().isoformat(),
+                        "compacted_at": datetime.now(timezone.utc).isoformat(),
                     }
                     timeline_path.write_text(json.dumps(compacted, indent=2))
             except (json.JSONDecodeError, KeyError) as e:
@@ -256,7 +256,7 @@ class StorageManager:
             Dict mapping investigation_id to bytes saved
         """
         results = {}
-        cutoff_date = datetime.utcnow() - timedelta(days=self.config.storage.compact_after_days)
+        cutoff_date = datetime.now(timezone.utc) - timedelta(days=self.config.storage.compact_after_days)
 
         for entry in self.index.investigations:
             if entry.updated_at < cutoff_date:
