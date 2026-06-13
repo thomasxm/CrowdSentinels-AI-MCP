@@ -626,6 +626,24 @@ class IoCAnalysisClient(SearchClientBase):
                     if event.user:
                         report["affected_users"].add(event.user)
 
+            # Merge the investigation's FULL stored IoC set (not just the timeline) so the report
+            # reflects every IoC captured across the hunt via add_iocs_to_investigation /
+            # auto-capture — fixes the "report shows 5 IoCs while N were stored" under-aggregation.
+            if investigation is not None:
+                seen = {(i.get("type"), i.get("value")) for i in report["all_iocs"]}
+                collection = getattr(investigation, "iocs", None)
+                for ioc in getattr(collection, "iocs", []) or []:
+                    ioc_type = ioc.type.value if hasattr(ioc.type, "value") else str(ioc.type)
+                    key = (ioc_type, ioc.value)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    report["all_iocs"].append({"type": ioc_type, "value": ioc.value})
+                    if ioc_type == "hostname":
+                        report["affected_hosts"].add(ioc.value)
+                    elif ioc_type == "user":
+                        report["affected_users"].add(ioc.value)
+
         # Convert sets to lists for JSON serialization
         report["affected_hosts"] = list(report["affected_hosts"])
         report["affected_users"] = list(report["affected_users"])
@@ -645,13 +663,14 @@ class IoCAnalysisClient(SearchClientBase):
         if not report["recommendations"]:
             report["recommendations"] = self._synthesize_recommendations(report)
 
-        # Generate executive summary (after recommendations are aggregated)
+        # Structured headline (one-liner, at-a-glance) + prose executive summary.
+        report["headline"] = self._summary_headline(report)
         report["executive_summary"] = self._generate_executive_summary(report)
 
         return report
 
-    def _generate_executive_summary(self, report: dict) -> str:
-        """Generate executive summary for the report."""
+    def _summary_headline(self, report: dict) -> str:
+        """One-line structured headline (kept for at-a-glance scanning / back-compat)."""
         summary_parts = []
 
         # Severity statement
@@ -680,3 +699,53 @@ class IoCAnalysisClient(SearchClientBase):
             summary_parts.append(f"MITRE ATT&CK Tactics: {', '.join(sorted(tactics))}")
 
         return " | ".join(summary_parts)
+
+    def _generate_executive_summary(self, report: dict) -> str:
+        """Prose executive summary — deterministic (no model calls), multi-sentence narrative."""
+        sev = report["severity"].upper()
+        ctx = (report.get("investigation_context") or "").strip() or "the activity under investigation"
+        sentences = [f"This {sev}-severity investigation covers {ctx}."]
+
+        # Scope
+        scope = []
+        hosts = [h for h in report.get("affected_hosts", []) if h]
+        if hosts:
+            shown = ", ".join(sorted(hosts)[:5])
+            scope.append(f"{len(hosts)} host(s) ({shown}{'…' if len(hosts) > 5 else ''})")
+        if report.get("affected_users"):
+            scope.append(f"{len(report['affected_users'])} user account(s)")
+        if scope:
+            sentences.append("Affected scope: " + "; ".join(scope) + ".")
+
+        # IoCs
+        if report.get("all_iocs"):
+            ioc_types: dict[str, int] = {}
+            for ioc in report["all_iocs"]:
+                t = ioc.get("type", "?")
+                ioc_types[t] = ioc_types.get(t, 0) + 1
+            breakdown = ", ".join(f"{c} {t}(s)" for t, c in sorted(ioc_types.items(), key=lambda kv: -kv[1]))
+            sentences.append(f"{len(report['all_iocs'])} indicator(s) of compromise were identified ({breakdown}).")
+
+        # MITRE ATT&CK
+        if report.get("all_techniques"):
+            tactics = sorted({t.get("tactic", "Unknown") for t in report["all_techniques"] if isinstance(t, dict)})
+            tids = sorted({t.get("technique_id", "") for t in report["all_techniques"] if isinstance(t, dict) and t.get("technique_id")})
+            line = f"Activity maps to MITRE ATT&CK tactic(s) {', '.join(tactics)}"
+            if tids:
+                line += f" (techniques {', '.join(tids[:8])}{'…' if len(tids) > 8 else ''})"
+            sentences.append(line + ".")
+
+        # Timeline span
+        tl = report.get("timeline") or []
+        if tl:
+            sentences.append(
+                f"The merged timeline spans {len(tl)} event(s) from {tl[0].get('timestamp', '?')} to {tl[-1].get('timestamp', '?')}."
+            )
+
+        # Recommendations
+        recs = report.get("recommendations") or []
+        if recs:
+            top = "; ".join(str(r) for r in recs[:3])
+            sentences.append(f"Recommended next actions: {top}.")
+
+        return " ".join(sentences)

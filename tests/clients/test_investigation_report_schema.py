@@ -69,3 +69,47 @@ def test_coerce_ioc_list_handles_both_shapes():
     assert {"type": "user", "value": "u1"} in grouped
 
     assert IoCAnalysisClient._coerce_ioc_list(None) == []
+
+
+def test_investigation_id_merges_full_stored_ioc_set(monkeypatch):
+    """With investigation_id, the report aggregates the investigation's FULL stored IoC set —
+    not just the IoCs passed in analysis_results (fixes "5 in report vs N stored")."""
+    from types import SimpleNamespace
+
+    import src.storage.auto_capture as auto_capture
+
+    stored = [
+        SimpleNamespace(type=SimpleNamespace(value="ip"), value="9.9.9.9"),
+        SimpleNamespace(type=SimpleNamespace(value="hostname"), value="victim01"),
+        SimpleNamespace(type=SimpleNamespace(value="user"), value="root"),
+    ]
+    fake_inv = SimpleNamespace(timeline=[], iocs=SimpleNamespace(iocs=stored))
+    monkeypatch.setattr(
+        auto_capture, "get_client",
+        lambda: SimpleNamespace(_get_investigation=lambda _id: fake_inv),
+    )
+
+    canonical = {"iocs_found": [{"type": "ip", "value": "1.1.1.1"}], "severity_assessment": "high"}
+    report = _client().generate_investigation_report([canonical], "ctx", investigation_id="INV-X")
+
+    values = {i["value"] for i in report["all_iocs"]}
+    assert {"1.1.1.1", "9.9.9.9", "victim01", "root"} <= values  # analysis + stored, merged + deduped
+    assert "victim01" in report["affected_hosts"]
+    assert "root" in report["affected_users"]
+
+
+def test_executive_summary_is_prose_and_headline_retained():
+    """executive_summary is multi-sentence prose; the one-line structured form is kept as headline."""
+    canonical = {
+        "iocs_found": [{"type": "ip", "value": "1.1.1.1"}, {"type": "hostname", "value": "h1"}],
+        "mitre_attack_techniques": [{"technique_id": "T1059.004", "tactic": "Execution"}],
+        "severity_assessment": "high",
+        "recommended_followup": ["isolate h1"],
+    }
+    report = _client().generate_investigation_report([canonical], "Linux intrusion on h1")
+
+    es = report["executive_summary"]
+    assert es.count(".") >= 2  # prose, multiple sentences — not a one-liner
+    assert "HIGH" in es.upper()
+    assert "T1059.004" in es
+    assert report["headline"].startswith("SEVERITY:")  # structured one-liner retained

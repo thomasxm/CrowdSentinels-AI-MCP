@@ -102,10 +102,14 @@ summary of a closed loop, not a reason to stop hunting.
 Exit criterion: each identified stage has its adjacent stages hunted, and
 pagination/coverage is either complete or explicitly logged as capped.
 
-### Phase 3: Investigation State (Multi-Query Investigations)
+### Phase 3: Investigation State (RECOMMENDED — especially multi-query)
+
+`create_investigation` is OPTIONAL but recommended (esp. multi-query): it returns an
+investigation_id you thread through the hunt and into the report so all IoCs aggregate under one
+case. Not required — the report can be built from analysis results alone.
 
 1. `create_investigation(name, description, severity)` - Start tracking
-2. `add_iocs_to_investigation(iocs)` - Store discovered IoCs
+2. `add_iocs_to_investigation(iocs)` - Store discovered IoCs as you find them
 3. `get_shared_iocs()` - Retrieve for cross-correlation
 4. `get_investigation_summary()` - Check current state
 
@@ -143,7 +147,8 @@ Before presenting findings, verify:
 - [ ] MITRE ATT&CK techniques identified
 - [ ] Kill chain position determined
 - [ ] Adjacent stages hunted until confirmed or excluded (loop closed)
-- [ ] `generate_investigation_report` called (for formal investigations)
+- [ ] `generate_investigation_report` called — ALWAYS, with BOTH its executive summary and the report/summary
+- [ ] (Optional) `create_investigation` used for multi-query cases so IoCs aggregate under one id
 - [ ] Recommendations included in response
 """
 
@@ -311,10 +316,12 @@ class WorkflowGuidanceTools:
 
 ### Before You Start
 1. Read the investigation workflow: Use `crowdsentinel://investigation-workflow` resource
+2. ALWAYS finish with `generate_investigation_report()` (executive summary + summary) — mandatory
+   for EVERY investigation, even a quick one.
 
 ### Phase 1: Data Collection
 - Use `threat_hunt_search` (preferred) or other hunting tools
-- Start with `create_investigation()` to track IoCs across queries
+- (Recommended, multi-query) `create_investigation()` to aggregate IoCs under one investigation_id
 
 ### Phase 2: Analysis (REQUIRED)
 After EVERY search query, you MUST use:
