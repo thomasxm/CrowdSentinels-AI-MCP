@@ -53,6 +53,14 @@ an optional extra. Do not skip endpoint validation just because Velociraptor is 
 | `velociraptor_shimcache` | Evidence of execution from ShimCache |
 | `velociraptor_evidence_of_download` | Check for downloaded malware |
 | `velociraptor_ntfs_mft` | Search MFT for suspicious files |
+| `velociraptor_srum` | Per-app exec/network history (~30 days) |
+
+**LIVE state ≠ what HAPPENED.** `pslist`/`netstat` show only what is alive NOW; an ephemeral or
+cleaned attack (processes exit, persistence reverted, AV quarantines) leaves nothing live — a
+"clean live host" is NOT "nothing happened". For WHAT EXECUTED you MUST run the retrospective
+tools (`velociraptor_amcache`/`shimcache`/`srum`/`ntfs_mft`/`bam`/`userassist`) and hunt Sysmon
+EID 1 in `winlogbeat-*`. (`velociraptor_prefetch` is a dead end on Windows **Server** — no `.pf`
+generated; use Amcache/Shimcache.)
 
 **osquery (no Velociraptor needed — Linux/macOS/Windows osqueryi or Fleet):**
 

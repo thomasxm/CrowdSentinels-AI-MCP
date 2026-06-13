@@ -109,6 +109,23 @@ otherwise **osquery is the fallback for the same step — do not skip it**.
 | `osquery_users` / `osquery_query` | Accounts / ad-hoc SQL over any table |
 | `endpoint_to_siem_pivot`, `endpoint_hunt_from_ioc` | Pivot endpoint IoCs back into Elastic (VR) |
 
+**LIVE state ≠ what HAPPENED — collect retrospective execution evidence, not just `pslist`.**
+`pslist`/`netstat` only show what is alive RIGHT NOW. An ephemeral or cleaned attack (ART atomics
+exit in seconds; persistence is reverted; AV may quarantine the binary) leaves NOTHING in live
+state — so a "clean live host" is NOT "nothing happened". For WHAT EXECUTED, hunt the SIEM and
+collect VR's forensic artifacts:
+
+| Tool / artifact | What it proves (survives process exit + cleanup) |
+|-----------------|--------------------------------------------------|
+| Sysmon EID 1 in `winlogbeat-*` (SIEM hunt) | Continuous process-creation record — the primary "what ran" timeline |
+| `velociraptor_collect_artifact Windows.Forensics.Amcache` | Program-execution evidence for binaries that ran (incl. deleted) |
+| `velociraptor_collect_artifact Windows.Registry.AppCompatCache` (Shimcache) | Executed binaries, even now-removed ones |
+| `velociraptor_collect_artifact Windows.Forensics.SRUM` / `Windows.NTFS.MFT` / `Windows.Forensics.Usn` | Resource-usage + file create/delete history |
+| `velociraptor_collect_artifact Linux.Events.ProcessExecutions` / hunt `auditbeat-*` | Linux execve history |
+
+NOTE: `Windows.Forensics.Prefetch` is a DEAD END on Windows **Server** — Server does not generate
+`.pf` files (verified: even with EnablePrefetcher=3 + SysMain, 0 `.pf`). Use Amcache/Shimcache.
+
 ### Phase 2.7: Detection Validation
 
 Confirm your detection content actually catches the activity you found:
