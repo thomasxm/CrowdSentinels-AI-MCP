@@ -446,6 +446,81 @@ class CyberKillChainClient:
         }
 
     @classmethod
+    def identify_stage(cls, iocs: list[dict], techniques: list[str] | None = None) -> dict:
+        """Identify Kill Chain stage(s) from IoCs, optionally weighted by ATT&CK techniques.
+
+        Without ``techniques`` this is identical to :meth:`identify_stage_from_iocs`.
+        With techniques, the technique-derived stages outrank the IoC-type heuristic
+        (which maps a bare IP to C2/Recon), so e.g. an SSH brute-force IP tagged with
+        T1110 surfaces Credential Access instead of being mislabelled C2.
+
+        Args:
+            iocs: IoC dicts with 'type'/'value'.
+            techniques: ATT&CK technique IDs ("T1110", "T1059.001") or tactic names.
+
+        Returns:
+            Same shape as identify_stage_from_iocs, plus ``mitre_techniques`` and
+            ``mitre_tactics`` when techniques were supplied.
+        """
+        from collections import Counter
+
+        from src.clients.common.attack_mapping import tactics_for_technique
+
+        analysis = cls.identify_stage_from_iocs(iocs or [])
+        if not techniques:
+            return analysis
+
+        # Resolve each token to Title-Case tactics (technique ID -> table lookup,
+        # otherwise treat the token as a tactic name already).
+        resolved: dict[str, list[str]] = {}
+        all_tactics: list[str] = []
+        for tok in techniques:
+            tok = (tok or "").strip()
+            if not tok:
+                continue
+            looks_like_id = tok[0] in "Tt" and tok[1:2].isdigit()
+            tac = tactics_for_technique(tok) if looks_like_id else [tok]
+            resolved[tok] = tac
+            all_tactics.extend(tac)
+
+        # Count how many techniques support each kill-chain stage.
+        stage_support: Counter = Counter()
+        for tac in resolved.values():
+            for st in cls.identify_stage_from_mitre_tactics(tac):
+                stage_support[st] += 1
+
+        identified = dict(analysis.get("identified_stages", {}))
+        for st, support in stage_support.items():
+            info = cls.get_stage_info(st)
+            entry = dict(identified.get(st.name, {}))
+            entry.update(
+                {
+                    "stage_number": st.value,
+                    "stage_name": info.name if info else st.name,
+                    "description": info.description if info else "",
+                    "technique_support": support,
+                    "confidence": max(float(entry.get("confidence", 0)), 90.0),
+                    "evidence": "mitre_technique",
+                }
+            )
+            identified[st.name] = entry
+
+        # Rank: technique-supported stages first (by support, then confidence).
+        ranked = sorted(
+            identified.items(),
+            key=lambda kv: (kv[1].get("technique_support", 0), kv[1].get("confidence", 0)),
+            reverse=True,
+        )
+        return {
+            "identified_stages": dict(ranked),
+            "total_iocs_analyzed": analysis.get("total_iocs_analyzed", 0),
+            "most_likely_stage": ranked[0][0] if ranked else analysis.get("most_likely_stage"),
+            "confidence": ranked[0][1].get("confidence", 0) if ranked else analysis.get("confidence", 0),
+            "mitre_techniques": sorted(resolved.keys()),
+            "mitre_tactics": sorted(set(all_tactics)),
+        }
+
+    @classmethod
     def identify_stage_from_mitre_tactics(cls, tactics: list[str]) -> list[KillChainStage]:
         """
         Map MITRE ATT&CK tactics to Kill Chain stages.

@@ -224,3 +224,49 @@ def test_osquery_processes_runs_and_captures():
     cap.assert_called_once()
     # the fixed SQL must be a single SELECT over an allowlisted table
     assert "FROM processes" in mock_client.live_query.call_args.args[0]
+
+
+# ---------------------------------------------------------------------------
+# A5 — pagination so large process/socket dumps don't blow the 32KB cap
+# ---------------------------------------------------------------------------
+
+
+def _five_rows():
+    return {"success": True, "data": [{"name": f"p{i}.exe", "pid": str(i)} for i in range(5)]}
+
+
+def test_osquery_processes_paginates_and_flags_truncation():
+    tools, caps = _register_osquery_tools()
+    mock_client = MagicMock()
+    mock_client.live_query.return_value = _five_rows()
+    seen = {}
+
+    def cap(results, *a, **k):
+        seen["captured_rows"] = len(results["data"])  # IoC capture sees the FULL set
+        return results
+
+    with (
+        patch.object(tools, "_get_client", return_value=mock_client),
+        patch("src.tools.osquery_tools.auto_capture_osquery_results", side_effect=cap),
+    ):
+        page1 = caps["osquery_processes"](limit=2, offset=0)
+
+    assert len(page1["data"]) == 2, "page must be capped to limit"
+    assert page1["pagination"]["total"] == 5
+    assert page1["pagination"]["truncated"] is True
+    assert page1["pagination"]["next_offset"] == 2
+    assert seen["captured_rows"] == 5, "IoC capture must see all matched rows, not just the page"
+
+
+def test_osquery_processes_last_page_not_truncated():
+    tools, caps = _register_osquery_tools()
+    mock_client = MagicMock()
+    mock_client.live_query.return_value = _five_rows()
+    with (
+        patch.object(tools, "_get_client", return_value=mock_client),
+        patch("src.tools.osquery_tools.auto_capture_osquery_results", side_effect=lambda r, *a, **k: r),
+    ):
+        last = caps["osquery_sockets"](limit=2, offset=4)
+    assert len(last["data"]) == 1
+    assert last["pagination"]["truncated"] is False
+    assert last["pagination"]["next_offset"] is None

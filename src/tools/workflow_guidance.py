@@ -34,8 +34,12 @@ Use hunting tools to gather evidence:
 | `esql_query` | Ad-hoc ES|QL queries |
 | `eql_search` | Ad-hoc EQL queries |
 
-### Phase 1.5: Endpoint Validation (if Velociraptor is configured)
-Validate SIEM findings with live endpoint forensics:
+### Phase 1.5: Endpoint Validation (Velociraptor OR osquery)
+Validate SIEM findings with live endpoint forensics. Use Velociraptor when it is
+configured; otherwise use osquery — it is the fallback path for the SAME step, not
+an optional extra. Do not skip endpoint validation just because Velociraptor is off.
+
+**Velociraptor (when `VELOCIRAPTOR_API_CONFIG` is set):**
 
 | Tool | Use Case |
 |------|----------|
@@ -49,6 +53,19 @@ Validate SIEM findings with live endpoint forensics:
 | `velociraptor_shimcache` | Evidence of execution from ShimCache |
 | `velociraptor_evidence_of_download` | Check for downloaded malware |
 | `velociraptor_ntfs_mft` | Search MFT for suspicious files |
+
+**osquery (no Velociraptor needed — Linux/macOS/Windows osqueryi or Fleet):**
+
+| Tool | Use Case |
+|------|----------|
+| `osquery_processes` | Live process list (join with sockets to pin C2 owners) |
+| `osquery_sockets` | Listening/established sockets ⋈ processes |
+| `osquery_users` | Local accounts / unexpected users |
+| `osquery_query` | Ad-hoc SQL over any osquery virtual table |
+
+Either way, `correlate_by_time` and `build_unified_timeline` assemble the
+upstream→downstream chronology from `investigation.timeline` — they read ES +
+osquery + Chainsaw + Wireshark events and require NO Velociraptor.
 
 ### Phase 2: Analysis (MANDATORY - DO NOT SKIP)
 
@@ -66,6 +83,25 @@ After EVERY search/hunt query, you MUST analyze the results:
    - Maps event timeline to kill chain stages
    - Shows attack progression
 
+### Phase 2.5: Close the Adjacency Loop (DO NOT stop after one pass)
+
+`analyze_kill_chain_stage` returns `hunt_previous_stage` / `hunt_next_stage`
+queries, and hunts return `recommended_followups`. These are NOT optional — run
+them until every adjacent stage is **confirmed or excluded**. A report is the
+summary of a closed loop, not a reason to stop hunting.
+
+| Tool | Use Case |
+|------|----------|
+| `hunt_adjacent_stages` | Hunt the stages immediately before/after the current one |
+| `hunt_by_kill_chain_stage` | Targeted hunt for a specific kill-chain stage |
+| `get_host_activity_timeline` | Time-ordered activity for one host |
+| `correlate_by_time` | Co-occurring SIEM+endpoint activity in a window (no VR) |
+| `build_unified_timeline` | Merge all sources into one chronology (no VR) |
+| `iterative_hunt` / `get_next_step` | Server-driven next-step engine |
+
+Exit criterion: each identified stage has its adjacent stages hunted, and
+pagination/coverage is either complete or explicitly logged as capped.
+
 ### Phase 3: Investigation State (Multi-Query Investigations)
 
 1. `create_investigation(name, description, severity)` - Start tracking
@@ -80,17 +116,22 @@ Before presenting findings to user:
 ```
 generate_investigation_report(
     analysis_results=[analysis1, analysis2, ...],
-    investigation_context="Description of what was investigated"
+    investigation_context="Description of what was investigated",
+    investigation_id="INV-..."  # merges the investigation timeline into the report
 )
 ```
 
-Returns: Executive summary, aggregated IoCs, MITRE techniques, severity, recommendations.
+Returns: Executive summary, aggregated IoCs, MITRE techniques (tactics resolved
+from the ATT&CK map), affected hosts/users, merged timeline, severity, and
+synthesized recommendations.
 
 ## Correct vs Incorrect Workflow
 
 ```
 ❌ WRONG: Run queries → manually summarize → present to user
+❌ WRONG: Run queries → analyze → report → stop (one pass, adjacent stages never hunted)
 ✅ RIGHT: Run queries → analyze_search_results → analyze_kill_chain_stage
+          → hunt adjacent stages (loop until confirmed/excluded)
           → generate_investigation_report → present to user
 ```
 
@@ -101,6 +142,7 @@ Before presenting findings, verify:
 - [ ] Used `analyze_kill_chain_stage` on extracted IoCs
 - [ ] MITRE ATT&CK techniques identified
 - [ ] Kill chain position determined
+- [ ] Adjacent stages hunted until confirmed or excluded (loop closed)
 - [ ] `generate_investigation_report` called (for formal investigations)
 - [ ] Recommendations included in response
 """
@@ -149,8 +191,8 @@ RECOMMENDED_NEXT_STEPS = {
         "hint": "Use analyze_kill_chain_stage() with extracted IoCs to position in kill chain",
     },
     "analyze_kill_chain_stage": {
-        "next_step": "generate_investigation_report",
-        "hint": "Use generate_investigation_report() to create final report, or follow hunting suggestions",
+        "next_step": "hunt_adjacent_stages",
+        "hint": "Close the loop FIRST: run the returned hunt_previous_stage/hunt_next_stage queries (or hunt_adjacent_stages) until each adjacent stage is confirmed or excluded, THEN generate_investigation_report.",
     },
     # Kill chain hunting → Analysis
     "hunt_by_kill_chain_stage": {
@@ -286,7 +328,9 @@ Before concluding, use:
 ## Anti-Pattern Warning
 ```
 ❌ WRONG: Run queries → manually summarize → present to user
+❌ WRONG: Run queries → analyze → report → stop (one pass, adjacent stages never hunted)
 ✅ RIGHT: Run queries → analyze_search_results → analyze_kill_chain_stage
+          → hunt adjacent stages (loop until confirmed/excluded)
           → generate_investigation_report → present to user
 ```
 

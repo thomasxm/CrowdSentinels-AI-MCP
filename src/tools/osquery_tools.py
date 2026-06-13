@@ -34,6 +34,7 @@ class OsqueryTools:
     def _run_and_capture(
         self, sql: str, tool_name: str, description: str,
         filter_value: str = "", filter_cols: tuple[str, ...] = (),
+        limit: int = 0, offset: int = 0,
     ) -> dict[str, Any]:
         client = self._get_client()
         res = client.live_query(sql)
@@ -43,14 +44,34 @@ class OsqueryTools:
         if filter_value and filter_cols:
             needle = filter_value.lower()
             rows = [r for r in rows if any(needle in str(r.get(c, "")).lower() for c in filter_cols)]
-        wrapped = {"data": rows, "total_hits": len(rows), "source": "osquery", "tool": tool_name}
-        return auto_capture_osquery_results(wrapped, tool_name, description)
+        total = len(rows)
+
+        # IoC capture runs over the FULL matched set so paging never drops
+        # indicators; the response only carries one page so a large dump can't
+        # blow the 32KB tool-response cap.
+        wrapped = {"data": rows, "total_hits": total, "source": "osquery", "tool": tool_name}
+        captured = auto_capture_osquery_results(wrapped, tool_name, description)
+
+        if limit and limit > 0:
+            start = max(0, offset)
+            page = rows[start:start + limit]
+            end = start + len(page)
+            captured["data"] = page
+            captured["pagination"] = {
+                "total": total,
+                "returned": len(page),
+                "offset": start,
+                "limit": limit,
+                "truncated": end < total,
+                "next_offset": end if end < total else None,
+            }
+        return captured
 
     def register_tools(self, mcp: FastMCP) -> None:
         tools = self
 
         @mcp.tool()
-        def osquery_processes(name_filter: str = "") -> dict:
+        def osquery_processes(name_filter: str = "", limit: int = 100, offset: int = 0) -> dict:
             """
             List running processes via osquery (current host state).
 
@@ -59,32 +80,41 @@ class OsqueryTools:
 
             Args:
                 name_filter: Case-insensitive substring to filter on name/path/cmdline.
+                limit: Max rows per page (default 100) so large dumps don't truncate.
+                offset: Row offset for paging; use pagination.next_offset to continue.
 
             Returns:
-                Process rows with auto-captured IoCs (or an error dict if osquery is unavailable).
+                Process rows + a `pagination` block ({total, returned, truncated,
+                next_offset}). IoCs are captured from the FULL match set, not just
+                the page. Error dict if osquery is unavailable.
             """
             return tools._run_and_capture(
                 "SELECT pid, name, path, cmdline, uid FROM processes",
                 "osquery_processes", "process list",
                 name_filter, ("name", "path", "cmdline"),
+                limit=limit, offset=offset,
             )
 
         @mcp.tool()
-        def osquery_sockets(ip_filter: str = "") -> dict:
+        def osquery_sockets(ip_filter: str = "", limit: int = 100, offset: int = 0) -> dict:
             """
             List process network sockets via osquery (active connections + listeners).
 
             Args:
                 ip_filter: Case-insensitive substring to filter on remote/local address.
+                limit: Max rows per page (default 100) so large dumps don't truncate.
+                offset: Row offset for paging; use pagination.next_offset to continue.
 
             Returns:
-                Socket rows with auto-captured IP IoCs.
+                Socket rows + a `pagination` block. IP IoCs are captured from the FULL
+                match set, not just the page.
             """
             return tools._run_and_capture(
                 "SELECT pid, family, protocol, local_address, local_port, remote_address, remote_port "
                 "FROM process_open_sockets",
                 "osquery_sockets", "open sockets",
                 ip_filter, ("remote_address", "local_address"),
+                limit=limit, offset=offset,
             )
 
         @mcp.tool()

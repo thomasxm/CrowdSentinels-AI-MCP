@@ -43,6 +43,12 @@ class CrossCorrelationTools:
         self.logger = logger
         self._vr_client = None
         self.search_client = search_client
+        # Registration gating (set by the server). The timeline/correlation tools
+        # are VR-free — they read investigation.timeline, which ES/osquery/Chainsaw/
+        # Wireshark populate — so they register without Velociraptor. The pivot trio
+        # needs the VR client. Defaults register everything for backward compat.
+        self.include_vr_tools = True
+        self.include_timeline_tools = True
 
     def _get_vr_client(self):
         """Lazily get the Velociraptor client."""
@@ -61,6 +67,13 @@ class CrossCorrelationTools:
         return self._vr_client
 
     def register_tools(self, mcp: FastMCP):
+        if getattr(self, "include_vr_tools", True):
+            self._register_vr_tools(mcp)
+        if getattr(self, "include_timeline_tools", True):
+            self._register_timeline_tools(mcp)
+
+    def _register_vr_tools(self, mcp: FastMCP):
+        """Pivot tools requiring a live Velociraptor client (VR-gated)."""
         tools_instance = self
 
         @mcp.tool()
@@ -495,6 +508,9 @@ class CrossCorrelationTools:
                 "details": rows[:10],
                 "capture_info": captured.get("capture_info"),
             }
+
+    def _register_timeline_tools(self, mcp: FastMCP):
+        """Timeline/correlation tools that read investigation.timeline only — no VR."""
 
         @mcp.tool()
         def correlate_by_time(start: str, end: str, investigation_id: str | None = None) -> dict:

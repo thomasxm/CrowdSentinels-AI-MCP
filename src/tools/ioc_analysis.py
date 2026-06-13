@@ -74,7 +74,11 @@ class IoCAnalysisTools:
             return self.search_client.analyze_search_results(search_results=search_results, context=context)
 
         @mcp.tool()
-        def generate_investigation_report(analysis_results: list[dict] = None, investigation_context: str = "") -> dict:
+        def generate_investigation_report(
+            analysis_results: list[dict] = None,
+            investigation_context: str = "",
+            investigation_id: str | None = None,
+        ) -> dict:
             """
             Generate a comprehensive investigation report from multiple analyses.
             This tool aggregates results from multiple queries and analyses to create
@@ -84,6 +88,8 @@ class IoCAnalysisTools:
                 analysis_results: List of analysis results from analyze_search_results tool
                 investigation_context: Overall context of the investigation
                     (e.g., "Suspected ransomware on finance department workstations")
+                investigation_id: Optional. When given, the investigation's timeline is
+                    merged into the report and affected hosts/users are augmented from it.
 
             Returns:
                 Comprehensive investigation report including:
@@ -117,12 +123,14 @@ class IoCAnalysisTools:
                     investigation_context="Investigating potential data exfiltration incident"
                 )
             """
-            if not analysis_results:
+            if not analysis_results and not investigation_id:
                 return {
-                    "error": "analysis_results parameter is required. Pass a list of results from analyze_search_results."
+                    "error": "Pass analysis_results (from analyze_search_results) and/or an investigation_id to build the report from the investigation timeline."
                 }
             return self.search_client.generate_investigation_report(
-                analysis_results=analysis_results, investigation_context=investigation_context
+                analysis_results=analysis_results or [],
+                investigation_context=investigation_context,
+                investigation_id=investigation_id,
             )
 
         @mcp.tool()
@@ -131,6 +139,12 @@ class IoCAnalysisTools:
                 list[dict],
                 Field(
                     description='REQUIRED. List of IoC dicts, each with "type" and "value" keys. Types: ip, domain, file_path, hostname, commandline, hash, registry_key, c2_domain. Example: [{"type": "hostname", "value": "MSEDGEWIN10"}, {"type": "ip", "value": "10.0.2.16"}]'
+                ),
+            ] = None,
+            techniques: Annotated[
+                list[str] | None,
+                Field(
+                    description='OPTIONAL. ATT&CK technique IDs (e.g. ["T1110","T1059.001"]) or tactic names you already extracted. When supplied, technique evidence outranks the IoC-type heuristic — e.g. a brute-force IP tagged T1110 is labelled Credential Access, not C2.'
                 ),
             ] = None,
             include_hunting_suggestions: bool = True,
@@ -198,15 +212,15 @@ class IoCAnalysisTools:
                 #   - Previous stage (Installation) - how did malware get installed?
                 #   - Next stage (Actions on Objectives) - what are they doing?
             """
-            if not iocs:
+            if not iocs and not techniques:
                 return {
-                    "error": 'iocs parameter is required. Pass a list of IoC dicts, e.g. [{"type": "hostname", "value": "MSEDGEWIN10"}]'
+                    "error": 'iocs parameter is required (or pass techniques). Pass a list of IoC dicts, e.g. [{"type": "hostname", "value": "MSEDGEWIN10"}]'
                 }
 
             from src.clients.common.cyber_kill_chain import CyberKillChainClient
 
-            # Identify stages from IoCs
-            stage_analysis = CyberKillChainClient.identify_stage_from_iocs(iocs)
+            # Identify stages from IoCs, weighted by ATT&CK techniques when supplied.
+            stage_analysis = CyberKillChainClient.identify_stage(iocs or [], techniques=techniques)
 
             result = {"kill_chain_analysis": stage_analysis, "framework": "Lockheed Martin Cyber Kill Chain"}
 

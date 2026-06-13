@@ -466,13 +466,53 @@ class IoCAnalysisClient(SearchClientBase):
                     result.append({"type": "unknown", "value": ioc})
         return result
 
-    def generate_investigation_report(self, analysis_results: list[dict], investigation_context: str) -> dict:
+    @staticmethod
+    def _tactic_for(technique_id: str) -> str:
+        """Resolve a technique ID to its Title-Case ATT&CK tactic, or 'Unknown'."""
+        from src.clients.common.attack_mapping import tactics_for_technique
+
+        tactics = tactics_for_technique(technique_id or "")
+        return tactics[0] if tactics else "Unknown"
+
+    @staticmethod
+    def _synthesize_recommendations(report: dict) -> list[str]:
+        """Build actionable next steps from the aggregated report when callers
+        supplied none — so the report drives the hunt loop instead of dead-ending."""
+        recs: list[str] = []
+        if report.get("all_techniques"):
+            tids = ", ".join(
+                sorted({t.get("technique_id", "") for t in report["all_techniques"] if t.get("technique_id")})
+            )
+            recs.append(
+                f"Hunt adjacent kill-chain stages for the identified techniques ({tids}) "
+                "via hunt_adjacent_stages / get_host_activity_timeline until each is confirmed or excluded."
+            )
+        if report.get("affected_hosts"):
+            hosts = ", ".join(h for h in report["affected_hosts"] if h)
+            recs.append(f"Validate affected host(s) with live endpoint forensics (osquery_* or Velociraptor): {hosts}.")
+        if report.get("affected_users"):
+            users = ", ".join(u for u in report["affected_users"] if u)
+            recs.append(f"Review authentication and privilege activity for user(s): {users}.")
+        if report.get("severity") in ("critical", "high"):
+            recs.append("Escalate per IR runbook and preserve volatile evidence before remediation.")
+        if not recs:
+            recs.append("Collect additional telemetry — current signal is insufficient for specific guidance.")
+        return recs
+
+    def generate_investigation_report(
+        self,
+        analysis_results: list[dict],
+        investigation_context: str,
+        investigation_id: str | None = None,
+    ) -> dict:
         """
         Generate a comprehensive investigation report from multiple analyses.
 
         Args:
             analysis_results: List of analysis results from multiple queries
             investigation_context: Context of the investigation
+            investigation_id: When provided, the investigation's timeline is merged
+                into the report and affected hosts/users are augmented from it.
 
         Returns:
             Comprehensive investigation report
@@ -526,17 +566,21 @@ class IoCAnalysisClient(SearchClientBase):
                     technique = {
                         "technique_id": technique,
                         "technique_name": technique,
-                        "tactic": "Unknown",
                         "count": 1,
                     }
                 if not isinstance(technique, dict):
                     continue
+                technique = dict(technique)
+                # Backfill the tactic from the curated ATT&CK map when missing or
+                # "Unknown" — string/condensed techniques used to lose it entirely.
+                if not technique.get("tactic") or technique.get("tactic") == "Unknown":
+                    technique["tactic"] = self._tactic_for(technique.get("technique_id", ""))
                 technique_id = technique.get("technique_id", "")
                 existing = next((t for t in report["all_techniques"] if t.get("technique_id") == technique_id), None)
                 if existing:
                     existing["count"] = existing.get("count", 0) + technique.get("count", 1)
                 else:
-                    report["all_techniques"].append(dict(technique))
+                    report["all_techniques"].append(technique)
 
             # Severity — canonical key, top-level severity, or nested summary.severity.
             summary = analysis.get("summary") if isinstance(analysis.get("summary"), dict) else {}
@@ -552,6 +596,36 @@ class IoCAnalysisClient(SearchClientBase):
                 or []
             )
 
+        # Merge the investigation timeline (populated by ES/osquery/Chainsaw/Wireshark)
+        # when an investigation is in scope, so the report reflects the chronology
+        # instead of returning an empty timeline.
+        if investigation_id is not None:
+            from src.storage.auto_capture import get_client
+
+            try:
+                investigation = get_client()._get_investigation(investigation_id)
+            except Exception:
+                investigation = None
+            if investigation is not None and getattr(investigation, "timeline", None):
+                for event in investigation.timeline:
+                    src = event.source.value if hasattr(event.source, "value") else str(event.source)
+                    report["timeline"].append(
+                        {
+                            "timestamp": event.timestamp.isoformat(),
+                            "source": src,
+                            "tool": event.tool,
+                            "event_type": event.event_type,
+                            "summary": event.summary,
+                            "host": event.host,
+                            "user": event.user,
+                            "mitre_technique": event.mitre_technique,
+                        }
+                    )
+                    if event.host:
+                        report["affected_hosts"].add(event.host)
+                    if event.user:
+                        report["affected_users"].add(event.user)
+
         # Convert sets to lists for JSON serialization
         report["affected_hosts"] = list(report["affected_hosts"])
         report["affected_users"] = list(report["affected_users"])
@@ -565,6 +639,11 @@ class IoCAnalysisClient(SearchClientBase):
             report["severity"] = "medium"
         else:
             report["severity"] = "low"
+
+        # Synthesize next steps when callers supplied none, so the report drives
+        # the hunt loop instead of dead-ending at "report = done".
+        if not report["recommendations"]:
+            report["recommendations"] = self._synthesize_recommendations(report)
 
         # Generate executive summary (after recommendations are aggregated)
         report["executive_summary"] = self._generate_executive_summary(report)

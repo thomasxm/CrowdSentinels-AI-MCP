@@ -214,6 +214,20 @@ class SearchMCPServer:
         else:
             self.logger.info("ES|QL hunting tools not registered (not available for this engine)")
 
+        # Register timeline/correlation tools (VR-free). correlate_by_time and
+        # build_unified_timeline read investigation.timeline — populated by ES,
+        # osquery, Chainsaw and Wireshark — so they must be available even when
+        # Velociraptor is not configured (the osquery-only endpoint case).
+        self.logger.info("Registering timeline correlation tools")
+        from src.tools.cross_correlation import CrossCorrelationTools
+
+        timeline_tools = CrossCorrelationTools(search_client=self.search_client)
+        timeline_tools.include_vr_tools = False
+        timeline_tools.include_timeline_tools = True
+        timeline_tools.logger = self.logger
+
+        with_exception_handling(timeline_tools, self.mcp)
+
         # Register Velociraptor forensic tools (if configured)
         velociraptor_config = os.environ.get("VELOCIRAPTOR_API_CONFIG")
         if velociraptor_config:
@@ -225,13 +239,15 @@ class SearchMCPServer:
 
             with_exception_handling(velociraptor_tools, self.mcp)
 
-            # Register cross-correlation tools (require both ES and Velociraptor)
-            self.logger.info("Registering cross-correlation tools")
-            from src.tools.cross_correlation import CrossCorrelationTools
+            # Register VR-bound cross-correlation pivot tools (require both ES and
+            # Velociraptor). The timeline tools were already registered above.
+            self.logger.info("Registering cross-correlation pivot tools")
 
             # Pass the SearchClient so endpoint_to_siem_pivot(auto_search=True) can
             # search Elastic for endpoint-origin IoCs (the endpoint->Elastic leg).
             cross_tools = CrossCorrelationTools(search_client=self.search_client)
+            cross_tools.include_vr_tools = True
+            cross_tools.include_timeline_tools = False
             cross_tools.logger = self.logger
 
             with_exception_handling(cross_tools, self.mcp)

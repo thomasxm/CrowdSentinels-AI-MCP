@@ -125,6 +125,35 @@ IOC_TYPE_TO_TECHNIQUE: dict[str, list[TechniqueRef]] = {
 }
 
 
+def _technique_matches(ref_tid: str, query_tid: str) -> bool:
+    """True if a TechniqueRef ID matches a query ID (exact or parent/child)."""
+    r, q = ref_tid.upper(), query_tid.upper()
+    return r == q or r.startswith(q + ".") or q.startswith(r + ".")
+
+
+def tactics_for_technique(technique_id: str) -> list[str]:
+    """Title-Case ATT&CK tactic(s) for a technique ID, via the curated tables.
+
+    Resolves exact IDs (``T1110``), sub-techniques (``T1059.001``) and parent IDs
+    (``T1059`` picks up sub-technique tactics). Unknown IDs return ``[]`` — never
+    raises — so callers can pass extracted IDs blindly.
+    """
+    if not technique_id:
+        return []
+    tid = technique_id.strip()
+    tactics: set[str] = set()
+    singles = list(EVENT_CODE_MAP.values()) + list(CONTENT_PATTERNS.values())
+    grouped = list(ARTEFACT_TO_TECHNIQUE.values()) + list(IOC_TYPE_TO_TECHNIQUE.values())
+    for ref in singles:
+        if _technique_matches(ref.technique, tid):
+            tactics.add(ref.tactic)
+    for refs in grouped:
+        for ref in refs:
+            if _technique_matches(ref.technique, tid):
+                tactics.add(ref.tactic)
+    return sorted(tactics)
+
+
 def normalize_tactic(tactic: str) -> str:
     """Fold Title Case / hyphenated STIX-Sigma slugs to the underscore form
     used as keys by ``cyber_kill_chain.MITRE_TO_KILL_CHAIN``."""
