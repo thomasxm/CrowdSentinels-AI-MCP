@@ -193,8 +193,8 @@ class AssetDiscoveryClient(SearchClientBase):
             for idx in indices:
                 index_name = idx.get("index", "")
 
-                # Skip system indices
-                if index_name.startswith("."):
+                # Skip ES internal system indices but keep data stream backing indices (.ds-*)
+                if index_name.startswith(".") and not index_name.startswith(".ds-"):
                     continue
 
                 # Categorize by pattern
