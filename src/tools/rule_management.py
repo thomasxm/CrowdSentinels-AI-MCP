@@ -418,7 +418,12 @@ class RuleManagementTools:
                     results["failed_rules"] += 1
                     results["results_by_rule"][rule_id] = {"error": rule_result["error"], "hits": 0}
                 else:
-                    hit_count = rule_result.get("total_hits", 0)
+                    # search_with_lucene nests results under "response"; eql_search returns
+                    # them flat. Read both shapes or EVERY Lucene rule reports 0 hits.
+                    payload = rule_result.get("response")
+                    if not isinstance(payload, dict):
+                        payload = rule_result
+                    hit_count = payload.get("total_hits", 0)
                     results["total_hits"] += hit_count
 
                     if hit_count > 0:
@@ -427,7 +432,7 @@ class RuleManagementTools:
                     results["results_by_rule"][rule_id] = {
                         "rule_name": rule_result.get("rule_info", {}).get("name", rule_id),
                         "hits": hit_count,
-                        "events": rule_result.get("events", [])[:max_results_per_rule],
+                        "events": (payload.get("events") or [])[:max_results_per_rule],
                         "mitre_tactics": rule_result.get("rule_info", {}).get("mitre_tactics", []),
                     }
 
