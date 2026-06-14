@@ -1,0 +1,1 @@
+event.module:auditd AND process.name:chmod AND process.args:("+x" OR "u+x" OR "a+x" OR "0755" OR "755" OR "777" OR "0777") AND process.args:(*\/tmp\/* OR *\/dev\/shm\/* OR *\/var\/tmp\/* OR *attack* OR *\/.cache*)

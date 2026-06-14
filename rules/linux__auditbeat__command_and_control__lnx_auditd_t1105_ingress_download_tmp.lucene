@@ -1,0 +1,1 @@
+event.module:auditd AND process.name:(curl OR wget) AND process.args:("-o" OR "-O" OR "--output" OR "--output-document") AND process.args:(*\/tmp\/* OR *\/dev\/shm\/* OR *\/var\/tmp\/*)

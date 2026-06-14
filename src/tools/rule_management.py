@@ -39,6 +39,51 @@ def _detect_platform_from_source(source: dict) -> str | None:
     return None
 
 
+# Windows event channels / providers -> rule log_source (legacy Windows mapping).
+WINDOWS_CHANNEL_LOG_SOURCES = {
+    "Security": "builtin",
+    "Microsoft-Windows-PowerShell/Operational": "powershell",
+    "Microsoft-Windows-Sysmon/Operational": "sysmon",
+    "System": "builtin",
+    "Application": "builtin",
+    "Microsoft-Windows-RPC": "rpc_firewall",
+}
+# Linux profiling -> rule log_source. ECS auditbeat carries NO winlog.channel, so the
+# Windows mapping alone produced 0 Linux suggestions. The new ECS Linux rules live under
+# log_source ``auditbeat`` (distinct from the 159 raw-auditd ``auditd`` rules, whose
+# ``type:EXECVE``/``a0`` queries do NOT match ECS process.name/process.args).
+LINUX_MODULE_LOG_SOURCES = {"auditd": "auditbeat"}
+LINUX_AGENT_LOG_SOURCES = {"auditbeat": "auditbeat"}
+
+
+def _suggested_log_sources(
+    channels: dict | set,
+    providers: dict | set,
+    modules: dict | set | None = None,
+    agent_types: dict | set | None = None,
+) -> set[str]:
+    """Map a sampled data profile to the rule log_sources that apply to it.
+
+    Pure function (no I/O) so it is unit-testable. Windows data resolves via
+    channel/provider; Linux ECS data (auditbeat) resolves via event.module /
+    agent.type — without this, ``suggest_rules_for_data('auditbeat-*')`` returned 0.
+    """
+    sources: set[str] = set()
+    for channel in channels or ():
+        if channel in WINDOWS_CHANNEL_LOG_SOURCES:
+            sources.add(WINDOWS_CHANNEL_LOG_SOURCES[channel])
+    for provider in providers or ():
+        if provider in WINDOWS_CHANNEL_LOG_SOURCES:
+            sources.add(WINDOWS_CHANNEL_LOG_SOURCES[provider])
+    for module in modules or ():
+        if module in LINUX_MODULE_LOG_SOURCES:
+            sources.add(LINUX_MODULE_LOG_SOURCES[module])
+    for agent_type in agent_types or ():
+        if agent_type in LINUX_AGENT_LOG_SOURCES:
+            sources.add(LINUX_AGENT_LOG_SOURCES[agent_type])
+    return sources
+
+
 class RuleManagementTools:
     """Tools for managing and executing detection rules."""
 
@@ -729,6 +774,8 @@ class RuleManagementTools:
                 channels = {}
                 event_codes = {}
                 providers = {}
+                modules = {}
+                agent_types = {}
                 platforms = set()
 
                 for event in events:
@@ -744,6 +791,14 @@ class RuleManagementTools:
                     provider = _field(source, "event.provider") or "unknown"
                     providers[provider] = providers.get(provider, 0) + 1
 
+                    # Linux ECS profiling: event.module (auditd) + agent.type (auditbeat) are the
+                    # discriminators auditbeat data carries instead of winlog.channel.
+                    module = _field(source, "event.module") or "unknown"
+                    modules[module] = modules.get(module, 0) + 1
+
+                    agent_type = _field(source, "agent.type") or "unknown"
+                    agent_types[agent_type] = agent_types.get(agent_type, 0) + 1
+
                     # Detect platform (field precedence + fallbacks in _detect_platform_from_source).
                     plat = _detect_platform_from_source(source)
                     if plat:
@@ -755,23 +810,9 @@ class RuleManagementTools:
                     else (sorted(platforms)[0] if platforms else "unknown")
                 )
 
-                # Map channels/providers to rule log sources
-                log_source_mapping = {
-                    "Security": "builtin",
-                    "Microsoft-Windows-PowerShell/Operational": "powershell",
-                    "Microsoft-Windows-Sysmon/Operational": "sysmon",
-                    "System": "builtin",
-                    "Application": "builtin",
-                    "Microsoft-Windows-RPC": "rpc_firewall",
-                }
-
-                suggested_log_sources = set()
-                for channel in channels:
-                    if channel in log_source_mapping:
-                        suggested_log_sources.add(log_source_mapping[channel])
-                for provider in providers:
-                    if provider in log_source_mapping:
-                        suggested_log_sources.add(log_source_mapping[provider])
+                # Map the sampled profile (Windows channels/providers AND Linux
+                # module/agent.type) to rule log_sources via the pure helper.
+                suggested_log_sources = _suggested_log_sources(channels, providers, modules, agent_types)
 
                 # Get rules for suggested log sources
                 suggested_rules = []
@@ -799,6 +840,7 @@ class RuleManagementTools:
                         "channels": dict(sorted(channels.items(), key=lambda x: -x[1])[:10]),
                         "event_codes": dict(sorted(event_codes.items(), key=lambda x: -x[1])[:10]),
                         "providers": dict(sorted(providers.items(), key=lambda x: -x[1])[:10]),
+                        "modules": dict(sorted(modules.items(), key=lambda x: -x[1])[:10]),
                     },
                     "suggested_log_sources": list(suggested_log_sources),
                     "suggested_rules": suggested_rules[:20],

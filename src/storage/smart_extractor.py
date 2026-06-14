@@ -36,6 +36,48 @@ PYRAMID_PRIORITY = {
     IoCType.OTHER: 3,
 }
 
+# Red #3 — Velociraptor benign allowlist. Bulk enumeration tools (autoruns / amcache /
+# scheduled_tasks / netstat) emit one row per OS artifact; auto-capturing every row floods
+# the investigation (1000+ signed Microsoft/Amazon entries). A row is treated as benign when
+# its signature verifies OR a known-good publisher ships from a system directory. Trusted rows
+# contribute NO file/hash/registry/service/command/process IoCs (network/identity kept).
+_VR_TRUSTED_PUBLISHERS = {
+    "microsoft corporation",
+    "microsoft windows",
+    "microsoft",
+    "amazon web services, inc.",
+    "amazon.com services llc",
+    "amazon.com, inc.",
+    "amazon inc.",
+    "canonical",
+    "canonical ltd.",
+    "canonical group limited",
+    "velocidex innovations",
+    "velocidex",
+}
+_VR_SYSTEM_DIRS = (
+    "c:\\windows\\",
+    "c:\\program files\\",
+    "c:\\program files (x86)\\",
+    "c:\\programdata\\",
+    "/usr/",
+    "/lib/",
+    "/bin/",
+    "/sbin/",
+    "/snap/",
+)
+# IoC types suppressed for signature-trusted rows (network/identity types are kept).
+_VR_TRUSTED_SUPPRESSED_TYPES = frozenset(
+    {
+        IoCType.FILE_PATH,
+        IoCType.HASH,
+        IoCType.REGISTRY_KEY,
+        IoCType.SERVICE,
+        IoCType.COMMANDLINE,
+        IoCType.PROCESS,
+    }
+)
+
 # MITRE ATT&CK mapping for Windows Event IDs.
 # Re-pointed to the authoritative attack_mapping layer (Gap 4) — the name and the
 # {technique, tactic, name} dict shape are preserved for existing consumers
@@ -358,8 +400,13 @@ class SmartExtractor:
                 continue
 
             event_code = event.get("EventID") or event.get("EventId")
+            row_trusted = self._vr_row_is_trusted(event)
 
             for fields, ioc_type, context_tag in vr_field_map:
+                # Red #3: signature-trusted OS rows contribute no file/hash/registry/
+                # service/command/process IoCs — that is the benign bulk-enumeration noise.
+                if row_trusted and ioc_type in _VR_TRUSTED_SUPPRESSED_TYPES:
+                    continue
                 for field in fields:
                     value = event.get(field)
                     if not value or not isinstance(value, str):
@@ -370,6 +417,11 @@ class SmartExtractor:
 
                     # Validate value for the target IoC type
                     if not self._is_valid_ioc(value, ioc_type):
+                        continue
+
+                    # Red #3: drop never-useful OS-internal noise values that survive
+                    # validation (svchost -k lines, HKCR\CLSID GUIDs, bare module names).
+                    if self._is_vr_noise_value(value, ioc_type):
                         continue
 
                     context: dict[str, Any] = {"field": field, "artifact_type": context_tag}
@@ -390,6 +442,67 @@ class SmartExtractor:
                     )
 
         return self._deduplicate_and_prioritize(iocs)
+
+    @staticmethod
+    def _vr_row_is_trusted(event: dict[str, Any]) -> bool:
+        """True when a Velociraptor enumeration row is benign-by-signature (Red #3).
+
+        Strong signals only: an explicit signature verdict (Autoruns ``Signer`` =
+        ``(Verified) …`` or Authenticode ``Trusted`` == ``trusted``), OR a known-good
+        publisher whose binary ships from a system directory. Metadata-only ``Company``
+        on a non-system path is NOT trusted, so masquerading (e.g. evil.exe claiming
+        'Microsoft' in C:\\Users\\Public) is still captured.
+        """
+        if not isinstance(event, dict):
+            return False
+
+        signer = str(event.get("Signer") or "").strip().lower()
+        if signer.startswith("(verified)"):
+            return True
+
+        auth = event.get("Authenticode")
+        if isinstance(auth, dict) and str(auth.get("Trusted") or "").strip().lower() == "trusted":
+            return True
+        if str(event.get("Authenticode.Trusted") or "").strip().lower() == "trusted":
+            return True
+
+        vendor = str(event.get("Company") or event.get("Publisher") or "").strip().lower()
+        path = str(
+            event.get("EntryPath")
+            or event.get("Image Path")
+            or event.get("OSPath")
+            or event.get("Path")
+            or event.get("Exe")
+            or ""
+        ).strip().lower()
+        if vendor in _VR_TRUSTED_PUBLISHERS and any(path.startswith(d) for d in _VR_SYSTEM_DIRS):
+            return True
+        return False
+
+    @staticmethod
+    def _is_vr_noise_value(value: str, ioc_type: IoCType) -> bool:
+        """True for never-useful OS-internal values that survive type validation (Red #3):
+        svchost service-host lines, ``HK*\\...\\CLSID\\{GUID}`` registrations, environment-var
+        launch strings, and bare module names (kernel32.dll) with no path."""
+        import re
+
+        v = value.strip()
+        low = v.lower()
+
+        if ioc_type == IoCType.COMMANDLINE:
+            if "svchost.exe -k" in low or "svchost.exe -k" in low.replace("  ", " "):
+                return True
+            if low.startswith("%systemroot%") or low.startswith("%windir%") or low.startswith("%systemdrive%"):
+                return True
+            if low.startswith(("hkcr\\", "hklm\\", "hkcu\\", "hku\\", "hkey_")):
+                return True
+            if re.fullmatch(r"[\w .+-]+\.(dll|sys|drv|acm|cpl|ocx)", v):
+                return True
+        if ioc_type == IoCType.REGISTRY_KEY:
+            if "clsid\\{" in low:
+                return True
+
+        return False
 
     # Windows Security "message" text patterns -> IoC type. The localised event
     # text carries fields not always present as structured columns on legacy

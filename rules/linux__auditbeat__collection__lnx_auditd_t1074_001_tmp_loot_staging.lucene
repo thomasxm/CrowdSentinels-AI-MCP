@@ -1,0 +1,1 @@
+event.module:auditd AND process.args:(*\/tmp\/loot* OR *\/tmp\/.cache.bin* OR *\/tmp\/.sysinfo*)

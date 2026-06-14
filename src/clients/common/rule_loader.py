@@ -124,18 +124,21 @@ class RuleLoader:
 
         self.logger = logging.getLogger(__name__)
 
-        # MITRE ATT&CK keyword mapping (simplified)
+        # MITRE ATT&CK keyword mapping (simplified). The canonical underscore tactic
+        # name is included in every list so rules whose category segment IS the tactic
+        # (e.g. ``linux__auditbeat__command_and_control__...``) get tagged — previously
+        # "command_and_control" matched none of {c2,beacon,callback,tunnel}.
         self.mitre_keywords = {
             "execution": ["execution", "exec", "run", "launch"],
             "persistence": ["persistence", "scheduled", "service", "startup", "registry"],
-            "privilege_escalation": ["escalation", "privilege", "admin", "sudo", "runas"],
-            "defense_evasion": ["evasion", "obfuscation", "encoding", "bypass", "disable"],
-            "credential_access": ["credential", "password", "mimikatz", "dump", "hash"],
+            "privilege_escalation": ["privilege_escalation", "escalation", "privilege", "admin", "sudo", "runas"],
+            "defense_evasion": ["defense_evasion", "evasion", "obfuscation", "encoding", "bypass", "disable"],
+            "credential_access": ["credential_access", "credential", "password", "mimikatz", "dump", "hash"],
             "discovery": ["discovery", "recon", "enumerate", "whoami", "netstat"],
-            "lateral_movement": ["lateral", "remote", "psexec", "wmi", "rdp"],
+            "lateral_movement": ["lateral_movement", "lateral", "remote", "psexec", "wmi", "rdp"],
             "collection": ["collection", "clipboard", "screenshot", "keylog"],
-            "command_and_control": ["c2", "beacon", "callback", "tunnel"],
-            "exfiltration": ["exfil", "upload", "transfer", "compress"],
+            "command_and_control": ["command_and_control", "c2", "beacon", "callback", "tunnel"],
+            "exfiltration": ["exfiltration", "exfil", "upload", "transfer", "compress"],
             "impact": ["impact", "delete", "encrypt", "ransom", "wipe"],
         }
 
@@ -523,7 +526,27 @@ class RuleLoader:
         # Map to MITRE ATT&CK tactics based on keywords
         self._map_mitre_tactics(rule)
 
+        # Parse explicit ATT&CK technique IDs encoded in the rule name
+        # (e.g. ``lnx_auditd_t1071_001_susp_user_agent`` -> ``T1071.001``).
+        rule.mitre_techniques |= self._extract_mitre_techniques(rule_name)
+
         return rule
+
+    @staticmethod
+    def _extract_mitre_techniques(text: str) -> set[str]:
+        """Extract ATT&CK technique IDs (``T1059`` / ``T1059.004``) embedded in a
+        rule name. Accepts ``t1059``, ``T1059_004`` or ``T1059.004`` and normalises
+        to canonical dotted form. Requires a non-alphanumeric boundary before the
+        ``t`` so it never matches mid-word tokens like ``report1234``."""
+        import re
+
+        techniques: set[str] = set()
+        for match in re.finditer(r"(?<![A-Za-z0-9])[tT](\d{4})(?:[._](\d{3}))?(?![0-9])", text):
+            tid = f"T{match.group(1)}"
+            if match.group(2):
+                tid += f".{match.group(2)}"
+            techniques.add(tid)
+        return techniques
 
     def _map_mitre_tactics(self, rule: DetectionRule):
         """Map rule to MITRE ATT&CK tactics based on keywords."""

@@ -1,6 +1,7 @@
 """IoC Analysis and Decision-Making Client for incident response."""
 
 from datetime import datetime, timezone
+from typing import Any
 
 from src.clients.base import SearchClientBase
 from src.clients.common.attack_mapping import CONTENT_PATTERNS as _CONTENT_PATTERNS
@@ -499,6 +500,58 @@ class IoCAnalysisClient(SearchClientBase):
             recs.append("Collect additional telemetry — current signal is insufficient for specific guidance.")
         return recs
 
+    @staticmethod
+    def _technique_ids_in(value: Any) -> set[str]:
+        """Mine ATT&CK technique IDs (``T1003`` / ``T1003.008``) from a string, list,
+        set, or dict (e.g. an IoC's tags / context, or a timeline event's technique).
+        Lets a report built from investigation_id recover techniques that were stored
+        as IoC tags via add_iocs_to_investigation / analyze_kill_chain_stage."""
+        import re
+
+        if value is None:
+            return set()
+        if isinstance(value, dict):
+            text = " ".join(str(v) for v in value.values())
+        elif isinstance(value, (list, set, tuple)):
+            text = " ".join(str(v) for v in value)
+        else:
+            text = str(value)
+        out: set[str] = set()
+        for match in re.finditer(r"\bT(\d{4})(?:\.(\d{3}))?\b", text):
+            tid = f"T{match.group(1)}"
+            if match.group(2):
+                tid += f".{match.group(2)}"
+            out.add(tid)
+        return out
+
+    @staticmethod
+    def _is_noise_timeline_event(event: Any) -> bool:
+        """True for contentless auto-captured rows (e.g. container/heartbeat events) that
+        rendered as a wall of 'Event unknown on unknown'. Keeps anything with a technique,
+        a real host, a real event_type, or a meaningful summary."""
+        if getattr(event, "mitre_technique", None):
+            return False
+        event_type = (getattr(event, "event_type", "") or "").lower()
+        host = (getattr(event, "host", "") or "").lower()
+        summary = (getattr(event, "summary", "") or "").lower()
+        noise_type = event_type in ("", "unknown")
+        noise_host = host in ("", "unknown")
+        noise_summary = summary == "" or summary.startswith("event unknown")
+        return noise_type and noise_host and noise_summary
+
+    @staticmethod
+    def _severity_rank(sev: str | None) -> int:
+        return {"low": 0, "medium": 1, "high": 2, "critical": 3}.get((sev or "").lower(), 0)
+
+    @classmethod
+    def _max_severity(cls, *severities: str | None) -> str:
+        """Return the highest-ranked severity among the inputs (default 'low')."""
+        best = "low"
+        for sev in severities:
+            if cls._severity_rank(sev) > cls._severity_rank(best):
+                best = (sev or "low").lower()
+        return best
+
     def generate_investigation_report(
         self,
         analysis_results: list[dict],
@@ -598,7 +651,10 @@ class IoCAnalysisClient(SearchClientBase):
 
         # Merge the investigation timeline (populated by ES/osquery/Chainsaw/Wireshark)
         # when an investigation is in scope, so the report reflects the chronology
-        # instead of returning an empty timeline.
+        # instead of returning an empty timeline. Also mine ATT&CK techniques from state
+        # (timeline + IoC tags) so a report built from investigation_id alone is not empty.
+        investigation = None
+        state_technique_ids: set[str] = set()
         if investigation_id is not None:
             from src.storage.auto_capture import get_client
 
@@ -608,6 +664,18 @@ class IoCAnalysisClient(SearchClientBase):
                 investigation = None
             if investigation is not None and getattr(investigation, "timeline", None):
                 for event in investigation.timeline:
+                    if event.mitre_technique:
+                        state_technique_ids.update(self._technique_ids_in(event.mitre_technique))
+                    # Count real hosts/users toward scope (even on rows we later drop), but
+                    # never let the literal "unknown" placeholder pollute affected_hosts.
+                    if event.host and str(event.host).lower() != "unknown":
+                        report["affected_hosts"].add(event.host)
+                    if event.user and str(event.user).lower() != "unknown":
+                        report["affected_users"].add(event.user)
+                    # Drop pure-noise rows (container/heartbeat auto-captures) so the report
+                    # timeline isn't a wall of "Event unknown on unknown" (Red #4).
+                    if self._is_noise_timeline_event(event):
+                        continue
                     src = event.source.value if hasattr(event.source, "value") else str(event.source)
                     report["timeline"].append(
                         {
@@ -621,19 +689,18 @@ class IoCAnalysisClient(SearchClientBase):
                             "mitre_technique": event.mitre_technique,
                         }
                     )
-                    if event.host:
-                        report["affected_hosts"].add(event.host)
-                    if event.user:
-                        report["affected_users"].add(event.user)
 
             # Merge the investigation's FULL stored IoC set (not just the timeline) so the report
             # reflects every IoC captured across the hunt via add_iocs_to_investigation /
             # auto-capture — fixes the "report shows 5 IoCs while N were stored" under-aggregation.
+            # Also mine technique IDs from each IoC's tags/context (Red #4).
             if investigation is not None:
                 seen = {(i.get("type"), i.get("value")) for i in report["all_iocs"]}
                 collection = getattr(investigation, "iocs", None)
                 for ioc in getattr(collection, "iocs", []) or []:
                     ioc_type = ioc.type.value if hasattr(ioc.type, "value") else str(ioc.type)
+                    state_technique_ids.update(self._technique_ids_in(getattr(ioc, "tags", None)))
+                    state_technique_ids.update(self._technique_ids_in(getattr(ioc, "context", None)))
                     key = (ioc_type, ioc.value)
                     if key in seen:
                         continue
@@ -644,19 +711,37 @@ class IoCAnalysisClient(SearchClientBase):
                     elif ioc_type == "user":
                         report["affected_users"].add(ioc.value)
 
+        # Fold technique IDs mined from investigation state into all_techniques (Red #4):
+        # without this, a report built from investigation_id alone had all_techniques == [].
+        for tid in sorted(state_technique_ids):
+            if any(t.get("technique_id") == tid for t in report["all_techniques"]):
+                continue
+            report["all_techniques"].append(
+                {"technique_id": tid, "technique_name": tid, "tactic": self._tactic_for(tid), "count": 1}
+            )
+
         # Convert sets to lists for JSON serialization
         report["affected_hosts"] = list(report["affected_hosts"])
         report["affected_users"] = list(report["affected_users"])
 
-        # Determine overall severity
-        if "critical" in severities:
-            report["severity"] = "critical"
-        elif "high" in severities:
-            report["severity"] = "high"
-        elif "medium" in severities:
-            report["severity"] = "medium"
-        else:
-            report["severity"] = "low"
+        # Determine overall severity (Red #2). Take the HIGHEST of:
+        #   (a) the severities each analysis reported,
+        #   (b) a technique/IoC-derived assessment over the AGGREGATED set, and
+        #   (c) the investigation's own assigned severity (a FLOOR — never report below it).
+        # Previously a report built from investigation_id alone had empty `severities` and
+        # defaulted to LOW even on a HIGH case full of credential-access techniques.
+        analysis_sev = self._max_severity(*severities) if severities else "low"
+        derived_sev = self._assess_severity(
+            total_hits=len(report["timeline"]) or len(report["all_iocs"]),
+            iocs=report["all_iocs"],
+            techniques=report["all_techniques"],
+        )
+        floor_sev = "low"
+        if investigation is not None:
+            sev_obj = getattr(getattr(investigation, "manifest", None), "severity", None)
+            if sev_obj is not None:
+                floor_sev = getattr(sev_obj, "value", None) or (sev_obj if isinstance(sev_obj, str) else "low")
+        report["severity"] = self._max_severity(analysis_sev, derived_sev, floor_sev)
 
         # Synthesize next steps when callers supplied none, so the report drives
         # the hunt loop instead of dead-ending at "report = done".

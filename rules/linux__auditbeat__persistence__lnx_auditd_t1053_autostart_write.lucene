@@ -1,0 +1,1 @@
+event.module:auditd AND process.name:(tee OR cp OR mv OR install OR dd OR bash OR sh OR python3 OR perl) AND process.args:(*\/etc\/cron.d* OR *\/etc\/crontab* OR *\/var\/spool\/cron* OR *\/etc\/systemd\/system* OR *authorized_keys* OR *\/etc\/rc.local* OR *\/etc\/init.d\/* OR *\/.bashrc* OR *\/.bash_profile* OR *\/.profile*)
