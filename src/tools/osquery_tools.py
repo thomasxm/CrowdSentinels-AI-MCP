@@ -52,6 +52,12 @@ class OsqueryTools:
         wrapped = {"data": rows, "total_hits": total, "source": "osquery", "tool": tool_name}
         captured = auto_capture_osquery_results(wrapped, tool_name, description)
 
+        # Carry the execution target through so callers can never mistake a local-host
+        # osquery result for endpoint validation of an investigated (remote) victim.
+        for k in ("executed_on", "target"):
+            if k in res:
+                captured[k] = res[k]
+
         if limit and limit > 0:
             start = max(0, offset)
             page = rows[start:start + limit]

@@ -338,24 +338,11 @@ class ESQLHuntingTools:
                 discover_esql_indices(fields=["destination.ip", "source.ip"])
             """
             try:
-                # Get all indices
-                indices_info = self.esql_client.client.cat.indices(format="json", h="index,docs.count,store.size")
-
-                all_indices = []
-                for idx_info in indices_info:
-                    index_name = idx_info.get("index", "")
-                    doc_count = int(idx_info.get("docs.count", 0) or 0)
-
-                    # Skip system indices and empty indices
-                    if index_name.startswith(".") or doc_count == 0:
-                        continue
-
-                    all_indices.append(
-                        {"index": index_name, "doc_count": doc_count, "size": idx_info.get("store.size", "unknown")}
-                    )
-
-                # Sort by doc count
-                all_indices.sort(key=lambda x: -x["doc_count"])
+                # Data-stream-aware enumeration: cat.indices() only returns `.ds-*` backing
+                # names (which a startswith('.') filter drops), so roll those up to their
+                # data-stream name (e.g. winlogbeat-8.15.3) — the name used in a FROM clause.
+                # Without this, all Beats / Elastic-Agent endpoint telemetry is invisible here.
+                all_indices = self.esql_client.list_queryable_indices()
 
                 # If fields specified, filter by field compatibility
                 if fields:

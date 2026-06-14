@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import socket
 import subprocess
 from typing import Any
 
@@ -148,4 +149,14 @@ class OsqueryClient:
             data = json.loads(proc.stdout or "[]")
         except json.JSONDecodeError as exc:
             return {"error": f"osqueryi returned invalid JSON: {exc}", "success": False}
-        return {"success": True, "data": data, "command": "osqueryi --json <sql>"}
+        # Be explicit about WHERE this ran: local osqueryi executes on the MCP host (the
+        # analyst workstation), NOT a remote victim. Surfacing this stops osquery results
+        # from being mistaken for endpoint validation of an investigated host — for that,
+        # use the velociraptor_* tools (remote) or pass a client_id once VR-osquery lands.
+        return {
+            "success": True,
+            "data": data,
+            "command": "osqueryi --json <sql>",
+            "executed_on": socket.gethostname(),
+            "target": "local-mcp-host (analyst workstation) — NOT a remote endpoint",
+        }

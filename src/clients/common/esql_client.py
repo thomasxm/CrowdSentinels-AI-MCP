@@ -12,6 +12,11 @@ from src.clients.common.field_mapper import FieldMapper
 
 logger = logging.getLogger(__name__)
 
+# A data-stream backing index is named `.ds-<stream>-<YYYY.MM.DD>-<6-digit-generation>`.
+# Used as the FALLBACK to recover the queryable stream name when the _data_stream API is
+# unavailable, so endpoint telemetry is never dropped from discovery.
+_DS_BACKING_RE = re.compile(r"^\.ds-(.+)-\d{4}\.\d{2}\.\d{2}-\d{6}$")
+
 
 class ESQLNotSupportedError(Exception):
     """Raised when Elasticsearch version does not support ES|QL (requires 8.11+)."""
@@ -364,6 +369,72 @@ class ESQLClient(SearchClientBase):
         compatible.sort(key=lambda x: (-x["match_score"], -x["doc_count"]))
 
         return compatible
+
+    def list_queryable_indices(self) -> list[dict]:
+        """All non-empty, non-system ES|QL query targets.
+
+        Data streams (e.g. ``winlogbeat-8.15.3``) are surfaced by their QUERYABLE name, not
+        their ``.ds-*`` backing indices — so the result is exactly what you put in a FROM
+        clause. ``cat.indices()`` only returns ``.ds-*`` backing names, which a naive
+        ``startswith(".")`` filter drops; that hid all Beats / Elastic-Agent data (the live
+        endpoint telemetry) from index discovery.
+        """
+        # 1) doc counts for every concrete index (incl. .ds-* backing indices)
+        counts: dict[str, tuple[int, str]] = {}
+        try:
+            for idx in self.client.cat.indices(format="json", h="index,docs.count,store.size"):
+                counts[idx.get("index", "")] = (
+                    int(idx.get("docs.count", 0) or 0),
+                    idx.get("store.size", "unknown"),
+                )
+        except Exception as e:
+            logger.warning(f"list_queryable_indices: cat.indices failed: {e}")
+            return []
+
+        targets: dict[str, dict] = {}
+        backing: set[str] = set()
+
+        # 2) PRIMARY: the data-stream API -> authoritative clean name; doc count = sum of
+        #    its backing indices.
+        try:
+            for ds in self.client.indices.get_data_stream(name="*").get("data_streams", []):
+                ds_name = ds.get("name", "")
+                if ds_name.startswith("."):
+                    continue
+                total = 0
+                for bi in ds.get("indices", []):
+                    bn = bi.get("index_name", "")
+                    backing.add(bn)
+                    total += counts.get(bn, (0, ""))[0]
+                if total > 0:
+                    targets[ds_name] = {
+                        "index": ds_name, "doc_count": total, "size": "n/a", "type": "data_stream",
+                    }
+        except Exception as e:
+            logger.warning(f"list_queryable_indices: get_data_stream failed: {e}")
+
+        # 3) Remaining concrete indices:
+        #    - a `.ds-*` backing index the data-stream API did NOT claim (API failed/omitted
+        #      it) -> FALLBACK: derive the stream name from the backing name so the data is
+        #      still queryable rather than silently dropped (this is the safety net for when
+        #      the primary path above is unavailable);
+        #    - a plain index -> keep as-is;  a genuine system dot-index -> skip.
+        for name, (docs, size) in counts.items():
+            if docs == 0 or name in backing:
+                continue
+            m = _DS_BACKING_RE.match(name)
+            if m:  # unclaimed data-stream backing index -> roll up under the derived name
+                ds_name = m.group(1)
+                t = targets.setdefault(
+                    ds_name, {"index": ds_name, "doc_count": 0, "size": "n/a", "type": "data_stream"}
+                )
+                t["doc_count"] += docs
+                continue
+            if name.startswith("."):
+                continue  # genuine system index (.security, .kibana, ...)
+            targets[name] = {"index": name, "doc_count": docs, "size": size, "type": "index"}
+
+        return sorted(targets.values(), key=lambda x: -x["doc_count"])
 
     def _extract_properties(self, mapping: dict) -> set:
         """Extract all field names from an index mapping."""
