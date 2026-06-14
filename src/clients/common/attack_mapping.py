@@ -131,12 +131,33 @@ def _technique_matches(ref_tid: str, query_tid: str) -> bool:
     return r == q or r.startswith(q + ".") or q.startswith(r + ".")
 
 
+def _authoritative_tactics(tid: str) -> list[str]:
+    """Title-Case tactic(s) from the full ATT&CK Enterprise catalog (v16.1, 656
+    techniques) baked into ``attack_catalog_data``. Exact match first, then the parent
+    technique for a sub-technique ID. Returns ``[]`` for IDs absent from the catalog.
+    Lazy import keeps this module dependency-free at import time and tolerates the
+    generated file being absent (degrades to the curated tables only)."""
+    try:
+        from src.clients.common.attack_catalog_data import TECHNIQUE_TACTICS
+    except Exception:  # noqa: BLE001 - never break tactic resolution on a missing/broken catalog
+        return []
+    t = tid.upper()
+    if t in TECHNIQUE_TACTICS:
+        return TECHNIQUE_TACTICS[t]
+    if "." in t:  # sub-technique -> inherit the parent technique's tactic(s)
+        return TECHNIQUE_TACTICS.get(t.split(".", 1)[0], [])
+    return []
+
+
 def tactics_for_technique(technique_id: str) -> list[str]:
-    """Title-Case ATT&CK tactic(s) for a technique ID, via the curated tables.
+    """Title-Case ATT&CK tactic(s) for a technique ID.
 
     Resolves exact IDs (``T1110``), sub-techniques (``T1059.001``) and parent IDs
-    (``T1059`` picks up sub-technique tactics). Unknown IDs return ``[]`` — never
-    raises — so callers can pass extracted IDs blindly.
+    (``T1059`` picks up sub-technique tactics). Unions the hand-curated tables (which
+    carry CrowdSentinel's deliberate display strings) with the FULL authoritative ATT&CK
+    catalog, so every real technique resolves its complete tactic set instead of
+    "Unknown". Unknown IDs return ``[]`` — never raises — so callers can pass extracted
+    IDs blindly.
     """
     if not technique_id:
         return []
@@ -151,6 +172,9 @@ def tactics_for_technique(technique_id: str) -> list[str]:
         for ref in refs:
             if _technique_matches(ref.technique, tid):
                 tactics.add(ref.tactic)
+    # Union the authoritative ATT&CK catalog so the full, correct tactic set is returned
+    # (and gap techniques the curated tables never had resolve instead of "Unknown").
+    tactics.update(_authoritative_tactics(tid))
     return sorted(tactics)
 
 
