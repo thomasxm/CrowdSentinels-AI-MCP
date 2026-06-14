@@ -564,17 +564,63 @@ class CyberKillChainClient:
 
         return {"previous": previous_stage, "next": next_stage, "current": current_stage}
 
+    # Linux / ECS-auditbeat hunting queries per stage. The default hunting_queries on
+    # each stage are Windows/Sysmon-flavored (winword.exe, powershell, *IEX*,
+    # destination.ip|stats) and match NOTHING in auditbeat ECS, so hunt_adjacent_stages
+    # silently false-negatived on Linux. These are behaviour-based ECS queries
+    # (event.module:auditd + process.name/process.args) selected via the `platform` arg.
+    LINUX_HUNTING_QUERIES: dict[KillChainStage, dict[str, str]] = {
+        KillChainStage.RECONNAISSANCE: {
+            "system_discovery": "event.module:auditd AND process.name:(uname OR hostnamectl OR lsb_release OR id OR whoami OR w OR who OR groups)",
+            "network_discovery": "event.module:auditd AND process.name:(netstat OR ss OR arp OR ifconfig OR ip OR route OR ping OR nmap OR masscan)",
+            "account_discovery": 'event.module:auditd AND (process.args:("/etc/passwd" OR "/etc/group") OR process.name:(getent OR lastlog))',
+        },
+        KillChainStage.WEAPONIZATION: {
+            "local_build": "event.module:auditd AND process.name:(gcc OR cc OR g++ OR make OR ld OR msfvenom OR pyinstaller)",
+        },
+        KillChainStage.DELIVERY: {
+            "ingress_download": "event.module:auditd AND process.name:(curl OR wget OR scp OR sftp OR ftp OR tftp)",
+            "script_delivery": "event.module:auditd AND process.args:(*awsrunShellScript* OR *\\/dev\\/shm\\/* OR *run-killchain* OR *_script.sh*)",
+        },
+        KillChainStage.EXPLOITATION: {
+            "interpreter_exec": "event.module:auditd AND process.name:(python OR python3 OR perl OR ruby OR php OR lua OR node)",
+            "decode_exec": 'event.module:auditd AND process.name:base64 AND process.args:("-d" OR "--decode")',
+            "shell_oneliner": 'event.module:auditd AND process.name:(bash OR sh OR dash OR zsh) AND process.args:"-c"',
+        },
+        KillChainStage.INSTALLATION: {
+            "persistence_write": "event.module:auditd AND process.args:(*\\/etc\\/cron* OR *\\/etc\\/systemd\\/system* OR *authorized_keys* OR *\\/.bashrc* OR *\\/.bash_profile* OR *\\/etc\\/rc.local* OR *\\/etc\\/init.d\\/*)",
+            "make_executable": 'event.module:auditd AND process.name:chmod AND process.args:("+x" OR "u+x" OR "0755" OR "777")',
+            "service_install": "event.module:auditd AND process.name:(systemctl OR service OR update-rc.d OR insmod OR modprobe)",
+        },
+        KillChainStage.COMMAND_AND_CONTROL: {
+            "egress_tools": "event.module:auditd AND process.name:(curl OR wget OR nc OR ncat OR socat OR openssl OR telnet)",
+            "reverse_shell": "event.module:auditd AND (process.args:mkfifo OR process.title:*\\/dev\\/tcp\\/* OR process.title:*\\/dev\\/udp\\/*)",
+        },
+        KillChainStage.ACTIONS_ON_OBJECTIVES: {
+            "credential_access": 'event.module:auditd AND process.args:("/etc/shadow" OR "/etc/passwd" OR "/etc/sudoers" OR "id_rsa")',
+            "archive_staging": "event.module:auditd AND process.name:(tar OR zip OR gzip OR 7z OR rar) AND process.args:(*\\/tmp\\/* OR *\\/dev\\/shm\\/* OR *\\/var\\/tmp\\/*)",
+            "exfiltration": "event.module:auditd AND process.name:(curl OR wget OR scp OR rsync OR sftp OR nc) AND process.args:(*--upload* OR *PUT* OR *@*)",
+            "destruction": 'event.module:auditd AND ((process.name:rm AND process.args:"-rf") OR process.name:(shred OR wipe) OR process.args:(*\\/var\\/log* OR *bash_history*))',
+        },
+    }
+
     @classmethod
-    def get_hunting_queries_for_stage(cls, stage: KillChainStage) -> dict[str, str]:
+    def get_hunting_queries_for_stage(cls, stage: KillChainStage, platform: str = "windows") -> dict[str, str]:
         """
         Get hunting queries for a specific Kill Chain stage.
 
         Args:
             stage: Kill Chain stage
+            platform: "linux" selects the ECS-auditbeat query set; anything else
+                (default) uses the Windows/Sysmon queries.
 
         Returns:
             Dictionary of query names and Lucene query strings
         """
+        if str(platform).lower() == "linux":
+            linux = cls.LINUX_HUNTING_QUERIES.get(stage)
+            if linux:
+                return linux
         stage_info = cls.get_stage_info(stage)
         return stage_info.hunting_queries if stage_info else {}
 

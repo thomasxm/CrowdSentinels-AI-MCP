@@ -8,6 +8,7 @@ or field analysis.
 import logging
 from typing import Any
 
+from .auditd import AUDITD_SCHEMA
 from .base import LogSourceSchema
 from .ecs import ECS_SCHEMA
 from .sysmon import SYSMON_SCHEMA
@@ -19,6 +20,7 @@ logger = logging.getLogger(__name__)
 # Central schema registry
 SCHEMA_REGISTRY: dict[str, LogSourceSchema] = {
     "sysmon": SYSMON_SCHEMA,
+    "auditd": AUDITD_SCHEMA,
     "ecs": ECS_SCHEMA,
     "windows_security": WINDOWS_SECURITY_SCHEMA,
 }

@@ -5,6 +5,25 @@ from fastmcp import FastMCP
 from src.storage.auto_capture import auto_capture_elasticsearch_results
 
 
+def _platform_for_index(index: str) -> str:
+    """Best-effort platform from an index pattern, used to pick kill-chain hunt queries.
+    auditbeat/auditd/linux -> 'linux'; everything else defaults to 'windows' (back-compat)."""
+    idx = (index or "").lower()
+    if any(tok in idx for tok in ("auditbeat", "auditd", "linux")):
+        return "linux"
+    return "windows"
+
+
+def _lucene_hits_events(query_result: dict) -> tuple[int, list]:
+    """Extract (total_hits, events) from a search_with_lucene result, which nests them
+    under ``["response"]``; eql_search returns them flat. Reading the top level only
+    (as before) made kill-chain hunts always report 0 hits / no events."""
+    payload = query_result.get("response")
+    if not isinstance(payload, dict):
+        payload = query_result
+    return payload.get("total_hits", 0), (payload.get("events") or [])
+
+
 class ThreatHuntingTools:
     def __init__(self, search_client):
         self.search_client = search_client
@@ -336,8 +355,10 @@ class ThreatHuntingTools:
                     "tip": "Use get_kill_chain_overview() to see all valid stages",
                 }
 
-            # Get hunting queries for this stage
-            hunting_queries = CyberKillChainClient.get_hunting_queries_for_stage(kill_chain_stage)
+            # Get hunting queries for this stage (Linux/ECS variants for auditbeat indices)
+            hunting_queries = CyberKillChainClient.get_hunting_queries_for_stage(
+                kill_chain_stage, platform=_platform_for_index(index)
+            )
             stage_info = CyberKillChainClient.get_stage_info(kill_chain_stage)
 
             if not hunting_queries:
@@ -375,13 +396,14 @@ class ThreatHuntingTools:
                         index=index, lucene_query=final_query, timeframe_minutes=timeframe_minutes, size=size
                     )
 
+                    q_hits, q_events = _lucene_hits_events(query_result)
                     results["hunting_results"][query_name] = {
                         "query": final_query,
-                        "total_hits": query_result.get("total_hits", 0),
-                        "events": query_result.get("events", [])[:10],  # Limit to 10 events
+                        "total_hits": q_hits,
+                        "events": q_events[:10],  # Limit to 10 events
                     }
 
-                    results["total_hits"] += query_result.get("total_hits", 0)
+                    results["total_hits"] += q_hits
 
                 except Exception as e:
                     results["hunting_results"][query_name] = {"query": final_query, "error": str(e)}
@@ -421,7 +443,9 @@ class ThreatHuntingTools:
             if not kill_chain_stage:
                 return {"error": f"Invalid stage: {stage}"}
 
-            hunting_queries = CyberKillChainClient.get_hunting_queries_for_stage(kill_chain_stage)
+            hunting_queries = CyberKillChainClient.get_hunting_queries_for_stage(
+                kill_chain_stage, platform=_platform_for_index(index)
+            )
             stage_info = CyberKillChainClient.get_stage_info(kill_chain_stage)
 
             if not hunting_queries:
@@ -441,7 +465,7 @@ class ThreatHuntingTools:
                         timeframe_minutes=timeframe_minutes,
                         size=size,
                     )
-                    hits = qr.get("total_hits", 0)
+                    hits, _ = _lucene_hits_events(qr)
                     results["hunting_results"][query_name] = {"total_hits": hits}
                     results["total_hits"] += hits
                 except Exception as e:
