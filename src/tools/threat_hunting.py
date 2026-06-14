@@ -247,7 +247,7 @@ class ThreatHuntingTools:
 
         @mcp.tool()
         def hunt_by_kill_chain_stage(
-            index: str, stage: str, timeframe_minutes: int = 60, host: str | None = None, size: int = 100
+            index: str, stage: str, timeframe_minutes: int | None = 60, host: str | None = None, size: int = 100
         ) -> dict:
             """
             Hunt for indicators of a specific Cyber Kill Chain stage.
@@ -457,7 +457,7 @@ class ThreatHuntingTools:
         def hunt_adjacent_stages(
             index: str,
             current_stage: str,
-            timeframe_minutes: int = 120,
+            timeframe_minutes: int | None = 120,
             hunt_previous: bool = True,
             hunt_next: bool = True,
             host: str | None = None,

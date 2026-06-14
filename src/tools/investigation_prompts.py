@@ -224,7 +224,7 @@ class InvestigationPromptsTools:
         def investigate_with_prompt(
             prompt_id: str,
             index: str,
-            timeframe_minutes: int = 60,
+            timeframe_minutes: int | None = 60,
             size: int = 100,
             host: str | None = None,
             username: str | None = None,
@@ -346,7 +346,7 @@ class InvestigationPromptsTools:
 
         @mcp.tool()
         def quick_triage(
-            platform: str, index: str, host: str, timeframe_minutes: int = 60, top_n_prompts: int = 3
+            platform: str, index: str, host: str, timeframe_minutes: int | None = 60, top_n_prompts: int = 3
         ) -> dict:
             """
             Quick triage: Run top N priority prompts for fast initial assessment.

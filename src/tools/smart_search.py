@@ -270,7 +270,7 @@ class SmartSearchTools:
 
         @mcp.tool()
         def quick_count(
-            index: str, group_by: str, query: str = "*", timeframe_minutes: int = 60, top_n: int = 10
+            index: str, group_by: str, query: str = "*", timeframe_minutes: int | None = 60, top_n: int = 10
         ) -> dict:
             """
             Fast triage aggregation - counts without returning documents.

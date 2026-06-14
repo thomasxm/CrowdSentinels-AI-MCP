@@ -599,7 +599,11 @@ class VelociraptorTools:
 
             Args:
                 client_id: Velociraptor client ID (from velociraptor_client_info).
-                Fields: Comma-separated fields to return, or '*' for all.
+                Fields: Comma-separated fields to return, or '*' for all (default). '*' is
+                    recommended — the Windows.Sysinternals.Autoruns columns are space-named
+                    ("Image Path", "Launch String", "Entry Location", "SHA-1"), which the IoC
+                    extractor (smart_extractor.vr_field_map) maps to file/command/registry/hash
+                    IoCs. An explicit list risks omitting those columns -> 0 IoCs.
 
             Returns:
                 Autoruns entries with auto-captured IoCs.

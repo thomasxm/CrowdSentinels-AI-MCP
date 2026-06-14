@@ -503,7 +503,7 @@ class ThreatHuntingClient(SearchClientBase):
         self,
         prompt_id: str,
         index: str,
-        timeframe_minutes: int = 60,
+        timeframe_minutes: int | None = 60,
         size: int = 100,
         additional_filters: dict | None = None,
     ) -> dict:
@@ -513,7 +513,9 @@ class ThreatHuntingClient(SearchClientBase):
         Args:
             prompt_id: Investigation prompt ID
             index: Index pattern to search
-            timeframe_minutes: Time window in minutes
+            timeframe_minutes: Time window in minutes. Pass None/0 to hunt ALL time (behaviour-
+                based, not recent-only) — required to reach historical corpora (e.g. planted
+                EVTX samples) whose timestamps fall outside any recent window.
             size: Maximum number of results
             additional_filters: Additional field filters (e.g., {"host.name": "server01"})
 
@@ -533,16 +535,29 @@ class ThreatHuntingClient(SearchClientBase):
         # Build the query with filters
         must_clauses = []
 
-        # Add the base query template
-        if prompt.query_template.startswith("event.code"):
-            # Parse Lucene-style query
-            must_clauses.append({"query_string": {"query": prompt.query_template}})
-        else:
-            # Treat as a generic query string
-            must_clauses.append({"query_string": {"query": prompt.query_template}})
+        # Add the base query template, with ECS->schema field substitution so a prompt written in
+        # ECS (e.g. process.name) ALSO matches non-ECS corpora (e.g. evtx-attack-samples stores
+        # process names in winlog.event_data.Image). Safe both ways: on an ECS index those fields
+        # are present so substitute_fields_lucene is a no-op; the mapper only rewrites a field when
+        # the ECS name is absent AND an alias exists in the index.
+        query_text = prompt.query_template
+        field_substitutions: dict = {}
+        try:
+            available_fields = self.field_mapper.get_index_fields(index)
+            if available_fields:
+                field_substitutions = self.field_mapper.get_substitution_report(
+                    query_text, available_fields
+                ).get("substitutions", {})
+                query_text = self.field_mapper.substitute_fields_lucene(query_text, available_fields)
+        except Exception as e:  # field-caps lookup is best-effort; never block the hunt
+            self.logger.debug(f"field substitution skipped for {index}: {e}")
 
-        # Add time range filter
-        must_clauses.append({"range": {"@timestamp": {"gte": f"now-{timeframe_minutes}m"}}})
+        must_clauses.append({"query_string": {"query": query_text}})
+
+        # Add time range filter — skip entirely when timeframe_minutes is falsy (None/0) so the
+        # hunt is behaviour-based across ALL time (reaches historical/out-of-window corpora).
+        if timeframe_minutes:
+            must_clauses.append({"range": {"@timestamp": {"gte": f"now-{timeframe_minutes}m"}}})
 
         # Add additional filters (robust to ECS keyword vs text+.keyword — see _kw_match).
         if additional_filters:
@@ -565,6 +580,7 @@ class ThreatHuntingClient(SearchClientBase):
                 "focus_areas": prompt.focus_areas,
                 "mitre_tactics": prompt.mitre_tactics,
                 "timeframe_minutes": timeframe_minutes,
+                "field_substitutions": field_substitutions,
             }
         except Exception as e:
             self.logger.error(f"Investigation prompt execution failed: {e}")

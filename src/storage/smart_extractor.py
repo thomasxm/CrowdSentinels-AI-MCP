@@ -325,14 +325,22 @@ class SmartExtractor:
         vr_field_map: list[tuple[list[str], IoCType, str]] = [
             # Process fields
             (["Name", "Exe", "Binary", "process.name"], IoCType.PROCESS, "process"),
-            # Command line fields
-            (["CommandLine", "command_line", "ExpandedCommand"], IoCType.COMMANDLINE, "commandline"),
-            # File path fields
-            (["FullPath", "OSPath", "Path", "AbsoluteExePath", "DownloadedFilePath"], IoCType.FILE_PATH, "filepath"),
+            # Command line fields ("Launch String" = Windows.Sysinternals.Autoruns command column)
+            (["CommandLine", "command_line", "ExpandedCommand", "Launch String"], IoCType.COMMANDLINE, "commandline"),
+            # File path fields ("Image Path" = Autoruns executable column — note the SPACE)
+            (
+                ["FullPath", "OSPath", "Path", "AbsoluteExePath", "DownloadedFilePath", "Image Path", "ImagePath"],
+                IoCType.FILE_PATH,
+                "filepath",
+            ),
             # IP address fields
             (["Laddr", "Raddr"], IoCType.IP, "network"),
-            # Hash fields
-            (["SHA1", "Hash", "FileHash", "HashServiceExe", "HashServiceDll", "MD5"], IoCType.HASH, "hash"),
+            # Hash fields (Autoruns emits SHA-1 / SHA-256 / MD5 with hyphens)
+            (
+                ["SHA1", "Hash", "FileHash", "HashServiceExe", "HashServiceDll", "MD5", "SHA-1", "SHA-256"],
+                IoCType.HASH,
+                "hash",
+            ),
             # User fields
             (["Username", "User", "UserId", "UserAccount"], IoCType.USER, "user"),
             # Hostname fields
@@ -341,8 +349,8 @@ class SmartExtractor:
             (["ServiceDll", "DisplayName"], IoCType.SERVICE, "service"),
             # URL fields
             (["HostUrl", "ReferrerUrl"], IoCType.URL, "url"),
-            # Registry key fields
-            (["Key", "KeyPath", "MountPoint"], IoCType.REGISTRY_KEY, "registry"),
+            # Registry key fields ("Entry Location" = Autoruns autostart key, e.g. HKLM\...\Run)
+            (["Key", "KeyPath", "MountPoint", "Entry Location"], IoCType.REGISTRY_KEY, "registry"),
         ]
 
         for event in events:

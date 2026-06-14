@@ -3,6 +3,42 @@
 from fastmcp import FastMCP
 
 
+def _field(source: dict, path: str):
+    """Read an ECS field that may be stored NESTED ({"host":{"os":{"type":...}}}) OR as a flat
+    DOTTED key ("host.os.type") — raw-EVTX corpora (e.g. evtx-attack-samples) use the latter, so
+    nested-only access classified them as 'unknown'. Returns the value or None."""
+    if path in source:
+        return source[path]
+    cur: object = source
+    for part in path.split("."):
+        if isinstance(cur, dict) and part in cur:
+            cur = cur[part]
+        else:
+            return None
+    return cur
+
+
+def _detect_platform_from_source(source: dict) -> str | None:
+    """Classify a sample doc's OS platform (lowercased) or None.
+
+    winlogbeat/auditbeat populate the ECS field ``host.os.type`` (and sometimes
+    ``host.os.family``); ``host.os.platform`` is only one often-absent alias — checking only it
+    made winlogbeat Windows data classify as 'unknown', so suggest_rules_for_data returned no
+    rules. Reads nested OR flat-dotted (see _field). Falls back to agent.type / event.module /
+    winlog presence so sparse docs (e.g. raw EVTX) still classify.
+    """
+    os_plat = _field(source, "host.os.type") or _field(source, "host.os.family") or _field(source, "host.os.platform")
+    if os_plat:
+        return str(os_plat).lower()
+    agent_type = _field(source, "agent.type") or ""
+    module = _field(source, "event.module") or ""
+    if agent_type == "winlogbeat" or module == "sysmon" or _field(source, "winlog.channel") or source.get("winlog"):
+        return "windows"
+    if agent_type in ("auditbeat", "filebeat") or module in ("auditd", "system"):
+        return "linux"
+    return None
+
+
 class RuleManagementTools:
     """Tools for managing and executing detection rules."""
 
@@ -671,13 +707,18 @@ class RuleManagementTools:
                 suggest_rules_for_data(index="winlogbeat-*")
             """
             try:
-                # Sample data to understand its structure
-                sample_result = self.search_client.search_with_lucene(index=index, lucene_query="*", size=sample_size)
+                # Sample data to understand its structure. Use a COMPACT _source projection
+                # (only the fields we profile on) — fetching full docs via search_with_lucene
+                # overflowed the response-size cap (e.g. 100 winlogbeat docs ~ 390KB > 32KB),
+                # returning 0 usable events so EVERY field profiled as "unknown".
+                profile_fields = [
+                    "host.os.type", "host.os.family", "host.os.platform",
+                    "agent.type", "winlog.channel", "event.code", "event.provider", "event.module",
+                ]
+                sample_body = {"size": sample_size, "query": {"match_all": {}}, "_source": profile_fields}
+                sample_result = self.search_client.search_documents(index=index, body=sample_body, raw=True)
 
-                events = sample_result.get("response", {}).get("events", [])
-                if not events:
-                    events = sample_result.get("events", [])
-
+                events = (sample_result.get("hits") or {}).get("hits", [])
                 if not events:
                     return {
                         "error": "No data found in the specified index",
@@ -693,28 +734,26 @@ class RuleManagementTools:
                 for event in events:
                     source = event.get("_source", {})
 
-                    # Count channels
-                    winlog = source.get("winlog", {})
-                    channel = winlog.get("channel", "unknown")
+                    # Read nested OR flat-dotted (see _field) so raw-EVTX corpora profile correctly.
+                    channel = _field(source, "winlog.channel") or "unknown"
                     channels[channel] = channels.get(channel, 0) + 1
 
-                    # Count event codes
-                    event_data = source.get("event", {})
-                    code = str(event_data.get("code", "unknown"))
+                    code = str(_field(source, "event.code") or "unknown")
                     event_codes[code] = event_codes.get(code, 0) + 1
 
-                    # Count providers
-                    provider = event_data.get("provider", "unknown")
+                    provider = _field(source, "event.provider") or "unknown"
                     providers[provider] = providers.get(provider, 0) + 1
 
-                    # Detect platform
-                    host = source.get("host", {})
-                    os_info = host.get("os", {})
-                    if os_info.get("platform"):
-                        platforms.add(os_info["platform"])
+                    # Detect platform (field precedence + fallbacks in _detect_platform_from_source).
+                    plat = _detect_platform_from_source(source)
+                    if plat:
+                        platforms.add(plat)
 
-                # Determine primary platform
-                platform = "windows" if "windows" in platforms else list(platforms)[0] if platforms else "unknown"
+                # Determine primary platform (values are lowercased; sorted() for determinism)
+                platform = (
+                    "windows" if "windows" in platforms
+                    else (sorted(platforms)[0] if platforms else "unknown")
+                )
 
                 # Map channels/providers to rule log sources
                 log_source_mapping = {

@@ -18,6 +18,8 @@ SYSMON_SCHEMA = LogSourceSchema(
         "winlogbeat-*",
         "logs-windows.sysmon*",
         "logs-windows.sysmon_operational-*",
+        # Planted historical attack corpus (EVTX-ATTACK-SAMPLES) — same winlog.event_data.* shape.
+        "evtx-attack-samples*",
     ],
     field_prefix="winlog.event_data.",
     common_fields={
