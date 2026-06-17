@@ -78,6 +78,31 @@ _VR_TRUSTED_SUPPRESSED_TYPES = frozenset(
     }
 )
 
+# Red #3 (pslist extension) — velociraptor_pslist enumerates EVERY running process, so a
+# Linux host floods the case with kernel threads and core OS daemons (a live IR captured
+# ~178 such PROCESS IoCs). Linux `comm` names are truncated to 15 chars. Kernel-thread
+# prefixes carry ZERO masquerade risk; the exact-name daemon set is deliberately limited to
+# unambiguous init/OS services. Shells/interpreters/network tools (bash, sh, python3, curl,
+# nc, base64, …) are intentionally ABSENT so attacker tooling is still captured.
+_VR_BENIGN_LINUX_PROC_PREFIXES = (
+    "kworker", "ksoftirqd", "migration", "rcu_", "kthreadd", "kdevtmpfs", "kcompactd",
+    "ksmd", "khugepaged", "kintegrityd", "kblockd", "kswapd", "watchdog", "scsi_", "jbd2",
+    "ext4-", "kauditd", "khungtaskd", "oom_reaper", "writeback", "kthrotld", "cpuhp",
+    "idle_inject", "netns", "kstrp", "ipv6_addrconf", "acpi_", "ata_sff", "mld", "devfreq",
+    "kverity", "irq/", "card0-crtc", "kblockd", "blkcg_punt", "kdmflush", "raid5wq",
+)
+_VR_BENIGN_LINUX_PROCS = frozenset(
+    {
+        "systemd", "systemd-journal", "systemd-journald", "systemd-logind", "systemd-udevd",
+        "systemd-resolve", "systemd-resolved", "systemd-network", "systemd-networkd",
+        "systemd-timesyn", "systemd-oomd", "(sd-pam)", "dbus-daemon", "dbus-broker",
+        "cron", "crond", "rsyslogd", "snapd", "polkitd", "polkit", "accounts-daemon",
+        "agetty", "login", "multipathd", "irqbalance", "chronyd", "atd", "udisksd",
+        "networkd-dispat", "unattended-upgr", "packagekitd", "gdm", "gdm3", "modemmanager",
+        "networkmanager", "rngd", "haveged", "thermald", "udevadm",
+    }
+)
+
 # MITRE ATT&CK mapping for Windows Event IDs.
 # Re-pointed to the authoritative attack_mapping layer (Gap 4) — the name and the
 # {technique, tactic, name} dict shape are preserved for existing consumers
@@ -500,6 +525,13 @@ class SmartExtractor:
                 return True
         if ioc_type == IoCType.REGISTRY_KEY:
             if "clsid\\{" in low:
+                return True
+        if ioc_type == IoCType.PROCESS:
+            # pslist kernel threads + core OS daemons (Red #3 pslist extension).
+            base = low.rsplit("/", 1)[-1] if low.startswith("/") else low
+            if any(low.startswith(p) or base.startswith(p) for p in _VR_BENIGN_LINUX_PROC_PREFIXES):
+                return True
+            if low in _VR_BENIGN_LINUX_PROCS or base in _VR_BENIGN_LINUX_PROCS:
                 return True
 
         return False

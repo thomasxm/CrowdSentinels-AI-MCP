@@ -9,7 +9,7 @@ import os
 from typing import Any
 
 from src.storage.investigation_state import InvestigationStateClient
-from src.storage.models import SourceType
+from src.storage.models import IoC, IoCSource, IoCType, SourceType
 
 logger = logging.getLogger(__name__)
 
@@ -334,6 +334,47 @@ def auto_capture_osquery_results(
         logger.warning(f"Failed to auto-capture osquery IoCs: {e}")
         results["capture_info"] = {"captured": False, "reason": f"Error: {str(e)}"}
     return results
+
+
+def capture_grouped_iocs(grouped: Any, source_tool: str = "threat_hunt_search") -> int:
+    """Persist aggregation-derived IoCs (grouped by type) to the active investigation.
+
+    threat_hunt_search computes ``result["iocs"]`` from ES term aggregations covering
+    EVERY matched event — e.g. ``{"user": [{"value": "root"}], "process": [{"value":
+    "base64", "count": 48}], ...}``. The simplified ``sample_events`` it returns for the
+    32 KB response cap don't carry the structured fields the extractor needs, so
+    re-extracting from them yields 0 IoCs (the store stayed empty after every hunt).
+    Persisting the pre-computed grouped set fixes that under-capture. Returns the count
+    of new IoCs added.
+    """
+    if not isinstance(grouped, dict):
+        return 0
+    client = get_client()
+    if client.active_investigation is None:
+        return 0
+
+    ioc_objs: list[IoC] = []
+    for type_str, entries in grouped.items():
+        try:
+            ioc_type = IoCType(str(type_str).lower())
+        except ValueError:
+            ioc_type = IoCType.OTHER
+        for entry in entries or []:
+            value = entry.get("value") if isinstance(entry, dict) else entry
+            if value is None or str(value).strip() == "":
+                continue
+            priority = entry.get("priority", 3) if isinstance(entry, dict) else 3
+            ioc_objs.append(
+                IoC(
+                    type=ioc_type,
+                    value=str(value),
+                    pyramid_priority=max(1, min(6, int(priority) if str(priority).isdigit() else 3)),
+                    sources=[IoCSource(tool=source_tool, source_type=SourceType.ELASTICSEARCH)],
+                )
+            )
+    if not ioc_objs:
+        return 0
+    return client.add_iocs(ioc_objs, source=source_tool, source_type=SourceType.ELASTICSEARCH)
 
 
 def has_active_investigation() -> bool:

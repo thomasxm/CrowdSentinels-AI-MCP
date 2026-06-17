@@ -91,3 +91,29 @@ def test_amcache_signed_system_binary_suppressed_by_publisher_and_path():
     iocs = ex.extract_iocs_from_velociraptor({"events": [row]}, artifact="Windows.Forensics.Amcache")
     assert _vals(iocs, IoCType.HASH) == set()
     assert _vals(iocs, IoCType.FILE_PATH) == set()
+
+
+# ---------------------------------------------------------------------------
+# Red #3 (pslist extension) — kernel threads + core OS daemons are suppressed,
+# but shells/interpreters/tools are kept (attacker tooling still captured).
+# ---------------------------------------------------------------------------
+
+
+def test_pslist_kernel_threads_and_daemons_suppressed():
+    ex = SmartExtractor()
+    rows = [
+        {"Name": "kworker/0:1-events"},
+        {"Name": "ksoftirqd/0"},
+        {"Name": "systemd"},
+        {"Name": "systemd-resolve"},
+        {"Name": "/usr/lib/systemd/systemd"},   # path form -> basename daemon match
+        {"Name": "cron"},
+        {"Name": "bash"},                        # KEPT — attacker-usable
+        {"Name": "base64"},                      # KEPT
+        {"Name": "/tmp/.cache/payload"},         # KEPT — suspicious
+    ]
+    iocs = ex.extract_iocs_from_velociraptor({"events": rows}, artifact="Linux.Sys.Pslist")
+    procs = _vals(iocs, IoCType.PROCESS)
+    assert "bash" in procs and "base64" in procs
+    assert not ({"kworker/0:1-events", "ksoftirqd/0", "systemd", "systemd-resolve", "cron"} & procs)
+    assert "/usr/lib/systemd/systemd" not in procs

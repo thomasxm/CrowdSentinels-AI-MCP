@@ -94,6 +94,21 @@ CONTENT_PATTERNS: dict[str, TechniqueRef] = {
     "ntdsutil": TechniqueRef("T1003.003", "Credential Access", "NTDS.dit Dump"),
     "vssadmin": TechniqueRef("T1003.003", "Credential Access", "Volume Shadow Copy"),
     "procdump": TechniqueRef("T1003.001", "Credential Access", "ProcDump LSASS"),
+    # Linux / Unix behaviours (auditd: matched against process.title / process.name).
+    # The catalog was Windows/PowerShell-only, so a Linux kill chain mapped to nothing.
+    "base64": TechniqueRef("T1140", "Defense Evasion", "Deobfuscate/Decode (base64)"),
+    "/dev/tcp/": TechniqueRef("T1059.004", "Execution", "Unix Shell Reverse Shell"),
+    "/dev/udp/": TechniqueRef("T1059.004", "Execution", "Unix Shell Reverse Shell"),
+    "socat": TechniqueRef("T1059.004", "Execution", "socat"),
+    "mkfifo": TechniqueRef("T1059.004", "Execution", "Named Pipe Shell"),
+    "chmod +x": TechniqueRef("T1222.002", "Defense Evasion", "Linux File Permissions"),
+    "wget ": TechniqueRef("T1105", "Command and Control", "Ingress Tool Transfer (wget)"),
+    "curl ": TechniqueRef("T1105", "Command and Control", "Ingress Tool Transfer (curl)"),
+    "/etc/shadow": TechniqueRef("T1003.008", "Credential Access", "/etc/passwd and /etc/shadow"),
+    "crontab": TechniqueRef("T1053.003", "Persistence", "Cron"),
+    "/etc/cron.d": TechniqueRef("T1053.003", "Persistence", "Cron"),
+    "uname": TechniqueRef("T1082", "Discovery", "System Information Discovery"),
+    "lsb_release": TechniqueRef("T1082", "Discovery", "System Information Discovery"),
 }
 
 # Velociraptor artefact (canonical name) -> likely techniques. Hand-curated:

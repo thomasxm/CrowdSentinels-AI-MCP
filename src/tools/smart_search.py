@@ -2,7 +2,7 @@
 
 from fastmcp import FastMCP
 
-from src.storage.auto_capture import auto_capture_elasticsearch_results
+from src.storage.auto_capture import auto_capture_elasticsearch_results, capture_grouped_iocs
 
 
 class SmartSearchTools:
@@ -261,12 +261,24 @@ class SmartSearchTools:
                 search_after=search_after,
                 agg_bucket_size=agg_bucket_size,
             )
-            # Add events key for auto-capture, preserve original keys
+            # Persist the aggregation-derived IoCs (full-coverage over ALL matched events).
+            # The simplified sample_events used for the timeline below don't carry the fields
+            # the extractor needs, so auto_capture alone yields 0 IoCs — capture result["iocs"].
+            grouped_added = capture_grouped_iocs(result.get("iocs"), source_tool="threat_hunt_search")
+            # Add events key for timeline auto-capture, preserve original keys
             if "sample_events" in result and isinstance(result["sample_events"], list):
                 result["events"] = result["sample_events"]
-            return auto_capture_elasticsearch_results(
+            out = auto_capture_elasticsearch_results(
                 result, "threat_hunt_search", f"threat_hunt_search: {query} in {index}", extract_timeline=True
             )
+            # Reflect the grouped IoCs we persisted in capture_info (auto_capture re-extracts
+            # from simplified samples and reports 0).
+            ci = out.get("capture_info") or {}
+            ci["iocs_added"] = (ci.get("iocs_added") or 0) + grouped_added
+            if grouped_added:
+                ci["captured"] = True
+            out["capture_info"] = ci
+            return out
 
         @mcp.tool()
         def quick_count(

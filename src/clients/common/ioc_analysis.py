@@ -252,7 +252,9 @@ class IoCAnalysisClient(SearchClientBase):
                 mapping = self.MITRE_ATTACK_MAPPING[str(event_code)]
                 _add_technique(mapping["technique"], mapping, event_code)
 
-            # 2. Content pattern matching — scan message and command_line
+            # 2. Content pattern matching — scan message and command_line.
+            # auditbeat has NO process.command_line: the full command is process.title and
+            # the binary is process.name, so include both or Linux events map to nothing.
             content = " ".join(
                 filter(
                     None,
@@ -261,6 +263,8 @@ class IoCAnalysisClient(SearchClientBase):
                         self._get_nested_value(source, "process.command_line") or "",
                         self._get_nested_value(source, "winlog.event_data.CommandLine") or "",
                         self._get_nested_value(source, "process.executable") or "",
+                        self._get_nested_value(source, "process.title") or "",
+                        self._get_nested_value(source, "process.name") or "",
                     ],
                 )
             )
