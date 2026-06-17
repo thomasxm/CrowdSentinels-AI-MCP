@@ -769,6 +769,12 @@ class SmartExtractor:
             except ValueError:
                 return False
 
+        if ioc_type in (IoCType.USER, IoCType.HOSTNAME):
+            # Reject stringified objects (e.g. auditd's nested `user` rendered as
+            # "{'selinux': {...}}") — a real user/host name never contains braces.
+            if "{" in value or "}" in value:
+                return False
+
         if ioc_type == IoCType.USER:
             # Skip machine accounts and common system accounts
             if value.endswith("$") or value.upper() in skip_values:
@@ -792,21 +798,25 @@ class SmartExtractor:
         # First try flat key (e.g., "source.ip" as a direct key)
         if path in data:
             value = data[path]
-            if isinstance(value, list):
-                return str(value[0]) if value else None
-            return str(value) if value is not None else None
+        else:
+            # Then try nested access
+            keys = path.split(".")
+            value = data
+            for key in keys:
+                if isinstance(value, dict):
+                    value = value.get(key)
+                else:
+                    return None
 
-        # Then try nested access
-        keys = path.split(".")
-        value = data
-        for key in keys:
-            if isinstance(value, dict):
-                value = value.get(key)
-            else:
-                return None
         if isinstance(value, list):
-            return str(value[0]) if value else None
-        return str(value) if value is not None else None
+            value = value[0] if value else None
+        # A nested object is NOT a scalar IoC value. Returning str(dict) here was
+        # the root cause of "{'selinux': {...}}" being stored as a USER IoC on
+        # auditd events: the bare "user" field is an object, so callers must use a
+        # specific subpath ("user.name"). Reject dicts (and list-of-dict) outright.
+        if value is None or isinstance(value, dict):
+            return None
+        return str(value)
 
     def _get_nested_list(self, data: dict, path: str) -> Any | None:
         """Get a nested value preserving lists.

@@ -5,6 +5,7 @@ results from Elasticsearch, Chainsaw, and other tools.
 """
 
 import logging
+import os
 from typing import Any
 
 from src.storage.investigation_state import InvestigationStateClient
@@ -275,17 +276,43 @@ def auto_capture_osquery_results(
     results: dict[str, Any],
     tool_name: str,
     query_description: str = "",
+    execution_host: str | None = None,
 ) -> dict[str, Any]:
     """Capture IoCs from osquery results to the active investigation (SourceType.OSQUERY).
 
     Mirrors auto_capture_velociraptor_results; writes only to the active investigation
     and returns the results dict with capture_info attached (captured:False when none).
+
+    osquery (osqueryi) runs LOCALLY on the analyst workstation, not on the investigated
+    (remote) victim. Auto-capturing its rows into a remote-host investigation floods the
+    case with the analyst box's own accounts/processes (a live IR captured ~88 such
+    accounts). So auto-capture is GATED: it only proceeds when the local box is confirmed
+    to be the investigation target — either the investigation's host matches
+    ``execution_host``, or the operator opts in with CROWDSENTINEL_OSQUERY_AUTOCAPTURE=1.
+    The full results are still returned to the caller regardless; only the silent
+    auto-capture into the IoC store is gated.
     """
     client = get_client()
     if client.active_investigation is None:
         results["capture_info"] = {
             "captured": False,
             "reason": "No active investigation. Use create_investigation() first.",
+        }
+        return results
+
+    inv_host = getattr(client.active_investigation.manifest, "host", None)
+    opt_in = os.getenv("CROWDSENTINEL_OSQUERY_AUTOCAPTURE", "").strip().lower() in ("1", "true", "yes")
+    host_match = bool(inv_host) and bool(execution_host) and inv_host.strip().lower() == execution_host.strip().lower()
+    if not (opt_in or host_match):
+        results["capture_info"] = {
+            "captured": False,
+            "reason": (
+                f"osquery ran on the analyst workstation ({execution_host or 'local-mcp-host'}); "
+                f"not auto-capturing into investigation (host={inv_host or 'unset'}) to avoid "
+                "polluting the case with local-box accounts/processes. Set "
+                "CROWDSENTINEL_OSQUERY_AUTOCAPTURE=1 if this host IS the investigation target, "
+                "or add IoCs manually."
+            ),
         }
         return results
     try:

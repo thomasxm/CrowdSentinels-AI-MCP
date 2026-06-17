@@ -76,3 +76,32 @@ def test_no_args_still_errors_gracefully_is_callable_without_investigation():
         [{"severity_assessment": "low"}], "ctx"
     )
     assert report["timeline"] == []
+
+
+# ---------------------------------------------------------------------------
+# WS-1c — report de-noise: drop dict-ish/unknown identities, cap per-type floods
+# ---------------------------------------------------------------------------
+
+
+def test_report_drops_dictish_user_and_caps_volume():
+    analysis = {
+        "iocs_found": (
+            [{"type": "user", "value": "{'selinux': {'user': 'snap.amazon-ssm-agent'}}"}]
+            + [{"type": "user", "value": "unknown"}]
+            + [{"type": "user", "value": "root"}]
+            + [{"type": "registry_key", "value": f"HKLM\\Run\\k{i}"} for i in range(40)]
+        ),
+    }
+    report = _client().generate_investigation_report([analysis], "ctx")
+
+    users = [i["value"] for i in report["all_iocs"] if i["type"] == "user"]
+    assert users == ["root"]  # dict-ish + "unknown" dropped, real user kept
+
+    regs = [i for i in report["all_iocs"] if i["type"] == "registry_key"]
+    assert len(regs) == 25  # per-type cap
+    assert report["ioc_caps"]["registry_key"] == {"shown": 25, "total": 40}
+
+    # affected_users must not carry the junk identities
+    assert all("{" not in u and u.lower() != "unknown" for u in report["affected_users"])
+    # capping is disclosed in the executive summary
+    assert "capped" in report["executive_summary"]

@@ -147,3 +147,38 @@ def test_projected_flat_key_event_round_trips_into_analyse():
     )
     techs = res.get("mitre_attack_techniques", [])
     assert any(t["technique_id"] == "T1059" for t in techs), techs
+
+
+# ---------------------------------------------------------------------------
+# WS-1a — a nested object (auditd `user`) must never be stringified into an IoC
+# ---------------------------------------------------------------------------
+
+
+def test_get_nested_rejects_dict_value_keeps_scalar_subpath():
+    ex = SmartExtractor()
+    event = {"user": {"name": "root", "selinux": {"user": "snap.amazon-ssm-agent"}}}
+    # The bare object used to be str()'d into "{'name': 'root', ...}" and stored as a USER IoC.
+    assert ex._get_nested(event, "user") is None
+    # The scalar subpath still resolves.
+    assert ex._get_nested(event, "user.name") == "root"
+
+
+def test_is_valid_ioc_rejects_stringified_dict_identity():
+    ex = SmartExtractor()
+    assert ex._is_valid_ioc("{'selinux': {'user': 'x'}}", IoCType.USER) is False
+    assert ex._is_valid_ioc("{'name': 'h'}", IoCType.HOSTNAME) is False
+    assert ex._is_valid_ioc("root", IoCType.USER) is True
+
+
+def test_extract_from_auditd_nested_user_is_clean():
+    from src.storage.models import SourceType
+
+    ex = SmartExtractor()
+    event = {
+        "event": {"module": "auditd"},
+        "user": {"name": "root", "selinux": {"user": "snap.amazon-ssm-agent"}},
+    }
+    iocs = ex._extract_from_event(event, SourceType.ELASTICSEARCH, "threat_hunt_search", None)
+    users = [i.value for i in iocs if i.type == IoCType.USER]
+    assert "root" in users
+    assert all("{" not in v and "amazon-ssm-agent" not in v for v in users)

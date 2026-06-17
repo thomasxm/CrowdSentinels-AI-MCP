@@ -552,6 +552,44 @@ class IoCAnalysisClient(SearchClientBase):
                 best = (sev or "low").lower()
         return best
 
+    @staticmethod
+    def _scrub_and_cap_iocs(all_iocs: list[dict], per_type_cap: int = 25) -> tuple[list[dict], dict]:
+        """De-noise the aggregated IoC list (WS-1c).
+
+        Two problems this fixes in the report:
+          1. Junk identity values — a stringified object captured as a user/hostname
+             (e.g. auditd's nested ``user`` rendered as "{'selinux': {...}}") or a bare
+             "unknown" — get dropped.
+          2. Benign bulk-enumeration floods (e.g. 53 registry_key rows) inflate the
+             headline and bury the ~12 curated attacker indicators. Each IoC type is
+             capped at ``per_type_cap`` and the dropped count is recorded.
+
+        Returns ``(kept, caps)`` where ``caps`` maps an IoC type to
+        ``{"shown": n, "total": m}`` for any type that exceeded the cap.
+        """
+        identity_types = {"user", "hostname"}
+        cleaned: list[dict] = []
+        for ioc in all_iocs:
+            t = ioc.get("type")
+            v = str(ioc.get("value", ""))
+            if t in identity_types and ("{" in v or "}" in v or v.strip().lower() in ("", "unknown")):
+                continue
+            cleaned.append(ioc)
+
+        by_type: dict[str, list[dict]] = {}
+        for ioc in cleaned:
+            by_type.setdefault(ioc.get("type", "?"), []).append(ioc)
+
+        kept: list[dict] = []
+        caps: dict[str, dict] = {}
+        for t, items in by_type.items():
+            if len(items) > per_type_cap:
+                caps[t] = {"shown": per_type_cap, "total": len(items)}
+                kept.extend(items[:per_type_cap])
+            else:
+                kept.extend(items)
+        return kept, caps
+
     def generate_investigation_report(
         self,
         analysis_results: list[dict],
@@ -720,6 +758,20 @@ class IoCAnalysisClient(SearchClientBase):
                 {"technique_id": tid, "technique_name": tid, "tactic": self._tactic_for(tid), "count": 1}
             )
 
+        # De-noise (WS-1c): drop dict-ish/unknown identity values and cap each IoC
+        # type so a benign bulk-enumeration flood can't bury the curated attacker set
+        # or inflate the headline ("599 IoCs / 83 users"). Curated attacker sets are
+        # small, so a generous per-type cap keeps every real indicator.
+        report["all_iocs"], report["ioc_caps"] = self._scrub_and_cap_iocs(report["all_iocs"])
+        report["affected_users"] = {
+            u
+            for u in report["affected_users"]
+            if "{" not in str(u) and "}" not in str(u) and str(u).strip().lower() not in ("", "unknown")
+        }
+        report["affected_hosts"] = {
+            h for h in report["affected_hosts"] if "{" not in str(h) and "}" not in str(h)
+        }
+
         # Convert sets to lists for JSON serialization
         report["affected_hosts"] = list(report["affected_hosts"])
         report["affected_users"] = list(report["affected_users"])
@@ -809,7 +861,12 @@ class IoCAnalysisClient(SearchClientBase):
                 t = ioc.get("type", "?")
                 ioc_types[t] = ioc_types.get(t, 0) + 1
             breakdown = ", ".join(f"{c} {t}(s)" for t, c in sorted(ioc_types.items(), key=lambda kv: -kv[1]))
-            sentences.append(f"{len(report['all_iocs'])} indicator(s) of compromise were identified ({breakdown}).")
+            ioc_sentence = f"{len(report['all_iocs'])} indicator(s) of compromise were identified ({breakdown})"
+            caps = report.get("ioc_caps") or {}
+            if caps:
+                capped = "; ".join(f"{t}: showing {c['shown']} of {c['total']}" for t, c in sorted(caps.items()))
+                ioc_sentence += f" — high-volume types capped ({capped})"
+            sentences.append(ioc_sentence + ".")
 
         # MITRE ATT&CK
         if report.get("all_techniques"):

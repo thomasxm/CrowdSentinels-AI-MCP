@@ -50,7 +50,11 @@ class OsqueryTools:
         # indicators; the response only carries one page so a large dump can't
         # blow the 32KB tool-response cap.
         wrapped = {"data": rows, "total_hits": total, "source": "osquery", "tool": tool_name}
-        captured = auto_capture_osquery_results(wrapped, tool_name, description)
+        # osquery runs locally; pass the execution host so auto-capture can refuse to
+        # pollute a remote-host investigation with analyst-box accounts/processes.
+        captured = auto_capture_osquery_results(
+            wrapped, tool_name, description, execution_host=res.get("executed_on")
+        )
 
         # Carry the execution target through so callers can never mistake a local-host
         # osquery result for endpoint validation of an investigated (remote) victim.
