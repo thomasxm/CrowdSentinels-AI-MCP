@@ -88,3 +88,33 @@ def test_suggest_log_sources_windows_unaffected():
     assert _suggested_log_sources({"Security": 50}, {}, {}, {}) == {"builtin"}
     assert "sysmon" in _suggested_log_sources({"Microsoft-Windows-Sysmon/Operational": 1}, {}, {}, {})
     assert _suggested_log_sources({"unknown": 100}, {"unknown": 100}, {"unknown": 100}, {"unknown": 100}) == set()
+
+
+# --- PR-A quick wins ---------------------------------------------------------
+
+
+def test_search_rules_limit_surfaces_full_auditbeat_pack():
+    """WS-4a: the old hardcoded per-source limit=5 returned 5 of 10 auditbeat
+    rules. suggest_rules_for_data now passes max_rules_per_source (default 25)."""
+    rl = _load()
+    assert len(rl.search_rules(platform="linux", log_source="auditbeat", limit=5)) == 5
+    assert len(rl.search_rules(platform="linux", log_source="auditbeat", limit=25)) == 10
+
+
+def test_t1140_excludes_ssm_agent_self_decode():
+    """WS-2a: base64-decode rule must exclude amazon-ssm-agent's own payloads
+    while still matching a real base64 -d."""
+    rl = _load()
+    q = rl.rules["linux_auditbeat_lnx_auditd_t1140_base64_decode_lucene"].query
+    assert "process.name:base64" in q
+    assert "NOT" in q and "amazon" in q and "ssm" in q
+
+
+def test_t1082_requires_tmp_staging_signal():
+    """WS-2b: system-info rule keeps the clean sysinfo.cache branch but now
+    requires a tmp/staging path for the bare-recon branch (kills the
+    unattended-upgrade lsb_release/uname flood)."""
+    rl = _load()
+    q = rl.rules["linux_auditbeat_lnx_auditd_t1082_system_info_to_tmp_lucene"].query
+    assert "sysinfo.cache" in q
+    assert "tmp" in q

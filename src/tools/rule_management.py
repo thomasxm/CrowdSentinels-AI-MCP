@@ -735,7 +735,7 @@ class RuleManagementTools:
                 }
 
         @mcp.tool()
-        def suggest_rules_for_data(index: str, sample_size: int = 100) -> dict:
+        def suggest_rules_for_data(index: str, sample_size: int = 100, max_rules_per_source: int = 25) -> dict:
             """
             Analyze your data and suggest applicable detection rules.
 
@@ -746,6 +746,9 @@ class RuleManagementTools:
             Args:
                 index: Index pattern to analyze (e.g., "winlogbeat-*")
                 sample_size: Number of events to sample (default: 100)
+                max_rules_per_source: Max rules returned per matched log_source
+                    (default: 25). The previous hardcoded 5 hid most of an
+                    applicable pack (e.g. returned 5 of the 10 auditbeat rules).
 
             Returns:
                 Dictionary containing:
@@ -822,7 +825,9 @@ class RuleManagementTools:
                 # Get rules for suggested log sources
                 suggested_rules = []
                 for log_source in suggested_log_sources:
-                    rules = self.rule_loader.search_rules(platform=platform, log_source=log_source, limit=5)
+                    rules = self.rule_loader.search_rules(
+                        platform=platform, log_source=log_source, limit=max_rules_per_source
+                    )
                     for rule in rules:
                         suggested_rules.append(
                             {

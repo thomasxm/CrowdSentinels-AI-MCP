@@ -1,1 +1,1 @@
-event.module:auditd AND (process.name:(uname OR hostnamectl OR lscpu OR lsb_release) OR process.args:*sysinfo.cache* OR (process.name:cat AND process.args:"/etc/os-release"))
+event.module:auditd AND (process.args:*sysinfo.cache* OR ((process.name:(uname OR hostnamectl OR lscpu OR lsb_release) OR (process.name:cat AND process.args:"/etc/os-release")) AND process.args:(*\/tmp\/* OR *\/var\/tmp\/* OR *\/dev\/shm\/*)))

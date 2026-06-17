@@ -1,5 +1,6 @@
 """Asset Discovery Client for extracting and storing index metadata."""
 
+import fnmatch
 import json
 from datetime import datetime, timezone
 
@@ -53,8 +54,10 @@ class AssetDiscoveryClient(SearchClientBase):
             for idx in indices_raw:
                 index_name = idx.get("index")
 
-                # Skip system indices
-                if index_name.startswith("."):
+                # Skip ES internal system indices but keep data stream backing
+                # indices (.ds-*) so data-stream-backed sources like auditbeat-*
+                # are discoverable by get_index_metadata / get_indices_by_type.
+                if index_name.startswith(".") and not index_name.startswith(".ds-"):
                     continue
 
                 # Get detailed index information
@@ -274,13 +277,25 @@ class AssetDiscoveryClient(SearchClientBase):
         return matching_indices
 
     def get_index_metadata(self, index_pattern: str) -> dict | None:
-        """Get metadata for a specific index pattern."""
+        """Get metadata for a specific index pattern.
+
+        Asset names are stored as concrete indices — for data streams that means
+        the backing index (``.ds-auditbeat-8.x-...``), not the friendly alias.
+        A ``*`` in ``index_pattern`` is treated as a wildcard, so the canonical
+        ``auditbeat-*`` form resolves the same backing index as bare ``auditbeat``
+        (plain substring matching missed ``auditbeat-*`` because the literal ``*``
+        is not a substring of the backing-index name).
+        """
         assets = self.get_saved_assets()
         if not assets:
             return None
 
+        # Literal stem (wildcards stripped) lets "auditbeat-*" match the
+        # ".ds-auditbeat-*" backing index; fnmatch handles glob-style names too.
+        stem = index_pattern.replace("*", "")
         for idx in assets.get("indices", []):
-            if index_pattern in idx["name"] or idx["name"] in index_pattern:
+            name = idx["name"]
+            if (stem and (stem in name or name in stem)) or fnmatch.fnmatch(name, index_pattern):
                 return idx.get("metadata")
 
         return None
