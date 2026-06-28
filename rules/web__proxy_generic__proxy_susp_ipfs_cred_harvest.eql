@@ -1,1 +1,1 @@
-any where cs-uri regex~ "(?i)(ipfs\.io\/|ipfs\.io\s).+\..+@.+\.[a-z]+"
+any where url.query regex~ "(ipfs\\.io/|ipfs\\.io\\s).+\\..+@.+\\.[a-z]+"

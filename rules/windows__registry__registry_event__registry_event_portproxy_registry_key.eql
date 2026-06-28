@@ -1,1 +1,1 @@
-any where registry.path:"*\\Services\\PortProxy\\v4tov4\\tcp\*"
+any where registry.path:"*\\Services\\PortProxy\\v4tov4\\tcp\\*"

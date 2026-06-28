@@ -1,1 +1,1 @@
-any where file.path:"*\\inetpub\\logs\\LogFiles\*" and file.path:"*.log"
+any where file.path:"*\\inetpub\\logs\\LogFiles\\*" and file.path:"*.log"

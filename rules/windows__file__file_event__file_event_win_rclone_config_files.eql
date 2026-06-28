@@ -1,1 +1,1 @@
-any where file.path:"*:\\Users\*" and file.path:"*\\.config\\rclone\*"
+any where file.path:"*:\\Users\\*" and file.path:"*\\.config\\rclone\\*"

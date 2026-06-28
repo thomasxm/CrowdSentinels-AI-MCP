@@ -1,1 +1,1 @@
-any where process.command_line:"*copy *" and process.command_line:"*\\\?\\GLOBALROOT\\Device\\HarddiskVolumeShadowCopy*"
+any where process.command_line:"*copy *" and process.command_line:"*\\\\?\\GLOBALROOT\\Device\\HarddiskVolumeShadowCopy*"

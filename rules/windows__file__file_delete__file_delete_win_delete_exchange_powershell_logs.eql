@@ -1,1 +1,1 @@
-any where file.path:"\\Logging\\CmdletInfra\\LocalPowerShell\\Cmdlet\*" and file.path:"*_Cmdlet_*"
+any where file.path:"\\Logging\\CmdletInfra\\LocalPowerShell\\Cmdlet\\*" and file.path:"*_Cmdlet_*"
