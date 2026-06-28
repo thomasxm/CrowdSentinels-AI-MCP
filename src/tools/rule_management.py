@@ -2,6 +2,52 @@
 
 from fastmcp import FastMCP
 
+from src.utils import sanitize_ip_field_wildcards
+
+# --- execute_multiple_rules batch-summary tuning --------------------------------------------
+# A batch over many rules must NOT embed full _source docs per hit — 10 rules x 50 auditd docs
+# overflowed the 32 KB response cap and got lossily truncated. Instead the batch returns exact
+# counts + distinct IoCs aggregated across ALL matching events + a small DEDUPLICATED sample.
+# Because the IoC lists come from ES terms aggregations (which see every hit, not just the
+# fetched window), a unique indicator can never be buried under a flood of repeated events.
+_IOC_AGG_FIELDS = (
+    "destination.ip",
+    "source.ip",
+    "process.name",
+    "process.executable",
+    "user.name",
+    "file.path",
+)
+# Compact per-event projection for the readable (deduplicated) sample.
+_IOC_SOURCE_FIELDS = (
+    "@timestamp",
+    "host.name",
+    "user.name",
+    "process.name",
+    "process.executable",
+    "process.title",
+    "process.args",
+    "process.command_line",
+    "destination.ip",
+    "destination.port",
+    "source.ip",
+    "file.path",
+    "event.action",
+    "event.code",
+    "winlog.event_data.CommandLine",
+    "winlog.event_data.Image",
+)
+_BATCH_SAMPLE_CAP = 5  # distinct sample events embedded per rule
+_IOC_BUCKET_SIZE = 25  # distinct values kept per IoC field
+_MAX_ERROR_CHARS = 400  # cap per-rule error text so a batch of broken rules can't overflow the cap
+
+
+def _clip_error(msg) -> str:
+    """Clip a per-rule error to keep the batch response bounded. ES verification/parsing
+    exceptions can be multi-KB (and repeated), which would re-overflow the response cap."""
+    text = str(msg)
+    return text if len(text) <= _MAX_ERROR_CHARS else text[:_MAX_ERROR_CHARS] + " …[truncated]"
+
 
 def _field(source: dict, path: str):
     """Read an ECS field that may be stored NESTED ({"host":{"os":{"type":...}}}) OR as a flat
@@ -122,6 +168,141 @@ class RuleManagementTools:
             return result
         except Exception as e:
             return {"error": f"Failed to execute rule {rule_id}: {e}"}
+
+    @staticmethod
+    def _compact_hit(hit: dict) -> dict:
+        """Flatten an ES hit to the few huntable dotted fields, normalising the command line
+        across schemas (auditd uses process.title/args; winlog uses event_data.CommandLine)."""
+        if not isinstance(hit, dict):
+            return {}
+        src = hit.get("_source", hit)
+
+        def g(path: str):
+            cur = src
+            for part in path.split("."):
+                if isinstance(cur, dict):
+                    cur = cur.get(part)
+                else:
+                    return None
+            return cur
+
+        flat = {}
+        for f in (
+            "@timestamp",
+            "host.name",
+            "user.name",
+            "process.name",
+            "process.executable",
+            "destination.ip",
+            "destination.port",
+            "source.ip",
+            "file.path",
+            "event.action",
+            "event.code",
+        ):
+            v = g(f)
+            if v is not None:
+                flat[f] = v
+        cmd = g("process.command_line") or g("process.title") or g("winlog.event_data.CommandLine")
+        if cmd is None:
+            args = g("process.args")
+            if isinstance(args, list):
+                cmd = " ".join(str(a) for a in args)
+        if cmd is not None:
+            flat["command"] = cmd
+        return flat
+
+    def _summarize_rule_match(self, rule, index: str, timeframe_minutes: int | None, max_results_per_rule: int) -> dict:
+        """Run one rule and return a COMPACT, coverage-preserving summary: exact hit count,
+        distinct IoCs aggregated across ALL matching events, and a small deduplicated sample.
+        Never embeds full _source docs, so the batch response stays well under the size cap."""
+        tf = timeframe_minutes if (timeframe_minutes and timeframe_minutes > 0) else None
+        sample_pool = min(max(max_results_per_rule, 1), 200)
+        base = {"rule_name": rule.display_name, "mitre_tactics": list(rule.mitre_tactics)}
+        distinct: dict = {}
+
+        if rule.rule_type == "lucene":
+            query = sanitize_ip_field_wildcards(rule.query)
+            flt = [{"range": {"@timestamp": {"gte": f"now-{tf}m"}}}] if tf else []
+            body = {
+                "size": sample_pool,
+                "track_total_hits": True,
+                "_source": list(_IOC_SOURCE_FIELDS),
+                "query": {"bool": {"must": [{"query_string": {"query": query}}], "filter": flt}},
+                "sort": [{"@timestamp": {"order": "desc"}}],
+                "aggs": {f"ioc__{f}": {"terms": {"field": f, "size": _IOC_BUCKET_SIZE}} for f in _IOC_AGG_FIELDS},
+            }
+            try:
+                res = self.search_client.search_documents(index=index, body=body, raw=True)
+            except Exception:
+                # A field mapped non-aggregatable in this index can 400 the agg query; retry
+                # without aggs so exact counts + sample still come back.
+                body.pop("aggs", None)
+                try:
+                    res = self.search_client.search_documents(index=index, body=body, raw=True)
+                except Exception as e:
+                    return {**base, "hits": 0, "error": _clip_error(f"rule search failed: {e}")}
+            hits_obj = res.get("hits") or {}
+            total = hits_obj.get("total")
+            exact = total.get("value", 0) if isinstance(total, dict) else (total or 0)
+            raw_hits = hits_obj.get("hits", [])
+            aggs = res.get("aggregations") or {}
+            for f in _IOC_AGG_FIELDS:
+                buckets = (aggs.get(f"ioc__{f}") or {}).get("buckets", [])
+                vals = [{"value": b["key"], "count": b["doc_count"]} for b in buckets if b.get("key") not in (None, "")]
+                if vals:
+                    distinct[f] = vals
+        else:  # eql — no aggregations available; dedup the returned sequence events
+            rr = self._execute_single_rule(rule_id=rule.rule_id, index=index, timeframe_minutes=tf or 0, size=sample_pool)
+            if "error" in rr:
+                return {**base, "hits": 0, "error": _clip_error(rr["error"])}
+            payload = rr.get("response") if isinstance(rr.get("response"), dict) else rr
+            exact = payload.get("total_hits", 0)
+            raw_hits = payload.get("events") or []
+
+        # Deduplicate the sample by IoC signature: a flood of identical events collapses to one,
+        # so the rare/distinct events are what survive into the capped sample.
+        seen: set = set()
+        sample: list = []
+        for h in raw_hits:
+            c = self._compact_hit(h)
+            sig = (
+                c.get("process.name"),
+                c.get("command"),
+                c.get("destination.ip"),
+                c.get("file.path"),
+                c.get("event.action"),
+                c.get("event.code"),
+            )
+            if sig in seen:
+                continue
+            seen.add(sig)
+            if len(sample) < _BATCH_SAMPLE_CAP:
+                sample.append(c)
+
+        # EQL has no aggs — derive distinct IoCs from the deduped pool as best-effort.
+        if rule.rule_type != "lucene":
+            tally: dict = {}
+            for h in raw_hits:
+                c = self._compact_hit(h)
+                for f in ("destination.ip", "source.ip", "process.name", "file.path"):
+                    v = c.get(f)
+                    if v:
+                        tally.setdefault(f, {})
+                        tally[f][v] = tally[f].get(v, 0) + 1
+            distinct = {
+                f: [{"value": k, "count": n} for k, n in sorted(v.items(), key=lambda kv: -kv[1])[:_IOC_BUCKET_SIZE]]
+                for f, v in tally.items()
+            }
+
+        out = {**base, "hits": exact, "distinct_iocs": distinct, "sample_events": sample}
+        if len(seen) > len(sample) or exact > len(raw_hits):
+            out["sample_note"] = (
+                f"sample shows {len(sample)} of {len(seen)} distinct event(s); distinct_iocs aggregate "
+                f"ALL {exact} matching events (no IoC is dropped). Use "
+                f"execute_detection_rule('{rule.rule_id}', '{index}') for the full event list."
+            )
+        return out
 
     def __init__(self, rule_loader, search_client):
         """
@@ -404,37 +585,29 @@ class RuleManagementTools:
             }
 
             for rule_id in rule_ids:
-                # Execute each rule via internal method (not MCP wrapper)
-                rule_result = self._execute_single_rule(
-                    rule_id=rule_id,
-                    index=index,
-                    timeframe_minutes=timeframe_minutes,
-                    size=max_results_per_rule,
-                )
-
                 results["total_rules_executed"] += 1
 
-                if "error" in rule_result:
+                rule = self.rule_loader.get_rule(rule_id)
+                if not rule:
                     results["failed_rules"] += 1
-                    results["results_by_rule"][rule_id] = {"error": rule_result["error"], "hits": 0}
-                else:
-                    # search_with_lucene nests results under "response"; eql_search returns
-                    # them flat. Read both shapes or EVERY Lucene rule reports 0 hits.
-                    payload = rule_result.get("response")
-                    if not isinstance(payload, dict):
-                        payload = rule_result
-                    hit_count = payload.get("total_hits", 0)
-                    results["total_hits"] += hit_count
+                    results["results_by_rule"][rule_id] = {"error": f"Rule not found: {rule_id}", "hits": 0}
+                    continue
 
+                # Coverage-preserving summary: exact count + distinct IoCs (aggregated over ALL
+                # matching events) + a small deduplicated sample. Avoids the old behaviour of
+                # embedding up to `max_results_per_rule` full _source docs per rule, which
+                # overflowed the 32 KB response cap and got lossily truncated.
+                summary = self._summarize_rule_match(rule, index, timeframe_minutes, max_results_per_rule)
+
+                if "error" in summary:
+                    results["failed_rules"] += 1
+                else:
+                    hit_count = summary.get("hits", 0)
+                    results["total_hits"] += hit_count
                     if hit_count > 0:
                         results["rules_with_findings"] += 1
 
-                    results["results_by_rule"][rule_id] = {
-                        "rule_name": rule_result.get("rule_info", {}).get("name", rule_id),
-                        "hits": hit_count,
-                        "events": (payload.get("events") or [])[:max_results_per_rule],
-                        "mitre_tactics": rule_result.get("rule_info", {}).get("mitre_tactics", []),
-                    }
+                results["results_by_rule"][rule_id] = summary
 
             return results
 

@@ -4,7 +4,7 @@ import logging
 
 from src.clients.base import SearchClientBase
 from src.clients.common.field_mapper import FieldMapper
-from src.utils import limit_response_size
+from src.utils import limit_response_size, sanitize_ip_field_wildcards
 
 logger = logging.getLogger(__name__)
 
@@ -442,6 +442,11 @@ class ThreatHuntingClient(SearchClientBase):
                 # Apply substitutions to the query
                 lucene_query = self.field_mapper.substitute_fields_lucene(lucene_query, available_fields)
 
+        # ip-typed fields reject wildcard terms (e.g. destination.ip:10.*) — rewrite to CIDR so a
+        # caller-supplied Lucene query never 400s. Central guard for the search_with_lucene tool
+        # AND every rule/internal path that funnels through this method.
+        lucene_query = sanitize_ip_field_wildcards(lucene_query)
+
         must_clauses = [{"query_string": {"query": lucene_query}}]
 
         if timeframe_minutes:
@@ -551,6 +556,11 @@ class ThreatHuntingClient(SearchClientBase):
                 query_text = self.field_mapper.substitute_fields_lucene(query_text, available_fields)
         except Exception as e:  # field-caps lookup is best-effort; never block the hunt
             self.logger.debug(f"field substitution skipped for {index}: {e}")
+
+        # Safety net: rewrite any ip-field wildcard term (e.g. destination.ip:10.*) to a CIDR
+        # mask. ES rejects wildcards on ip-typed fields with a 400, which would otherwise sink
+        # the entire prompt (and silently drop a triage stage, e.g. outbound-network/C2 hunting).
+        query_text = sanitize_ip_field_wildcards(query_text)
 
         must_clauses.append({"query_string": {"query": query_text}})
 

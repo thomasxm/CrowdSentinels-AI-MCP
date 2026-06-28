@@ -3,6 +3,7 @@
 from dataclasses import dataclass, field
 
 from src.clients.base import SearchClientBase
+from src.utils import sanitize_ip_field_wildcards
 
 
 @dataclass
@@ -185,10 +186,13 @@ class InvestigationPromptsClient(SearchClientBase):
                 "user.name",
                 "dns.question.name",
             ],
+            # ip-typed fields reject wildcard/prefix terms (10.*) — Elasticsearch only
+            # allows them on keyword/text/wildcard fields. Exclude RFC1918 ranges via CIDR
+            # masks instead (slashes quoted so query_string doesn't parse them as regex).
             query_template="""
 (network.direction:outbound OR
  event.category:network AND event.type:connection) AND
-NOT (destination.port:(80 OR 443 OR 53) AND destination.ip:(10.* OR 172.16.* OR 192.168.*))
+NOT (destination.port:(80 OR 443 OR 53) AND destination.ip:("10.0.0.0/8" OR "172.16.0.0/12" OR "192.168.0.0/16"))
             """.strip(),
             mitre_tactics=["command_and_control", "exfiltration"],
         ),
@@ -449,8 +453,10 @@ process.name:(mimikatz* OR procdump* OR dumpert* OR pwdump*)
             }
         }
 
-        # Add the prompt query
-        query["bool"]["must"].append({"query_string": {"query": prompt.query_template, "analyze_wildcard": True}})
+        # Add the prompt query (CIDR-sanitise ip-field wildcards so an ip-typed term never 400s).
+        query["bool"]["must"].append(
+            {"query_string": {"query": sanitize_ip_field_wildcards(prompt.query_template), "analyze_wildcard": True}}
+        )
 
         # Add additional filters if provided
         if additional_filters:
