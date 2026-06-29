@@ -1,0 +1,141 @@
+"""Version-aware ES|QL feature capability detection.
+
+Some ES|QL features are gated to newer Elasticsearch releases — e.g.
+``METADATA _score`` (relevance scoring in ES|QL) and full-text function option
+maps such as ``match(field, "x", {"fuzziness": "AUTO"})``. An older cluster
+rejects a query that uses them with a raw ``parsing_exception`` (a leaked parser
+stack trace), even though the query is perfectly valid on a newer cluster.
+
+Rather than trust a hard-coded "feature X needs ES Y.Z" table (exact GA versions
+are easy to get wrong and drift), we:
+
+1. detect which gated features a given query *uses* (pure regex on the query), and
+2. probe the LIVE cluster once with a tiny canary query per feature to learn
+   which it *supports*.
+
+A query that needs a feature the cluster lacks is then refused up front with a
+clear, structured message — the tool degrades gracefully and tells the analyst
+exactly why, instead of surfacing an opaque parse error. The probe is the source
+of truth (it asks the real cluster), so we never block a query the cluster could
+actually run.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+
+# A guaranteed-nonexistent index so canary probes never scan data. ES|QL parses
+# the query BEFORE resolving indices, so an unsupported feature still surfaces as
+# a parsing_exception; a supported feature gets past the parser and fails only on
+# index/column verification (which we read as "feature is supported").
+_CANARY_INDEX = "_crowdsentinel_esql_canary_does_not_exist"
+
+# Error fragments that mean the PARSER rejected the canary — i.e. the feature is
+# genuinely not available on this cluster (conclusive "unsupported").
+_UNSUPPORTED_MARKERS = (
+    "parsing_exception",
+    "token recognition error",
+    "unsupported metadata field",
+)
+
+# Error fragments that mean the probe could not get a clean answer (cluster busy
+# or unreachable), NOT that the feature is missing. These are INCONCLUSIVE: we
+# must not cache them as a verdict, or a momentarily-stressed cluster would
+# permanently disable gating. We re-probe on the next use instead.
+_INCONCLUSIVE_MARKERS = (
+    "circuit_breaking_exception",
+    "search_phase_execution",
+    "timeout",
+    "timed out",
+    "connection",
+    "unavailable",
+    "too many requests",
+    "429",
+    "502",
+    "503",
+    "504",
+)
+
+
+@dataclass(frozen=True)
+class ESQLFeature:
+    """A version-gated ES|QL feature: how to spot it, and how to probe for it."""
+
+    key: str  # stable identifier, e.g. "metadata_score"
+    label: str  # human-readable description
+    pattern: str  # regex that matches a query USING this feature
+    canary: str  # query whose only parse-risk is this feature
+    hint: str  # remediation guidance shown to the analyst
+
+    def used_by(self, query: str) -> bool:
+        """True if *query* uses this feature."""
+        if not query:
+            return False
+        return re.search(self.pattern, query) is not None
+
+
+# Ordered list of the gated features CrowdSentinel's hunting pack can contain.
+# Add new entries here as upstream rules adopt newer ES|QL syntax.
+ESQL_FEATURES: list[ESQLFeature] = [
+    ESQLFeature(
+        key="metadata_score",
+        label="METADATA _score (ES|QL relevance scoring)",
+        pattern=r"(?i)\bmetadata\b[^|\n]*\b_score\b",
+        canary=f"FROM {_CANARY_INDEX} METADATA _score | LIMIT 0",
+        hint=(
+            "`METADATA _score` is not available on this Elasticsearch version. "
+            "Upgrade the cluster, or use a hunt that does not rely on ES|QL scoring."
+        ),
+    ),
+    ESQLFeature(
+        key="fulltext_options_map",
+        label='full-text function options map, e.g. match(f, "x", {"fuzziness": "AUTO"})',
+        pattern=r"(?i)\b(?:match|qstr|kql)\s*\([^)]*\{",
+        canary=(
+            f'FROM {_CANARY_INDEX} | WHERE match(message, "x", {{"fuzziness": "AUTO"}}) | LIMIT 0'
+        ),
+        hint=(
+            "Full-text function option maps (the `{...}` argument) are not "
+            "available on this Elasticsearch version. Upgrade the cluster, or use "
+            "an exact/pattern match (e.g. RLIKE) instead of fuzzy full-text match."
+        ),
+    ),
+]
+
+
+def features_used(query: str) -> list[ESQLFeature]:
+    """Return the gated features a query uses (empty for ordinary queries)."""
+    return [f for f in ESQL_FEATURES if f.used_by(query)]
+
+
+def probe_outcome(error_text: str | None) -> str:
+    """Classify a canary probe result as 'supported' / 'unsupported' / 'inconclusive'.
+
+    Args:
+        error_text: the exception/error string from running a canary, or None if
+            the canary ran without error.
+
+    Returns:
+        - "supported": canary ran, or failed only on index/column verification
+          (it got past the parser, so the feature itself is fine).
+        - "unsupported": the parser rejected the canary (feature not on this ES).
+        - "inconclusive": the cluster was busy/unreachable; verdict unknown.
+    """
+    if not error_text:
+        return "supported"
+    low = error_text.lower()
+    if any(marker in low for marker in _UNSUPPORTED_MARKERS):
+        return "unsupported"
+    if any(marker in low for marker in _INCONCLUSIVE_MARKERS):
+        return "inconclusive"
+    return "supported"
+
+
+def feature_supported_from_error(error_text: str | None) -> bool:
+    """Fail-open boolean view of :func:`probe_outcome`.
+
+    True unless the parser conclusively rejected the feature — an inconclusive
+    probe reads as supported for THIS call so we never wrongly block a query.
+    """
+    return probe_outcome(error_text) != "unsupported"

@@ -8,6 +8,12 @@ from datetime import datetime, timezone
 from typing import Any
 
 from src.clients.base import SearchClientBase
+from src.clients.common.esql_capabilities import (
+    ESQL_FEATURES,
+    ESQLFeature,
+    features_used,
+    probe_outcome,
+)
 from src.clients.common.field_mapper import FieldMapper
 
 logger = logging.getLogger(__name__)
@@ -80,6 +86,7 @@ class ESQLClient(SearchClientBase):
         self._version_checked = False
         self._esql_supported = False
         self._es_version = None
+        self._capabilities: dict[str, bool] | None = None  # gated-feature support, probed once
         self._execution_history: list[QueryExecution] = []
         self._index_cache: dict[str, list[str]] = {}  # Cache discovered indices
 
@@ -128,6 +135,94 @@ class ESQLClient(SearchClientBase):
             raise
         except Exception as e:
             raise ESQLNotSupportedError(f"Failed to check Elasticsearch version: {str(e)}")
+
+    # =========================================================================
+    # Version-aware feature gating
+    # =========================================================================
+
+    def detect_capabilities(self) -> dict[str, bool]:
+        """Probe the live cluster ONCE for each version-gated ES|QL feature.
+
+        Runs a tiny canary query per feature and records whether the cluster's
+        parser accepts it. Cached for the client's lifetime. Fails open: any
+        non-parser error (or a probe that cannot run) is read as "supported", so
+        we never block a query the cluster could actually execute.
+
+        Returns:
+            Mapping of feature key -> supported (bool).
+        """
+        if self._capabilities is not None:
+            return self._capabilities
+
+        # Best-effort version capture so messages can name the cluster version.
+        if not self._version_checked:
+            try:
+                self.check_version()
+            except Exception:
+                pass
+
+        caps: dict[str, bool] = {}
+        all_conclusive = True
+        for feat in ESQL_FEATURES:
+            try:
+                self.client.esql.query(query=feat.canary, format="json")
+                caps[feat.key] = True  # parsed and ran -> supported
+            except Exception as e:
+                outcome = probe_outcome(str(e))
+                caps[feat.key] = outcome != "unsupported"  # fail open on inconclusive
+                if outcome == "inconclusive":
+                    all_conclusive = False
+
+        # Only cache a CONCLUSIVE verdict. If the cluster was busy/unreachable
+        # during probing, leave the cache unset so a later call re-probes — a
+        # momentarily-stressed cluster must not permanently disable gating.
+        if all_conclusive:
+            self._capabilities = caps
+            logger.info(f"ES|QL feature capabilities for ES {self._es_version}: {caps}")
+        else:
+            logger.info(
+                "ES|QL capability probe inconclusive (cluster busy/unreachable); "
+                "gating deferred, will re-probe on next use"
+            )
+        return caps
+
+    def incompatible_features(self, query: str) -> list[ESQLFeature]:
+        """Gated features a query uses that this cluster does NOT support.
+
+        Returns an empty list for ordinary queries (no probe is performed unless
+        the query actually uses a gated feature, so normal queries pay no cost).
+        """
+        used = features_used(query)
+        if not used:
+            return []
+        caps = self.detect_capabilities()
+        return [f for f in used if not caps.get(f.key, True)]
+
+    def _incompatible_result(self, feats: list[ESQLFeature], raw_error: str | None = None) -> dict[str, Any]:
+        """Build a structured, analyst-friendly 'feature not supported' result."""
+        labels = [f.label for f in feats]
+        result: dict[str, Any] = {
+            "error": (
+                f"This ES|QL query uses feature(s) not supported by your "
+                f"Elasticsearch cluster (version {self._es_version or 'unknown'}): "
+                f"{'; '.join(labels)}."
+            ),
+            "incompatible": True,
+            "cluster_version": self._es_version,
+            "unsupported_features": [
+                {"key": f.key, "label": f.label, "hint": f.hint} for f in feats
+            ],
+            "suggestion": (
+                "Run this hunt against a newer Elasticsearch cluster, or choose an "
+                "alternative hunt. The query itself is valid for newer ES versions."
+            ),
+            "hits_count": 0,
+            "tokens_used": 0,
+            "results": [],
+        }
+        if raw_error:
+            result["raw_error"] = raw_error
+        return result
 
     # =========================================================================
     # Adaptive Index Resolution
@@ -645,6 +740,13 @@ class ESQLClient(SearchClientBase):
         if not self._version_checked:
             self.check_version()
 
+        # Version-aware gate: refuse queries that need features this cluster lacks
+        # BEFORE hitting ES, so the analyst gets a clear reason instead of a raw
+        # parser error. Only queries that use a gated feature trigger a probe.
+        incompatible = self.incompatible_features(query)
+        if incompatible:
+            return self._incompatible_result(incompatible)
+
         import time
 
         start_time = time.time()
@@ -685,6 +787,14 @@ class ESQLClient(SearchClientBase):
                     "results": [],
                 }
             if "parsing_exception" in error_msg.lower() or "verification_exception" in error_msg.lower():
+                # Reactive fallback: if the parser rejected a query that uses a
+                # gated feature, report it as a version-incompatibility (clear and
+                # actionable) rather than a raw syntax error. Defends against any
+                # feature the proactive probe didn't cover.
+                if "parsing_exception" in error_msg.lower():
+                    used = features_used(query)
+                    if used:
+                        return self._incompatible_result(used, raw_error=error_msg)
                 return {"error": f"ES|QL syntax error: {error_msg}", "hits_count": 0, "tokens_used": 0, "results": []}
             return {"error": f"ES|QL execution failed: {error_msg}", "hits_count": 0, "tokens_used": 0, "results": []}
 
