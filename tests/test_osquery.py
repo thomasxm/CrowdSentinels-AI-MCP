@@ -115,6 +115,19 @@ def test_live_query_rejects_unsafe_without_running():
     assert res["success"] is False and "unsafe" in res["error"].lower()
 
 
+def test_live_query_falls_back_to_local_when_fleet_unimplemented():
+    # Fleet env set (mode=='fleet') but a local osqueryi exists: live_query must use the
+    # local binary rather than returning "Fleet live query not implemented".
+    env = {"OSQUERY_FLEET_URL": "https://fleet", "OSQUERY_FLEET_TOKEN": "t"}
+    with patch.dict(os.environ, env), patch("shutil.which", return_value="/usr/bin/osqueryi"):
+        client = OsqueryClient()
+        assert client.mode == "fleet"  # mode property is intentionally unchanged
+        with patch.object(client, "_local_query", return_value={"success": True, "data": []}) as lq:
+            res = client.live_query("SELECT name FROM processes")
+        lq.assert_called_once()
+        assert res["success"] is True
+
+
 # ---------------------------------------------------------------------------
 # extract_iocs_from_osquery (RED until implemented)
 # ---------------------------------------------------------------------------

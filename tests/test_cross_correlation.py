@@ -200,3 +200,54 @@ def test_clientside_blocks_collect_once_not_per_ioc():
     _, vr = _run_correlate(correlate, tools, services, [{"DisplayName": "svc0"}])
     svc_calls = [c for c in vr.collect_realtime.call_args_list if c.args[1] == "Windows.System.Services"]
     assert len(svc_calls) == 1, f"expected 1 services collection for 5 IoCs, got {len(svc_calls)}"
+
+
+def test_scheduled_task_collects_base_artifact_with_analysis_scope():
+    # collect_client collects by BASE artifact name; the named source is selected via the
+    # result_scope arg. Passing "…/Analysis" as the artifact collects a non-existent
+    # artifact, so scheduled-task IoCs are never confirmed.
+    tools, correlate = _register_correlate()
+    rows = [{"OSPath": "\\EvilTask", "Command": "evil.exe"}]
+    _, vr = _run_correlate(correlate, tools, [IoC(type=IoCType.SCHEDULED_TASK, value="EvilTask")], rows)
+    task_calls = [c for c in vr.collect_realtime.call_args_list if "TaskScheduler" in c.args[1]]
+    assert task_calls, "no TaskScheduler collection call"
+    call = task_calls[0]
+    assert call.args[1] == "Windows.System.TaskScheduler", f"must collect base artifact, got {call.args[1]!r}"
+    # result_scope is the 5th positional arg
+    assert len(call.args) >= 5 and call.args[4] == "/Analysis", f"must read /Analysis source, got {call.args}"
+
+
+# ---------------------------------------------------------------------------
+# endpoint_hunt_from_ioc — client_id handling
+# ---------------------------------------------------------------------------
+
+
+def _register_endpoint_hunt():
+    from src.tools.cross_correlation import CrossCorrelationTools
+
+    tools = CrossCorrelationTools()
+    captured: dict = {}
+
+    def mock_tool(*a, **k):
+        def deco(func):
+            captured[func.__name__] = func
+            return func
+
+        return deco
+
+    mcp = MagicMock()
+    mcp.tool = mock_tool
+    tools.register_tools(mcp)
+    return tools, captured["endpoint_hunt_from_ioc"]
+
+
+def test_endpoint_hunt_invalid_client_id_returns_clean_error():
+    # An empty/invalid client_id makes collect_realtime raise ValueError (the C.xxxx
+    # sanitizer). The tool must return a clean error dict, not let it propagate.
+    tools, hunt = _register_endpoint_hunt()
+    vr = MagicMock()
+    vr.collect_realtime = AsyncMock(side_effect=ValueError("Invalid client_id format: ''"))
+    with patch.object(tools, "_get_vr_client", return_value=vr):
+        out = asyncio.run(hunt(ioc_value="evil.exe", ioc_type="process", client_id=""))
+    assert isinstance(out, dict) and "error" in out, out
+    assert "client_id" in out["error"].lower(), out["error"]

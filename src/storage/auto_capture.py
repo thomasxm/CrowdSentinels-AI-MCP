@@ -336,6 +336,12 @@ def auto_capture_osquery_results(
     return results
 
 
+# threat_hunt_search's aggregation keys don't all equal IoCType values: it emits
+# "command_line" but the enum value is "commandline". Without this alias those
+# high-signal command-line TTPs silently fall into IoCType.OTHER and lose classification.
+_GROUPED_IOC_KEY_ALIASES = {"command_line": "commandline"}
+
+
 def capture_grouped_iocs(grouped: Any, source_tool: str = "threat_hunt_search") -> int:
     """Persist aggregation-derived IoCs (grouped by type) to the active investigation.
 
@@ -355,8 +361,10 @@ def capture_grouped_iocs(grouped: Any, source_tool: str = "threat_hunt_search") 
 
     ioc_objs: list[IoC] = []
     for type_str, entries in grouped.items():
+        key = str(type_str).lower()
+        key = _GROUPED_IOC_KEY_ALIASES.get(key, key)
         try:
-            ioc_type = IoCType(str(type_str).lower())
+            ioc_type = IoCType(key)
         except ValueError:
             ioc_type = IoCType.OTHER
         for entry in entries or []:

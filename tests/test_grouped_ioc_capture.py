@@ -27,6 +27,25 @@ def test_capture_grouped_iocs_persists_aggregation_iocs():
     assert {i.type for i in iocs} == {IoCType.USER, IoCType.PROCESS}
 
 
+def test_capture_grouped_iocs_maps_command_line_to_commandline():
+    # threat_hunt_search emits the key "command_line" (smart_search), but IoCType's value
+    # is "commandline" — without normalization these high-signal TTPs fall into OTHER.
+    client = MagicMock()
+    client.active_investigation = MagicMock()
+    captured = {}
+
+    def _add(iocs, **k):
+        captured["iocs"] = iocs
+        return len(iocs)
+
+    client.add_iocs.side_effect = _add
+    grouped = {"command_line": [{"value": "powershell -enc AAAA", "priority": 6}]}
+    with patch("src.storage.auto_capture.get_client", return_value=client):
+        capture_grouped_iocs(grouped, source_tool="threat_hunt_search")
+    types = {i.type for i in captured["iocs"]}
+    assert types == {IoCType.COMMANDLINE}, types
+
+
 def test_capture_grouped_iocs_no_investigation_returns_zero():
     client = MagicMock()
     client.active_investigation = None

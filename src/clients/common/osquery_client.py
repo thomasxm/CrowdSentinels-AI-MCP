@@ -129,7 +129,10 @@ class OsqueryClient:
         except ValueError as exc:
             return {"error": f"rejected unsafe SQL: {exc}", "success": False}
 
-        if self.mode == "local":
+        # Prefer a local osqueryi whenever one exists — even in Fleet-configured
+        # environments — since the Fleet live-query path is not implemented yet.
+        # Without this, setting OSQUERY_FLEET_* made every osquery tool unusable.
+        if self.binary:
             return self._local_query(sql)
         if self.mode == "fleet":
             return {"error": "Fleet live query not implemented; set local osqueryi for now.",

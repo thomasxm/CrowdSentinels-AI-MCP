@@ -254,11 +254,15 @@ class CrossCorrelationTools:
             # client-side by name against it (Analysis source: OSPath holds the task path).
             if not is_linux and task_iocs:
                 try:
+                    # collect_client collects by BASE artifact name; the named source is
+                    # selected via result_scope ("/Analysis") — NOT by suffixing the artifact
+                    # (that would collect a non-existent artifact and confirm nothing).
                     task_results = await vr_client.collect_realtime(
                         client_id,
-                        "Windows.System.TaskScheduler/Analysis",
+                        "Windows.System.TaskScheduler",
                         "",
                         "OSPath,Command,Arguments,Mtime",
+                        "/Analysis",
                     )
                     for ioc in task_iocs[:10]:
                         checked["scheduled_tasks"] += 1
@@ -467,12 +471,13 @@ class CrossCorrelationTools:
 
             Takes one SIEM IoC and runs the matching Velociraptor artefact on the
             endpoint, capturing any matches to the ACTIVE investigation (call
-            create_investigation first). An empty client_id targets the fleet (4b).
+            create_investigation first).
 
             Args:
                 ioc_value: The IoC value (hash, process name, IP, or file path).
                 ioc_type: One of 'hash', 'process', 'ip', 'file_path'.
-                client_id: Velociraptor client ID; empty = fleet-wide hunt.
+                client_id: Velociraptor client ID (C.xxxx). Required — a specific
+                    endpoint must be named (fleet-wide hunt is not supported here).
 
             Returns:
                 Endpoint matches for the IoC, captured to the active investigation.
@@ -493,6 +498,13 @@ class CrossCorrelationTools:
             client = tools_instance._get_vr_client()
             try:
                 rows = await client.collect_realtime(client_id, artefact, param, fields)
+            except ValueError as e:
+                return {
+                    "error": (
+                        f"Invalid client_id for endpoint hunt: {e}. Provide a specific "
+                        f"C.xxxx client_id (fleet-wide hunt is not supported here)."
+                    )
+                }
             except RuntimeError as e:
                 return {"error": f"gRPC error during endpoint hunt: {e}"}
             captured = auto_capture_velociraptor_results(
