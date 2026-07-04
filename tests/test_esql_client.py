@@ -265,6 +265,21 @@ def test_clean_query():
         result3 = client._clean_query(query3)
         assert "  " not in result3  # No double spaces
         print("  Whitespace normalized: PASS")
+
+        # Regression: '//' INSIDE a string literal must be preserved. The old
+        # `re.sub(r"//.*", "", q)` truncated the line at the first '//', corrupting
+        # http:// URLs and (...)://-style regex into parser errors.
+        query4 = 'FROM logs-* | WHERE url like "*=http://*" or url like "*=https://*"'
+        result4 = client._clean_query(query4)
+        assert 'http://' in result4 and 'https://' in result4, result4
+        assert result4.count('"') == query4.count('"'), "string literal was truncated"
+
+        # A real // comment on a line that ALSO precedes a string is still stripped,
+        # without eating the following string.
+        query5 = 'FROM logs-* // note\n| WHERE p like "a://b"'
+        result5 = client._clean_query(query5)
+        assert "note" not in result5 and "a://b" in result5
+        print("  // inside string preserved: PASS")
         print("  [PASS] Query cleaning works correctly")
 
 

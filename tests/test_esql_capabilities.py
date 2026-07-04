@@ -61,6 +61,43 @@ class TestFeaturesUsed:
         assert probe_outcome("parsing_exception: line 3:1: mismatched input 'COMPLETION'") == "unsupported"
         assert probe_outcome("parsing_exception: line 1:1: mismatched input 'INLINE'") == "unsupported"
 
+    def test_detects_match_operator(self):
+        q = 'FROM logs-* | WHERE powershell.file.script_block_text : "invoke|iex"'
+        assert "match_operator" in {f.key for f in features_used(q)}
+
+    def test_match_operator_ignores_colon_inside_kql_string(self):
+        # ':' inside a KQL body is NOT the ES|QL match operator and must not be gated —
+        # these queries parse fine where KQL() is supported.
+        q = 'FROM logs-* | WHERE KQL("""kibana.alert.rule.tags : "Rule"""") | LIMIT 5'
+        assert "match_operator" not in {f.key for f in features_used(q)}
+
+    def test_detects_stats_where(self):
+        q = "FROM logs-* | STATS n = COUNT_DISTINCT(port) WHERE sensitive == true BY host"
+        assert "stats_where" in {f.key for f in features_used(q)}
+
+    def test_normal_stats_then_where_pipeline_not_gated(self):
+        # A standard `| STATS ... | WHERE ...` pipeline (pipe between) is ordinary.
+        q = "FROM logs-* | STATS n = COUNT(*) BY host | WHERE n > 100"
+        assert "stats_where" not in {f.key for f in features_used(q)}
+
+
+class TestStripStringLiterals:
+    def test_blanks_double_quoted_contents(self):
+        from src.clients.common.esql_capabilities import _strip_string_literals
+
+        assert _strip_string_literals('a == "http://x/y" and b') == 'a == "" and b'
+
+    def test_blanks_triple_quoted_contents(self):
+        from src.clients.common.esql_capabilities import _strip_string_literals
+
+        assert _strip_string_literals('KQL("""tags : x""") | k') == 'KQL("") | k'
+
+    def test_preserves_escaped_quote_inside_string(self):
+        from src.clients.common.esql_capabilities import _strip_string_literals
+
+        # The escaped quote must not prematurely close the string.
+        assert _strip_string_literals(r'x == "a\"b" and y') == 'x == "" and y'
+
     def test_empty_query_is_safe(self):
         assert features_used("") == []
         assert features_used(None) == []  # type: ignore[arg-type]

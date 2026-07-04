@@ -819,12 +819,57 @@ class ESQLClient(SearchClientBase):
         return re.sub(pattern, replacement, query, flags=re.IGNORECASE)
 
     def _clean_query(self, query: str) -> str:
-        """Clean ES|QL query by removing comments and normalizing whitespace."""
-        # Remove single-line comments (// ...)
-        query = re.sub(r"//.*", "", query)
+        """Clean an ES|QL query: strip // line and /* */ block comments, then normalize
+        whitespace.
 
-        # Remove multi-line comments (/* ... */)
-        query = re.sub(r"/\*.*?\*/", "", query, flags=re.DOTALL)
+        Comment stripping is STRING-LITERAL-AWARE. The previous implementation used
+        ``re.sub(r"//.*", "", query)``, which truncated a line at the FIRST ``//`` —
+        including ``//`` inside a string literal (an ``http://`` URL, a ``(...)://``
+        regex, a Windows path). That silently corrupted otherwise-valid queries into
+        parser errors (``no viable alternative``, ``token recognition error``). ES|QL
+        supports ``//`` and ``/* */`` natively, so a query that reaches ES uncorrupted
+        parses fine; we only strip comments so token counts and feature detection ignore
+        commented-out text.
+        """
+        out: list[str] = []
+        i, n = 0, len(query)
+        while i < n:
+            ch = query[i]
+            # Triple-quoted raw string: copy verbatim through the closing """.
+            if query.startswith('"""', i):
+                end = query.find('"""', i + 3)
+                end = n if end == -1 else end + 3
+                out.append(query[i:end])
+                i = end
+                continue
+            # Double-quoted string: copy through the closing quote, honouring \ escapes.
+            if ch == '"':
+                out.append(ch)
+                i += 1
+                while i < n:
+                    out.append(query[i])
+                    if query[i] == "\\" and i + 1 < n:
+                        out.append(query[i + 1])
+                        i += 2
+                        continue
+                    if query[i] == '"':
+                        i += 1
+                        break
+                    i += 1
+                continue
+            # Line comment (outside any string) -> drop to end of line.
+            if query.startswith("//", i):
+                eol = query.find("\n", i)
+                i = n if eol == -1 else eol
+                continue
+            # Block comment (outside any string) -> drop through */.
+            if query.startswith("/*", i):
+                end = query.find("*/", i + 2)
+                i = n if end == -1 else end + 2
+                continue
+            out.append(ch)
+            i += 1
+        query = "".join(out)
 
         # Normalize whitespace (but preserve newlines for readability in logs)
         query = re.sub(r"[ \t]+", " ", query)

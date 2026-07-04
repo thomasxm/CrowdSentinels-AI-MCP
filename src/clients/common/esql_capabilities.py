@@ -125,12 +125,78 @@ ESQL_FEATURES: list[ESQLFeature] = [
             "`STATS ... BY ...` aggregation."
         ),
     ),
+    ESQLFeature(
+        key="match_operator",
+        label='":" match operator (field : "value" full-text search)',
+        # Anchor to a filter position so only the bare operator matches. A ':' inside a
+        # string (e.g. a KQL body: KQL("""tags : x""")) is already blanked by
+        # _strip_string_literals before detection, so it never trips this.
+        pattern=r'(?i)(?:^|\||\bwhere\b|\band\b|\bor\b|\bnot\b)\s*[\w.]+\s+:\s+"',
+        canary=f'FROM {_CANARY_INDEX} | WHERE message : "x" | LIMIT 0',
+        hint=(
+            'The `:` match operator (`field : "value"`) is not available on this '
+            "Elasticsearch version. Upgrade the cluster, or use MATCH() / LIKE / RLIKE."
+        ),
+    ),
+    ESQLFeature(
+        key="stats_where",
+        label="per-aggregation STATS ... WHERE filter",
+        # An aggregation `)` directly followed by WHERE, within one STATS command
+        # (no pipe between). A normal `| STATS ... | WHERE ...` pipeline has a pipe and
+        # does NOT match.
+        pattern=r"(?is)\bstats\b[^|]*?\)\s+where\b",
+        canary=f"FROM {_CANARY_INDEX} | STATS c = COUNT(*) WHERE c > 0 | LIMIT 0",
+        hint=(
+            "Per-aggregation filters (`STATS agg(...) WHERE ...`) are not available on "
+            "this Elasticsearch version. Upgrade the cluster, or filter with a separate "
+            "`| WHERE` after the STATS."
+        ),
+    ),
 ]
 
 
+def _strip_string_literals(query: str) -> str:
+    """Blank the CONTENTS of every string literal to empty ("") so feature-detection
+    patterns match real ES|QL syntax only — never a token that happens to sit inside a
+    quoted string (a ``:`` in a KQL body, a ``{`` in a message). The quotes are kept so
+    positional patterns like ``field : ""`` still anchor. Handles ``"..."`` (with ``\\``
+    escapes) and ``\"\"\"...\"\"\"`` raw strings. Blanking can only REMOVE matches inside
+    strings, never add one, so it is safe for every existing feature pattern."""
+    out: list[str] = []
+    i, n = 0, len(query)
+    while i < n:
+        if query.startswith('"""', i):
+            end = query.find('"""', i + 3)
+            i = n if end == -1 else end + 3
+            out.append('""')
+            continue
+        if query[i] == '"':
+            i += 1
+            while i < n:
+                if query[i] == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if query[i] == '"':
+                    i += 1
+                    break
+                i += 1
+            out.append('""')
+            continue
+        out.append(query[i])
+        i += 1
+    return "".join(out)
+
+
 def features_used(query: str) -> list[ESQLFeature]:
-    """Return the gated features a query uses (empty for ordinary queries)."""
-    return [f for f in ESQL_FEATURES if f.used_by(query)]
+    """Return the gated features a query uses (empty for ordinary queries).
+
+    Detection runs against a string-literal-blanked view of the query so a gated token
+    inside a quoted string (KQL bodies, message contents) never triggers a false gate.
+    """
+    if not query:
+        return []
+    scrubbed = _strip_string_literals(query)
+    return [f for f in ESQL_FEATURES if f.used_by(scrubbed)]
 
 
 def probe_outcome(error_text: str | None) -> str:
