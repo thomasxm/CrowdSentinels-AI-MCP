@@ -460,21 +460,25 @@ class SmartExtractor:
             (["Key", "KeyPath", "MountPoint", "Entry Location"], IoCType.REGISTRY_KEY, "registry"),
         ]
 
-        # Benign-by-LOCATION (system-binary dir) is a BULK-artifact de-noise
-        # (shimcache/services) — it must NOT run on live-state enumerations
-        # (pslist/netstat), where a system-path process/socket is the whole point.
+        # Benign de-noise (by-signature AND by-location) is for BULK enumerations
+        # (shimcache/services/autoruns), where signed OS binaries flood the case. It must
+        # NOT run on live-state enumerations (pslist/netstat): a running process/socket is
+        # inherently relevant, and most live processes are Authenticode-TRUSTED — so the
+        # signature filter alone would drop a live `powershell.exe -EncodedCommand`
+        # (verified on the range: 76 pslist rows -> 1 IoC before this). Kernel threads /
+        # core daemons on live state are still trimmed by _is_vr_noise_value + the 300 cap.
         tool_lc = (source_tool or "").lower()
-        location_denoise = not any(t in tool_lc for t in _VR_LIVE_STATE_TOOLS)
+        live_state = any(t in tool_lc for t in _VR_LIVE_STATE_TOOLS)
 
         for event in events:
             if not isinstance(event, dict):
                 continue
 
             event_code = event.get("EventID") or event.get("EventId")
-            # Benign-by-signature (has a Signer/publisher) always applies; benign-by-location
-            # only for bulk artifacts (see location_denoise above).
-            row_benign = self._vr_row_is_trusted(event) or (
-                location_denoise and self._vr_row_is_system_binary(event)
+            # Live-state rows are never benign-suppressed; bulk artifacts are suppressed
+            # by signature (Signer/publisher) OR by system-binary location.
+            row_benign = (not live_state) and (
+                self._vr_row_is_trusted(event) or self._vr_row_is_system_binary(event)
             )
 
             for fields, ioc_type, context_tag in vr_field_map:
