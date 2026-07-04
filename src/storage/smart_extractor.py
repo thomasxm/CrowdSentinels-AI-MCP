@@ -78,6 +78,31 @@ _VR_TRUSTED_SUPPRESSED_TYPES = frozenset(
     }
 )
 
+# Red #3 (shimcache/services extension) — signature-LESS bulk artifacts. shimcache rows carry no
+# Signer/Authenticode/Company field, so _vr_row_is_trusted can never suppress them and every OS
+# binary path floods the case (a live sweep captured 1000+ shimcache file_path IoCs). A row whose
+# path sits in a genuine SYSTEM-BINARY directory is benign-by-location even without a signature.
+# Deliberately NARROWER than _VR_SYSTEM_DIRS: excludes C:\ProgramData, C:\Windows\Temp, C:\Users and
+# AppData, which are common ATTACKER staging locations (so attacker binaries are still captured).
+_VR_SYSTEM_BINARY_DIRS = (
+    "c:\\windows\\system32\\",
+    "c:\\windows\\syswow64\\",
+    "c:\\windows\\winsxs\\",
+    "c:\\program files\\",
+    "c:\\program files (x86)\\",
+    "/usr/bin/",
+    "/usr/sbin/",
+    "/usr/lib/",
+    "/bin/",
+    "/sbin/",
+    "/lib/",
+    "/snap/",
+)
+# Safety backstop: never let a single VR artifact collection add more than this many IoCs, even
+# after the allowlist. IoCs are kept highest-priority-first (post dedup+prioritize); the remainder
+# are dropped with a logged count so a signature-less bulk artifact can't balloon the case.
+_VR_MAX_IOCS_PER_ARTIFACT = 300
+
 # Red #3 (pslist extension) — velociraptor_pslist enumerates EVERY running process, so a
 # Linux host floods the case with kernel threads and core OS daemons (a live IR captured
 # ~178 such PROCESS IoCs). Linux `comm` names are truncated to 15 chars. Kernel-thread
@@ -425,12 +450,14 @@ class SmartExtractor:
                 continue
 
             event_code = event.get("EventID") or event.get("EventId")
-            row_trusted = self._vr_row_is_trusted(event)
+            # Benign-by-signature (has a Signer/publisher) OR benign-by-location (unsigned
+            # binary in a system-binary dir — the shimcache/services flood).
+            row_benign = self._vr_row_is_trusted(event) or self._vr_row_is_system_binary(event)
 
             for fields, ioc_type, context_tag in vr_field_map:
-                # Red #3: signature-trusted OS rows contribute no file/hash/registry/
-                # service/command/process IoCs — that is the benign bulk-enumeration noise.
-                if row_trusted and ioc_type in _VR_TRUSTED_SUPPRESSED_TYPES:
+                # Red #3: benign OS rows contribute no file/hash/registry/service/command/
+                # process IoCs — that is the benign bulk-enumeration noise.
+                if row_benign and ioc_type in _VR_TRUSTED_SUPPRESSED_TYPES:
                     continue
                 for field in fields:
                     value = event.get(field)
@@ -466,7 +493,21 @@ class SmartExtractor:
                         )
                     )
 
-        return self._deduplicate_and_prioritize(iocs)
+        deduped = self._deduplicate_and_prioritize(iocs)
+        # Safety backstop after the allowlist: a signature-less bulk artifact can still emit a
+        # large number of distinct suspicious-path IoCs. Keep the highest-priority ones (deduped
+        # is already sorted priority-first) and drop the tail with a logged count.
+        if len(deduped) > _VR_MAX_IOCS_PER_ARTIFACT:
+            logger.warning(
+                "VR artifact %s produced %d IoCs; capping to %d (dropped %d lowest-priority) "
+                "to avoid flooding the investigation.",
+                artifact or source_tool,
+                len(deduped),
+                _VR_MAX_IOCS_PER_ARTIFACT,
+                len(deduped) - _VR_MAX_IOCS_PER_ARTIFACT,
+            )
+            deduped = deduped[:_VR_MAX_IOCS_PER_ARTIFACT]
+        return deduped
 
     @staticmethod
     def _vr_row_is_trusted(event: dict[str, Any]) -> bool:
@@ -503,6 +544,30 @@ class SmartExtractor:
         if vendor in _VR_TRUSTED_PUBLISHERS and any(path.startswith(d) for d in _VR_SYSTEM_DIRS):
             return True
         return False
+
+    @staticmethod
+    def _vr_row_is_system_binary(event: dict[str, Any]) -> bool:
+        """True when the row's path is in a genuine system-BINARY directory.
+
+        Complements _vr_row_is_trusted for signature-less bulk artifacts (shimcache,
+        or services with no Signer): an unsigned binary under System32 / SysWOW64 /
+        WinSxS / Program Files (or /usr, /bin, /snap ... on Linux) is benign-by-location.
+        Deliberately excludes ProgramData / Windows\\Temp / Users / AppData so attacker
+        staging in those locations is still captured.
+        """
+        if not isinstance(event, dict):
+            return False
+        path = str(
+            event.get("EntryPath")
+            or event.get("Image Path")
+            or event.get("OSPath")
+            or event.get("Path")
+            or event.get("Exe")
+            or ""
+        ).strip().lower()
+        if not path:
+            return False
+        return any(path.startswith(d) for d in _VR_SYSTEM_BINARY_DIRS)
 
     @staticmethod
     def _is_vr_noise_value(value: str, ioc_type: IoCType) -> bool:
