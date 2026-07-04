@@ -648,10 +648,22 @@ class CrossCorrelationTools:
             last_event = timeline[-1].timestamp
             span_seconds = (last_event - first_event).total_seconds()
 
+            # De-noise (OBS17): benign VR forensic events (velociraptor + info severity)
+            # flood the timeline — bulk artefacts like AppCompatCache/TaskScheduler emit
+            # hundreds of rows — burying the ES/high-signal chronology (seen live: 212 VR
+            # vs 14 ES). Keep EVERY non-benign event and cap the benign VR rows.
+            _VR_BENIGN_CAP = 30
+            benign_vr = [e for e in events_serialized if e["source"] == "velociraptor" and e["severity"] == "info"]
+            signal = [e for e in events_serialized if not (e["source"] == "velociraptor" and e["severity"] == "info")]
+            suppressed = max(0, len(benign_vr) - _VR_BENIGN_CAP)
+            shown = sorted(signal + benign_vr[:_VR_BENIGN_CAP], key=lambda e: e["timestamp"])
+
             return {
                 "investigation_id": investigation.manifest.id,
                 "investigation_name": investigation.manifest.name,
                 "total_events": len(timeline),
+                "events_shown": len(shown),
+                "benign_vr_suppressed": suppressed,
                 "time_span": {
                     "first_event": first_event.isoformat(),
                     "last_event": last_event.isoformat(),
@@ -667,5 +679,5 @@ class CrossCorrelationTools:
                 "unique_hosts": list(hosts_seen),
                 "unique_users": list(users_seen),
                 "mitre_techniques": list(mitre_seen),
-                "events": events_serialized,
+                "events": shown,
             }
