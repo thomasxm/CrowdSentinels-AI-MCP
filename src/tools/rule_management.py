@@ -867,6 +867,46 @@ class RuleManagementTools:
                             }
                         )
 
+                # Field-population check: a rule that FILTERS on an unpopulated field can never
+                # match, even when the channel/event-code look right (e.g. a feed that keeps the
+                # command line in `message`, so winlog.event_data.CommandLine is 0/N populated).
+                # Extract the dotted field names the rule queries and confirm at least one is
+                # actually populated in the index.
+                import re as _re
+
+                rule_fields = set(_re.findall(r"([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+)\s*:", query))
+                # Also the common single-token full-text field rules grep on.
+                if _re.search(r"\bmessage\s*:", query):
+                    rule_fields.add("message")
+                rule_fields = sorted(rule_fields)[:8]
+                unpopulated_fields = []
+                populated_any = False
+                for field in rule_fields:
+                    try:
+                        cnt = self.search_client.search_with_lucene(
+                            index=index, lucene_query=f"_exists_:{field}", size=1
+                        )
+                        total = cnt.get("response", {}).get("total_hits", cnt.get("total_hits", 0)) or 0
+                        if total > 0:
+                            populated_any = True
+                        else:
+                            unpopulated_fields.append(field)
+                    except Exception:
+                        # A field-check failure shouldn't fail the whole validation.
+                        pass
+                if rule_fields and not populated_any:
+                    compatibility_issues.append(
+                        {
+                            "issue": "Required fields unpopulated",
+                            "rule_queries_fields": rule_fields,
+                            "note": (
+                                "None of the fields this rule filters on are populated in this "
+                                "index — the rule cannot match here (structured fields may be "
+                                "empty; check whether the data lives in `message`)."
+                            ),
+                        }
+                    )
+
                 is_compatible = len(compatibility_issues) == 0
 
                 return {
@@ -886,6 +926,7 @@ class RuleManagementTools:
                         "channels_found": list(data_channels),
                         "event_codes_found": list(data_event_codes),
                         "providers_found": list(data_providers),
+                        "unpopulated_rule_fields": unpopulated_fields or None,
                     },
                     "rule_requirements": {
                         "expected_channels": expected_channels if expected_channels else None,
