@@ -9,6 +9,69 @@ from src.utils import limit_response_size, sanitize_ip_field_wildcards
 logger = logging.getLogger(__name__)
 
 
+def _dig(src: dict, *paths: str):
+    """First non-empty value across dotted paths, tolerating nested or flat-dotted keys.
+
+    Lets one summarizer read both Windows (winlog.event_data.*) and ECS/auditbeat
+    (process.*, user.name) documents without caring which schema produced the hit.
+    """
+    for path in paths:
+        if not isinstance(src, dict):
+            break
+        if path in src:
+            value = src[path]
+        else:
+            value = src
+            for key in path.split("."):
+                value = value.get(key) if isinstance(value, dict) else None
+                if value is None:
+                    break
+        if isinstance(value, list):
+            value = " ".join(str(v) for v in value) if value else None
+        if value not in (None, ""):
+            return value
+    return None
+
+
+def _summarize_process_events(events: list[dict], top: int = 15) -> dict:
+    """Aggregate process-creation hits into a compact, schema-agnostic summary.
+
+    Surfaces the signal (top processes / command lines / hosts / users) instead of a
+    raw ES-doc dump — the raw envelope (_index/_id/_score/sort) both bloated the
+    response and buried the interesting rows past the size cap.
+    """
+    from collections import Counter
+
+    procs: Counter = Counter()
+    cmds: Counter = Counter()
+    hosts: Counter = Counter()
+    users: Counter = Counter()
+    for src in events:
+        proc = _dig(src, "process.name", "winlog.event_data.NewProcessName", "process.executable")
+        cmd = _dig(src, "process.command_line", "winlog.event_data.CommandLine", "process.args")
+        host = _dig(src, "host.name", "host.hostname")
+        user = _dig(src, "user.name", "winlog.event_data.TargetUserName")
+        if proc:
+            procs[str(proc)] += 1
+        if cmd:
+            cmds[str(cmd)[:200]] += 1
+        if host:
+            hosts[str(host)] += 1
+        if user:
+            users[str(user)] += 1
+
+    def fmt(counter: Counter) -> list[dict]:
+        return [{"value": value, "count": count} for value, count in counter.most_common(top)]
+
+    return {
+        "event_count": len(events),
+        "top_processes": fmt(procs),
+        "top_command_lines": fmt(cmds),
+        "hosts": fmt(hosts),
+        "users": fmt(users),
+    }
+
+
 class ThreatHuntingClient(SearchClientBase):
     """Client for threat hunting operations and incident response."""
 
@@ -262,16 +325,27 @@ class ThreatHuntingClient(SearchClientBase):
         Returns:
             Process creation analysis
         """
-        must_clauses = [
-            {"term": {"event.code": "4688"}},
+        # Match process creation across schemas, not just Windows Security 4688:
+        # Sysmon EID 1, and ECS/auditbeat (event.category:process + event.type:start,
+        # or an auditd execve action). Hardcoding 4688 made this Linux-blind — it
+        # returned 0 on auditbeat even during an active intrusion.
+        creation_should = [
+            {"term": {"event.code": "4688"}},  # Windows Security
+            {"term": {"event.code": "1"}},  # Sysmon process create
+            {"bool": {"must": [{"term": {"event.category": "process"}}, {"term": {"event.type": "start"}}]}},  # ECS
+            {"term": {"event.action": "executed"}},  # auditd execve
+        ]
+        must_clauses: list[dict] = [
+            {"bool": {"should": creation_should, "minimum_should_match": 1}},
             {"range": {"@timestamp": {"gte": f"now-{timeframe_minutes}m"}}},
         ]
 
-        # Add process filter if provided
+        # Add process filter if provided — match Windows AND ECS process-name fields.
         if process_filter:
-            should_clauses = [
-                {"wildcard": {"winlog.event_data.NewProcessName": f"*{proc}*"}} for proc in process_filter
-            ]
+            should_clauses = []
+            for proc in process_filter:
+                for field in ("winlog.event_data.NewProcessName", "process.name", "process.executable"):
+                    should_clauses.append({"wildcard": {field: f"*{proc}*"}})
             must_clauses.append({"bool": {"should": should_clauses, "minimum_should_match": 1}})
 
         query = {
@@ -282,18 +356,30 @@ class ThreatHuntingClient(SearchClientBase):
                 "@timestamp",
                 "host.name",
                 "user.name",
+                "event.code",
+                "event.action",
                 "winlog.event_data.NewProcessName",
                 "winlog.event_data.CommandLine",
                 "winlog.event_data.ParentProcessName",
+                "process.name",
+                "process.executable",
+                "process.args",
+                "process.command_line",
+                "process.parent.name",
             ],
         }
 
         try:
             result = self.client.search(index=index, body=query)
+            # Strip the ES envelope (_index/_id/_score/sort) and surface an aggregated
+            # summary + the documents under "events" so IoC auto-capture (which reads
+            # results["events"]) works and the raw dump no longer buries the signal.
+            events = [hit.get("_source", hit) for hit in result["hits"]["hits"]]
             return {
                 "total_processes": result["hits"]["total"]["value"],
-                "processes": result["hits"]["hits"],
                 "timeframe_minutes": timeframe_minutes,
+                "summary": _summarize_process_events(events),
+                "events": events,
             }
         except Exception as e:
             self.logger.error(f"Failed to analyze process creation: {e}")
