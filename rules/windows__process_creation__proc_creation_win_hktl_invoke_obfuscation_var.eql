@@ -1,1 +1,1 @@
-any where process.command_line regex~ "cmd.{0,5}(.:/c|/r)(.:\\s|)\\\"set\\s[a-zA-Z]{3,6}..*(.:\\{\\d\\}){1,}\\\\\\\"\\s+.\\-f(.:..*\\)){1,}..*\\\""
+any where process.command_line like~ ("*cmd*set *{0}*-f *", "*cmd*set *{1}*-f *", "*cmd*set *{2}*-f *", "*cmd*set *{3}*-f *")

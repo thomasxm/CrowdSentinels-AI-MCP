@@ -1,1 +1,1 @@
-any where process.command_line regex~ "(.i)(set)..*&&\\s.set..*(environment|invoke|\\$\\{.input)..*&&..*\""
+any where process.command_line like~ ("*set*&&*environment*&&*", "*set*&&*invoke*&&*", "*set*&&*${*input*&&*")

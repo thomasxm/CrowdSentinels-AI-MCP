@@ -1,1 +1,1 @@
-any where (process.executable like~ ("*\\powershell.exe", "*\\pwsh.exe")) and process.command_line regex~ "\\s-\\s.*<"
+any where (process.executable like~ ("*\\powershell.exe", "*\\pwsh.exe")) and process.command_line like~ "* - *<*"
