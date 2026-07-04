@@ -426,9 +426,16 @@ class ThreatHuntingTools:
             )
 
         def _hunt_stage(
-            index: str, stage: str, timeframe_minutes: int = 60, host: str | None = None, size: int = 100
+            index: str, stage: str, timeframe_minutes: int = 60, host: str | None = None, size: int = 0
         ) -> dict:
-            """Internal helper: execute kill chain stage hunt without MCP wrapper."""
+            """Internal helper: execute kill chain stage hunt without MCP wrapper.
+
+            COUNT-ONLY: this helper keeps only ``total_hits`` per sub-query (events are
+            discarded below), so it requests ``size=0``. Fetching full documents here
+            previously pulled up to 100 docs per sub-query (100s of KB to >1 MB responses),
+            tripped the response-size limiter, and bought nothing — the events were thrown
+            away. ``hits.total.value`` is independent of ``size``, so counts stay exact.
+            """
             from src.clients.common.cyber_kill_chain import (
                 CyberKillChainClient,
                 KillChainStage,

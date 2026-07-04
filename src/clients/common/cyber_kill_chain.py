@@ -311,7 +311,7 @@ class CyberKillChainClient:
                 "mass_file_deletion": "event.action:deleted | stats count by host.name, user.name | where count > 100",
                 "smb_lateral_movement": "event.code:5140 AND winlog.event_data.ShareName:(\\ADMIN$ OR \\C$ OR \\IPC$)",
                 "psexec_usage": "process.name:psexec*.exe OR service.name:PSEXESVC",
-                "wmi_lateral_movement": "process.name:wmic.exe AND process.command_line:(*process* OR */node:*)",
+                "wmi_lateral_movement": "process.name:wmic.exe AND process.command_line:(*process* OR *\\/node\\:*)",
                 "large_uploads": "http.request.body.bytes:>10000000 OR http.response.body.bytes:>10000000",
                 "archive_before_exfil": "process.name:(7z.exe OR winrar.exe OR zip.exe OR tar.exe) OR file.extension:(zip OR rar OR 7z OR tar OR gz)",
             },
