@@ -101,6 +101,30 @@ ESQL_FEATURES: list[ESQLFeature] = [
             "an exact/pattern match (e.g. RLIKE) instead of fuzzy full-text match."
         ),
     ),
+    ESQLFeature(
+        key="completion_command",
+        label="COMPLETION command (ES|QL LLM inference)",
+        # Matches COMPLETION only as a pipe command (`... | COMPLETION ...`), so a
+        # column/string literal named "completion" never trips it.
+        pattern=r"(?i)(?:^|\|)\s*completion\b",
+        canary=f'FROM {_CANARY_INDEX} | COMPLETION x = "y" WITH z | LIMIT 0',
+        hint=(
+            "The `COMPLETION` command (ES|QL LLM inference) is not available on this "
+            "Elasticsearch version. Upgrade the cluster, or use a hunt that does not "
+            "rely on inline inference."
+        ),
+    ),
+    ESQLFeature(
+        key="inline_stats",
+        label="INLINE STATS command",
+        pattern=r"(?i)(?:^|\|)\s*inline\s+stats\b",
+        canary=f"FROM {_CANARY_INDEX} | INLINE STATS x = COUNT(*) | LIMIT 0",
+        hint=(
+            "The `INLINE STATS` command is not available on this Elasticsearch "
+            "version. Upgrade the cluster, or rewrite the hunt using a standard "
+            "`STATS ... BY ...` aggregation."
+        ),
+    ),
 ]
 
 

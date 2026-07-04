@@ -40,6 +40,27 @@ class TestFeaturesUsed:
     def test_ordinary_query_uses_no_gated_features(self):
         assert features_used(ORDINARY_QUERY) == []
 
+    def test_detects_completion_command(self):
+        # Real shape from the detection pack — was leaking a raw parsing_exception
+        # (mismatched input 'COMPLETION') instead of being gated.
+        q = 'FROM logs-* | EVAL p = CONCAT("classify: ", message)\n| COMPLETION resp = p WITH my_model'
+        assert "completion_command" in {f.key for f in features_used(q)}
+
+    def test_detects_inline_stats(self):
+        q = "FROM logs-* | INLINE STATS n = COUNT(*) BY host.name | WHERE n > 5"
+        assert "inline_stats" in {f.key for f in features_used(q)}
+
+    def test_completion_gate_ignores_column_named_completion(self):
+        # 'completion' as an EVAL/column token (not a pipe command) must NOT trip the gate.
+        q = 'FROM logs-* | EVAL completion = 1 | STATS c = COUNT(*) BY completion'
+        assert "completion_command" not in {f.key for f in features_used(q)}
+
+    def test_mismatched_input_reads_as_unsupported(self):
+        # The reactive fallback relies on this: a COMPLETION/INLINE parse error must
+        # classify as 'unsupported' so execute() converts it to clean version gating.
+        assert probe_outcome("parsing_exception: line 3:1: mismatched input 'COMPLETION'") == "unsupported"
+        assert probe_outcome("parsing_exception: line 1:1: mismatched input 'INLINE'") == "unsupported"
+
     def test_empty_query_is_safe(self):
         assert features_used("") == []
         assert features_used(None) == []  # type: ignore[arg-type]
