@@ -504,6 +504,39 @@ class SmartExtractor:
             return True
         return False
 
+    # Canonical OS-shipped scheduled-task namespace — Microsoft's own tasks live under here.
+    _OS_MANAGED_TASK_DIRS = (
+        "\\system32\\tasks\\microsoft\\windows\\",
+        "\\syswow64\\tasks\\microsoft\\windows\\",
+    )
+
+    @classmethod
+    def _vr_timeline_row_is_benign(cls, event: dict[str, Any], artefact: str | None) -> bool:
+        """True for benign OS bulk-enumeration rows that must NOT become persistence timeline
+        events (Red #3 timeline parity).
+
+        Two benign signals:
+          (a) signature-trusted row (verified Microsoft/Amazon binary — see _vr_row_is_trusted);
+          (b) a scheduled task that is an OS-shipped COM-handler task: it lives under the
+              ``\\Microsoft\\Windows\\`` task namespace AND is a pure COM handler (empty
+              ``Command`` + a ``ComHandler`` GUID). Windows ships hundreds of these with no
+              signature metadata, so (a) alone missed them.
+
+        Deliberately conservative: a task with a ``Command``/``Arguments`` pointing at a
+        payload is NEVER treated as benign here — even inside the OS namespace — so a
+        payload-backed masquerade is still captured. Judged by path + content, not name.
+        """
+        if cls._vr_row_is_trusted(event):
+            return True
+        if artefact == "Windows.System.TaskScheduler":
+            path = str(event.get("OSPath") or "").lower().replace("/", "\\")
+            in_os_namespace = any(seg in path for seg in cls._OS_MANAGED_TASK_DIRS)
+            command = str(event.get("Command") or event.get("ExpandedCommand") or "").strip()
+            com_handler = str(event.get("ComHandler") or "").strip()
+            if in_os_namespace and not command and com_handler:
+                return True
+        return False
+
     @staticmethod
     def _is_vr_noise_value(value: str, ioc_type: IoCType) -> bool:
         """True for never-useful OS-internal values that survive type validation (Red #3):
@@ -1117,6 +1150,13 @@ class SmartExtractor:
         timeline: list[TimelineEvent] = []
         for event in events:
             if not isinstance(event, dict):
+                continue
+            # Red #3 (timeline parity): benign OS bulk-enumeration rows must not flood the
+            # report timeline with bogus T1053.005/persistence events (this padded reports
+            # with ~100 OS tasks and tripped the response-size hard-truncation). Rows with a
+            # real signal (unsigned payload-backed task, non-OS path) are kept — genuine
+            # persistence like the range's ...\Tasks\spawn survives.
+            if self._vr_timeline_row_is_benign(event, artefact):
                 continue
             raw = event.get(ts_field)
             ts_values = raw if isinstance(raw, list) else [raw]
