@@ -72,6 +72,45 @@ def _summarize_process_events(events: list[dict], top: int = 15) -> dict:
     }
 
 
+def _summarize_host_timeline(events: list[dict], top: int = 15) -> dict:
+    """Compact, schema-agnostic summary of one host's activity.
+
+    A host timeline of 1000+ raw hits hard-truncated past the 32KB cap; this surfaces
+    the event-type distribution, time span and processes/users seen instead.
+    """
+    from collections import Counter
+
+    types: Counter = Counter()
+    procs: Counter = Counter()
+    users: Counter = Counter()
+    timestamps: list[str] = []
+    for src in events:
+        etype = _dig(src, "event.code", "event.action")
+        if etype:
+            types[str(etype)] += 1
+        proc = _dig(src, "process.name", "winlog.event_data.NewProcessName", "process.executable")
+        if proc:
+            procs[str(proc)] += 1
+        user = _dig(src, "user.name", "winlog.event_data.TargetUserName")
+        if user:
+            users[str(user)] += 1
+        ts = _dig(src, "@timestamp")
+        if ts:
+            timestamps.append(str(ts))
+
+    def fmt(counter: Counter) -> list[dict]:
+        return [{"value": value, "count": count} for value, count in counter.most_common(top)]
+
+    timestamps.sort()
+    return {
+        "event_count": len(events),
+        "time_span": {"first": timestamps[0], "last": timestamps[-1]} if timestamps else {},
+        "by_event_type": fmt(types),
+        "top_processes": fmt(procs),
+        "users": fmt(users),
+    }
+
+
 class ThreatHuntingClient(SearchClientBase):
     """Client for threat hunting operations and incident response."""
 
@@ -485,18 +524,28 @@ class ThreatHuntingClient(SearchClientBase):
                 "event.action",
                 "user.name",
                 "process.name",
+                "process.executable",
+                "process.args",
+                "process.command_line",
+                "process.parent.name",
                 "winlog.event_data.NewProcessName",
                 "winlog.event_data.CommandLine",
+                "winlog.event_data.TargetUserName",
             ],
         }
 
         try:
             result = self.client.search(index=index, body=query)
+            # Strip the ES envelope and surface an aggregated summary + the documents
+            # under "events" (auto-capture and timeline extraction both read
+            # results["events"]) instead of hard-truncating a 1000-hit raw dump.
+            events = [hit.get("_source", hit) for hit in result["hits"]["hits"]]
             return {
                 "hostname": hostname,
                 "timeframe": {"start": start_time, "end": end_time},
                 "total_events": result["hits"]["total"]["value"],
-                "timeline": result["hits"]["hits"],
+                "summary": _summarize_host_timeline(events),
+                "events": events,
             }
         except Exception as e:
             self.logger.error(f"Failed to get host timeline: {e}")

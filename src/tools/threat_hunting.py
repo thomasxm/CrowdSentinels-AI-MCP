@@ -215,13 +215,16 @@ class ThreatHuntingTools:
                 index=index, hostname=hostname, start_time=start_time, end_time=end_time
             )
 
-            # Auto-capture IoCs to active investigation (with timeline extraction)
-            return auto_capture_elasticsearch_results(
+            # Capture IoCs + timeline events from the FULL set first (they live under
+            # results["events"] now), then size-limit the wire response so the 1000-hit
+            # timeline is structurally slimmed rather than hard-truncated.
+            captured = auto_capture_elasticsearch_results(
                 results=result,
                 tool_name="get_host_activity_timeline",
                 query_description=f"Host activity timeline for {hostname}",
                 extract_timeline=True,
             )
+            return limit_response_size(captured)
 
         @mcp.tool()
         def search_with_lucene(
