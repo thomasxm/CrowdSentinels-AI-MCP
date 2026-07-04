@@ -118,6 +118,7 @@ class ThreatIntelTools:
             min_priority: int = 2,
             push: bool = False,
             tags: list[str] | None = None,
+            source_filter: str | None = None,
         ) -> dict[str, Any]:
             """
             Export investigation IoCs as a MISP event.
@@ -126,19 +127,25 @@ class ThreatIntelTools:
             If push=True and MISP_URL + MISP_API_KEY are configured, also
             pushes the event to the live MISP instance.
 
+            IoCs with an explicit clean verdict (is_malicious=False) are always
+            excluded. Use source_filter to scope to the current hunt's IoCs and
+            avoid exporting benign live-host enumeration noise (e.g. VR autoruns).
+
             Args:
                 investigation_id: Target investigation (defaults to active)
                 min_priority: Minimum Pyramid of Pain priority (default: 2)
                 push: Whether to push to a live MISP instance (default: False)
                 tags: Additional tags for the MISP event
+                source_filter: Only export IoCs captured by this tool (e.g. "threat_hunt_search")
 
             Returns:
                 MISP event dict, optionally with push result
 
             Example:
                 export_to_misp(push=True, tags=["tlp:amber"])
+                export_to_misp(source_filter="threat_hunt_search")  # current hunt only
             """
-            return self._export_to_misp(investigation_id, min_priority, push, tags)
+            return self._export_to_misp(investigation_id, min_priority, push, tags, source_filter)
 
         @mcp.tool()
         def search_misp(
@@ -383,6 +390,7 @@ class ThreatIntelTools:
         min_priority: int,
         push: bool,
         tags: list[str] | None,
+        source_filter: str | None = None,
     ) -> dict[str, Any]:
         """Export investigation IoCs as a MISP event."""
         from src.clients.common.misp_client import build_misp_event, push_to_misp
@@ -393,8 +401,20 @@ class ThreatIntelTools:
             return {"error": "No investigation found. Create one first with create_investigation()."}
 
         iocs = investigation.iocs.get_by_priority(max(1, min_priority))
+        # Never export IoCs that enrichment explicitly cleared as benign, and (OBS19b)
+        # scope to the capturing tool when asked so a MISP event isn't flooded with benign
+        # live-host enumeration noise (VR autoruns/shimcache are ~95% benign by volume).
+        total_before = len(iocs)
+        iocs = [i for i in iocs if getattr(i, "is_malicious", None) is not False]
+        if source_filter:
+            iocs = [i for i in iocs if any(getattr(s, "tool", None) == source_filter for s in i.sources)]
+        excluded = total_before - len(iocs)
         if not iocs:
-            return {"error": "No IoCs to export", "investigation_id": investigation.manifest.id}
+            return {
+                "error": "No IoCs to export after filtering",
+                "investigation_id": investigation.manifest.id,
+                "excluded_benign_or_out_of_scope": excluded,
+            }
 
         severity = (
             investigation.manifest.severity.value if hasattr(investigation.manifest.severity, "value") else "medium"
@@ -414,6 +434,7 @@ class ThreatIntelTools:
         result: dict[str, Any] = {
             "investigation_id": investigation.manifest.id,
             "total_iocs": len(iocs),
+            "excluded_benign_or_out_of_scope": excluded,
             "event": event_dict,
         }
 
