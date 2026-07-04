@@ -37,6 +37,39 @@ class KillChainStageInfo:
 class CyberKillChainClient:
     """Client for Cyber Kill Chain analysis and threat hunting."""
 
+    # Free-text (message / command line / script block) indicators, used when an
+    # event carries its signal as text rather than a structured event.action.
+    # Keep all keywords lowercase — matched against lowercased event content.
+    _CONTENT_STAGE_INDICATORS = {
+        KillChainStage.RECONNAISSANCE: [
+            "systeminfo", "whoami", "net view", "nbtstat", "arp -a", "nmap",
+            "ipconfig /all", "net user", "net localgroup", "net group", "quser", "port scan",
+        ],
+        KillChainStage.DELIVERY: [
+            "bitsadmin", "certutil -urlcache", "certutil -f", "invoke-webrequest",
+            "downloadfile", "wget ", "curl ",
+        ],
+        KillChainStage.EXPLOITATION: [
+            "iex ", "iex(", "invoke-expression", "downloadstring", "encodedcommand",
+            "-enc ", "-encodedcommand", "frombase64string", "base64 -d", "base64 --decode",
+            "javascript:", "mshta ", "regsvr32 /i:",
+        ],
+        KillChainStage.INSTALLATION: [
+            "reg add", "currentversion\\run", "schtasks /create", "schtasks.exe /create",
+            "new-service", "sc create", "sc.exe create", "new-scheduledtask", "/etc/cron",
+            "crontab", "systemctl enable", "/etc/systemd/system", ".bashrc", ".bash_profile",
+        ],
+        KillChainStage.COMMAND_AND_CONTROL: [
+            "net.webclient", "resolve-dnsname", "beacon", "user-agent", "-useragent",
+            "httpbrowser", "telemetry-",
+        ],
+        KillChainStage.ACTIONS_ON_OBJECTIVES: [
+            "compress-archive", "makecab", "-method post", "/etc/shadow",
+            "reg save hklm\\sam", "sam.hiv", "mimikatz", "sekurlsa", "comsvcs.dll",
+            "procdump", "invoke-mimikatz", ".encrypted", "findstr /si pass",
+        ],
+    }
+
     # Complete Kill Chain stage definitions
     KILL_CHAIN_STAGES = {
         KillChainStage.RECONNAISSANCE: KillChainStageInfo(
@@ -177,7 +210,7 @@ class CyberKillChainClient:
                 "IDS/IPS logs",
                 "Crash dumps",
             ],
-            event_codes=["4688", "4624"],  # Process creation, logon
+            event_codes=["4688", "4624", "1", "4103", "4104"],  # 4688/4624 process+logon; Sysmon 1 process-create; PowerShell 4103 module / 4104 scriptblock
             mitre_tactics=["execution", "privilege_escalation"],
             hunting_queries={
                 "exploit_attempts": "event.action:exploited OR event.action:vulnerability_exploited",
@@ -258,7 +291,7 @@ class CyberKillChainClient:
                 "SSL/TLS inspection logs",
                 "EDR network logs",
             ],
-            event_codes=[],
+            event_codes=["3", "22"],  # Sysmon 3 network-connection, Sysmon 22 DNS-query
             mitre_tactics=["command_and_control"],
             hunting_queries={
                 "c2_beaconing": "destination.ip:* AND network.protocol:* | stats count by destination.ip, destination.port | where count > 100",
@@ -711,54 +744,108 @@ class CyberKillChainClient:
         """
         Map an Elasticsearch event to potential Kill Chain stages.
 
+        Tolerates the three event shapes this codebase produces, so the tool
+        works whether it is handed raw ES ``_source`` documents or the
+        flattened/simplified events emitted by the hunt tools
+        (``smart_search`` / ``threat_hunt_search`` / ``get_host_activity_timeline``):
+
+          - nested ECS:   ``{"event": {"code": "1", "action": "..."}}``
+          - flat-dotted:  ``{"event.code": "1", "event.action": "..."}``
+          - leaf key:     ``{"code": "1", "action": "...", "message": "..."}``
+
+        It also scans free text (``message``, command line, script block) for
+        stage indicators, because the flattened events carry their signal there
+        rather than in a structured ``event.action`` field.
+
         Args:
-            event: Elasticsearch event document
+            event: Elasticsearch event document (raw or simplified)
 
         Returns:
             List of potential Kill Chain stages
         """
+        if not isinstance(event, dict):
+            return []
+
+        def _lookup(key: str):
+            # Literal flat key first: event["event.code"] or event["code"].
+            if key in event and event[key] not in (None, ""):
+                return event[key]
+            # Nested walk: "event.code" -> event["event"]["code"].
+            node = event
+            for part in key.split("."):
+                if isinstance(node, dict) and part in node:
+                    node = node[part]
+                else:
+                    return None
+            return node if node not in (None, "") else None
+
+        def _first(*keys: str):
+            for key in keys:
+                value = _lookup(key)
+                if value not in (None, ""):
+                    return value
+            return None
+
+        def _gather_text(*keys: str) -> str:
+            parts = []
+            for key in keys:
+                value = _lookup(key)
+                if isinstance(value, list):
+                    value = " ".join(str(item) for item in value)
+                if value:
+                    parts.append(str(value))
+            return " ".join(parts).lower()
+
         stages = set()
 
-        # Check event code
-        event_code = event.get("event", {}).get("code")
-        if event_code:
+        # 1) Event code — nested event.code, flat "event.code", leaf "code", or winlog id.
+        event_code = _first("event.code", "code", "winlog.event_id")
+        if event_code is not None:
             event_code_str = str(event_code)
             for stage, info in cls.KILL_CHAIN_STAGES.items():
                 if event_code_str in info.event_codes:
                     stages.add(stage)
 
-        # Check MITRE tactics if available
-        mitre_tactics = event.get("mitre", {}).get("tactics", [])
+        # 2) MITRE tactics if available (nested mitre.tactics or flat variants).
+        mitre_tactics = _first("mitre.tactics", "mitre_tactics")
+        if isinstance(mitre_tactics, str):
+            mitre_tactics = [mitre_tactics]
         if mitre_tactics:
             for tactic in mitre_tactics:
-                mapped_stages = cls.identify_stage_from_mitre_tactics([tactic])
-                stages.update(mapped_stages)
+                stages.update(cls.identify_stage_from_mitre_tactics([tactic]))
 
-        # Analyze event content for stage indicators
-        event_action = event.get("event", {}).get("action", "").lower()
+        # 3) event.action keyword indicators (nested or flat).
+        event_action = _first("event.action", "action") or ""
+        if isinstance(event_action, list):
+            event_action = " ".join(str(item) for item in event_action)
+        event_action = event_action.lower()
 
-        # Reconnaissance indicators
-        if any(keyword in event_action for keyword in ["scan", "enumerate", "probe", "reconnaissance"]):
-            stages.add(KillChainStage.RECONNAISSANCE)
+        action_indicators = {
+            KillChainStage.RECONNAISSANCE: ["scan", "enumerate", "probe", "reconnaissance"],
+            KillChainStage.DELIVERY: ["email", "download", "attachment"],
+            KillChainStage.EXPLOITATION: ["exploit", "vulnerability", "execute"],
+            KillChainStage.INSTALLATION: ["install", "persist", "create", "modify"],
+            KillChainStage.COMMAND_AND_CONTROL: ["beacon", "callback", "connect", "c2", "command_and_control"],
+            KillChainStage.ACTIONS_ON_OBJECTIVES: ["exfiltrate", "encrypt", "delete", "lateral", "credential"],
+        }
+        for stage, keywords in action_indicators.items():
+            if any(keyword in event_action for keyword in keywords):
+                stages.add(stage)
 
-        # Delivery indicators
-        if any(keyword in event_action for keyword in ["email", "download", "attachment"]):
-            stages.add(KillChainStage.DELIVERY)
-
-        # Exploitation indicators
-        if any(keyword in event_action for keyword in ["exploit", "vulnerability", "execute"]):
-            stages.add(KillChainStage.EXPLOITATION)
-
-        # Installation indicators
-        if any(keyword in event_action for keyword in ["install", "persist", "create", "modify"]):
-            stages.add(KillChainStage.INSTALLATION)
-
-        # C2 indicators
-        if any(keyword in event_action for keyword in ["beacon", "callback", "connect", "c2", "command_and_control"]):
-            stages.add(KillChainStage.COMMAND_AND_CONTROL)
-
-        # Actions on Objectives indicators
-        if any(keyword in event_action for keyword in ["exfiltrate", "encrypt", "delete", "lateral", "credential"]):
-            stages.add(KillChainStage.ACTIONS_ON_OBJECTIVES)
+        # 4) Free-text content indicators — the flattened hunt-tool events carry their
+        #    signal in `message` / command line / script block, not in event.action.
+        content = _gather_text(
+            "message",
+            "process.command_line",
+            "process.title",
+            "process.args",
+            "winlog.event_data.CommandLine",
+            "winlog.event_data.ScriptBlockText",
+            "powershell.file.script_block_text",
+        )
+        if content:
+            for stage, keywords in cls._CONTENT_STAGE_INDICATORS.items():
+                if any(keyword in content for keyword in keywords):
+                    stages.add(stage)
 
         return sorted(list(stages), key=lambda s: s.value)
