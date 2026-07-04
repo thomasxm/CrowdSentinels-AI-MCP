@@ -5,6 +5,7 @@ server (JSON export). If MISP_URL and MISP_API_KEY are set, can push
 events to a live instance.
 """
 
+import json
 import logging
 import os
 from typing import Any
@@ -143,7 +144,12 @@ def build_misp_event(
         }:
             attr.add_tag(f"crowdsentinel:source={source_type}")
 
-    return event.to_dict()
+    # MISPEvent.to_dict() leaves nested MISPAttribute OBJECTS in the "Attribute"
+    # list, which are not JSON-serializable — when the tool result is encoded they
+    # leak as "<MISPAttribute(type=..., value=...)>" reprs instead of valid MISP
+    # attribute objects. Round-trip through to_json() to force every nested object
+    # to a plain dict, so the export is real, importable MISP JSON.
+    return json.loads(event.to_json())
 
 
 def push_to_misp(event_dict: dict[str, Any]) -> dict[str, Any]:
