@@ -1,6 +1,7 @@
 """Smart extraction engine for token-efficient IoC and event extraction."""
 
 import logging
+import re
 from datetime import datetime, timezone
 from typing import Any
 
@@ -16,6 +17,13 @@ from src.storage.models import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Network IoCs embedded in free text (command lines, script blocks, message blobs) — e.g. a C2
+# address inside a PowerShell download cradle `IEX (...).DownloadString('http://10.50.1.99/x')`.
+# The structured ip/url fields don't carry these, so the extractor missed the actual C2.
+_URL_IN_TEXT_RE = re.compile(r"https?://[^\s'\"<>)\]}]+", re.IGNORECASE)
+# Strict dotted-quad: every octet 0-255, so PowerShell version strings (5.1.20348.4294) don't match.
+_IP_IN_TEXT_RE = re.compile(r"\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b")
 
 
 # Pyramid of Pain priority mapping
@@ -684,6 +692,24 @@ class SmartExtractor:
                                 str(ip), IoCType.IP, source_type, source_tool, investigation_id, _ctx(ip_field)
                             )
                         )
+
+        # Network IoCs embedded in command/message/script text — the structured ip/url fields
+        # don't carry a C2 address written inside a download cradle or an exfil POST body.
+        if content:
+            for url in _URL_IN_TEXT_RE.findall(content):
+                if self._is_valid_ioc(url, IoCType.URL):
+                    iocs.append(
+                        self._create_ioc(
+                            url, IoCType.URL, source_type, source_tool, investigation_id, _ctx("content:url")
+                        )
+                    )
+            for ip in _IP_IN_TEXT_RE.findall(content):
+                if self._is_valid_ioc(ip, IoCType.IP):
+                    iocs.append(
+                        self._create_ioc(
+                            ip, IoCType.IP, source_type, source_tool, investigation_id, _ctx("content:ip")
+                        )
+                    )
 
         # Usernames
         for user_field in [
