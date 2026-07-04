@@ -273,17 +273,20 @@ class ThreatHuntingClient(SearchClientBase):
         if host:
             must_clauses.append(self._kw_match("host.name", host))
 
-        # Process name filter
+        # Process name filter — match BOTH Windows (winlog.event_data.NewProcessName) and
+        # ECS/auditbeat (process.name/executable) fields so the process-based patterns
+        # (suspicious_process, credential_access, ...) work on Linux, not just Windows.
         if "processes" in pattern:
-            process_clauses = []
             for proc in pattern["processes"]:
-                process_clauses.append({"wildcard": {"winlog.event_data.NewProcessName": f"*{proc}*"}})
-            should_clauses.extend(process_clauses)
+                for field in ("winlog.event_data.NewProcessName", "process.name", "process.executable"):
+                    should_clauses.append({"wildcard": {field: f"*{proc}*"}})
 
-        # Command line indicators
+        # Command-line indicators — Windows CommandLine + ECS/auditbeat process.command_line
+        # and process.args (auditbeat stores the invocation in process.args).
         if "indicators" in pattern:
             for indicator in pattern["indicators"]:
-                should_clauses.append({"wildcard": {"winlog.event_data.CommandLine": f"*{indicator}*"}})
+                for field in ("winlog.event_data.CommandLine", "process.command_line", "process.args"):
+                    should_clauses.append({"wildcard": {field: f"*{indicator}*"}})
 
         query = {
             "query": {
