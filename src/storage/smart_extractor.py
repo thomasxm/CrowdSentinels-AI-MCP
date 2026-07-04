@@ -111,6 +111,13 @@ _VR_SYSTEM_BINARY_DIRS = (
 # are dropped with a logged count so a signature-less bulk artifact can't balloon the case.
 _VR_MAX_IOCS_PER_ARTIFACT = 300
 
+# Live-state VR enumerations (pslist / netstat) list what is ALIVE NOW: a system-path
+# process or socket is precisely what an analyst inspects (a live powershell.exe
+# -EncodedCommand under System32 is high-signal), so the benign-by-LOCATION filter —
+# built to tame signature-less BULK history like shimcache — must NOT suppress them.
+# Their own kernel-thread / core-daemon allowlist (_is_vr_noise_value) still trims noise.
+_VR_LIVE_STATE_TOOLS = ("pslist", "netstat")
+
 # Red #3 (pslist extension) — velociraptor_pslist enumerates EVERY running process, so a
 # Linux host floods the case with kernel threads and core OS daemons (a live IR captured
 # ~178 such PROCESS IoCs). Linux `comm` names are truncated to 15 chars. Kernel-thread
@@ -453,14 +460,22 @@ class SmartExtractor:
             (["Key", "KeyPath", "MountPoint", "Entry Location"], IoCType.REGISTRY_KEY, "registry"),
         ]
 
+        # Benign-by-LOCATION (system-binary dir) is a BULK-artifact de-noise
+        # (shimcache/services) — it must NOT run on live-state enumerations
+        # (pslist/netstat), where a system-path process/socket is the whole point.
+        tool_lc = (source_tool or "").lower()
+        location_denoise = not any(t in tool_lc for t in _VR_LIVE_STATE_TOOLS)
+
         for event in events:
             if not isinstance(event, dict):
                 continue
 
             event_code = event.get("EventID") or event.get("EventId")
-            # Benign-by-signature (has a Signer/publisher) OR benign-by-location (unsigned
-            # binary in a system-binary dir — the shimcache/services flood).
-            row_benign = self._vr_row_is_trusted(event) or self._vr_row_is_system_binary(event)
+            # Benign-by-signature (has a Signer/publisher) always applies; benign-by-location
+            # only for bulk artifacts (see location_denoise above).
+            row_benign = self._vr_row_is_trusted(event) or (
+                location_denoise and self._vr_row_is_system_binary(event)
+            )
 
             for fields, ioc_type, context_tag in vr_field_map:
                 # Red #3: benign OS rows contribute no file/hash/registry/service/command/
