@@ -11,12 +11,13 @@ from src.clients.common.threat_hunting import ThreatHuntingClient
 
 
 class _FakeES:
-    def __init__(self):
+    def __init__(self, hits=None):
         self.bodies = []
+        self._hits = hits or []
 
     def search(self, index, body):
         self.bodies.append(body)
-        return {"hits": {"total": {"value": 0}, "hits": []}}
+        return {"hits": {"total": {"value": len(self._hits)}, "hits": self._hits}}
 
 
 def _client():
@@ -53,3 +54,29 @@ def test_process_clause_matches_the_process_value():
     # lsass/mimikatz/procdump are the credential_access processes; a wildcard for one
     # must target an ECS field, proving Linux reachability
     assert '"process.name": "*mimikatz*"' in dumped or '"process.name": "*lsass.exe*"' in dumped
+
+
+def test_result_is_summarized_not_raw_dumped():
+    # OBS27: a busy pattern's raw hits, nested under attack_patterns, can't be structurally
+    # slimmed by limit_response_size -> hard-truncated to an unparseable string (575KB live).
+    # Summarize + slim sample instead, keeping the response a compact valid dict.
+    hits = [
+        {"_index": "winlogbeat-x", "_id": str(i), "_score": 1.0, "sort": [i],
+         "_source": {"@timestamp": "2026-07-04T10:00:00Z", "process": {"name": "powershell.exe"},
+                     "host": {"name": "WIN-01"}, "user": {"name": "jdoe"},
+                     "winlog": {"event_data": {"CommandLine": "powershell -enc " + "A" * 500}}}}
+        for i in range(400)
+    ]
+    c = ThreatHuntingClient.__new__(ThreatHuntingClient)
+    c.logger = logging.getLogger("test")
+    c.client = _FakeES(hits)
+    out = c.hunt_by_timeframe("winlogbeat-*", ["suspicious_process"], "now-1h")
+    resp = out.get("response", out)
+    assert isinstance(resp, dict), "response must stay a parseable dict, not a truncated string"
+    ap = resp["attack_patterns"]["suspicious_process"]
+    assert ap["total_hits"] == 400
+    assert "events" not in ap, "raw hits key must be gone"
+    assert ap["summary"]["top_processes"][0]["value"] == "powershell.exe"
+    assert len(ap["sample_events"]) == 10  # bounded sample
+    assert "_index" not in ap["sample_events"][0]  # envelope stripped
+    assert len(ap["sample_events"][0]["command_line"]) <= 200  # command line capped

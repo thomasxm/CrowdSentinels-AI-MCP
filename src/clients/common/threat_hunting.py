@@ -72,6 +72,19 @@ def _summarize_process_events(events: list[dict], top: int = 15) -> dict:
     }
 
 
+def _slim_process_hit(src: dict) -> dict:
+    """Flatten an ES hit to the few fields an analyst reads, dropping the
+    _index/_id/_score/sort envelope and the long raw winlog blob that bloat responses."""
+    row = {
+        "@timestamp": _dig(src, "@timestamp"),
+        "host": _dig(src, "host.name", "host.hostname"),
+        "user": _dig(src, "user.name", "winlog.event_data.TargetUserName"),
+        "process": _dig(src, "process.name", "winlog.event_data.NewProcessName", "process.executable"),
+        "command_line": (_dig(src, "process.command_line", "winlog.event_data.CommandLine", "process.args") or "")[:200],
+    }
+    return {k: v for k, v in row.items() if v}
+
+
 def _summarize_host_timeline(events: list[dict], top: int = 15) -> dict:
     """Compact, schema-agnostic summary of one host's activity.
 
@@ -245,16 +258,22 @@ class ThreatHuntingClient(SearchClientBase):
 
             try:
                 result = self.client.search(index=index, body=query)
+                # Strip the ES envelope and summarize instead of dumping raw hits: nested
+                # under attack_patterns, the raw hits can't be structurally slimmed by
+                # limit_response_size, so a busy pattern (575KB seen live) was hard-truncated
+                # into an unparseable string. Aggregate + a compact slim sample keep it valid.
+                events = [hit.get("_source", hit) for hit in result["hits"]["hits"]]
                 findings["attack_patterns"][attack_type] = {
                     "description": pattern["description"],
                     "total_hits": result["hits"]["total"]["value"],
-                    "events": result["hits"]["hits"][:50],  # Limit to 50 events per attack type
+                    "summary": _summarize_process_events(events),
+                    "sample_events": [_slim_process_hit(s) for s in events[:10]],
                 }
             except Exception as e:
                 self.logger.error(f"Failed to hunt for {attack_type}: {e}")
                 findings["attack_patterns"][attack_type] = {"error": str(e)}
 
-        # Apply response size limiting to entire result
+        # Structural size cap as a backstop (payload is already compact after slimming).
         return limit_response_size(findings)
 
     def _build_attack_query(self, pattern: dict, start_time: str, end_time: str, host: str | None = None) -> dict:
