@@ -869,20 +869,30 @@ class WiresharkTools:
             if not Path(pcap_path).exists():
                 return {"error": f"PCAP file not found: {pcap_path}"}
 
-            # Use tshark with decode-as option
-            result = self.executor.execute(
+            # Force-decode the given port as `protocol` via tshark's decode-as (-d) flag.
+            # TSharkExecutor.execute() takes a command list and returns (rc, stdout, stderr).
+            cmd = self.executor.build_command(
                 pcap_path=pcap_path,
                 display_filter=f"tcp.port == {port}",
-                decode_as=f"tcp.port=={port},{protocol}",
-                timeout=120,
+                additional_args=["-d", f"tcp.port=={port},{protocol}"],
             )
+            returncode, stdout, stderr = self.executor.execute(cmd, timeout=120)
 
+            if returncode != 0:
+                return {
+                    "error": stderr.strip() or f"tshark exited with code {returncode}",
+                    "pcap_path": pcap_path,
+                    "port": port,
+                    "protocol": protocol,
+                }
+
+            lines = [line for line in stdout.splitlines() if line.strip()]
             return {
                 "pcap_path": pcap_path,
                 "port": port,
                 "protocol": protocol,
-                "decoded_packets": len(result.get("output", "").split("\n")),
-                "output": result.get("output", "")[:5000],  # Limit output size
+                "decoded_packets": len(lines),
+                "output": stdout[:5000],  # Limit output size
             }
         except Exception as e:
             logger.error(f"Error in decode_traffic: {e}")
