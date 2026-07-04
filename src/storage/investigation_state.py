@@ -99,6 +99,7 @@ class InvestigationStateClient:
         tags: list[str] | None = None,
         severity: Severity = Severity.UNKNOWN,
         auto_activate: bool = True,
+        host: str | None = None,
     ) -> Investigation:
         """
         Create a new investigation.
@@ -109,6 +110,7 @@ class InvestigationStateClient:
             tags: Tags for categorization
             severity: Initial severity level
             auto_activate: Automatically set as active investigation
+            host: Endpoint under investigation; gates same-host osquery auto-capture
 
         Returns:
             The created Investigation
@@ -121,6 +123,7 @@ class InvestigationStateClient:
             name=name,
             description=description,
             tags=tags,
+            host=host,
         )
         investigation.manifest.severity = severity
 

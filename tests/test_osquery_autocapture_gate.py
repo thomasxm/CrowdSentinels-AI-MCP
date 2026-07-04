@@ -67,3 +67,26 @@ def test_no_active_investigation_unchanged():
         out = auto_capture_osquery_results({"data": []}, "osquery_users", execution_host="kali")
     assert out["capture_info"]["captured"] is False
     assert "No active investigation" in out["capture_info"]["reason"]
+
+
+def test_real_manifest_carries_host_so_gate_matches_in_production(monkeypatch):
+    """Codex P3 regression: InvestigationManifest previously had NO ``host`` field, so
+    ``getattr(manifest, 'host', None)`` was always None outside MagicMock tests and the
+    host-match branch was dead code. Prove the field now exists on a REAL manifest and
+    that Investigation.create threads it, so same-host auto-capture actually fires."""
+    monkeypatch.delenv("CROWDSENTINEL_OSQUERY_AUTOCAPTURE", raising=False)
+    from src.storage.models import Investigation
+
+    inv = Investigation.create(name="local box case", host="kali")
+    assert inv.manifest.host == "kali"  # real pydantic field, not a mock artefact
+
+    client = MagicMock()
+    client.active_investigation = inv  # a REAL Investigation, not a MagicMock manifest
+    client.active_investigation_id = inv.manifest.id
+    client.add_findings.return_value = {"iocs_added": 1}
+    with patch("src.storage.auto_capture.get_client", return_value=client):
+        out = auto_capture_osquery_results(
+            {"data": [{"username": "kali"}]}, "osquery_users", execution_host="kali"
+        )
+    assert out["capture_info"]["captured"] is True
+    client.add_findings.assert_called_once()

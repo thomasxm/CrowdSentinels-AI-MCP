@@ -254,23 +254,28 @@ class SearchMCPServer:
         else:
             self.logger.info("Velociraptor tools not registered (VELOCIRAPTOR_API_CONFIG not set)")
 
-        # Register osquery side tool (optional, feature-flagged) — Fleet env or local osqueryi.
-        import shutil as _shutil
+        # Register osquery side tool (optional). The Fleet live-query path is not
+        # implemented yet, so tools are only registered when they can ACTUALLY run —
+        # i.e. a local osqueryi binary is present. Advertising Fleet-only osquery would
+        # register tools whose every call returns "Fleet live query not implemented".
+        from src.clients.common.osquery_client import OsqueryClient
 
-        osquery_enabled = (
-            os.environ.get("OSQUERY_FLEET_CONFIG")
-            or (os.environ.get("OSQUERY_FLEET_URL") and os.environ.get("OSQUERY_FLEET_TOKEN"))
-            or _shutil.which(os.environ.get("OSQUERY_BIN", "osqueryi"))
-        )
-        if osquery_enabled:
+        osquery_probe = OsqueryClient()
+        if osquery_probe.can_execute:
             self.logger.info("Registering osquery tools")
             from src.tools.osquery_tools import OsqueryTools
 
             osquery_tools = OsqueryTools()
             osquery_tools.logger = self.logger
             with_exception_handling(osquery_tools, self.mcp)
+        elif osquery_probe.fleet_configured or os.environ.get("OSQUERY_FLEET_CONFIG"):
+            self.logger.info(
+                "osquery Fleet endpoint configured, but the Fleet live-query path is not "
+                "implemented yet — osquery tools not registered. Install a local osqueryi "
+                "binary (OSQUERY_BIN) to enable them."
+            )
         else:
-            self.logger.info("osquery tools not registered (no Fleet config and no osqueryi binary)")
+            self.logger.info("osquery tools not registered (no osqueryi binary)")
 
         # Register Workflow Guidance (resources, prompts, and tools)
         # This ensures ALL connected AI agents know the investigation workflow

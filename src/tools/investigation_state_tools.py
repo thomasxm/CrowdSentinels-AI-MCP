@@ -100,7 +100,11 @@ class InvestigationStateTools:
 
         @mcp.tool()
         def create_investigation(
-            name: str, description: str = "", tags: list[str] | None = None, severity: str = "medium"
+            name: str,
+            description: str = "",
+            tags: list[str] | None = None,
+            severity: str = "medium",
+            host: str | None = None,
         ) -> dict[str, Any]:
             """
             Create a new investigation and make it active.
@@ -113,6 +117,9 @@ class InvestigationStateTools:
                 description: Detailed description of the investigation
                 tags: List of tags for categorization
                 severity: Severity level - "critical", "high", "medium", "low", "info"
+                host: Endpoint under investigation (e.g. "ip-10-50-1-204" or the victim's
+                    hostname). Set this to the box osquery runs on to enable same-host
+                    osquery auto-capture; leave unset for a remote-victim case.
 
             Returns:
                 Dictionary with:
@@ -142,6 +149,7 @@ class InvestigationStateTools:
                 description=description,
                 tags=tags or [],
                 severity=sev,
+                host=host,
             )
 
             return {
@@ -149,6 +157,7 @@ class InvestigationStateTools:
                 "name": investigation.manifest.name,
                 "status": investigation.manifest.status.value,
                 "severity": investigation.manifest.severity.value,
+                "host": investigation.manifest.host,
                 "created_at": investigation.manifest.created_at.isoformat(),
                 "message": f"Investigation '{name}' created and activated",
                 "tip": "Use threat hunting tools to add findings, or add_iocs_to_investigation() for manual IoCs",

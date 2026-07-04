@@ -260,6 +260,7 @@ class InvestigationManifest(BaseModel):
     id: str
     name: str
     description: str = ""
+    host: str | None = None
     created_at: UtcDateTime = Field(default_factory=_utcnow)
     updated_at: UtcDateTime = Field(default_factory=_utcnow)
     status: InvestigationStatus = InvestigationStatus.ACTIVE
@@ -288,13 +289,21 @@ class Investigation(BaseModel):
     source_findings: dict[str, SourceFindings] = Field(default_factory=dict)
 
     @classmethod
-    def create(cls, name: str, description: str = "", tags: list[str] = None) -> "Investigation":
-        """Create a new investigation."""
+    def create(
+        cls, name: str, description: str = "", tags: list[str] = None, host: str | None = None
+    ) -> "Investigation":
+        """Create a new investigation.
+
+        ``host`` names the endpoint under investigation. It gates same-host
+        osquery auto-capture (osqueryi runs on the analyst box, so its rows are
+        only folded into the case when this host IS the investigation target).
+        """
         inv_id = f"INV-{_utcnow().strftime('%Y%m%d-%H%M%S')}"
         manifest = InvestigationManifest(
             id=inv_id,
             name=name,
             description=description,
+            host=host,
             tags=tags or [],
         )
         iocs = IoCCollection(investigation_id=inv_id)

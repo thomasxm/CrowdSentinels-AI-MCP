@@ -122,6 +122,22 @@ class OsqueryClient:
             return "local"
         return "unavailable"
 
+    @property
+    def fleet_configured(self) -> bool:
+        """True when a Fleet endpoint is configured (URL + token present)."""
+        return bool(self.fleet_url and self.fleet_token)
+
+    @property
+    def can_execute(self) -> bool:
+        """Whether a query can actually run.
+
+        The Fleet live-query path is not implemented yet, so only a local
+        osqueryi binary counts as executable. Callers (e.g. server tool
+        registration) use this to avoid advertising osquery tools that would
+        return "not implemented" on every call in a Fleet-only environment.
+        """
+        return bool(self.binary)
+
     def live_query(self, sql: str) -> dict[str, Any]:
         """Run a validated read-only SELECT. Returns {success,data,command} or {error,...}."""
         try:
