@@ -63,19 +63,22 @@ class EQLQueryClient(SearchClientBase):
         if field_substitution:
             available_fields = self.field_mapper.get_index_fields(index)
             if available_fields:
-                # Get substitution report for transparency
-                sub_report = self.field_mapper.get_substitution_report(query, available_fields)
+                # Population-aware substitution: keep a populated ECS field rather than
+                # pushing the query onto an empty winlog.* alias (winlogbeat false-negative).
+                field_counts = self.field_mapper.get_query_field_counts(index, query, available_fields)
+                sub_report = self.field_mapper.get_substitution_report(query, available_fields, field_counts)
                 field_substitutions = sub_report.get("substitutions", {})
 
-                # Value-semantics translation (winlogbeat) BEFORE name substitution — the
-                # EQL `process where` head + exact process.name match return 0 on
-                # winlogbeat otherwise (no ECS event.category; full-path process field).
+                # Value-semantics translation is DRIVEN BY the actual substitutions — the
+                # EQL `process where` head + exact process.name match are only rewritten
+                # when those fields are really being moved to winlog (a Sysmon feed). On an
+                # ECS-populated feed nothing is substituted and the native EQL runs.
                 query, value_translations = self.field_mapper.translate_value_semantics(
-                    query, available_fields, "eql"
+                    query, field_substitutions, "eql"
                 )
 
                 # Apply substitutions to the query
-                query = self.field_mapper.substitute_fields_eql(query, available_fields)
+                query = self.field_mapper.substitute_fields_eql(query, available_fields, field_counts=field_counts)
 
         # Build time filter if specified
         if start_time or end_time:

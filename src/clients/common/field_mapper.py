@@ -213,7 +213,50 @@ class FieldMapper:
         """
         self.client = client
         self._field_cache: dict[str, set[str]] = {}  # Cache index field mappings
+        self._count_cache: dict[str, dict[str, int]] = {}  # Cache per-index field doc counts
         self.logger = logging.getLogger(__name__)
+
+    def get_field_counts(self, index: str, fields: set[str] | list[str]) -> dict[str, int]:
+        """Doc counts for candidate fields in an index (cached per index+field).
+
+        Substitution uses this to pick the MOST-populated of an ECS field and its
+        winlog.* aliases, so a query never lands on an empty/near-empty field (the
+        root of the winlogbeat false-negative: process.name has data but its alias
+        winlog.event_data.Image has 0 docs). A count of -1 means "unknown" (no client
+        or the probe errored) and must never disqualify a field.
+        """
+        if not self.client:
+            return dict.fromkeys(fields, -1)
+        cache = self._count_cache.setdefault(index, {})
+        counts: dict[str, int] = {}
+        for field in fields:
+            if field not in cache:
+                try:
+                    result = self.client.count(index=index, body={"query": {"exists": {"field": field}}})
+                    cache[field] = int(result["count"])  # int() also guards mocks/unexpected shapes
+                except Exception:
+                    cache[field] = -1  # unknown -> don't disqualify
+            counts[field] = cache[field]
+        return counts
+
+    def get_query_field_counts(self, index: str, query: str, available_fields: set[str]) -> dict[str, int]:
+        """Doc counts for every ECS field in the query plus its present aliases.
+
+        The candidate set for population-aware substitution — kept small (only the fields
+        the query actually references) so this is a handful of cheap cached count probes.
+        Returns {} when there is no client (substitution then falls back to name-only).
+        """
+        if not self.client:
+            return {}
+        candidates: set[str] = set()
+        for ecs_field, aliases in self.FIELD_ALIASES.items():
+            if ecs_field in query:
+                if ecs_field in available_fields:
+                    candidates.add(ecs_field)
+                candidates.update(a for a in aliases if a in available_fields)
+        if not candidates:
+            return {}
+        return self.get_field_counts(index, candidates)
 
     def get_index_fields(self, index: str) -> set[str]:
         """
@@ -270,7 +313,13 @@ class FieldMapper:
                 if isinstance(field_def, dict):
                     self._extract_fields_recursive(field_def, f"{full_name}.", fields)
 
-    def find_substitute(self, ecs_field: str, available_fields: set[str], prefer_winlog: bool = True) -> str | None:
+    def find_substitute(
+        self,
+        ecs_field: str,
+        available_fields: set[str],
+        prefer_winlog: bool = True,
+        field_counts: dict[str, int] | None = None,
+    ) -> str | None:
         """
         Find a substitute field name for an ECS field.
 
@@ -279,37 +328,81 @@ class FieldMapper:
         prefer_winlog=True, we substitute to winlog.* fields even if ECS fields
         exist in the mapping.
 
+        With field_counts (doc counts per candidate field), the choice is
+        POPULATION-AWARE: an ECS field is only substituted to a winlog.* alias that
+        has STRICTLY MORE docs than the ECS field itself. This is the fix for the
+        winlogbeat false-negative — on an ECS-populated feed process.name has data but
+        winlog.event_data.Image has 0 docs, so blind substitution moved the query onto
+        an empty field and matched nothing. Only winlog.* aliases are considered as
+        substitution targets (never another ECS field, which may carry different value
+        semantics, e.g. process.executable holds a full path vs process.name's basename).
+
         Args:
             ecs_field: ECS field name to substitute
             available_fields: Set of fields available in target index
             prefer_winlog: If True, prefer winlog.* fields over ECS fields
+            field_counts: Optional {field: doc_count} (-1 = unknown) for population-aware choice
 
         Returns:
             Substitute field name, or None if no substitute found
         """
-        # Check if we have winlog-specific aliases for this field
-        if ecs_field in self.FIELD_ALIASES:
-            winlog_aliases = [a for a in self.FIELD_ALIASES[ecs_field] if a.startswith("winlog.")]
+        aliases = self.FIELD_ALIASES.get(ecs_field, [])
+        present_aliases = [a for a in aliases if a in available_fields]
+        winlog_aliases = [a for a in present_aliases if a.startswith("winlog.")]
+        ecs_present = ecs_field in available_fields
 
-            # If prefer_winlog and we have winlog aliases, check them first
-            if prefer_winlog and winlog_aliases:
-                for alias in winlog_aliases:
-                    if alias in available_fields:
-                        return alias
+        # Population-aware choice (needs real counts).
+        if field_counts:
+            ecs_count = field_counts.get(ecs_field, -1)
+            winlog_known = [(field_counts.get(a, -1), a) for a in winlog_aliases if field_counts.get(a, -1) >= 0]
+            if ecs_present and ecs_count >= 0:
+                # Keep the native ECS field unless a winlog alias is STRICTLY more populated.
+                if winlog_known:
+                    best_count, best_alias = max(winlog_known)
+                    if best_count > ecs_count:
+                        return best_alias
+                return None
+            # ECS field absent/unknown: use the most-populated present alias.
+            known_aliases = [(field_counts.get(a, -1), a) for a in present_aliases if field_counts.get(a, -1) >= 0]
+            if known_aliases:
+                return max(known_aliases)[1]
 
-        # If field already exists and we didn't find a preferred winlog alias
-        if ecs_field in available_fields:
+        # Name-only fallback (original behaviour when no/unknown counts).
+        if prefer_winlog and winlog_aliases:
+            return winlog_aliases[0]
+        if ecs_present:
             return None
+        return present_aliases[0] if present_aliases else None
 
-        # Check all aliases as fallback
-        if ecs_field in self.FIELD_ALIASES:
-            for alias in self.FIELD_ALIASES[ecs_field]:
-                if alias in available_fields:
-                    return alias
+    def compute_substitutions(
+        self, query: str, available_fields: set[str], field_counts: dict[str, int] | None = None
+    ) -> dict[str, str]:
+        """Return {ecs_field: substitute} for every ECS field present in the query.
 
-        return None
+        Population-aware when field_counts is given (see find_substitute). Shared by the
+        substitute_fields_* appliers and by value-semantics translation, which must know
+        exactly which fields are being moved to winlog.* before it decides what to rewrite.
+        """
+        substitutions: dict[str, str] = {}
+        for ecs_field in self.FIELD_ALIASES.keys():
+            if ecs_field in query:
+                substitute = self.find_substitute(ecs_field, available_fields, field_counts=field_counts)
+                if substitute:
+                    substitutions[ecs_field] = substitute
+        return substitutions
 
-    def substitute_fields_esql(self, query: str, available_fields: set[str], enabled: bool = True) -> str:
+    @staticmethod
+    def _apply_name_substitutions(query: str, substitutions: dict[str, str]) -> str:
+        """Apply a precomputed name-substitution map to a query (longest ECS name first)."""
+        result = query
+        for ecs_field in sorted(substitutions.keys(), key=len, reverse=True):
+            pattern = rf"\b{re.escape(ecs_field)}\b"
+            result = re.sub(pattern, substitutions[ecs_field], result)
+        return result
+
+    def substitute_fields_esql(
+        self, query: str, available_fields: set[str], enabled: bool = True, field_counts: dict[str, int] | None = None
+    ) -> str:
         """
         Substitute ECS field names in an ES|QL query.
 
@@ -317,6 +410,7 @@ class FieldMapper:
             query: Original ES|QL query
             available_fields: Set of fields available in target index
             enabled: If False, return query unchanged
+            field_counts: Optional per-field doc counts for population-aware substitution
 
         Returns:
             Query with substituted field names
@@ -324,31 +418,17 @@ class FieldMapper:
         if not enabled or not available_fields:
             return query
 
-        substitutions = {}
-
-        # Find all ECS fields that need substitution
-        for ecs_field in self.FIELD_ALIASES.keys():
-            if ecs_field in query:
-                substitute = self.find_substitute(ecs_field, available_fields)
-                if substitute:
-                    substitutions[ecs_field] = substitute
-
+        substitutions = self.compute_substitutions(query, available_fields, field_counts)
         if not substitutions:
             return query
 
-        # Apply substitutions (longest field names first to avoid partial matches)
-        result = query
-        for ecs_field in sorted(substitutions.keys(), key=len, reverse=True):
-            substitute = substitutions[ecs_field]
-            # Use word boundaries to avoid partial replacements
-            # Match field name followed by space, operator, comma, or end
-            pattern = rf"\b{re.escape(ecs_field)}\b"
-            result = re.sub(pattern, substitute, result)
-
+        result = self._apply_name_substitutions(query, substitutions)
         self.logger.debug(f"ES|QL field substitutions: {substitutions}")
         return result
 
-    def substitute_fields_lucene(self, query: str, available_fields: set[str], enabled: bool = True) -> str:
+    def substitute_fields_lucene(
+        self, query: str, available_fields: set[str], enabled: bool = True, field_counts: dict[str, int] | None = None
+    ) -> str:
         """
         Substitute ECS field names in a Lucene query.
 
@@ -361,6 +441,7 @@ class FieldMapper:
             query: Original Lucene query
             available_fields: Set of fields available in target index
             enabled: If False, return query unchanged
+            field_counts: Optional per-field doc counts for population-aware substitution
 
         Returns:
             Query with substituted field names
@@ -375,7 +456,7 @@ class FieldMapper:
             # Look for field:value pattern
             pattern = rf"\b{re.escape(ecs_field)}:"
             if re.search(pattern, query):
-                substitute = self.find_substitute(ecs_field, available_fields)
+                substitute = self.find_substitute(ecs_field, available_fields, field_counts=field_counts)
                 if substitute:
                     substitutions[ecs_field] = substitute
 
@@ -394,7 +475,9 @@ class FieldMapper:
         self.logger.debug(f"Lucene field substitutions: {substitutions}")
         return result
 
-    def substitute_fields_eql(self, query: str, available_fields: set[str], enabled: bool = True) -> str:
+    def substitute_fields_eql(
+        self, query: str, available_fields: set[str], enabled: bool = True, field_counts: dict[str, int] | None = None
+    ) -> str:
         """
         Substitute ECS field names in an EQL query.
 
@@ -406,6 +489,7 @@ class FieldMapper:
             query: Original EQL query
             available_fields: Set of fields available in target index
             enabled: If False, return query unchanged
+            field_counts: Optional per-field doc counts for population-aware substitution
 
         Returns:
             Query with substituted field names
@@ -413,26 +497,11 @@ class FieldMapper:
         if not enabled or not available_fields:
             return query
 
-        substitutions = {}
-
-        # Find all ECS fields that need substitution
-        for ecs_field in self.FIELD_ALIASES.keys():
-            if ecs_field in query:
-                substitute = self.find_substitute(ecs_field, available_fields)
-                if substitute:
-                    substitutions[ecs_field] = substitute
-
+        substitutions = self.compute_substitutions(query, available_fields, field_counts)
         if not substitutions:
             return query
 
-        # Apply substitutions (longest field names first)
-        result = query
-        for ecs_field in sorted(substitutions.keys(), key=len, reverse=True):
-            substitute = substitutions[ecs_field]
-            # Use word boundaries
-            pattern = rf"\b{re.escape(ecs_field)}\b"
-            result = re.sub(pattern, substitute, result)
-
+        result = self._apply_name_substitutions(query, substitutions)
         self.logger.debug(f"EQL field substitutions: {substitutions}")
         return result
 
@@ -454,32 +523,33 @@ class FieldMapper:
     _WINLOG_CATEGORY_GATES = (("event.category", "process"), ("event.type", "start"))
 
     @staticmethod
-    def _is_winlog_index(available_fields: set[str]) -> bool:
-        """True when the index carries winlog.* fields (winlogbeat/Sysmon/Security).
-
-        Value translation applies ONLY here — on native ECS/auditbeat the ECS field
-        names and values are already correct and no rewrite is wanted.
-        """
-        return any(f.startswith("winlog.") for f in available_fields)
+    def _moved_to_winlog(substitutions: dict[str, str], field: str) -> bool:
+        """True when `field` is being substituted to a winlog.* target (feed shape 2)."""
+        return substitutions.get(field, "").startswith("winlog.")
 
     def translate_value_semantics(
-        self, query: str, available_fields: set[str], lang: str, enabled: bool = True
+        self, query: str, substitutions: dict[str, str], lang: str, enabled: bool = True
     ) -> tuple[str, list[str]]:
-        """Rewrite ECS VALUE predicates that name-only substitution leaves broken on
-        winlogbeat. Returns (query, notes); a no-op on native ECS indices.
+        """Rewrite ECS VALUE predicates that name-only substitution leaves broken on a
+        winlogbeat/Sysmon feed. Returns (query, notes).
 
-        Name substitution renames fields but not values, so two idioms silently return
-        0 hits on winlogbeat:
-          * a category/type gate — event.category == "process" — whose value has no
-            winlogbeat equivalent (rewritten here to a process event-code gate, Sysmon
-            EID 1 / Security 4688, which downstream name substitution maps event.code ->
-            winlog.event_id);
-          * an exact match on a path-valued field — process.name == "powershell.exe" —
-            against a field that stores the full path (rewritten to a contains match).
-        Also rewrites the EQL category head (`process where` -> `any where`), which
-        winlogbeat cannot satisfy.
+        DRIVEN BY THE SUBSTITUTION DECISION: a rewrite is applied to a field ONLY when
+        that field is actually being moved to a winlog.* target. So on an ECS-populated
+        feed — where population-aware substitution KEEPS process.name/event.category
+        because their winlog aliases are empty — nothing is substituted and nothing is
+        translated: the native ECS query runs and matches. Translation only fires on a
+        classic Sysmon feed where the ECS predicate really is being pushed onto winlog.
+
+        Rewrites, each gated on `field` being moved to winlog:
+          * category/type gate (event.category == "process") -> process event-code gate
+            (Sysmon 1 / Security 4688), since winlog.event_data.Category holds no
+            literal "process" — the injected event.code is then renamed to winlog.event_id;
+          * exact/no-wildcard match on a path-valued field (process.name == "x") ->
+            contains (winlog.event_data.Image/NewProcessName store the full path);
+          * EQL category head (`process where`) -> `any where`, only when event.category
+            is being moved to winlog (i.e. the head cannot be satisfied natively).
         """
-        if not enabled or lang not in ("esql", "eql") or not self._is_winlog_index(available_fields):
+        if not enabled or lang not in ("esql", "eql") or not substitutions:
             return query, []
 
         notes: list[str] = []
@@ -487,15 +557,21 @@ class FieldMapper:
         or_kw = "OR" if lang == "esql" else "or"
         gate = f'(event.code == "1" {or_kw} event.code == "4688")'
 
-        # 1) Category/type gate -> process-creation event-code gate.
+        # 1) Category/type gate -> process-creation event-code gate (only if moved to winlog).
         for field, value in self._WINLOG_CATEGORY_GATES:
+            if not self._moved_to_winlog(substitutions, field):
+                continue
             pattern = rf'{re.escape(field)}\s*==\s*"{re.escape(value)}"'
             if re.search(pattern, result):
                 result = re.sub(pattern, gate, result)
                 notes.append(f'{field}=="{value}" -> {gate}')
 
-        # 2) EQL category head (process|network|file|... where) -> `any where`.
-        if lang == "eql":
+        # 2) EQL category head -> `any where`. Widen only on a Sysmon/winlogbeat feed —
+        # signalled by ANY field being pushed to winlog.* — where the head's implicit
+        # event.category cannot be satisfied. On an ECS feed nothing is substituted, the
+        # head is left intact, and the native `process where` matches.
+        on_winlog_feed = any(t.startswith("winlog.") for t in substitutions.values())
+        if lang == "eql" and on_winlog_feed:
             head = re.match(r"\s*(process|network|file|registry|authentication|library|dns|iam|threat)\s+where\b", result)
             if head:
                 result = re.sub(
@@ -506,9 +582,9 @@ class FieldMapper:
                 )
                 notes.append(f'"{head.group(1)} where" -> "any where"')
 
-        # 3) Exact/no-wildcard match on a path-valued field -> contains match.
+        # 3) Exact/no-wildcard match on a path-valued field -> contains (only if moved to winlog).
         for field in self._WINLOG_PATH_FIELDS:
-            if field not in result:
+            if field not in result or not self._moved_to_winlog(substitutions, field):
                 continue
             pattern = rf'{re.escape(field)}\s*(?:==|like)\s*"([^"*?]+)"'
 
@@ -527,7 +603,9 @@ class FieldMapper:
             self.logger.debug(f"{lang} winlogbeat value-semantics translations: {notes}")
         return result, notes
 
-    def get_substitution_report(self, query: str, available_fields: set[str]) -> dict[str, Any]:
+    def get_substitution_report(
+        self, query: str, available_fields: set[str], field_counts: dict[str, int] | None = None
+    ) -> dict[str, Any]:
         """
         Generate a report of field substitutions that would be applied.
 
@@ -536,6 +614,7 @@ class FieldMapper:
         Args:
             query: Query to analyse
             available_fields: Set of fields available in target index
+            field_counts: Optional per-field doc counts for population-aware substitution
 
         Returns:
             Report with original fields, substitutes, and unresolved fields
@@ -545,7 +624,7 @@ class FieldMapper:
 
         for ecs_field in self.FIELD_ALIASES.keys():
             if ecs_field in query:
-                substitute = self.find_substitute(ecs_field, available_fields)
+                substitute = self.find_substitute(ecs_field, available_fields, field_counts=field_counts)
                 if substitute:
                     substitutions[ecs_field] = substitute
                 elif ecs_field not in available_fields:
