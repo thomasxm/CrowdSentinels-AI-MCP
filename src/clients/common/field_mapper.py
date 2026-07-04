@@ -436,6 +436,97 @@ class FieldMapper:
         self.logger.debug(f"EQL field substitutions: {substitutions}")
         return result
 
+    # ECS "path-valued" fields whose winlogbeat targets store a FULL path (process.name
+    # -> winlog.event_data.Image/NewProcessName holds "C:\\...\\powershell.exe"), so an
+    # exact `== "powershell.exe"` never matches and must become a contains match.
+    _WINLOG_PATH_FIELDS = (
+        "process.name",
+        "process.executable",
+        "process.parent.name",
+        "process.parent.executable",
+        "file.name",
+        "file.path",
+    )
+
+    # ECS category/type gates with no literal winlogbeat value equivalent: on winlogbeat
+    # event.category maps to winlog.event_data.Category (a Sysmon numeric, never the
+    # literal "process"), so the substituted predicate excludes everything.
+    _WINLOG_CATEGORY_GATES = (("event.category", "process"), ("event.type", "start"))
+
+    @staticmethod
+    def _is_winlog_index(available_fields: set[str]) -> bool:
+        """True when the index carries winlog.* fields (winlogbeat/Sysmon/Security).
+
+        Value translation applies ONLY here — on native ECS/auditbeat the ECS field
+        names and values are already correct and no rewrite is wanted.
+        """
+        return any(f.startswith("winlog.") for f in available_fields)
+
+    def translate_value_semantics(
+        self, query: str, available_fields: set[str], lang: str, enabled: bool = True
+    ) -> tuple[str, list[str]]:
+        """Rewrite ECS VALUE predicates that name-only substitution leaves broken on
+        winlogbeat. Returns (query, notes); a no-op on native ECS indices.
+
+        Name substitution renames fields but not values, so two idioms silently return
+        0 hits on winlogbeat:
+          * a category/type gate — event.category == "process" — whose value has no
+            winlogbeat equivalent (rewritten here to a process event-code gate, Sysmon
+            EID 1 / Security 4688, which downstream name substitution maps event.code ->
+            winlog.event_id);
+          * an exact match on a path-valued field — process.name == "powershell.exe" —
+            against a field that stores the full path (rewritten to a contains match).
+        Also rewrites the EQL category head (`process where` -> `any where`), which
+        winlogbeat cannot satisfy.
+        """
+        if not enabled or lang not in ("esql", "eql") or not self._is_winlog_index(available_fields):
+            return query, []
+
+        notes: list[str] = []
+        result = query
+        or_kw = "OR" if lang == "esql" else "or"
+        gate = f'(event.code == "1" {or_kw} event.code == "4688")'
+
+        # 1) Category/type gate -> process-creation event-code gate.
+        for field, value in self._WINLOG_CATEGORY_GATES:
+            pattern = rf'{re.escape(field)}\s*==\s*"{re.escape(value)}"'
+            if re.search(pattern, result):
+                result = re.sub(pattern, gate, result)
+                notes.append(f'{field}=="{value}" -> {gate}')
+
+        # 2) EQL category head (process|network|file|... where) -> `any where`.
+        if lang == "eql":
+            head = re.match(r"\s*(process|network|file|registry|authentication|library|dns|iam|threat)\s+where\b", result)
+            if head:
+                result = re.sub(
+                    r"^(\s*)(?:process|network|file|registry|authentication|library|dns|iam|threat)(\s+where\b)",
+                    r"\1any\2",
+                    result,
+                    count=1,
+                )
+                notes.append(f'"{head.group(1)} where" -> "any where"')
+
+        # 3) Exact/no-wildcard match on a path-valued field -> contains match.
+        for field in self._WINLOG_PATH_FIELDS:
+            if field not in result:
+                continue
+            pattern = rf'{re.escape(field)}\s*(?:==|like)\s*"([^"*?]+)"'
+
+            def _to_contains(match, _field=field):
+                val = match.group(1)
+                if lang == "esql":
+                    return f'{_field} LIKE "*{val}*"'
+                return f'wildcard({_field}, "*{val}*")'
+
+            new_result = re.sub(pattern, _to_contains, result, flags=re.IGNORECASE)
+            if new_result != result:
+                result = new_result
+                notes.append(f"{field} exact-match -> contains (winlog stores full path)")
+
+        if notes:
+            self.logger.debug(f"{lang} winlogbeat value-semantics translations: {notes}")
+        return result, notes
+
     def get_substitution_report(self, query: str, available_fields: set[str]) -> dict[str, Any]:
         """
         Generate a report of field substitutions that would be applied.

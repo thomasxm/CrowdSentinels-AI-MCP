@@ -57,6 +57,7 @@ class EQLQueryClient(SearchClientBase):
             EQL query results with events, metadata, and field substitutions
         """
         field_substitutions = {}
+        value_translations: list[str] = []
 
         # Apply field substitution if enabled
         if field_substitution:
@@ -65,6 +66,13 @@ class EQLQueryClient(SearchClientBase):
                 # Get substitution report for transparency
                 sub_report = self.field_mapper.get_substitution_report(query, available_fields)
                 field_substitutions = sub_report.get("substitutions", {})
+
+                # Value-semantics translation (winlogbeat) BEFORE name substitution — the
+                # EQL `process where` head + exact process.name match return 0 on
+                # winlogbeat otherwise (no ECS event.category; full-path process field).
+                query, value_translations = self.field_mapper.translate_value_semantics(
+                    query, available_fields, "eql"
+                )
 
                 # Apply substitutions to the query
                 query = self.field_mapper.substitute_fields_eql(query, available_fields)
@@ -144,6 +152,18 @@ class EQLQueryClient(SearchClientBase):
                         "substitutions": {},
                         "count": 0,
                         "note": "No field substitutions needed - fields already match",
+                    }
+
+                if value_translations:
+                    formatted_response["value_translations"] = {
+                        "applied": value_translations,
+                        "count": len(value_translations),
+                        "note": (
+                            "EQL adapted for winlogbeat value semantics: the category head and "
+                            "exact process-name match return 0 on winlogbeat, so the head was "
+                            "widened to `any where` and exact matches became wildcard() contains. "
+                            "Cross-check with a Lucene hunt if results look thin."
+                        ),
                     }
 
                 return formatted_response
