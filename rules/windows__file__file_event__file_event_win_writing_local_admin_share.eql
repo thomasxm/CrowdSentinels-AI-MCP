@@ -1,1 +1,1 @@
-any where file.path:"*\\127.0.0*" and file.path:"*\\ADMIN$\*"
+any where file.path:"*\\127.0.0*" and file.path:"*\\ADMIN$\\*"

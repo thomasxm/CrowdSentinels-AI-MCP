@@ -36,6 +36,22 @@ class ESQLHuntingTools:
         self.hunting_loader = hunting_loader
         self.esql_client = esql_client
 
+    def _rule_incompatible_features(self, rule) -> list[str]:
+        """Labels of gated ES|QL features a rule needs but the cluster lacks.
+
+        Returns [] for compatible rules. Never raises — a probe failure degrades
+        to "assume compatible" so listing/detail tools stay resilient.
+        """
+        labels: list[str] = []
+        try:
+            for query in rule.esql_queries:
+                for feat in self.esql_client.incompatible_features(query):
+                    if feat.label not in labels:
+                        labels.append(feat.label)
+        except Exception as e:
+            logger.debug(f"Compatibility check failed for {getattr(rule, 'uuid', '?')}: {e}")
+        return labels
+
     def register_tools(self, mcp: FastMCP):
         @mcp.tool()
         def list_esql_hunts(
@@ -82,17 +98,26 @@ class ESQLHuntingTools:
             # Format rules for display
             rule_summaries = []
             for rule in rules:
-                rule_summaries.append(
-                    {
-                        "uuid": rule.uuid,
-                        "name": rule.name,
-                        "description": rule.short_description,
-                        "platform": rule.platform,
-                        "mitre": rule.mitre,
-                        "integration": rule.integration,
-                        "query_count": len(rule.esql_queries),
-                    }
-                )
+                summary = {
+                    "uuid": rule.uuid,
+                    "name": rule.name,
+                    "description": rule.short_description,
+                    "platform": rule.platform,
+                    "mitre": rule.mitre,
+                    "integration": rule.integration,
+                    "query_count": len(rule.esql_queries),
+                }
+                # Version-aware annotation: flag hunts that need ES|QL features the
+                # connected cluster doesn't support so the analyst skips them upfront.
+                incompatible_labels = self._rule_incompatible_features(rule)
+                if incompatible_labels:
+                    summary["compatible"] = False
+                    summary["requires"] = incompatible_labels
+                    summary["compatibility_note"] = (
+                        "Uses ES|QL features unavailable on this cluster "
+                        f"({self.esql_client.es_version}); execution will be refused with guidance."
+                    )
+                rule_summaries.append(summary)
 
             return {
                 "total_found": len(rules),
@@ -124,7 +149,7 @@ class ESQLHuntingTools:
                     "suggestion": "Use list_esql_hunts() to find available rules",
                 }
 
-            return {
+            details = {
                 "uuid": rule.uuid,
                 "name": rule.name,
                 "description": rule.description,
@@ -136,6 +161,16 @@ class ESQLHuntingTools:
                 "query_count": len(rule.esql_queries),
                 "file_path": rule.file_path,
             }
+            # Version-aware annotation (see list_esql_hunts).
+            incompatible_labels = self._rule_incompatible_features(rule)
+            if incompatible_labels:
+                details["compatible"] = False
+                details["requires"] = incompatible_labels
+                details["compatibility_note"] = (
+                    "Uses ES|QL features unavailable on this cluster "
+                    f"({self.esql_client.es_version}); execution will be refused with guidance."
+                )
+            return details
 
         @mcp.tool()
         def execute_esql_hunt(
@@ -338,24 +373,11 @@ class ESQLHuntingTools:
                 discover_esql_indices(fields=["destination.ip", "source.ip"])
             """
             try:
-                # Get all indices
-                indices_info = self.esql_client.client.cat.indices(format="json", h="index,docs.count,store.size")
-
-                all_indices = []
-                for idx_info in indices_info:
-                    index_name = idx_info.get("index", "")
-                    doc_count = int(idx_info.get("docs.count", 0) or 0)
-
-                    # Skip system indices and empty indices
-                    if index_name.startswith(".") or doc_count == 0:
-                        continue
-
-                    all_indices.append(
-                        {"index": index_name, "doc_count": doc_count, "size": idx_info.get("store.size", "unknown")}
-                    )
-
-                # Sort by doc count
-                all_indices.sort(key=lambda x: -x["doc_count"])
+                # Data-stream-aware enumeration: cat.indices() only returns `.ds-*` backing
+                # names (which a startswith('.') filter drops), so roll those up to their
+                # data-stream name (e.g. winlogbeat-8.15.3) — the name used in a FROM clause.
+                # Without this, all Beats / Elastic-Agent endpoint telemetry is invisible here.
+                all_indices = self.esql_client.list_queryable_indices()
 
                 # If fields specified, filter by field compatibility
                 if fields:

@@ -74,6 +74,16 @@ class SearchClientBase(ABC):
 
             if timeout is not None:
                 es_kwargs["request_timeout"] = timeout
+
+            # Transport resilience. The ES endpoint is frequently reached over an AWS SSM
+            # port-forward — a single multiplexed channel that, under concurrent load, blips
+            # with TLS UNEXPECTED_EOF / connection resets and transient 503s
+            # (cluster_block/SERVICE_UNAVAILABLE) while shards recover. All MCP ES traffic is
+            # read-only (search/hunt), so retrying idempotent requests turns a momentary tunnel
+            # hiccup into a short delay instead of a hard rule/query error surfaced to the analyst.
+            es_kwargs.setdefault("max_retries", 3)
+            es_kwargs.setdefault("retry_on_timeout", True)
+            es_kwargs.setdefault("retry_on_status", (429, 502, 503, 504))
             self.client = Elasticsearch(**es_kwargs)
             self.logger.info(f"Elasticsearch client initialised with hosts: {cloud_id or hosts}")
         elif engine_type == "opensearch":

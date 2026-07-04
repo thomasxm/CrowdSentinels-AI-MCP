@@ -1,5 +1,6 @@
 """Utility functions for the Elasticsearch MCP server."""
 
+from .query_sanitizer import sanitize_ip_field_wildcards
 from .response_handler import (
     MAX_HITS_DEFAULT,
     MAX_RESPONSE_CHARS,
@@ -16,4 +17,5 @@ __all__ = [
     "summarize_hits",
     "MAX_HITS_DEFAULT",
     "MAX_RESPONSE_CHARS",
+    "sanitize_ip_field_wildcards",
 ]

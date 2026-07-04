@@ -3,6 +3,49 @@
 from fastmcp import FastMCP
 
 
+def _compact_event(hit: dict) -> dict:
+    """Reduce a raw ES hit to the analyst-relevant ECS fields.
+
+    Full winlogbeat/auditbeat ``_source`` docs are 2-5 KB each; embedding five
+    verbose hits per finding overflows the MCP response-size cap and the JSON
+    comes back truncated/unparseable. Returning a compact projection keeps
+    quick_triage deterministic AND well under the limit while preserving the
+    fields an analyst actually triages on.
+    """
+    src = hit.get("_source", {}) if isinstance(hit, dict) else {}
+
+    def g(path: str):
+        cur = src
+        for part in path.split("."):
+            if not isinstance(cur, dict):
+                return None
+            cur = cur.get(part)
+        return cur
+
+    cmdline = g("process.command_line")
+    if not cmdline:
+        args = g("process.args")
+        if isinstance(args, list) and args:
+            cmdline = " ".join(str(a) for a in args)
+
+    event_bits = [g("event.code") or g("winlog.event_id"), g("event.action")]
+    fields = {
+        "@timestamp": g("@timestamp"),
+        "host": g("host.name"),
+        "user": g("user.name"),
+        "event": " ".join(str(b) for b in event_bits if b) or None,
+        "process": g("process.name"),
+        "command_line": cmdline,
+        "parent": g("process.parent.name"),
+        "pid": g("process.pid"),
+        "source_ip": g("source.ip"),
+        "dest_ip": g("destination.ip"),
+        "file": g("file.path"),
+        "message": (str(g("message"))[:200] if g("message") else None),
+    }
+    return {k: v for k, v in fields.items() if v not in (None, "", [])}
+
+
 class InvestigationPromptsTools:
     """Tools for displaying and executing investigation triage prompts."""
 
@@ -181,7 +224,7 @@ class InvestigationPromptsTools:
         def investigate_with_prompt(
             prompt_id: str,
             index: str,
-            timeframe_minutes: int = 60,
+            timeframe_minutes: int | None = 60,
             size: int = 100,
             host: str | None = None,
             username: str | None = None,
@@ -303,7 +346,7 @@ class InvestigationPromptsTools:
 
         @mcp.tool()
         def quick_triage(
-            platform: str, index: str, host: str, timeframe_minutes: int = 60, top_n_prompts: int = 3
+            platform: str, index: str, host: str, timeframe_minutes: int | None = 60, top_n_prompts: int = 3
         ) -> dict:
             """
             Quick triage: Run top N priority prompts for fast initial assessment.
@@ -380,7 +423,8 @@ class InvestigationPromptsTools:
                                 "priority": prompt.priority,
                                 "question": prompt.question,
                                 "hits": hits,
-                                "top_events": result.get("events", [])[:5],  # Show top 5
+                                # Compact projection (full _source overflows the response cap).
+                                "top_events": [_compact_event(h) for h in result.get("events", [])[:5]],
                                 "prompt_id": prompt.id,
                             }
                         )

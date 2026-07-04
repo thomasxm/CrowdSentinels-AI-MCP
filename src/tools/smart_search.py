@@ -2,7 +2,8 @@
 
 from fastmcp import FastMCP
 
-from src.storage.auto_capture import auto_capture_elasticsearch_results
+from src.storage.auto_capture import auto_capture_elasticsearch_results, capture_grouped_iocs
+from src.utils import sanitize_ip_field_wildcards
 
 
 class SmartSearchTools:
@@ -19,10 +20,16 @@ class SmartSearchTools:
             "winlog.event_data.CommandLine",
             "message",
         ],
-        "auditbeat": ["@timestamp", "event.action", "host.name", "user.name", "source.ip", "process.name", "message"],
-        "filebeat": ["@timestamp", "event.module", "host.name", "source.ip", "message"],
+        "auditbeat": [
+            "@timestamp", "event.code", "event.action", "host.name", "user.name",
+            "source.ip", "process.name", "message",
+        ],
+        "filebeat": ["@timestamp", "event.code", "event.module", "host.name", "source.ip", "message"],
         "cef": ["@timestamp", "name", "severity", "sourceAddress", "destinationAddress", "deviceAddress", "message"],
-        "default": ["@timestamp", "host.name", "message", "event.action"],
+        # event.code is mapping-critical for ATT&CK enrichment — keep it in the
+        # default projection so hunt|analyse surfaces techniques on any Windows
+        # index (e.g. flat-key EVTX ingests) that doesn't match a named type.
+        "default": ["@timestamp", "event.code", "host.name", "user.name", "message", "event.action"],
     }
 
     def __init__(self, search_client):
@@ -84,7 +91,7 @@ class SmartSearchTools:
         # Quick check if this timeframe has data
         check_query = {
             "size": 0,
-            "query": {"bool": {"must": [{"query_string": {"query": query}}], "filter": [time_filter]}},
+            "query": {"bool": {"must": [{"query_string": {"query": sanitize_ip_field_wildcards(query)}}], "filter": [time_filter]}},
         }
 
         try:
@@ -255,16 +262,28 @@ class SmartSearchTools:
                 search_after=search_after,
                 agg_bucket_size=agg_bucket_size,
             )
-            # Add events key for auto-capture, preserve original keys
+            # Persist the aggregation-derived IoCs (full-coverage over ALL matched events).
+            # The simplified sample_events used for the timeline below don't carry the fields
+            # the extractor needs, so auto_capture alone yields 0 IoCs — capture result["iocs"].
+            grouped_added = capture_grouped_iocs(result.get("iocs"), source_tool="threat_hunt_search")
+            # Add events key for timeline auto-capture, preserve original keys
             if "sample_events" in result and isinstance(result["sample_events"], list):
                 result["events"] = result["sample_events"]
-            return auto_capture_elasticsearch_results(
+            out = auto_capture_elasticsearch_results(
                 result, "threat_hunt_search", f"threat_hunt_search: {query} in {index}", extract_timeline=True
             )
+            # Reflect the grouped IoCs we persisted in capture_info (auto_capture re-extracts
+            # from simplified samples and reports 0).
+            ci = out.get("capture_info") or {}
+            ci["iocs_added"] = (ci.get("iocs_added") or 0) + grouped_added
+            if grouped_added:
+                ci["captured"] = True
+            out["capture_info"] = ci
+            return out
 
         @mcp.tool()
         def quick_count(
-            index: str, group_by: str, query: str = "*", timeframe_minutes: int = 60, top_n: int = 10
+            index: str, group_by: str, query: str = "*", timeframe_minutes: int | None = 60, top_n: int = 10
         ) -> dict:
             """
             Fast triage aggregation - counts without returning documents.
@@ -323,7 +342,16 @@ class SmartSearchTools:
         return {"range": {"@timestamp": {"gte": f"now-{timeframe_minutes}m", "lte": "now"}}}
 
     def _extract_field_value(self, source: dict, field: str):
-        """Extract nested field value using dot notation."""
+        """Extract a field value, supporting flat dotted keys AND nested objects.
+
+        Some indices store ECS fields flat (``{"event.code": "1"}``), others
+        nested (``{"event": {"code": "1"}}``). Try the flat key first so the
+        projection keeps mapping-critical fields (event.code) on either layout.
+        """
+        if not isinstance(source, dict):
+            return None
+        if field in source:
+            return source[field]
         keys = field.split(".")
         value = source
         for key in keys:
@@ -400,7 +428,7 @@ class SmartSearchTools:
         # Build query
         es_query = {
             "size": min(max_results, 100),  # Cap at 100 for performance
-            "query": {"bool": {"must": [{"query_string": {"query": query}}]}},
+            "query": {"bool": {"must": [{"query_string": {"query": sanitize_ip_field_wildcards(query)}}]}},
             "_source": fields,
             "sort": [{"@timestamp": {"order": "desc", "unmapped_type": "date"}}],  # Simple sort for pagination
         }
@@ -539,20 +567,24 @@ class SmartSearchTools:
         es_query = {
             "size": analysis_size,  # Configurable analysis size
             "_source": self.THREAT_HUNT_FIELDS,  # Only fetch IR-relevant fields
-            "query": {"bool": {"must": [{"query_string": {"query": query}}]}},
+            "query": {"bool": {"must": [{"query_string": {"query": sanitize_ip_field_wildcards(query)}}]}},
             "sort": [{"@timestamp": {"order": "desc", "unmapped_type": "date"}}],  # Simple sort for pagination
             # Add aggregations for complete IoC coverage - configurable bucket size
+            # winlogbeat/auditbeat are ECS: user.name/host.name/process.name are `keyword` and
+            # process.command_line is `wildcard` — none have a `.keyword` subfield, so the old
+            # `<field>.keyword` agg fields returned EMPTY buckets (no top users/hosts/processes).
+            # Aggregate on the raw ECS fields.
             "aggs": {
                 "top_ips": {"terms": {"field": "source.ip", "size": agg_bucket_size}},
                 "top_dest_ips": {"terms": {"field": "destination.ip", "size": agg_bucket_size}},
-                "top_users": {"terms": {"field": "user.name.keyword", "size": agg_bucket_size, "missing": "N/A"}},
-                "top_hosts": {"terms": {"field": "host.name.keyword", "size": agg_bucket_size}},
+                "top_users": {"terms": {"field": "user.name", "size": agg_bucket_size, "missing": "N/A"}},
+                "top_hosts": {"terms": {"field": "host.name", "size": agg_bucket_size}},
                 "top_events": {"terms": {"field": "event.code", "size": agg_bucket_size}},
                 "top_processes": {
-                    "terms": {"field": "process.name.keyword", "size": agg_bucket_size, "missing": "N/A"}
+                    "terms": {"field": "process.name", "size": agg_bucket_size, "missing": "N/A"}
                 },
                 "top_commands": {
-                    "terms": {"field": "process.command_line.keyword", "size": agg_bucket_size, "missing": "N/A"}
+                    "terms": {"field": "process.command_line", "size": agg_bucket_size, "missing": "N/A"}
                 },
             },
         }
@@ -770,7 +802,7 @@ class SmartSearchTools:
 
         es_query = {
             "size": 0,  # No documents, just aggregations
-            "query": {"bool": {"must": [{"query_string": {"query": query}}]}},
+            "query": {"bool": {"must": [{"query_string": {"query": sanitize_ip_field_wildcards(query)}}]}},
             "aggs": {
                 "top_values": {
                     "terms": {

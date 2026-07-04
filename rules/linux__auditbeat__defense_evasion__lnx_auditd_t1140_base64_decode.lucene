@@ -1,0 +1,1 @@
+event.module:auditd AND process.name:base64 AND process.args:("-d" OR "--decode" OR "-di") AND NOT (process.working_directory:*amazon\-ssm\-agent* OR process.title:*amazon\-ssm\-agent*)

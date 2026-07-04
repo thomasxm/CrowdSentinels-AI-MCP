@@ -214,6 +214,20 @@ class SearchMCPServer:
         else:
             self.logger.info("ES|QL hunting tools not registered (not available for this engine)")
 
+        # Register timeline/correlation tools (VR-free). correlate_by_time and
+        # build_unified_timeline read investigation.timeline — populated by ES,
+        # osquery, Chainsaw and Wireshark — so they must be available even when
+        # Velociraptor is not configured (the osquery-only endpoint case).
+        self.logger.info("Registering timeline correlation tools")
+        from src.tools.cross_correlation import CrossCorrelationTools
+
+        timeline_tools = CrossCorrelationTools(search_client=self.search_client)
+        timeline_tools.include_vr_tools = False
+        timeline_tools.include_timeline_tools = True
+        timeline_tools.logger = self.logger
+
+        with_exception_handling(timeline_tools, self.mcp)
+
         # Register Velociraptor forensic tools (if configured)
         velociraptor_config = os.environ.get("VELOCIRAPTOR_API_CONFIG")
         if velociraptor_config:
@@ -225,16 +239,43 @@ class SearchMCPServer:
 
             with_exception_handling(velociraptor_tools, self.mcp)
 
-            # Register cross-correlation tools (require both ES and Velociraptor)
-            self.logger.info("Registering cross-correlation tools")
-            from src.tools.cross_correlation import CrossCorrelationTools
+            # Register VR-bound cross-correlation pivot tools (require both ES and
+            # Velociraptor). The timeline tools were already registered above.
+            self.logger.info("Registering cross-correlation pivot tools")
 
-            cross_tools = CrossCorrelationTools()
+            # Pass the SearchClient so endpoint_to_siem_pivot(auto_search=True) can
+            # search Elastic for endpoint-origin IoCs (the endpoint->Elastic leg).
+            cross_tools = CrossCorrelationTools(search_client=self.search_client)
+            cross_tools.include_vr_tools = True
+            cross_tools.include_timeline_tools = False
             cross_tools.logger = self.logger
 
             with_exception_handling(cross_tools, self.mcp)
         else:
             self.logger.info("Velociraptor tools not registered (VELOCIRAPTOR_API_CONFIG not set)")
+
+        # Register osquery side tool (optional). The Fleet live-query path is not
+        # implemented yet, so tools are only registered when they can ACTUALLY run —
+        # i.e. a local osqueryi binary is present. Advertising Fleet-only osquery would
+        # register tools whose every call returns "Fleet live query not implemented".
+        from src.clients.common.osquery_client import OsqueryClient
+
+        osquery_probe = OsqueryClient()
+        if osquery_probe.can_execute:
+            self.logger.info("Registering osquery tools")
+            from src.tools.osquery_tools import OsqueryTools
+
+            osquery_tools = OsqueryTools()
+            osquery_tools.logger = self.logger
+            with_exception_handling(osquery_tools, self.mcp)
+        elif osquery_probe.fleet_configured or os.environ.get("OSQUERY_FLEET_CONFIG"):
+            self.logger.info(
+                "osquery Fleet endpoint configured, but the Fleet live-query path is not "
+                "implemented yet — osquery tools not registered. Install a local osqueryi "
+                "binary (OSQUERY_BIN) to enable them."
+            )
+        else:
+            self.logger.info("osquery tools not registered (no osqueryi binary)")
 
         # Register Workflow Guidance (resources, prompts, and tools)
         # This ensures ALL connected AI agents know the investigation workflow

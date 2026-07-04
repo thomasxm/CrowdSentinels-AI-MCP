@@ -45,6 +45,9 @@ CRITICAL_TOOLS = {
     "hunt_with_sigma_rules",
     # Workflow
     "get_investigation_workflow",
+    # Timeline correlation (VR-free — must register even without Velociraptor)
+    "correlate_by_time",
+    "build_unified_timeline",
 }
 
 

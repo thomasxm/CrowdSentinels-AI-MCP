@@ -1,1 +1,1 @@
-any where process.command_line:"*SOFTWARE\\Microsoft\\Provisioning\\Commands\*"
+any where process.command_line:"*SOFTWARE\\Microsoft\\Provisioning\\Commands\\*"

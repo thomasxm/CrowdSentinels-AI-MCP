@@ -1,11 +1,29 @@
 """Pydantic models for investigation state storage."""
 
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from enum import Enum
-from typing import Any
+from typing import Annotated, Any
 
-from pydantic import BaseModel, Field
+from pydantic import AfterValidator, BaseModel, Field
+
+
+def _utcnow() -> datetime:
+    """Timezone-aware UTC now (replaces the deprecated datetime.utcnow())."""
+    return datetime.now(timezone.utc)
+
+
+def _ensure_utc(value: datetime) -> datetime:
+    """Coerce a naive datetime (legacy persisted state or a naive ISO string)
+    to UTC-aware so mixed naive/aware comparisons can't raise TypeError."""
+    return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value
+
+
+# Timezone-aware datetime field: pydantic parses the value as usual, then this
+# normalises any naive result to UTC. Use for every stored instant so sorting a
+# timeline or comparing persisted timestamps never hits "can't compare
+# offset-naive and offset-aware datetimes".
+UtcDateTime = Annotated[datetime, AfterValidator(_ensure_utc)]
 
 
 class InvestigationStatus(str, Enum):
@@ -54,6 +72,7 @@ class SourceType(str, Enum):
     CHAINSAW = "chainsaw"
     WIRESHARK = "wireshark"
     VELOCIRAPTOR = "velociraptor"
+    OSQUERY = "osquery"
     THREAT_INTEL = "threat_intel"
     MANUAL = "manual"
     OTHER = "other"
@@ -65,8 +84,8 @@ class IoCSource(BaseModel):
     tool: str
     source_type: SourceType = SourceType.OTHER
     investigation_id: str | None = None
-    first_seen: datetime = Field(default_factory=datetime.utcnow)
-    last_seen: datetime = Field(default_factory=datetime.utcnow)
+    first_seen: UtcDateTime = Field(default_factory=_utcnow)
+    last_seen: UtcDateTime = Field(default_factory=_utcnow)
     query_context: str | None = None
     occurrence_count: int = 1
 
@@ -79,13 +98,15 @@ class IoC(BaseModel):
     value: str
     pyramid_priority: int = Field(ge=1, le=6, default=3)
     sources: list[IoCSource] = Field(default_factory=list)
-    first_seen: datetime = Field(default_factory=datetime.utcnow)
-    last_seen: datetime = Field(default_factory=datetime.utcnow)
+    first_seen: UtcDateTime = Field(default_factory=_utcnow)
+    last_seen: UtcDateTime = Field(default_factory=_utcnow)
     total_occurrences: int = 1
     context: dict[str, Any] = Field(default_factory=dict)
     tags: list[str] = Field(default_factory=list)
     related_iocs: list[str] = Field(default_factory=list)
     mitre_techniques: list[str] = Field(default_factory=list)
+    tactics: list[str] = Field(default_factory=list)
+    kill_chain_phases: list[str] = Field(default_factory=list)
     confidence: float = Field(ge=0.0, le=1.0, default=0.5)
     is_malicious: bool | None = None
 
@@ -94,15 +115,19 @@ class IoC(BaseModel):
         if self.value != other.value or self.type != other.type:
             raise ValueError("Cannot merge IoCs with different type/value")
 
-        # Merge sources
-        existing_tools = {s.tool for s in self.sources}
+        # Merge sources, keyed by (source_type, tool) — NOT tool alone. The
+        # bidirectional pivot persists both legs under the same source_tool
+        # ('endpoint_to_siem_pivot'), so deduping by tool alone would drop the
+        # ELASTICSEARCH leg and a same-value IoC seen on endpoint + SIEM would
+        # carry only one source. The composite key preserves both provenances.
+        existing_keys = {(s.source_type, s.tool) for s in self.sources}
         for source in other.sources:
-            if source.tool not in existing_tools:
+            if (source.source_type, source.tool) not in existing_keys:
                 self.sources.append(source)
             else:
-                # Update existing source
+                # Update the existing source with the same (source_type, tool)
                 for existing in self.sources:
-                    if existing.tool == source.tool:
+                    if existing.source_type == source.source_type and existing.tool == source.tool:
                         existing.last_seen = max(existing.last_seen, source.last_seen)
                         existing.occurrence_count += source.occurrence_count
 
@@ -115,6 +140,8 @@ class IoC(BaseModel):
         self.tags = list(set(self.tags + other.tags))
         self.related_iocs = list(set(self.related_iocs + other.related_iocs))
         self.mitre_techniques = list(set(self.mitre_techniques + other.mitre_techniques))
+        self.tactics = list(set(self.tactics + other.tactics))
+        self.kill_chain_phases = list(set(self.kill_chain_phases + other.kill_chain_phases))
 
         # Update priority (keep highest)
         self.pyramid_priority = max(self.pyramid_priority, other.pyramid_priority)
@@ -132,7 +159,7 @@ class IoCCollection(BaseModel):
     """Collection of IoCs for an investigation."""
 
     investigation_id: str
-    extracted_at: datetime = Field(default_factory=datetime.utcnow)
+    extracted_at: UtcDateTime = Field(default_factory=_utcnow)
     total_count: int = 0
     by_type: dict[str, int] = Field(default_factory=dict)
     by_source: dict[str, int] = Field(default_factory=dict)
@@ -185,7 +212,7 @@ class TimelineEvent(BaseModel):
     """A significant event in the investigation timeline."""
 
     id: str = Field(default_factory=lambda: f"evt-{uuid.uuid4().hex[:8]}")
-    timestamp: datetime
+    timestamp: UtcDateTime
     event_type: str
     source: SourceType
     tool: str
@@ -204,7 +231,7 @@ class SourceFindings(BaseModel):
 
     source: SourceType
     tool: str
-    query_time: datetime = Field(default_factory=datetime.utcnow)
+    query_time: UtcDateTime = Field(default_factory=_utcnow)
     query_description: str | None = None
     total_events: int = 0
     summary: dict[str, Any] = Field(default_factory=dict)
@@ -233,8 +260,9 @@ class InvestigationManifest(BaseModel):
     id: str
     name: str
     description: str = ""
-    created_at: datetime = Field(default_factory=datetime.utcnow)
-    updated_at: datetime = Field(default_factory=datetime.utcnow)
+    host: str | None = None
+    created_at: UtcDateTime = Field(default_factory=_utcnow)
+    updated_at: UtcDateTime = Field(default_factory=_utcnow)
     status: InvestigationStatus = InvestigationStatus.ACTIVE
     severity: Severity = Severity.UNKNOWN
     tags: list[str] = Field(default_factory=list)
@@ -243,13 +271,13 @@ class InvestigationManifest(BaseModel):
     kill_chain_stages: list[str] = Field(default_factory=list)
     size_bytes: int = 0
     session_count: int = 1
-    last_session_at: datetime = Field(default_factory=datetime.utcnow)
+    last_session_at: UtcDateTime = Field(default_factory=_utcnow)
     resolution: str | None = None
     analyst_notes: list[str] = Field(default_factory=list)
 
     def update_timestamp(self) -> None:
         """Update the updated_at timestamp."""
-        self.updated_at = datetime.utcnow()
+        self.updated_at = _utcnow()
 
 
 class Investigation(BaseModel):
@@ -261,13 +289,21 @@ class Investigation(BaseModel):
     source_findings: dict[str, SourceFindings] = Field(default_factory=dict)
 
     @classmethod
-    def create(cls, name: str, description: str = "", tags: list[str] = None) -> "Investigation":
-        """Create a new investigation."""
-        inv_id = f"INV-{datetime.utcnow().strftime('%Y%m%d-%H%M%S')}"
+    def create(
+        cls, name: str, description: str = "", tags: list[str] = None, host: str | None = None
+    ) -> "Investigation":
+        """Create a new investigation.
+
+        ``host`` names the endpoint under investigation. It gates same-host
+        osquery auto-capture (osqueryi runs on the analyst box, so its rows are
+        only folded into the case when this host IS the investigation target).
+        """
+        inv_id = f"INV-{_utcnow().strftime('%Y%m%d-%H%M%S')}"
         manifest = InvestigationManifest(
             id=inv_id,
             name=name,
             description=description,
+            host=host,
             tags=tags or [],
         )
         iocs = IoCCollection(investigation_id=inv_id)
@@ -304,8 +340,8 @@ class IndexEntry(BaseModel):
 
     id: str
     name: str
-    created_at: datetime
-    updated_at: datetime
+    created_at: UtcDateTime
+    updated_at: UtcDateTime
     status: InvestigationStatus
     severity: Severity
     size_bytes: int
@@ -318,7 +354,7 @@ class MasterIndex(BaseModel):
     """Master index of all investigations."""
 
     version: str = "1.0.0"
-    last_updated: datetime = Field(default_factory=datetime.utcnow)
+    last_updated: UtcDateTime = Field(default_factory=_utcnow)
     total_investigations: int = 0
     total_size_bytes: int = 0
     max_size_bytes: int = 8 * 1024 * 1024 * 1024  # 8GB default
@@ -362,7 +398,7 @@ class MasterIndex(BaseModel):
         """Update total counts."""
         self.total_investigations = len(self.investigations)
         self.total_size_bytes = sum(inv.size_bytes for inv in self.investigations)
-        self.last_updated = datetime.utcnow()
+        self.last_updated = _utcnow()
 
     def get_recent(self, limit: int = 10, status: InvestigationStatus | None = None) -> list[IndexEntry]:
         """Get recent investigations, optionally filtered by status."""

@@ -89,6 +89,93 @@ class SchemaTools:
         """
         self.resolver = SchemaResolver(es_client)
 
+    @staticmethod
+    def _event_type_filter(schema: LogSourceSchema, event_type: str) -> dict[str, Any] | None:
+        """Build an ES filter clause that scopes a population probe to a specific event type
+        (e.g. ``event.code == "1"`` for Sysmon process_create). Scoping is ESSENTIAL: on a
+        winlogbeat feed ``winlog.event_data.CommandLine`` is ~7% populated index-wide (logon
+        events etc.) yet NULL for every process_create doc — an unscoped probe would wrongly
+        report 'populated' and miss the false-negative."""
+        code_field = getattr(schema, "event_code_field", None)
+        et_def = schema.event_types.get(event_type) if schema.has_event_type(event_type) else None
+        code = getattr(et_def, "event_code", None) if et_def else None
+        if code_field and code:
+            return {"term": {code_field: str(code)}}
+        return None
+
+    def _field_population(
+        self, index: str, field: str, event_filter: dict[str, Any] | None = None
+    ) -> dict[str, Any] | None:
+        """Best-effort check of how often ``field`` is actually populated in ``index``
+        (optionally scoped to an event type via ``event_filter``).
+
+        Returns ``{"field","docs_with_field","docs_total","ratio","populated"}`` or
+        ``None`` when no ES client is available or the probe fails. This catches the
+        silent FALSE-NEGATIVE where a schema maps a field (e.g.
+        ``winlog.event_data.CommandLine``) that the live feed leaves null on the relevant
+        event type because the data only lives in the analyzed ``message`` field — so
+        field-filtered queries return 0 hits on a compromised host. Never raises.
+        """
+        es = getattr(self.resolver, "es_client", None)
+        if es is None or not field or not index:
+            return None
+        present_query: dict[str, Any] = {"exists": {"field": field}}
+        total_query: dict[str, Any] = {"match_all": {}}
+        if event_filter:
+            present_query = {"bool": {"must": [{"exists": {"field": field}}, event_filter]}}
+            total_query = {"bool": {"must": [event_filter]}}
+        try:
+            present_res = es.search_documents(
+                index=index,
+                body={"size": 0, "track_total_hits": True, "query": present_query},
+                raw=True,
+            )
+            total_res = es.search_documents(
+                index=index,
+                body={"size": 0, "track_total_hits": True, "query": total_query},
+                raw=True,
+            )
+        except Exception as exc:  # noqa: BLE001 - best-effort probe, never break the tool
+            logger.debug("field-population probe failed for %s in %s: %s", field, index, exc)
+            return None
+
+        def _total(res: Any) -> int:
+            hits = (res or {}).get("hits") or {}
+            total = hits.get("total")
+            if isinstance(total, dict):
+                return int(total.get("value", 0))
+            return int(total or 0)
+
+        present = _total(present_res)
+        total = _total(total_res)
+        if total <= 0:
+            return None
+        ratio = present / total
+        return {
+            "field": field,
+            "docs_with_field": present,
+            "docs_total": total,
+            "ratio": round(ratio, 4),
+            "populated": ratio >= 0.02,
+        }
+
+    @staticmethod
+    def _population_warning(index: str, field: str, pop: dict) -> dict[str, Any]:
+        """Build the warning/fallback payload for an unpopulated structured field."""
+        return {
+            "field_population": pop,
+            "warning": (
+                f"'{field}' is unpopulated in '{index}' "
+                f"({pop['docs_with_field']}/{pop['docs_total']} docs). This feed stores the "
+                f"data in the analyzed 'message' field, not the structured field — "
+                f"field-filtered queries on '{field}' will FALSE-NEGATIVE (0 hits on real activity)."
+            ),
+            "recommended_fallback": (
+                "Hunt the full-text 'message' field instead, e.g. "
+                'message:("schtasks" OR "powershell") via threat_hunt_search / search_with_lucene.'
+            ),
+        }
+
     def register_tools(self, mcp: FastMCP):
         """Register schema tools and resources with MCP."""
 
@@ -248,7 +335,7 @@ class SchemaTools:
                     "available_fields": available_fields,
                 }
 
-            return {
+            result: dict[str, Any] = {
                 "semantic_field": semantic_field,
                 "event_type": event_type,
                 "schema_id": schema.schema_id,
@@ -257,6 +344,18 @@ class SchemaTools:
                 "field_prefix": schema.field_prefix,
                 "usage_example": f'| WHERE {field} LIKE "*suspicious*"',
             }
+
+            # When an index was supplied, verify the mapped field is actually populated
+            # there FOR THIS EVENT TYPE — otherwise the caller silently builds a query that
+            # returns 0 hits (the field may be populated on other event types index-wide).
+            if index:
+                pop = self._field_population(index, field, self._event_type_filter(schema, event_type))
+                if pop and not pop["populated"]:
+                    result.update(self._population_warning(index, field, pop))
+                elif pop:
+                    result["field_population"] = pop
+
+            return result
 
         @mcp.tool()
         def detect_schema_for_index(index_pattern: str) -> dict[str, Any]:
@@ -279,7 +378,7 @@ class SchemaTools:
             schema = detect_schema_from_index(index_pattern)
 
             if schema:
-                return {
+                result: dict[str, Any] = {
                     "detected": True,
                     "index_pattern": index_pattern,
                     "schema_id": schema.schema_id,
@@ -288,6 +387,24 @@ class SchemaTools:
                     "field_prefix": schema.field_prefix,
                     "event_types": list(schema.event_types.keys()),
                 }
+
+                # Probe a high-value structured field (command line on process creation).
+                # If it is unpopulated, this feed keeps the data in `message` only and the
+                # detected schema's field-filtered queries will FALSE-NEGATIVE — warn loudly.
+                probe_field = schema.get_field("command_line", "process_create")
+                if probe_field:
+                    pop = self._field_population(
+                        index_pattern, probe_field, self._event_type_filter(schema, "process_create")
+                    )
+                    if pop and not pop["populated"]:
+                        warn = self._population_warning(index_pattern, probe_field, pop)
+                        result["structured_fields_populated"] = False
+                        result.update(warn)
+                    elif pop:
+                        result["structured_fields_populated"] = True
+                        result["field_population"] = pop
+
+                return result
             return {
                 "detected": False,
                 "index_pattern": index_pattern,

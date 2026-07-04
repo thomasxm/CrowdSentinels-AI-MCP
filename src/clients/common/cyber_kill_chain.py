@@ -311,7 +311,7 @@ class CyberKillChainClient:
                 "mass_file_deletion": "event.action:deleted | stats count by host.name, user.name | where count > 100",
                 "smb_lateral_movement": "event.code:5140 AND winlog.event_data.ShareName:(\\ADMIN$ OR \\C$ OR \\IPC$)",
                 "psexec_usage": "process.name:psexec*.exe OR service.name:PSEXESVC",
-                "wmi_lateral_movement": "process.name:wmic.exe AND process.command_line:(*process* OR */node:*)",
+                "wmi_lateral_movement": "process.name:wmic.exe AND process.command_line:(*process* OR *\\/node\\:*)",
                 "large_uploads": "http.request.body.bytes:>10000000 OR http.response.body.bytes:>10000000",
                 "archive_before_exfil": "process.name:(7z.exe OR winrar.exe OR zip.exe OR tar.exe) OR file.extension:(zip OR rar OR 7z OR tar OR gz)",
             },
@@ -352,6 +352,19 @@ class CyberKillChainClient:
         "data_exfil": [KillChainStage.ACTIONS_ON_OBJECTIVES],
         "ransomware": [KillChainStage.ACTIONS_ON_OBJECTIVES],
     }
+
+    # IoCType.value-aligned alias keys (Gap 2) so identify_stage_from_iocs hits
+    # the vocabulary SmartExtractor actually produces. Loose legacy keys above
+    # are kept untouched — additive only.
+    IOC_TO_STAGES.update(
+        {
+            "hash": IOC_TO_STAGES["file_hash"],
+            "user": IOC_TO_STAGES["user_account"],
+            "service": IOC_TO_STAGES["service_name"],
+            "process": [KillChainStage.EXPLOITATION, KillChainStage.INSTALLATION],
+            "commandline": [KillChainStage.EXPLOITATION],
+        }
+    )
 
     # Mapping of MITRE ATT&CK tactics to Kill Chain stages
     MITRE_TO_KILL_CHAIN = {
@@ -433,6 +446,81 @@ class CyberKillChainClient:
         }
 
     @classmethod
+    def identify_stage(cls, iocs: list[dict], techniques: list[str] | None = None) -> dict:
+        """Identify Kill Chain stage(s) from IoCs, optionally weighted by ATT&CK techniques.
+
+        Without ``techniques`` this is identical to :meth:`identify_stage_from_iocs`.
+        With techniques, the technique-derived stages outrank the IoC-type heuristic
+        (which maps a bare IP to C2/Recon), so e.g. an SSH brute-force IP tagged with
+        T1110 surfaces Credential Access instead of being mislabelled C2.
+
+        Args:
+            iocs: IoC dicts with 'type'/'value'.
+            techniques: ATT&CK technique IDs ("T1110", "T1059.001") or tactic names.
+
+        Returns:
+            Same shape as identify_stage_from_iocs, plus ``mitre_techniques`` and
+            ``mitre_tactics`` when techniques were supplied.
+        """
+        from collections import Counter
+
+        from src.clients.common.attack_mapping import tactics_for_technique
+
+        analysis = cls.identify_stage_from_iocs(iocs or [])
+        if not techniques:
+            return analysis
+
+        # Resolve each token to Title-Case tactics (technique ID -> table lookup,
+        # otherwise treat the token as a tactic name already).
+        resolved: dict[str, list[str]] = {}
+        all_tactics: list[str] = []
+        for tok in techniques:
+            tok = (tok or "").strip()
+            if not tok:
+                continue
+            looks_like_id = tok[0] in "Tt" and tok[1:2].isdigit()
+            tac = tactics_for_technique(tok) if looks_like_id else [tok]
+            resolved[tok] = tac
+            all_tactics.extend(tac)
+
+        # Count how many techniques support each kill-chain stage.
+        stage_support: Counter = Counter()
+        for tac in resolved.values():
+            for st in cls.identify_stage_from_mitre_tactics(tac):
+                stage_support[st] += 1
+
+        identified = dict(analysis.get("identified_stages", {}))
+        for st, support in stage_support.items():
+            info = cls.get_stage_info(st)
+            entry = dict(identified.get(st.name, {}))
+            entry.update(
+                {
+                    "stage_number": st.value,
+                    "stage_name": info.name if info else st.name,
+                    "description": info.description if info else "",
+                    "technique_support": support,
+                    "confidence": max(float(entry.get("confidence", 0)), 90.0),
+                    "evidence": "mitre_technique",
+                }
+            )
+            identified[st.name] = entry
+
+        # Rank: technique-supported stages first (by support, then confidence).
+        ranked = sorted(
+            identified.items(),
+            key=lambda kv: (kv[1].get("technique_support", 0), kv[1].get("confidence", 0)),
+            reverse=True,
+        )
+        return {
+            "identified_stages": dict(ranked),
+            "total_iocs_analyzed": analysis.get("total_iocs_analyzed", 0),
+            "most_likely_stage": ranked[0][0] if ranked else analysis.get("most_likely_stage"),
+            "confidence": ranked[0][1].get("confidence", 0) if ranked else analysis.get("confidence", 0),
+            "mitre_techniques": sorted(resolved.keys()),
+            "mitre_tactics": sorted(set(all_tactics)),
+        }
+
+    @classmethod
     def identify_stage_from_mitre_tactics(cls, tactics: list[str]) -> list[KillChainStage]:
         """
         Map MITRE ATT&CK tactics to Kill Chain stages.
@@ -476,17 +564,63 @@ class CyberKillChainClient:
 
         return {"previous": previous_stage, "next": next_stage, "current": current_stage}
 
+    # Linux / ECS-auditbeat hunting queries per stage. The default hunting_queries on
+    # each stage are Windows/Sysmon-flavored (winword.exe, powershell, *IEX*,
+    # destination.ip|stats) and match NOTHING in auditbeat ECS, so hunt_adjacent_stages
+    # silently false-negatived on Linux. These are behaviour-based ECS queries
+    # (event.module:auditd + process.name/process.args) selected via the `platform` arg.
+    LINUX_HUNTING_QUERIES: dict[KillChainStage, dict[str, str]] = {
+        KillChainStage.RECONNAISSANCE: {
+            "system_discovery": "event.module:auditd AND process.name:(uname OR hostnamectl OR lsb_release OR id OR whoami OR w OR who OR groups)",
+            "network_discovery": "event.module:auditd AND process.name:(netstat OR ss OR arp OR ifconfig OR ip OR route OR ping OR nmap OR masscan)",
+            "account_discovery": 'event.module:auditd AND (process.args:("/etc/passwd" OR "/etc/group") OR process.name:(getent OR lastlog))',
+        },
+        KillChainStage.WEAPONIZATION: {
+            "local_build": "event.module:auditd AND process.name:(gcc OR cc OR g++ OR make OR ld OR msfvenom OR pyinstaller)",
+        },
+        KillChainStage.DELIVERY: {
+            "ingress_download": "event.module:auditd AND process.name:(curl OR wget OR scp OR sftp OR ftp OR tftp)",
+            "script_delivery": "event.module:auditd AND process.args:(*awsrunShellScript* OR *\\/dev\\/shm\\/* OR *run-killchain* OR *_script.sh*)",
+        },
+        KillChainStage.EXPLOITATION: {
+            "interpreter_exec": "event.module:auditd AND process.name:(python OR python3 OR perl OR ruby OR php OR lua OR node)",
+            "decode_exec": 'event.module:auditd AND process.name:base64 AND process.args:("-d" OR "--decode")',
+            "shell_oneliner": 'event.module:auditd AND process.name:(bash OR sh OR dash OR zsh) AND process.args:"-c"',
+        },
+        KillChainStage.INSTALLATION: {
+            "persistence_write": "event.module:auditd AND process.args:(*\\/etc\\/cron* OR *\\/etc\\/systemd\\/system* OR *authorized_keys* OR *\\/.bashrc* OR *\\/.bash_profile* OR *\\/etc\\/rc.local* OR *\\/etc\\/init.d\\/*)",
+            "make_executable": 'event.module:auditd AND process.name:chmod AND process.args:("+x" OR "u+x" OR "0755" OR "777")',
+            "service_install": "event.module:auditd AND process.name:(systemctl OR service OR update-rc.d OR insmod OR modprobe)",
+        },
+        KillChainStage.COMMAND_AND_CONTROL: {
+            "egress_tools": "event.module:auditd AND process.name:(curl OR wget OR nc OR ncat OR socat OR openssl OR telnet)",
+            "reverse_shell": "event.module:auditd AND (process.args:mkfifo OR process.title:*\\/dev\\/tcp\\/* OR process.title:*\\/dev\\/udp\\/*)",
+        },
+        KillChainStage.ACTIONS_ON_OBJECTIVES: {
+            "credential_access": 'event.module:auditd AND process.args:("/etc/shadow" OR "/etc/passwd" OR "/etc/sudoers" OR "id_rsa")',
+            "archive_staging": "event.module:auditd AND process.name:(tar OR zip OR gzip OR 7z OR rar) AND process.args:(*\\/tmp\\/* OR *\\/dev\\/shm\\/* OR *\\/var\\/tmp\\/*)",
+            "exfiltration": "event.module:auditd AND process.name:(curl OR wget OR scp OR rsync OR sftp OR nc) AND process.args:(*--upload* OR *PUT* OR *@*)",
+            "destruction": 'event.module:auditd AND ((process.name:rm AND process.args:"-rf") OR process.name:(shred OR wipe) OR process.args:(*\\/var\\/log* OR *bash_history*))',
+        },
+    }
+
     @classmethod
-    def get_hunting_queries_for_stage(cls, stage: KillChainStage) -> dict[str, str]:
+    def get_hunting_queries_for_stage(cls, stage: KillChainStage, platform: str = "windows") -> dict[str, str]:
         """
         Get hunting queries for a specific Kill Chain stage.
 
         Args:
             stage: Kill Chain stage
+            platform: "linux" selects the ECS-auditbeat query set; anything else
+                (default) uses the Windows/Sysmon queries.
 
         Returns:
             Dictionary of query names and Lucene query strings
         """
+        if str(platform).lower() == "linux":
+            linux = cls.LINUX_HUNTING_QUERIES.get(stage)
+            if linux:
+                return linux
         stage_info = cls.get_stage_info(stage)
         return stage_info.hunting_queries if stage_info else {}
 

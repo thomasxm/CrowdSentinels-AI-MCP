@@ -71,6 +71,7 @@ class TestVelociraptorToolsRegistration:
         tools.register_tools(mcp)
 
         expected_tools = [
+            "velociraptor_list_clients",
             "velociraptor_client_info",
             "velociraptor_pslist",
             "velociraptor_netstat",
@@ -88,6 +89,10 @@ class TestVelociraptorToolsRegistration:
             "velociraptor_recentdocs",
             "velociraptor_evidence_of_download",
             "velociraptor_ntfs_mft",
+            "velociraptor_autoruns",
+            "velociraptor_lnk",
+            "velociraptor_evtx",
+            "velociraptor_srum",
             "velociraptor_collect_artifact",
             "velociraptor_get_collection_results",
             "velociraptor_list_artifacts",
@@ -95,6 +100,67 @@ class TestVelociraptorToolsRegistration:
 
         for tool_name in expected_tools:
             assert tool_name in registered, f"Missing tool: {tool_name}"
+
+
+class TestListClients:
+    """velociraptor_list_clients is the discovery entry point (no client_id needed)."""
+
+    def _capture(self, tools):
+        captured = {}
+
+        def mock_tool():
+            def deco(f):
+                captured[f.__name__] = f
+                return f
+
+            return deco
+
+        mcp = MagicMock()
+        mcp.tool = mock_tool
+        mcp.resource = lambda *a, **k: (lambda f: f)
+        tools.register_tools(mcp)
+        return captured
+
+    @pytest.mark.asyncio
+    async def test_list_clients_returns_fleet_envelope(self):
+        """Returns {'clients': [...], 'total': N} from client.list_clients — no args required."""
+        from src.tools.velociraptor_tools import VelociraptorTools
+
+        fleet = [
+            {"client_id": "C.win", "Hostname": "WIN-A", "OSType": "windows"},
+            {"client_id": "C.lin", "Hostname": "lin-b", "OSType": "linux"},
+        ]
+        tools = VelociraptorTools()
+        fake_client = MagicMock()
+
+        async def _list(limit=200):
+            return fleet
+
+        fake_client.list_clients = _list
+        with patch.object(tools, "_get_client", return_value=fake_client):
+            fn = self._capture(tools)["velociraptor_list_clients"]
+            result = await fn()
+
+        assert result["total"] == 2
+        assert [c["client_id"] for c in result["clients"]] == ["C.win", "C.lin"]
+
+    @pytest.mark.asyncio
+    async def test_list_clients_empty_when_none_enrolled(self):
+        """Empty fleet returns total 0 (not an error) so callers can branch cleanly."""
+        from src.tools.velociraptor_tools import VelociraptorTools
+
+        tools = VelociraptorTools()
+        fake_client = MagicMock()
+
+        async def _list(limit=200):
+            return []
+
+        fake_client.list_clients = _list
+        with patch.object(tools, "_get_client", return_value=fake_client):
+            fn = self._capture(tools)["velociraptor_list_clients"]
+            result = await fn()
+
+        assert result == {"clients": [], "total": 0}
 
 
 class TestWrapResults:

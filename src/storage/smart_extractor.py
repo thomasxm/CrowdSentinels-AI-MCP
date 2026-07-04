@@ -1,9 +1,10 @@
 """Smart extraction engine for token-efficient IoC and event extraction."""
 
 import logging
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 
+from src.clients.common import attack_mapping
 from src.storage.models import (
     IoC,
     IoCSource,
@@ -35,22 +36,80 @@ PYRAMID_PRIORITY = {
     IoCType.OTHER: 3,
 }
 
-# MITRE ATT&CK mapping for Windows Event IDs
+# Red #3 — Velociraptor benign allowlist. Bulk enumeration tools (autoruns / amcache /
+# scheduled_tasks / netstat) emit one row per OS artifact; auto-capturing every row floods
+# the investigation (1000+ signed Microsoft/Amazon entries). A row is treated as benign when
+# its signature verifies OR a known-good publisher ships from a system directory. Trusted rows
+# contribute NO file/hash/registry/service/command/process IoCs (network/identity kept).
+_VR_TRUSTED_PUBLISHERS = {
+    "microsoft corporation",
+    "microsoft windows",
+    "microsoft",
+    "amazon web services, inc.",
+    "amazon.com services llc",
+    "amazon.com, inc.",
+    "amazon inc.",
+    "canonical",
+    "canonical ltd.",
+    "canonical group limited",
+    "velocidex innovations",
+    "velocidex",
+}
+_VR_SYSTEM_DIRS = (
+    "c:\\windows\\",
+    "c:\\program files\\",
+    "c:\\program files (x86)\\",
+    "c:\\programdata\\",
+    "/usr/",
+    "/lib/",
+    "/bin/",
+    "/sbin/",
+    "/snap/",
+)
+# IoC types suppressed for signature-trusted rows (network/identity types are kept).
+_VR_TRUSTED_SUPPRESSED_TYPES = frozenset(
+    {
+        IoCType.FILE_PATH,
+        IoCType.HASH,
+        IoCType.REGISTRY_KEY,
+        IoCType.SERVICE,
+        IoCType.COMMANDLINE,
+        IoCType.PROCESS,
+    }
+)
+
+# Red #3 (pslist extension) — velociraptor_pslist enumerates EVERY running process, so a
+# Linux host floods the case with kernel threads and core OS daemons (a live IR captured
+# ~178 such PROCESS IoCs). Linux `comm` names are truncated to 15 chars. Kernel-thread
+# prefixes carry ZERO masquerade risk; the exact-name daemon set is deliberately limited to
+# unambiguous init/OS services. Shells/interpreters/network tools (bash, sh, python3, curl,
+# nc, base64, …) are intentionally ABSENT so attacker tooling is still captured.
+_VR_BENIGN_LINUX_PROC_PREFIXES = (
+    "kworker", "ksoftirqd", "migration", "rcu_", "kthreadd", "kdevtmpfs", "kcompactd",
+    "ksmd", "khugepaged", "kintegrityd", "kblockd", "kswapd", "watchdog", "scsi_", "jbd2",
+    "ext4-", "kauditd", "khungtaskd", "oom_reaper", "writeback", "kthrotld", "cpuhp",
+    "idle_inject", "netns", "kstrp", "ipv6_addrconf", "acpi_", "ata_sff", "mld", "devfreq",
+    "kverity", "irq/", "card0-crtc", "kblockd", "blkcg_punt", "kdmflush", "raid5wq",
+)
+_VR_BENIGN_LINUX_PROCS = frozenset(
+    {
+        "systemd", "systemd-journal", "systemd-journald", "systemd-logind", "systemd-udevd",
+        "systemd-resolve", "systemd-resolved", "systemd-network", "systemd-networkd",
+        "systemd-timesyn", "systemd-oomd", "(sd-pam)", "dbus-daemon", "dbus-broker",
+        "cron", "crond", "rsyslogd", "snapd", "polkitd", "polkit", "accounts-daemon",
+        "agetty", "login", "multipathd", "irqbalance", "chronyd", "atd", "udisksd",
+        "networkd-dispat", "unattended-upgr", "packagekitd", "gdm", "gdm3", "modemmanager",
+        "networkmanager", "rngd", "haveged", "thermald", "udevadm",
+    }
+)
+
+# MITRE ATT&CK mapping for Windows Event IDs.
+# Re-pointed to the authoritative attack_mapping layer (Gap 4) — the name and the
+# {technique, tactic, name} dict shape are preserved for existing consumers
+# (dfir_resources resource, summarize_events, timeline extraction).
 MITRE_EVENT_MAPPING = {
-    "4624": {"technique": "T1078", "tactic": "Defense Evasion", "name": "Valid Accounts"},
-    "4625": {"technique": "T1110", "tactic": "Credential Access", "name": "Brute Force"},
-    "4672": {"technique": "T1078.002", "tactic": "Privilege Escalation", "name": "Admin Account"},
-    "4688": {"technique": "T1059", "tactic": "Execution", "name": "Command Interpreter"},
-    "4697": {"technique": "T1543.003", "tactic": "Persistence", "name": "Windows Service"},
-    "4698": {"technique": "T1053.005", "tactic": "Persistence", "name": "Scheduled Task"},
-    "4720": {"technique": "T1136.001", "tactic": "Persistence", "name": "Create Account"},
-    "4732": {"technique": "T1098", "tactic": "Persistence", "name": "Account Manipulation"},
-    "5140": {"technique": "T1021.002", "tactic": "Lateral Movement", "name": "SMB Shares"},
-    "1": {"technique": "T1059", "tactic": "Execution", "name": "Process Creation (Sysmon)"},
-    "3": {"technique": "T1071", "tactic": "Command and Control", "name": "Network Connection"},
-    "7": {"technique": "T1055", "tactic": "Defense Evasion", "name": "Image Loaded"},
-    "11": {"technique": "T1105", "tactic": "Command and Control", "name": "File Created"},
-    "13": {"technique": "T1112", "tactic": "Defense Evasion", "name": "Registry Value Set"},
+    code: {"technique": ref.technique, "tactic": ref.tactic, "name": ref.name}
+    for code, ref in attack_mapping.EVENT_CODE_MAP.items()
 }
 
 
@@ -176,6 +235,55 @@ class SmartExtractor:
 
         return self._deduplicate_and_prioritize(iocs)
 
+    def extract_iocs_from_osquery(
+        self,
+        results: dict[str, Any],
+        source_tool: str = "osquery",
+        investigation_id: str | None = None,
+    ) -> list[IoC]:
+        """Extract IoCs from osquery rows ({"data": [{col: val}, ...]} or a bare list).
+
+        osquery column names map cleanly to IoC types; routes through _create_ioc so
+        the Phase 0 ATT&CK enrich() fires (content from cmdline, etc.).
+        """
+        if isinstance(results, list):
+            rows = results
+        elif isinstance(results, dict):
+            rows = results.get("data") or results.get("events") or []
+        else:
+            rows = []
+
+        # osquery column -> (IoCType, context tag). First non-empty wins per row.
+        col_map: list[tuple[list[str], IoCType, str]] = [
+            (["sha256", "sha1", "md5"], IoCType.HASH, "hash"),
+            (["remote_address", "address", "destination"], IoCType.IP, "network"),
+            (["username", "user"], IoCType.USER, "user"),
+            (["cmdline", "command"], IoCType.COMMANDLINE, "commandline"),
+            (["path", "binary_path"], IoCType.FILE_PATH, "filepath"),
+            (["name"], IoCType.PROCESS, "process"),
+        ]
+        iocs: list[IoC] = []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            content = row.get("cmdline") or row.get("command") or ""
+            for cols, ioc_type, tag in col_map:
+                for col in cols:
+                    value = row.get(col)
+                    if not value or not isinstance(value, str):
+                        continue
+                    value = value.strip()
+                    if not value or not self._is_valid_ioc(value, ioc_type):
+                        continue
+                    ctx: dict[str, Any] = {"field": col, "artifact_type": tag}
+                    if content:
+                        ctx["content"] = content
+                    iocs.append(
+                        self._create_ioc(value, ioc_type, SourceType.OSQUERY, source_tool, investigation_id, ctx)
+                    )
+                    break  # one IoC per column-group per row
+        return self._deduplicate_and_prioritize(iocs)
+
     def extract_iocs_from_wireshark(
         self,
         results: dict[str, Any],
@@ -242,6 +350,7 @@ class SmartExtractor:
         results: dict[str, Any],
         source_tool: str = "velociraptor",
         investigation_id: str | None = None,
+        artifact: str | None = None,
     ) -> list[IoC]:
         """
         Extract IoCs from Velociraptor artifact collection results.
@@ -254,11 +363,17 @@ class SmartExtractor:
             results: Velociraptor collection results
             source_tool: Name of the tool that ran the query
             investigation_id: Associated investigation ID
+            artifact: Canonical Velociraptor artefact name (e.g.
+                "Windows.System.TaskScheduler") for ATT&CK mapping; falls back
+                to results["artifact"] when present
 
         Returns:
             List of extracted IoCs
         """
         iocs: list[IoC] = []
+
+        if artifact is None and isinstance(results, dict):
+            artifact = results.get("artifact")
 
         # Normalize: results may be a list or a dict wrapping a list
         events: list[dict[str, Any]] = []
@@ -277,14 +392,22 @@ class SmartExtractor:
         vr_field_map: list[tuple[list[str], IoCType, str]] = [
             # Process fields
             (["Name", "Exe", "Binary", "process.name"], IoCType.PROCESS, "process"),
-            # Command line fields
-            (["CommandLine", "command_line", "ExpandedCommand"], IoCType.COMMANDLINE, "commandline"),
-            # File path fields
-            (["FullPath", "OSPath", "Path", "AbsoluteExePath", "DownloadedFilePath"], IoCType.FILE_PATH, "filepath"),
+            # Command line fields ("Launch String" = Windows.Sysinternals.Autoruns command column)
+            (["CommandLine", "command_line", "ExpandedCommand", "Launch String"], IoCType.COMMANDLINE, "commandline"),
+            # File path fields ("Image Path" = Autoruns executable column — note the SPACE)
+            (
+                ["FullPath", "OSPath", "Path", "AbsoluteExePath", "DownloadedFilePath", "Image Path", "ImagePath"],
+                IoCType.FILE_PATH,
+                "filepath",
+            ),
             # IP address fields
             (["Laddr", "Raddr"], IoCType.IP, "network"),
-            # Hash fields
-            (["SHA1", "Hash", "FileHash", "HashServiceExe", "HashServiceDll", "MD5"], IoCType.HASH, "hash"),
+            # Hash fields (Autoruns emits SHA-1 / SHA-256 / MD5 with hyphens)
+            (
+                ["SHA1", "Hash", "FileHash", "HashServiceExe", "HashServiceDll", "MD5", "SHA-1", "SHA-256"],
+                IoCType.HASH,
+                "hash",
+            ),
             # User fields
             (["Username", "User", "UserId", "UserAccount"], IoCType.USER, "user"),
             # Hostname fields
@@ -293,15 +416,22 @@ class SmartExtractor:
             (["ServiceDll", "DisplayName"], IoCType.SERVICE, "service"),
             # URL fields
             (["HostUrl", "ReferrerUrl"], IoCType.URL, "url"),
-            # Registry key fields
-            (["Key", "KeyPath", "MountPoint"], IoCType.REGISTRY_KEY, "registry"),
+            # Registry key fields ("Entry Location" = Autoruns autostart key, e.g. HKLM\...\Run)
+            (["Key", "KeyPath", "MountPoint", "Entry Location"], IoCType.REGISTRY_KEY, "registry"),
         ]
 
         for event in events:
             if not isinstance(event, dict):
                 continue
 
+            event_code = event.get("EventID") or event.get("EventId")
+            row_trusted = self._vr_row_is_trusted(event)
+
             for fields, ioc_type, context_tag in vr_field_map:
+                # Red #3: signature-trusted OS rows contribute no file/hash/registry/
+                # service/command/process IoCs — that is the benign bulk-enumeration noise.
+                if row_trusted and ioc_type in _VR_TRUSTED_SUPPRESSED_TYPES:
+                    continue
                 for field in fields:
                     value = event.get(field)
                     if not value or not isinstance(value, str):
@@ -314,6 +444,17 @@ class SmartExtractor:
                     if not self._is_valid_ioc(value, ioc_type):
                         continue
 
+                    # Red #3: drop never-useful OS-internal noise values that survive
+                    # validation (svchost -k lines, HKCR\CLSID GUIDs, bare module names).
+                    if self._is_vr_noise_value(value, ioc_type):
+                        continue
+
+                    context: dict[str, Any] = {"field": field, "artifact_type": context_tag}
+                    if artifact:
+                        context["artifact"] = artifact
+                    if event_code:
+                        context["event_code"] = str(event_code)
+
                     iocs.append(
                         self._create_ioc(
                             value,
@@ -321,11 +462,102 @@ class SmartExtractor:
                             SourceType.VELOCIRAPTOR,
                             source_tool,
                             investigation_id,
-                            {"field": field, "artifact_type": context_tag},
+                            context,
                         )
                     )
 
         return self._deduplicate_and_prioritize(iocs)
+
+    @staticmethod
+    def _vr_row_is_trusted(event: dict[str, Any]) -> bool:
+        """True when a Velociraptor enumeration row is benign-by-signature (Red #3).
+
+        Strong signals only: an explicit signature verdict (Autoruns ``Signer`` =
+        ``(Verified) …`` or Authenticode ``Trusted`` == ``trusted``), OR a known-good
+        publisher whose binary ships from a system directory. Metadata-only ``Company``
+        on a non-system path is NOT trusted, so masquerading (e.g. evil.exe claiming
+        'Microsoft' in C:\\Users\\Public) is still captured.
+        """
+        if not isinstance(event, dict):
+            return False
+
+        signer = str(event.get("Signer") or "").strip().lower()
+        if signer.startswith("(verified)"):
+            return True
+
+        auth = event.get("Authenticode")
+        if isinstance(auth, dict) and str(auth.get("Trusted") or "").strip().lower() == "trusted":
+            return True
+        if str(event.get("Authenticode.Trusted") or "").strip().lower() == "trusted":
+            return True
+
+        vendor = str(event.get("Company") or event.get("Publisher") or "").strip().lower()
+        path = str(
+            event.get("EntryPath")
+            or event.get("Image Path")
+            or event.get("OSPath")
+            or event.get("Path")
+            or event.get("Exe")
+            or ""
+        ).strip().lower()
+        if vendor in _VR_TRUSTED_PUBLISHERS and any(path.startswith(d) for d in _VR_SYSTEM_DIRS):
+            return True
+        return False
+
+    @staticmethod
+    def _is_vr_noise_value(value: str, ioc_type: IoCType) -> bool:
+        """True for never-useful OS-internal values that survive type validation (Red #3):
+        svchost service-host lines, ``HK*\\...\\CLSID\\{GUID}`` registrations, environment-var
+        launch strings, and bare module names (kernel32.dll) with no path."""
+        import re
+
+        v = value.strip()
+        low = v.lower()
+
+        if ioc_type == IoCType.COMMANDLINE:
+            if "svchost.exe -k" in low or "svchost.exe -k" in low.replace("  ", " "):
+                return True
+            if low.startswith("%systemroot%") or low.startswith("%windir%") or low.startswith("%systemdrive%"):
+                return True
+            if low.startswith(("hkcr\\", "hklm\\", "hkcu\\", "hku\\", "hkey_")):
+                return True
+            if re.fullmatch(r"[\w .+-]+\.(dll|sys|drv|acm|cpl|ocx)", v):
+                return True
+        if ioc_type == IoCType.REGISTRY_KEY:
+            if "clsid\\{" in low:
+                return True
+        if ioc_type == IoCType.PROCESS:
+            # pslist kernel threads + core OS daemons (Red #3 pslist extension).
+            base = low.rsplit("/", 1)[-1] if low.startswith("/") else low
+            if any(low.startswith(p) or base.startswith(p) for p in _VR_BENIGN_LINUX_PROC_PREFIXES):
+                return True
+            if low in _VR_BENIGN_LINUX_PROCS or base in _VR_BENIGN_LINUX_PROCS:
+                return True
+
+        return False
+
+    # Windows Security "message" text patterns -> IoC type. The localised event
+    # text carries fields not always present as structured columns on legacy
+    # (non-ECS) indices, so we mine it as a fallback.
+    _MESSAGE_PATTERNS: list[tuple[str, IoCType]] = [
+        (r"Source Network Address:\s*([0-9a-fA-F:.]+)", IoCType.IP),
+        (r"Account Name:\s*([^\s\\]+)", IoCType.USER),
+        (r"New Process Name:\s*(.+?)(?:\r?\n|$)", IoCType.FILE_PATH),
+    ]
+
+    def _extract_iocs_from_message(self, message: str | None) -> list[tuple[IoCType, str]]:
+        """Mine IoCs from a Windows Security event 'message' blob (legacy fallback)."""
+        import re
+
+        if not message or not isinstance(message, str):
+            return []
+        out: list[tuple[IoCType, str]] = []
+        for pattern, ioc_type in self._MESSAGE_PATTERNS:
+            for match in re.finditer(pattern, message):
+                value = match.group(1).strip()
+                if value and self._is_valid_ioc(value, ioc_type):
+                    out.append((ioc_type, value))
+        return out
 
     def _extract_from_event(
         self,
@@ -336,6 +568,31 @@ class SmartExtractor:
     ) -> list[IoC]:
         """Extract IoCs from a single event."""
         iocs = []
+
+        # Event-level mapping signals: looked up once and folded into every
+        # IoC's context so attack_mapping.enrich can tag at create time.
+        event_code = (
+            self._get_nested(event, "event.code")
+            or event.get("code")
+            or self._get_nested(event, "winlog.event_id")
+        )
+        content = " ".join(
+            part
+            for part in (
+                event.get("message"),
+                self._get_nested(event, "process.command_line"),
+                self._get_nested(event, "winlog.event_data.CommandLine"),
+            )
+            if part and isinstance(part, str)
+        )
+
+        def _ctx(field: str) -> dict[str, Any]:
+            ctx: dict[str, Any] = {"field": field}
+            if event_code:
+                ctx["event_code"] = str(event_code)
+            if content:
+                ctx["content"] = content
+            return ctx
 
         # IP addresses
         for ip_field in [
@@ -359,7 +616,7 @@ class SmartExtractor:
                     if ip and self._is_valid_ioc(str(ip), IoCType.IP):
                         iocs.append(
                             self._create_ioc(
-                                str(ip), IoCType.IP, source_type, source_tool, investigation_id, {"field": ip_field}
+                                str(ip), IoCType.IP, source_type, source_tool, investigation_id, _ctx(ip_field)
                             )
                         )
 
@@ -377,7 +634,7 @@ class SmartExtractor:
             if user and self._is_valid_ioc(user, IoCType.USER):
                 iocs.append(
                     self._create_ioc(
-                        user, IoCType.USER, source_type, source_tool, investigation_id, {"field": user_field}
+                        user, IoCType.USER, source_type, source_tool, investigation_id, _ctx(user_field)
                     )
                 )
 
@@ -387,7 +644,7 @@ class SmartExtractor:
             if host and self._is_valid_ioc(host, IoCType.HOSTNAME):
                 iocs.append(
                     self._create_ioc(
-                        host, IoCType.HOSTNAME, source_type, source_tool, investigation_id, {"field": host_field}
+                        host, IoCType.HOSTNAME, source_type, source_tool, investigation_id, _ctx(host_field)
                     )
                 )
 
@@ -402,7 +659,7 @@ class SmartExtractor:
             if proc and self._is_valid_ioc(proc, IoCType.PROCESS):
                 iocs.append(
                     self._create_ioc(
-                        proc, IoCType.PROCESS, source_type, source_tool, investigation_id, {"field": proc_field}
+                        proc, IoCType.PROCESS, source_type, source_tool, investigation_id, _ctx(proc_field)
                     )
                 )
 
@@ -416,7 +673,7 @@ class SmartExtractor:
             if cmd and self._is_valid_ioc(cmd, IoCType.COMMANDLINE):
                 iocs.append(
                     self._create_ioc(
-                        cmd, IoCType.COMMANDLINE, source_type, source_tool, investigation_id, {"field": cmd_field}
+                        cmd, IoCType.COMMANDLINE, source_type, source_tool, investigation_id, _ctx(cmd_field)
                     )
                 )
 
@@ -426,7 +683,7 @@ class SmartExtractor:
             if hash_val and self._is_valid_ioc(hash_val, IoCType.HASH):
                 iocs.append(
                     self._create_ioc(
-                        hash_val, IoCType.HASH, source_type, source_tool, investigation_id, {"field": hash_field}
+                        hash_val, IoCType.HASH, source_type, source_tool, investigation_id, _ctx(hash_field)
                     )
                 )
 
@@ -436,7 +693,7 @@ class SmartExtractor:
             if path and self._is_valid_ioc(path, IoCType.FILE_PATH):
                 iocs.append(
                     self._create_ioc(
-                        path, IoCType.FILE_PATH, source_type, source_tool, investigation_id, {"field": path_field}
+                        path, IoCType.FILE_PATH, source_type, source_tool, investigation_id, _ctx(path_field)
                     )
                 )
 
@@ -446,9 +703,19 @@ class SmartExtractor:
             if reg and self._is_valid_ioc(reg, IoCType.REGISTRY_KEY):
                 iocs.append(
                     self._create_ioc(
-                        reg, IoCType.REGISTRY_KEY, source_type, source_tool, investigation_id, {"field": reg_field}
+                        reg, IoCType.REGISTRY_KEY, source_type, source_tool, investigation_id, _ctx(reg_field)
                     )
                 )
+
+        # Fallback: mine the localised 'message' text for fields that legacy
+        # (non-ECS) indices don't expose as structured columns. Deduped downstream
+        # by _deduplicate_and_prioritize / _seen_values, so no double-counting.
+        for ioc_type, value in self._extract_iocs_from_message(event.get("message")):
+            iocs.append(
+                self._create_ioc(
+                    value, ioc_type, source_type, source_tool, investigation_id, _ctx(f"message:{ioc_type.value}")
+                )
+            )
 
         return iocs
 
@@ -468,12 +735,25 @@ class SmartExtractor:
             investigation_id=investigation_id,
         )
 
-        # Get MITRE techniques if applicable
+        # Get MITRE techniques if applicable (legacy event_code path wins)
         mitre_techniques = []
         event_code = context.get("event_code")
         if event_code and str(event_code) in MITRE_EVENT_MAPPING:
             mapping = MITRE_EVENT_MAPPING[str(event_code)]
             mitre_techniques.append(mapping["technique"])
+
+        # Phase 0 (Gap 1): full technique/tactic/kill-chain tagging via the
+        # authoritative mapping layer. Content is matching-only — popped so the
+        # raw message never bloats the stored IoC context.
+        content = context.pop("content", None)
+        techniques, tactics, kill_chain_phases = attack_mapping.enrich(
+            event_code=event_code,
+            artefact=context.get("artifact"),
+            ioc_type=ioc_type.value,
+            content=content,
+        )
+        if not mitre_techniques:
+            mitre_techniques = techniques
 
         return IoC(
             type=ioc_type,
@@ -482,6 +762,8 @@ class SmartExtractor:
             sources=[source],
             context=context,
             mitre_techniques=mitre_techniques,
+            tactics=tactics,
+            kill_chain_phases=kill_chain_phases,
         )
 
     def _is_valid_ioc(self, value: Any, ioc_type: IoCType) -> bool:
@@ -519,6 +801,12 @@ class SmartExtractor:
             except ValueError:
                 return False
 
+        if ioc_type in (IoCType.USER, IoCType.HOSTNAME):
+            # Reject stringified objects (e.g. auditd's nested `user` rendered as
+            # "{'selinux': {...}}") — a real user/host name never contains braces.
+            if "{" in value or "}" in value:
+                return False
+
         if ioc_type == IoCType.USER:
             # Skip machine accounts and common system accounts
             if value.endswith("$") or value.upper() in skip_values:
@@ -542,21 +830,25 @@ class SmartExtractor:
         # First try flat key (e.g., "source.ip" as a direct key)
         if path in data:
             value = data[path]
-            if isinstance(value, list):
-                return str(value[0]) if value else None
-            return str(value) if value is not None else None
+        else:
+            # Then try nested access
+            keys = path.split(".")
+            value = data
+            for key in keys:
+                if isinstance(value, dict):
+                    value = value.get(key)
+                else:
+                    return None
 
-        # Then try nested access
-        keys = path.split(".")
-        value = data
-        for key in keys:
-            if isinstance(value, dict):
-                value = value.get(key)
-            else:
-                return None
         if isinstance(value, list):
-            return str(value[0]) if value else None
-        return str(value) if value is not None else None
+            value = value[0] if value else None
+        # A nested object is NOT a scalar IoC value. Returning str(dict) here was
+        # the root cause of "{'selinux': {...}}" being stored as a USER IoC on
+        # auditd events: the bare "user" field is an object, so callers must use a
+        # specific subpath ("user.name"). Reject dicts (and list-of-dict) outright.
+        if value is None or isinstance(value, dict):
+            return None
+        return str(value)
 
     def _get_nested_list(self, data: dict, path: str) -> Any | None:
         """Get a nested value preserving lists.
@@ -706,7 +998,7 @@ class SmartExtractor:
                     # Handle various timestamp formats
                     timestamp = datetime.fromisoformat(timestamp_str.replace("Z", "+00:00"))
                 else:
-                    timestamp = datetime.utcnow()
+                    timestamp = datetime.now(timezone.utc)
             except ValueError:
                 continue
 
@@ -755,6 +1047,99 @@ class SmartExtractor:
         # Sort by timestamp and limit
         timeline.sort(key=lambda x: x.timestamp)
         return timeline[:max_events]
+
+    # Velociraptor artefact -> (timestamp column, activity tag). Column names are
+    # PROVISIONAL: validated against live artefact output in the Phase 2 live stage.
+    # Each maps to a technique via attack_mapping.ARTEFACT_TO_TECHNIQUE.
+    VR_TIMESTAMP_FIELDS: dict[str, tuple[str, str]] = {
+        "Windows.Forensics.Prefetch": ("LastRunTimes", "execution"),
+        "Windows.System.TaskScheduler": ("Mtime", "persistence"),
+        "Windows.System.Services": ("Created", "persistence"),
+        "Windows.Registry.UserAssist": ("LastExecution", "execution"),
+        "Windows.Registry.RecentDocs": ("LastWriteTime", "discovery"),
+        "Windows.Registry.AppCompatCache": ("ModificationTime", "execution"),
+    }
+
+    def detect_vr_artefact(self, events: list[dict[str, Any]]) -> str | None:
+        """Infer the VR artefact from the timestamp column present in the rows.
+
+        Each artefact in VR_TIMESTAMP_FIELDS uses a distinct timestamp column, so
+        the first matching column unambiguously identifies the artefact. Returns
+        None when no known VR artefact column is present (falls back to ECS).
+        """
+        for event in events:
+            if not isinstance(event, dict):
+                continue
+            for artefact, (ts_field, _activity) in self.VR_TIMESTAMP_FIELDS.items():
+                if ts_field in event:
+                    return artefact
+            return None
+        return None
+
+    @staticmethod
+    def _parse_timestamp(value: Any) -> datetime | None:
+        """Parse a VR timestamp (ISO string or epoch int/float) to datetime."""
+        if value is None:
+            return None
+        try:
+            if isinstance(value, (int, float)):
+                return datetime.utcfromtimestamp(float(value))
+            if isinstance(value, str):
+                return datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except (ValueError, OverflowError, OSError):
+            return None
+        return None
+
+    def extract_timeline_events_from_velociraptor(
+        self,
+        events: list[dict[str, Any]],
+        source_tool: str,
+        artefact: str,
+        max_events: int | None = None,
+    ) -> list[TimelineEvent]:
+        """Build timeline events from a Velociraptor artefact's per-row timestamps.
+
+        Unlike the ECS extractor, VR artefacts carry artefact-specific timestamp
+        columns (e.g. Prefetch ``LastRunTimes`` is an array → one event per run).
+        Technique is sourced from ``attack_mapping.ARTEFACT_TO_TECHNIQUE``.
+        """
+        spec = self.VR_TIMESTAMP_FIELDS.get(artefact)
+        if not spec:
+            return []
+        ts_field, activity = spec
+        max_events = max_events or self.max_events
+
+        technique = None
+        refs = attack_mapping.ARTEFACT_TO_TECHNIQUE.get(artefact)
+        if refs:
+            technique = refs[0].technique
+
+        timeline: list[TimelineEvent] = []
+        for event in events:
+            if not isinstance(event, dict):
+                continue
+            raw = event.get(ts_field)
+            ts_values = raw if isinstance(raw, list) else [raw]
+            label = event.get("Name") or event.get("OSPath") or event.get("FullPath") or artefact
+            for ts in ts_values:
+                parsed = self._parse_timestamp(ts)
+                if not parsed:
+                    continue
+                timeline.append(
+                    TimelineEvent(
+                        timestamp=parsed,
+                        event_type=artefact,
+                        source=SourceType.VELOCIRAPTOR,
+                        tool=source_tool,
+                        summary=f"{activity}: {label}",
+                        severity=Severity.INFO,
+                        mitre_technique=technique,
+                        details={"artefact": artefact, "activity": activity},
+                    )
+                )
+                if len(timeline) >= max_events:
+                    return timeline
+        return timeline
 
     def estimate_tokens(self, data: Any) -> int:
         """

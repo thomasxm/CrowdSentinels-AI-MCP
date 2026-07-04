@@ -1,8 +1,11 @@
 """IoC Analysis and Decision-Making Client for incident response."""
 
 from datetime import datetime, timezone
+from typing import Any
 
 from src.clients.base import SearchClientBase
+from src.clients.common.attack_mapping import CONTENT_PATTERNS as _CONTENT_PATTERNS
+from src.clients.common.attack_mapping import EVENT_CODE_MAP as _EVENT_CODE_MAP
 
 
 class IoCAnalysisClient(SearchClientBase):
@@ -18,71 +21,22 @@ class IoCAnalysisClient(SearchClientBase):
         "ttps": {"priority": 6, "difficulty": "Tough", "description": "Fundamental behavior patterns"},
     }
 
-    # MITRE ATT&CK mapping for common Windows events
+    # MITRE ATT&CK mapping for common Windows events.
+    # Re-pointed to the authoritative attack_mapping layer (Gap 4) — name and
+    # {technique, tactic, name} dict shape preserved for analyze_search_results
+    # output (tactic strings stay Title Case; 4624 deliberately corrected to
+    # "Initial Access").
     MITRE_ATTACK_MAPPING = {
-        # Authentication
-        "4624": {"technique": "T1078", "tactic": "Defense Evasion", "name": "Valid Accounts"},
-        "4625": {"technique": "T1110", "tactic": "Credential Access", "name": "Brute Force"},
-        "4648": {"technique": "T1078", "tactic": "Credential Access", "name": "Explicit Credential Logon"},
-        "4672": {"technique": "T1078.002", "tactic": "Privilege Escalation", "name": "Admin Account"},
-        # Process execution
-        "1": {"technique": "T1059", "tactic": "Execution", "name": "Process Creation (Sysmon)"},
-        "4688": {"technique": "T1059", "tactic": "Execution", "name": "Command and Scripting Interpreter"},
-        # PowerShell
-        "4103": {"technique": "T1059.001", "tactic": "Execution", "name": "PowerShell Module Logging"},
-        "4104": {"technique": "T1059.001", "tactic": "Execution", "name": "PowerShell ScriptBlock Logging"},
-        "40961": {"technique": "T1059.001", "tactic": "Execution", "name": "PowerShell Console Start"},
-        "40962": {"technique": "T1059.001", "tactic": "Execution", "name": "PowerShell Console Ready"},
-        "53504": {"technique": "T1059.001", "tactic": "Execution", "name": "PowerShell IPC Channel"},
-        # Persistence
-        "4697": {"technique": "T1543.003", "tactic": "Persistence", "name": "Windows Service"},
-        "4698": {"technique": "T1053.005", "tactic": "Persistence", "name": "Scheduled Task"},
-        "4720": {"technique": "T1136.001", "tactic": "Persistence", "name": "Create Account"},
-        "4732": {"technique": "T1098", "tactic": "Persistence", "name": "Account Manipulation"},
-        "7045": {"technique": "T1543.003", "tactic": "Persistence", "name": "Service Install"},
-        # Discovery
-        "4799": {"technique": "T1069.001", "tactic": "Discovery", "name": "Local Group Enumeration"},
-        # Lateral movement
-        "5140": {"technique": "T1021.002", "tactic": "Lateral Movement", "name": "SMB/Windows Admin Shares"},
-        "5145": {"technique": "T1021.002", "tactic": "Lateral Movement", "name": "SMB Share Access"},
-        # Credential access
-        "10": {"technique": "T1003.001", "tactic": "Credential Access", "name": "LSASS Process Access (Sysmon)"},
-        "4663": {"technique": "T1003.003", "tactic": "Credential Access", "name": "NTDS.dit Access"},
-        # Defense evasion
-        "1102": {"technique": "T1070.001", "tactic": "Defense Evasion", "name": "Security Log Cleared"},
-        "4657": {"technique": "T1112", "tactic": "Defense Evasion", "name": "Registry Modification"},
-        # Network
-        "3": {"technique": "T1071", "tactic": "Command and Control", "name": "Network Connection (Sysmon)"},
-        "5156": {
-            "technique": "T1071",
-            "tactic": "Command and Control",
-            "name": "Windows Filtering Platform Connection",
-        },
+        code: {"technique": ref.technique, "tactic": ref.tactic, "name": ref.name}
+        for code, ref in _EVENT_CODE_MAP.items()
     }
 
     # Content-based patterns for MITRE mapping when event codes alone are insufficient.
-    # Checked against event message/command_line content.
+    # Checked against event message/command_line content (case-insensitive).
+    # Re-pointed to attack_mapping.CONTENT_PATTERNS; keys preserved byte-identically.
     MITRE_CONTENT_PATTERNS = {
-        "MiniDumpWriteDump": {"technique": "T1003.001", "tactic": "Credential Access", "name": "LSASS Memory Dump"},
-        "lsass": {"technique": "T1003.001", "tactic": "Credential Access", "name": "LSASS Access"},
-        "mimikatz": {"technique": "T1003.001", "tactic": "Credential Access", "name": "Mimikatz"},
-        "sekurlsa": {"technique": "T1003.001", "tactic": "Credential Access", "name": "Sekurlsa Module"},
-        "Invoke-Mimikatz": {"technique": "T1003.001", "tactic": "Credential Access", "name": "Invoke-Mimikatz"},
-        "-EncodedCommand": {"technique": "T1027", "tactic": "Defense Evasion", "name": "Encoded PowerShell"},
-        "-enc ": {"technique": "T1027", "tactic": "Defense Evasion", "name": "Encoded PowerShell"},
-        "FromBase64String": {"technique": "T1027", "tactic": "Defense Evasion", "name": "Base64 Decode"},
-        "Net.WebClient": {"technique": "T1105", "tactic": "Command and Control", "name": "PowerShell Download"},
-        "DownloadString": {"technique": "T1105", "tactic": "Command and Control", "name": "Remote Download"},
-        "DownloadFile": {"technique": "T1105", "tactic": "Command and Control", "name": "Remote Download"},
-        "Invoke-WebRequest": {"technique": "T1105", "tactic": "Command and Control", "name": "Web Request Download"},
-        "psexec": {"technique": "T1021.002", "tactic": "Lateral Movement", "name": "PsExec"},
-        "wmic": {"technique": "T1047", "tactic": "Execution", "name": "WMI Command"},
-        "whoami": {"technique": "T1033", "tactic": "Discovery", "name": "System Owner Discovery"},
-        "net user": {"technique": "T1087.001", "tactic": "Discovery", "name": "Local Account Discovery"},
-        "reg save": {"technique": "T1003.002", "tactic": "Credential Access", "name": "SAM Registry Dump"},
-        "ntdsutil": {"technique": "T1003.003", "tactic": "Credential Access", "name": "NTDS.dit Dump"},
-        "vssadmin": {"technique": "T1003.003", "tactic": "Credential Access", "name": "Volume Shadow Copy"},
-        "procdump": {"technique": "T1003.001", "tactic": "Credential Access", "name": "ProcDump LSASS"},
+        pattern: {"technique": ref.technique, "tactic": ref.tactic, "name": ref.name}
+        for pattern, ref in _CONTENT_PATTERNS.items()
     }
 
     def analyze_search_results(self, search_results: dict, context: str = "") -> dict:
@@ -298,7 +252,9 @@ class IoCAnalysisClient(SearchClientBase):
                 mapping = self.MITRE_ATTACK_MAPPING[str(event_code)]
                 _add_technique(mapping["technique"], mapping, event_code)
 
-            # 2. Content pattern matching — scan message and command_line
+            # 2. Content pattern matching — scan message and command_line.
+            # auditbeat has NO process.command_line: the full command is process.title and
+            # the binary is process.name, so include both or Linux events map to nothing.
             content = " ".join(
                 filter(
                     None,
@@ -307,6 +263,8 @@ class IoCAnalysisClient(SearchClientBase):
                         self._get_nested_value(source, "process.command_line") or "",
                         self._get_nested_value(source, "winlog.event_data.CommandLine") or "",
                         self._get_nested_value(source, "process.executable") or "",
+                        self._get_nested_value(source, "process.title") or "",
+                        self._get_nested_value(source, "process.name") or "",
                     ],
                 )
             )
@@ -462,7 +420,17 @@ class IoCAnalysisClient(SearchClientBase):
         return recommendations
 
     def _get_nested_value(self, data: dict, path: str) -> str | None:
-        """Get value from nested dictionary using dot notation."""
+        """Get a value by dotted path, supporting BOTH layouts.
+
+        Some shippers store ECS fields nested (``{"event": {"code": "1"}}``);
+        others (e.g. the evtx ingest) store them as flat dotted keys
+        (``{"event.code": "1"}``). Try the flat key first, then nested traversal,
+        so MITRE mapping works on either index layout.
+        """
+        if not isinstance(data, dict):
+            return None
+        if path in data:
+            return data[path]
         keys = path.split(".")
         value = data
         for key in keys:
@@ -503,13 +471,143 @@ class IoCAnalysisClient(SearchClientBase):
                     result.append({"type": "unknown", "value": ioc})
         return result
 
-    def generate_investigation_report(self, analysis_results: list[dict], investigation_context: str) -> dict:
+    @staticmethod
+    def _tactic_for(technique_id: str) -> str:
+        """Resolve a technique ID to its Title-Case ATT&CK tactic, or 'Unknown'."""
+        from src.clients.common.attack_mapping import tactics_for_technique
+
+        tactics = tactics_for_technique(technique_id or "")
+        return tactics[0] if tactics else "Unknown"
+
+    @staticmethod
+    def _synthesize_recommendations(report: dict) -> list[str]:
+        """Build actionable next steps from the aggregated report when callers
+        supplied none — so the report drives the hunt loop instead of dead-ending."""
+        recs: list[str] = []
+        if report.get("all_techniques"):
+            tids = ", ".join(
+                sorted({t.get("technique_id", "") for t in report["all_techniques"] if t.get("technique_id")})
+            )
+            recs.append(
+                f"Hunt adjacent kill-chain stages for the identified techniques ({tids}) "
+                "via hunt_adjacent_stages / get_host_activity_timeline until each is confirmed or excluded."
+            )
+        if report.get("affected_hosts"):
+            hosts = ", ".join(h for h in report["affected_hosts"] if h)
+            recs.append(f"Validate affected host(s) with live endpoint forensics (osquery_* or Velociraptor): {hosts}.")
+        if report.get("affected_users"):
+            users = ", ".join(u for u in report["affected_users"] if u)
+            recs.append(f"Review authentication and privilege activity for user(s): {users}.")
+        if report.get("severity") in ("critical", "high"):
+            recs.append("Escalate per IR runbook and preserve volatile evidence before remediation.")
+        if not recs:
+            recs.append("Collect additional telemetry — current signal is insufficient for specific guidance.")
+        return recs
+
+    @staticmethod
+    def _technique_ids_in(value: Any) -> set[str]:
+        """Mine ATT&CK technique IDs (``T1003`` / ``T1003.008``) from a string, list,
+        set, or dict (e.g. an IoC's tags / context, or a timeline event's technique).
+        Lets a report built from investigation_id recover techniques that were stored
+        as IoC tags via add_iocs_to_investigation / analyze_kill_chain_stage."""
+        import re
+
+        if value is None:
+            return set()
+        if isinstance(value, dict):
+            text = " ".join(str(v) for v in value.values())
+        elif isinstance(value, (list, set, tuple)):
+            text = " ".join(str(v) for v in value)
+        else:
+            text = str(value)
+        out: set[str] = set()
+        for match in re.finditer(r"\bT(\d{4})(?:\.(\d{3}))?\b", text):
+            tid = f"T{match.group(1)}"
+            if match.group(2):
+                tid += f".{match.group(2)}"
+            out.add(tid)
+        return out
+
+    @staticmethod
+    def _is_noise_timeline_event(event: Any) -> bool:
+        """True for contentless auto-captured rows (e.g. container/heartbeat events) that
+        rendered as a wall of 'Event unknown on unknown'. Keeps anything with a technique,
+        a real host, a real event_type, or a meaningful summary."""
+        if getattr(event, "mitre_technique", None):
+            return False
+        event_type = (getattr(event, "event_type", "") or "").lower()
+        host = (getattr(event, "host", "") or "").lower()
+        summary = (getattr(event, "summary", "") or "").lower()
+        noise_type = event_type in ("", "unknown")
+        noise_host = host in ("", "unknown")
+        noise_summary = summary == "" or summary.startswith("event unknown")
+        return noise_type and noise_host and noise_summary
+
+    @staticmethod
+    def _severity_rank(sev: str | None) -> int:
+        return {"low": 0, "medium": 1, "high": 2, "critical": 3}.get((sev or "").lower(), 0)
+
+    @classmethod
+    def _max_severity(cls, *severities: str | None) -> str:
+        """Return the highest-ranked severity among the inputs (default 'low')."""
+        best = "low"
+        for sev in severities:
+            if cls._severity_rank(sev) > cls._severity_rank(best):
+                best = (sev or "low").lower()
+        return best
+
+    @staticmethod
+    def _scrub_and_cap_iocs(all_iocs: list[dict], per_type_cap: int = 25) -> tuple[list[dict], dict]:
+        """De-noise the aggregated IoC list (WS-1c).
+
+        Two problems this fixes in the report:
+          1. Junk identity values — a stringified object captured as a user/hostname
+             (e.g. auditd's nested ``user`` rendered as "{'selinux': {...}}") or a bare
+             "unknown" — get dropped.
+          2. Benign bulk-enumeration floods (e.g. 53 registry_key rows) inflate the
+             headline and bury the ~12 curated attacker indicators. Each IoC type is
+             capped at ``per_type_cap`` and the dropped count is recorded.
+
+        Returns ``(kept, caps)`` where ``caps`` maps an IoC type to
+        ``{"shown": n, "total": m}`` for any type that exceeded the cap.
+        """
+        identity_types = {"user", "hostname"}
+        cleaned: list[dict] = []
+        for ioc in all_iocs:
+            t = ioc.get("type")
+            v = str(ioc.get("value", ""))
+            if t in identity_types and ("{" in v or "}" in v or v.strip().lower() in ("", "unknown")):
+                continue
+            cleaned.append(ioc)
+
+        by_type: dict[str, list[dict]] = {}
+        for ioc in cleaned:
+            by_type.setdefault(ioc.get("type", "?"), []).append(ioc)
+
+        kept: list[dict] = []
+        caps: dict[str, dict] = {}
+        for t, items in by_type.items():
+            if len(items) > per_type_cap:
+                caps[t] = {"shown": per_type_cap, "total": len(items)}
+                kept.extend(items[:per_type_cap])
+            else:
+                kept.extend(items)
+        return kept, caps
+
+    def generate_investigation_report(
+        self,
+        analysis_results: list[dict],
+        investigation_context: str,
+        investigation_id: str | None = None,
+    ) -> dict:
         """
         Generate a comprehensive investigation report from multiple analyses.
 
         Args:
             analysis_results: List of analysis results from multiple queries
             investigation_context: Context of the investigation
+            investigation_id: When provided, the investigation's timeline is merged
+                into the report and affected hosts/users are augmented from it.
 
         Returns:
             Comprehensive investigation report
@@ -563,17 +661,21 @@ class IoCAnalysisClient(SearchClientBase):
                     technique = {
                         "technique_id": technique,
                         "technique_name": technique,
-                        "tactic": "Unknown",
                         "count": 1,
                     }
                 if not isinstance(technique, dict):
                     continue
+                technique = dict(technique)
+                # Backfill the tactic from the curated ATT&CK map when missing or
+                # "Unknown" — string/condensed techniques used to lose it entirely.
+                if not technique.get("tactic") or technique.get("tactic") == "Unknown":
+                    technique["tactic"] = self._tactic_for(technique.get("technique_id", ""))
                 technique_id = technique.get("technique_id", "")
                 existing = next((t for t in report["all_techniques"] if t.get("technique_id") == technique_id), None)
                 if existing:
                     existing["count"] = existing.get("count", 0) + technique.get("count", 1)
                 else:
-                    report["all_techniques"].append(dict(technique))
+                    report["all_techniques"].append(technique)
 
             # Severity — canonical key, top-level severity, or nested summary.severity.
             summary = analysis.get("summary") if isinstance(analysis.get("summary"), dict) else {}
@@ -589,27 +691,127 @@ class IoCAnalysisClient(SearchClientBase):
                 or []
             )
 
+        # Merge the investigation timeline (populated by ES/osquery/Chainsaw/Wireshark)
+        # when an investigation is in scope, so the report reflects the chronology
+        # instead of returning an empty timeline. Also mine ATT&CK techniques from state
+        # (timeline + IoC tags) so a report built from investigation_id alone is not empty.
+        investigation = None
+        state_technique_ids: set[str] = set()
+        if investigation_id is not None:
+            from src.storage.auto_capture import get_client
+
+            try:
+                investigation = get_client()._get_investigation(investigation_id)
+            except Exception:
+                investigation = None
+            if investigation is not None and getattr(investigation, "timeline", None):
+                for event in investigation.timeline:
+                    if event.mitre_technique:
+                        state_technique_ids.update(self._technique_ids_in(event.mitre_technique))
+                    # Count real hosts/users toward scope (even on rows we later drop), but
+                    # never let the literal "unknown" placeholder pollute affected_hosts.
+                    if event.host and str(event.host).lower() != "unknown":
+                        report["affected_hosts"].add(event.host)
+                    if event.user and str(event.user).lower() != "unknown":
+                        report["affected_users"].add(event.user)
+                    # Drop pure-noise rows (container/heartbeat auto-captures) so the report
+                    # timeline isn't a wall of "Event unknown on unknown" (Red #4).
+                    if self._is_noise_timeline_event(event):
+                        continue
+                    src = event.source.value if hasattr(event.source, "value") else str(event.source)
+                    report["timeline"].append(
+                        {
+                            "timestamp": event.timestamp.isoformat(),
+                            "source": src,
+                            "tool": event.tool,
+                            "event_type": event.event_type,
+                            "summary": event.summary,
+                            "host": event.host,
+                            "user": event.user,
+                            "mitre_technique": event.mitre_technique,
+                        }
+                    )
+
+            # Merge the investigation's FULL stored IoC set (not just the timeline) so the report
+            # reflects every IoC captured across the hunt via add_iocs_to_investigation /
+            # auto-capture — fixes the "report shows 5 IoCs while N were stored" under-aggregation.
+            # Also mine technique IDs from each IoC's tags/context (Red #4).
+            if investigation is not None:
+                seen = {(i.get("type"), i.get("value")) for i in report["all_iocs"]}
+                collection = getattr(investigation, "iocs", None)
+                for ioc in getattr(collection, "iocs", []) or []:
+                    ioc_type = ioc.type.value if hasattr(ioc.type, "value") else str(ioc.type)
+                    state_technique_ids.update(self._technique_ids_in(getattr(ioc, "tags", None)))
+                    state_technique_ids.update(self._technique_ids_in(getattr(ioc, "context", None)))
+                    key = (ioc_type, ioc.value)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    report["all_iocs"].append({"type": ioc_type, "value": ioc.value})
+                    if ioc_type == "hostname":
+                        report["affected_hosts"].add(ioc.value)
+                    elif ioc_type == "user":
+                        report["affected_users"].add(ioc.value)
+
+        # Fold technique IDs mined from investigation state into all_techniques (Red #4):
+        # without this, a report built from investigation_id alone had all_techniques == [].
+        for tid in sorted(state_technique_ids):
+            if any(t.get("technique_id") == tid for t in report["all_techniques"]):
+                continue
+            report["all_techniques"].append(
+                {"technique_id": tid, "technique_name": tid, "tactic": self._tactic_for(tid), "count": 1}
+            )
+
+        # De-noise (WS-1c): drop dict-ish/unknown identity values and cap each IoC
+        # type so a benign bulk-enumeration flood can't bury the curated attacker set
+        # or inflate the headline ("599 IoCs / 83 users"). Curated attacker sets are
+        # small, so a generous per-type cap keeps every real indicator.
+        report["all_iocs"], report["ioc_caps"] = self._scrub_and_cap_iocs(report["all_iocs"])
+        report["affected_users"] = {
+            u
+            for u in report["affected_users"]
+            if "{" not in str(u) and "}" not in str(u) and str(u).strip().lower() not in ("", "unknown")
+        }
+        report["affected_hosts"] = {
+            h for h in report["affected_hosts"] if "{" not in str(h) and "}" not in str(h)
+        }
+
         # Convert sets to lists for JSON serialization
         report["affected_hosts"] = list(report["affected_hosts"])
         report["affected_users"] = list(report["affected_users"])
 
-        # Determine overall severity
-        if "critical" in severities:
-            report["severity"] = "critical"
-        elif "high" in severities:
-            report["severity"] = "high"
-        elif "medium" in severities:
-            report["severity"] = "medium"
-        else:
-            report["severity"] = "low"
+        # Determine overall severity (Red #2). Take the HIGHEST of:
+        #   (a) the severities each analysis reported,
+        #   (b) a technique/IoC-derived assessment over the AGGREGATED set, and
+        #   (c) the investigation's own assigned severity (a FLOOR — never report below it).
+        # Previously a report built from investigation_id alone had empty `severities` and
+        # defaulted to LOW even on a HIGH case full of credential-access techniques.
+        analysis_sev = self._max_severity(*severities) if severities else "low"
+        derived_sev = self._assess_severity(
+            total_hits=len(report["timeline"]) or len(report["all_iocs"]),
+            iocs=report["all_iocs"],
+            techniques=report["all_techniques"],
+        )
+        floor_sev = "low"
+        if investigation is not None:
+            sev_obj = getattr(getattr(investigation, "manifest", None), "severity", None)
+            if sev_obj is not None:
+                floor_sev = getattr(sev_obj, "value", None) or (sev_obj if isinstance(sev_obj, str) else "low")
+        report["severity"] = self._max_severity(analysis_sev, derived_sev, floor_sev)
 
-        # Generate executive summary (after recommendations are aggregated)
+        # Synthesize next steps when callers supplied none, so the report drives
+        # the hunt loop instead of dead-ending at "report = done".
+        if not report["recommendations"]:
+            report["recommendations"] = self._synthesize_recommendations(report)
+
+        # Structured headline (one-liner, at-a-glance) + prose executive summary.
+        report["headline"] = self._summary_headline(report)
         report["executive_summary"] = self._generate_executive_summary(report)
 
         return report
 
-    def _generate_executive_summary(self, report: dict) -> str:
-        """Generate executive summary for the report."""
+    def _summary_headline(self, report: dict) -> str:
+        """One-line structured headline (kept for at-a-glance scanning / back-compat)."""
         summary_parts = []
 
         # Severity statement
@@ -638,3 +840,58 @@ class IoCAnalysisClient(SearchClientBase):
             summary_parts.append(f"MITRE ATT&CK Tactics: {', '.join(sorted(tactics))}")
 
         return " | ".join(summary_parts)
+
+    def _generate_executive_summary(self, report: dict) -> str:
+        """Prose executive summary — deterministic (no model calls), multi-sentence narrative."""
+        sev = report["severity"].upper()
+        ctx = (report.get("investigation_context") or "").strip() or "the activity under investigation"
+        sentences = [f"This {sev}-severity investigation covers {ctx}."]
+
+        # Scope
+        scope = []
+        hosts = [h for h in report.get("affected_hosts", []) if h]
+        if hosts:
+            shown = ", ".join(sorted(hosts)[:5])
+            scope.append(f"{len(hosts)} host(s) ({shown}{'…' if len(hosts) > 5 else ''})")
+        if report.get("affected_users"):
+            scope.append(f"{len(report['affected_users'])} user account(s)")
+        if scope:
+            sentences.append("Affected scope: " + "; ".join(scope) + ".")
+
+        # IoCs
+        if report.get("all_iocs"):
+            ioc_types: dict[str, int] = {}
+            for ioc in report["all_iocs"]:
+                t = ioc.get("type", "?")
+                ioc_types[t] = ioc_types.get(t, 0) + 1
+            breakdown = ", ".join(f"{c} {t}(s)" for t, c in sorted(ioc_types.items(), key=lambda kv: -kv[1]))
+            ioc_sentence = f"{len(report['all_iocs'])} indicator(s) of compromise were identified ({breakdown})"
+            caps = report.get("ioc_caps") or {}
+            if caps:
+                capped = "; ".join(f"{t}: showing {c['shown']} of {c['total']}" for t, c in sorted(caps.items()))
+                ioc_sentence += f" — high-volume types capped ({capped})"
+            sentences.append(ioc_sentence + ".")
+
+        # MITRE ATT&CK
+        if report.get("all_techniques"):
+            tactics = sorted({t.get("tactic", "Unknown") for t in report["all_techniques"] if isinstance(t, dict)})
+            tids = sorted({t.get("technique_id", "") for t in report["all_techniques"] if isinstance(t, dict) and t.get("technique_id")})
+            line = f"Activity maps to MITRE ATT&CK tactic(s) {', '.join(tactics)}"
+            if tids:
+                line += f" (techniques {', '.join(tids[:8])}{'…' if len(tids) > 8 else ''})"
+            sentences.append(line + ".")
+
+        # Timeline span
+        tl = report.get("timeline") or []
+        if tl:
+            sentences.append(
+                f"The merged timeline spans {len(tl)} event(s) from {tl[0].get('timestamp', '?')} to {tl[-1].get('timestamp', '?')}."
+            )
+
+        # Recommendations
+        recs = report.get("recommendations") or []
+        if recs:
+            top = "; ".join(str(r) for r in recs[:3])
+            sentences.append(f"Recommended next actions: {top}.")
+
+        return " ".join(sentences)

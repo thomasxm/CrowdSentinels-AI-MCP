@@ -1,0 +1,1 @@
+event.module:auditd AND process.name:(curl OR wget) AND process.args:("HttpBrowser/1.0" OR "Wget/1.9+cvs-stable (Red Hat modified)" OR "Opera/8.81" OR "Opera/8.81 (Windows NT 6.0; U; en)" OR "Mozilla/4.0 (compatible; MSIE 7.01")

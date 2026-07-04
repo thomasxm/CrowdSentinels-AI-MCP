@@ -1,1 +1,1 @@
-any where file.path:"*\\Temp\*"
+any where file.path:"*\\Temp\\*"

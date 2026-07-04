@@ -1,0 +1,1 @@
+event.module:auditd AND (process.name:(nc OR ncat OR socat) OR process.args:mkfifo OR process.title:*\/dev\/tcp\/* OR process.title:*\/dev\/udp\/*)

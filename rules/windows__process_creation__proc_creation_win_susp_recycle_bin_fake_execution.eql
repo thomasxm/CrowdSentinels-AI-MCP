@@ -1,1 +1,1 @@
-any where process.executable like~ ("*RECYCLERS.BIN\*", "*RECYCLER.BIN\*")
+any where process.executable like~ ("*RECYCLERS.BIN\\*", "*RECYCLER.BIN\\*")

@@ -1,1 +1,1 @@
-any where registry.path:"*\\SOFTWARE\\Microsoft\\Provisioning\\Commands\*"
+any where registry.path:"*\\SOFTWARE\\Microsoft\\Provisioning\\Commands\\*"

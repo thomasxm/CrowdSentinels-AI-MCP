@@ -2,9 +2,10 @@
 
 import json
 import logging
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 
+from src.clients.common.cyber_kill_chain import CyberKillChainClient
 from src.storage.config import StorageConfig, get_config
 from src.storage.models import (
     IndexEntry,
@@ -98,6 +99,7 @@ class InvestigationStateClient:
         tags: list[str] | None = None,
         severity: Severity = Severity.UNKNOWN,
         auto_activate: bool = True,
+        host: str | None = None,
     ) -> Investigation:
         """
         Create a new investigation.
@@ -108,6 +110,7 @@ class InvestigationStateClient:
             tags: Tags for categorization
             severity: Initial severity level
             auto_activate: Automatically set as active investigation
+            host: Endpoint under investigation; gates same-host osquery auto-capture
 
         Returns:
             The created Investigation
@@ -120,6 +123,7 @@ class InvestigationStateClient:
             name=name,
             description=description,
             tags=tags,
+            host=host,
         )
         investigation.manifest.severity = severity
 
@@ -223,7 +227,7 @@ class InvestigationStateClient:
         if investigation:
             # Update session info
             investigation.manifest.session_count += 1
-            investigation.manifest.last_session_at = datetime.utcnow()
+            investigation.manifest.last_session_at = datetime.now(timezone.utc)
             investigation.manifest.update_timestamp()
 
             # Save updated manifest
@@ -507,6 +511,8 @@ class InvestigationStateClient:
             iocs = self.extractor.extract_iocs_from_wireshark(results, source_tool, investigation.manifest.id)
         elif source_type == SourceType.VELOCIRAPTOR:
             iocs = self.extractor.extract_iocs_from_velociraptor(results, source_tool, investigation.manifest.id)
+        elif source_type == SourceType.OSQUERY:
+            iocs = self.extractor.extract_iocs_from_osquery(results, source_tool, investigation.manifest.id)
         else:
             # Generic extraction from hits
             iocs = self.extractor.extract_iocs_from_elasticsearch(results, source_tool, investigation.manifest.id)
@@ -560,9 +566,15 @@ class InvestigationStateClient:
                 events = [e.get("_source", {}) for e in events]
             else:
                 events = []
-            # Fall through to "events" key for normalised formats (e.g. smart_search)
+            # Fall through to "events" key for normalised formats (e.g. smart_search,
+            # hunt_for_ioc). hunt_for_ioc returns raw ES hits ({_source:{...}}), so unwrap
+            # _source here too — else the timeline/summary extractors (which read
+            # @timestamp at the top level) silently drop every event.
             if not events:
-                events = results.get("events", [])
+                events = [
+                    e.get("_source", e) if isinstance(e, dict) else e
+                    for e in results.get("events", [])
+                ]
         elif source_type == SourceType.CHAINSAW:
             events = results.get("detections", [])
         elif source_type == SourceType.VELOCIRAPTOR:
@@ -573,6 +585,12 @@ class InvestigationStateClient:
                 events = results.get("events", []) or results.get("response", [])
                 if isinstance(events, str):
                     events = []
+        elif source_type == SourceType.OSQUERY:
+            # osquery rows: {"data": [...]} or {"events": [...]} or a bare list
+            if isinstance(results, list):
+                events = results
+            else:
+                events = results.get("data") or results.get("events") or []
         else:
             events = results.get("events", []) or results.get("hits", {}).get("hits", [])
 
@@ -586,9 +604,21 @@ class InvestigationStateClient:
             findings.iocs_extracted = iocs_added
             summary["iocs_added"] = iocs_added
 
-        # Extract and add timeline events
+        # Extract and add timeline events. Velociraptor artefacts carry
+        # artefact-specific timestamp columns (not @timestamp), so route them to
+        # the VR timeline extractor when the artefact is recognised.
         if extract_timeline and events:
-            timeline_events = self.extractor.extract_timeline_events(events, source_type, source_tool)
+            vr_artefact = (
+                self.extractor.detect_vr_artefact(events)
+                if source_type == SourceType.VELOCIRAPTOR
+                else None
+            )
+            if vr_artefact:
+                timeline_events = self.extractor.extract_timeline_events_from_velociraptor(
+                    events, source_tool, vr_artefact
+                )
+            else:
+                timeline_events = self.extractor.extract_timeline_events(events, source_type, source_tool)
             for event in timeline_events:
                 investigation.add_timeline_event(event)
             summary["timeline_events_added"] = len(timeline_events)
@@ -615,6 +645,23 @@ class InvestigationStateClient:
         # Populate related_iocs based on co-occurrence
         related_links = self._populate_related_iocs(investigation)
         summary["related_iocs_linked"] = related_links
+
+        # Automatic kill-chain stage inference (Gap 3). Mutates the held
+        # investigation object in place BEFORE the single save_state() below —
+        # never loops add_kill_chain_stage (which saves the active investigation
+        # on every call). A mapping failure must never lose findings.
+        try:
+            all_tactics = sorted({t for ioc in investigation.iocs.iocs for t in ioc.tactics})
+            ioc_dicts = [{"type": ioc.type.value, "value": ioc.value} for ioc in investigation.iocs.iocs]
+            stage_result = CyberKillChainClient.identify_stage_from_iocs(ioc_dicts)
+            mitre_stages = CyberKillChainClient.identify_stage_from_mitre_tactics(all_tactics)
+            inferred = {*stage_result["identified_stages"].keys(), *(s.name for s in mitre_stages)}
+            for stage_name in sorted(inferred):
+                if stage_name not in investigation.manifest.kill_chain_stages:
+                    investigation.manifest.kill_chain_stages.append(stage_name)
+            summary["kill_chain_stages"] = list(investigation.manifest.kill_chain_stages)
+        except Exception as exc:
+            logger.warning("Kill-chain inference failed (findings preserved): %s", exc)
 
         investigation.manifest.update_timestamp()
         self.save_state()
@@ -786,7 +833,7 @@ class InvestigationStateClient:
         if format == "json":
             return {
                 "investigation_id": investigation.manifest.id,
-                "exported_at": datetime.utcnow().isoformat(),
+                "exported_at": datetime.now(timezone.utc).isoformat(),
                 "total_iocs": len(iocs),
                 "iocs": [ioc.model_dump() for ioc in iocs],
             }
@@ -843,6 +890,32 @@ class InvestigationStateClient:
             confidence_int = max(1, min(100, int(ioc.confidence * 100)))
 
             try:
+                # Embed ATT&CK techniques as STIX external_references and kill-chain
+                # phases as kill_chain_phases (Phase 6). Built INSIDE the try so a
+                # malformed value drops just this indicator (continue), never the whole
+                # bundle; str()-coerce + skip falsies as belt-and-suspenders.
+                external_references = [
+                    stix2.ExternalReference(
+                        source_name="mitre-attack",
+                        external_id=str(tech),
+                        url=f"https://attack.mitre.org/techniques/{str(tech).replace('.', '/')}",
+                    )
+                    for tech in (ioc.mitre_techniques or [])
+                    if tech
+                ]
+                kill_chain_phases = [
+                    stix2.KillChainPhase(
+                        kill_chain_name="lockheed-martin-cyber-kill-chain",
+                        phase_name=str(phase).lower().replace("_", "-"),
+                    )
+                    for phase in (ioc.kill_chain_phases or [])
+                    if phase
+                ]
+                extra: dict[str, Any] = {}
+                if external_references:
+                    extra["external_references"] = external_references
+                if kill_chain_phases:
+                    extra["kill_chain_phases"] = kill_chain_phases
                 indicator = stix2.Indicator(
                     name=f"{ioc_type}: {ioc.value}",
                     pattern=pattern,
@@ -852,6 +925,7 @@ class InvestigationStateClient:
                     created_by_ref=identity.id,
                     labels=labels,
                     description=f"Priority {ioc.pyramid_priority}/6, seen {ioc.total_occurrences} times",
+                    **extra,
                 )
                 stix_objects.append(indicator)
             except Exception as exc:
@@ -935,7 +1009,7 @@ class InvestigationStateClient:
         return {
             "format": "misp",
             "investigation_id": investigation.manifest.id,
-            "exported_at": datetime.utcnow().isoformat(),
+            "exported_at": datetime.now(timezone.utc).isoformat(),
             "total_iocs": len(iocs),
             "event": event_dict,
         }
@@ -1020,7 +1094,7 @@ class InvestigationStateClient:
         ]
 
         for i, entry in enumerate(recent, 1):
-            age = datetime.utcnow() - entry.updated_at
+            age = datetime.now(timezone.utc) - entry.updated_at
             if age.days > 0:
                 age_str = f"{age.days} day(s) ago"
             elif age.seconds > 3600:
@@ -1056,7 +1130,7 @@ class InvestigationStateClient:
         if not investigation:
             return False
 
-        timestamp = datetime.utcnow().strftime("%Y-%m-%d %H:%M")
+        timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M")
         investigation.manifest.analyst_notes.append(f"[{timestamp}] {note}")
         investigation.manifest.update_timestamp()
         self.save_state()

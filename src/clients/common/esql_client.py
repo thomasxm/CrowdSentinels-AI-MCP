@@ -4,13 +4,24 @@ import json
 import logging
 import re
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 
 from src.clients.base import SearchClientBase
+from src.clients.common.esql_capabilities import (
+    ESQL_FEATURES,
+    ESQLFeature,
+    features_used,
+    probe_outcome,
+)
 from src.clients.common.field_mapper import FieldMapper
 
 logger = logging.getLogger(__name__)
+
+# A data-stream backing index is named `.ds-<stream>-<YYYY.MM.DD>-<6-digit-generation>`.
+# Used as the FALLBACK to recover the queryable stream name when the _data_stream API is
+# unavailable, so endpoint telemetry is never dropped from discovery.
+_DS_BACKING_RE = re.compile(r"^\.ds-(.+)-\d{4}\.\d{2}\.\d{2}-\d{6}$")
 
 
 class ESQLNotSupportedError(Exception):
@@ -75,6 +86,7 @@ class ESQLClient(SearchClientBase):
         self._version_checked = False
         self._esql_supported = False
         self._es_version = None
+        self._capabilities: dict[str, bool] | None = None  # gated-feature support, probed once
         self._execution_history: list[QueryExecution] = []
         self._index_cache: dict[str, list[str]] = {}  # Cache discovered indices
 
@@ -123,6 +135,94 @@ class ESQLClient(SearchClientBase):
             raise
         except Exception as e:
             raise ESQLNotSupportedError(f"Failed to check Elasticsearch version: {str(e)}")
+
+    # =========================================================================
+    # Version-aware feature gating
+    # =========================================================================
+
+    def detect_capabilities(self) -> dict[str, bool]:
+        """Probe the live cluster ONCE for each version-gated ES|QL feature.
+
+        Runs a tiny canary query per feature and records whether the cluster's
+        parser accepts it. Cached for the client's lifetime. Fails open: any
+        non-parser error (or a probe that cannot run) is read as "supported", so
+        we never block a query the cluster could actually execute.
+
+        Returns:
+            Mapping of feature key -> supported (bool).
+        """
+        if self._capabilities is not None:
+            return self._capabilities
+
+        # Best-effort version capture so messages can name the cluster version.
+        if not self._version_checked:
+            try:
+                self.check_version()
+            except Exception:
+                pass
+
+        caps: dict[str, bool] = {}
+        all_conclusive = True
+        for feat in ESQL_FEATURES:
+            try:
+                self.client.esql.query(query=feat.canary, format="json")
+                caps[feat.key] = True  # parsed and ran -> supported
+            except Exception as e:
+                outcome = probe_outcome(str(e))
+                caps[feat.key] = outcome != "unsupported"  # fail open on inconclusive
+                if outcome == "inconclusive":
+                    all_conclusive = False
+
+        # Only cache a CONCLUSIVE verdict. If the cluster was busy/unreachable
+        # during probing, leave the cache unset so a later call re-probes — a
+        # momentarily-stressed cluster must not permanently disable gating.
+        if all_conclusive:
+            self._capabilities = caps
+            logger.info(f"ES|QL feature capabilities for ES {self._es_version}: {caps}")
+        else:
+            logger.info(
+                "ES|QL capability probe inconclusive (cluster busy/unreachable); "
+                "gating deferred, will re-probe on next use"
+            )
+        return caps
+
+    def incompatible_features(self, query: str) -> list[ESQLFeature]:
+        """Gated features a query uses that this cluster does NOT support.
+
+        Returns an empty list for ordinary queries (no probe is performed unless
+        the query actually uses a gated feature, so normal queries pay no cost).
+        """
+        used = features_used(query)
+        if not used:
+            return []
+        caps = self.detect_capabilities()
+        return [f for f in used if not caps.get(f.key, True)]
+
+    def _incompatible_result(self, feats: list[ESQLFeature], raw_error: str | None = None) -> dict[str, Any]:
+        """Build a structured, analyst-friendly 'feature not supported' result."""
+        labels = [f.label for f in feats]
+        result: dict[str, Any] = {
+            "error": (
+                f"This ES|QL query uses feature(s) not supported by your "
+                f"Elasticsearch cluster (version {self._es_version or 'unknown'}): "
+                f"{'; '.join(labels)}."
+            ),
+            "incompatible": True,
+            "cluster_version": self._es_version,
+            "unsupported_features": [
+                {"key": f.key, "label": f.label, "hint": f.hint} for f in feats
+            ],
+            "suggestion": (
+                "Run this hunt against a newer Elasticsearch cluster, or choose an "
+                "alternative hunt. The query itself is valid for newer ES versions."
+            ),
+            "hits_count": 0,
+            "tokens_used": 0,
+            "results": [],
+        }
+        if raw_error:
+            result["raw_error"] = raw_error
+        return result
 
     # =========================================================================
     # Adaptive Index Resolution
@@ -365,6 +465,72 @@ class ESQLClient(SearchClientBase):
 
         return compatible
 
+    def list_queryable_indices(self) -> list[dict]:
+        """All non-empty, non-system ES|QL query targets.
+
+        Data streams (e.g. ``winlogbeat-8.15.3``) are surfaced by their QUERYABLE name, not
+        their ``.ds-*`` backing indices — so the result is exactly what you put in a FROM
+        clause. ``cat.indices()`` only returns ``.ds-*`` backing names, which a naive
+        ``startswith(".")`` filter drops; that hid all Beats / Elastic-Agent data (the live
+        endpoint telemetry) from index discovery.
+        """
+        # 1) doc counts for every concrete index (incl. .ds-* backing indices)
+        counts: dict[str, tuple[int, str]] = {}
+        try:
+            for idx in self.client.cat.indices(format="json", h="index,docs.count,store.size"):
+                counts[idx.get("index", "")] = (
+                    int(idx.get("docs.count", 0) or 0),
+                    idx.get("store.size", "unknown"),
+                )
+        except Exception as e:
+            logger.warning(f"list_queryable_indices: cat.indices failed: {e}")
+            return []
+
+        targets: dict[str, dict] = {}
+        backing: set[str] = set()
+
+        # 2) PRIMARY: the data-stream API -> authoritative clean name; doc count = sum of
+        #    its backing indices.
+        try:
+            for ds in self.client.indices.get_data_stream(name="*").get("data_streams", []):
+                ds_name = ds.get("name", "")
+                if ds_name.startswith("."):
+                    continue
+                total = 0
+                for bi in ds.get("indices", []):
+                    bn = bi.get("index_name", "")
+                    backing.add(bn)
+                    total += counts.get(bn, (0, ""))[0]
+                if total > 0:
+                    targets[ds_name] = {
+                        "index": ds_name, "doc_count": total, "size": "n/a", "type": "data_stream",
+                    }
+        except Exception as e:
+            logger.warning(f"list_queryable_indices: get_data_stream failed: {e}")
+
+        # 3) Remaining concrete indices:
+        #    - a `.ds-*` backing index the data-stream API did NOT claim (API failed/omitted
+        #      it) -> FALLBACK: derive the stream name from the backing name so the data is
+        #      still queryable rather than silently dropped (this is the safety net for when
+        #      the primary path above is unavailable);
+        #    - a plain index -> keep as-is;  a genuine system dot-index -> skip.
+        for name, (docs, size) in counts.items():
+            if docs == 0 or name in backing:
+                continue
+            m = _DS_BACKING_RE.match(name)
+            if m:  # unclaimed data-stream backing index -> roll up under the derived name
+                ds_name = m.group(1)
+                t = targets.setdefault(
+                    ds_name, {"index": ds_name, "doc_count": 0, "size": "n/a", "type": "data_stream"}
+                )
+                t["doc_count"] += docs
+                continue
+            if name.startswith("."):
+                continue  # genuine system index (.security, .kibana, ...)
+            targets[name] = {"index": name, "doc_count": docs, "size": size, "type": "index"}
+
+        return sorted(targets.values(), key=lambda x: -x["doc_count"])
+
     def _extract_properties(self, mapping: dict) -> set:
         """Extract all field names from an index mapping."""
         properties = set()
@@ -574,6 +740,13 @@ class ESQLClient(SearchClientBase):
         if not self._version_checked:
             self.check_version()
 
+        # Version-aware gate: refuse queries that need features this cluster lacks
+        # BEFORE hitting ES, so the analyst gets a clear reason instead of a raw
+        # parser error. Only queries that use a gated feature trigger a probe.
+        incompatible = self.incompatible_features(query)
+        if incompatible:
+            return self._incompatible_result(incompatible)
+
         import time
 
         start_time = time.time()
@@ -614,6 +787,14 @@ class ESQLClient(SearchClientBase):
                     "results": [],
                 }
             if "parsing_exception" in error_msg.lower() or "verification_exception" in error_msg.lower():
+                # Reactive fallback: if the parser rejected a query that uses a
+                # gated feature, report it as a version-incompatibility (clear and
+                # actionable) rather than a raw syntax error. Defends against any
+                # feature the proactive probe didn't cover.
+                if "parsing_exception" in error_msg.lower():
+                    used = features_used(query)
+                    if used:
+                        return self._incompatible_result(used, raw_error=error_msg)
                 return {"error": f"ES|QL syntax error: {error_msg}", "hits_count": 0, "tokens_used": 0, "results": []}
             return {"error": f"ES|QL execution failed: {error_msg}", "hits_count": 0, "tokens_used": 0, "results": []}
 
@@ -638,12 +819,57 @@ class ESQLClient(SearchClientBase):
         return re.sub(pattern, replacement, query, flags=re.IGNORECASE)
 
     def _clean_query(self, query: str) -> str:
-        """Clean ES|QL query by removing comments and normalizing whitespace."""
-        # Remove single-line comments (// ...)
-        query = re.sub(r"//.*", "", query)
+        """Clean an ES|QL query: strip // line and /* */ block comments, then normalize
+        whitespace.
 
-        # Remove multi-line comments (/* ... */)
-        query = re.sub(r"/\*.*?\*/", "", query, flags=re.DOTALL)
+        Comment stripping is STRING-LITERAL-AWARE. The previous implementation used
+        ``re.sub(r"//.*", "", query)``, which truncated a line at the FIRST ``//`` —
+        including ``//`` inside a string literal (an ``http://`` URL, a ``(...)://``
+        regex, a Windows path). That silently corrupted otherwise-valid queries into
+        parser errors (``no viable alternative``, ``token recognition error``). ES|QL
+        supports ``//`` and ``/* */`` natively, so a query that reaches ES uncorrupted
+        parses fine; we only strip comments so token counts and feature detection ignore
+        commented-out text.
+        """
+        out: list[str] = []
+        i, n = 0, len(query)
+        while i < n:
+            ch = query[i]
+            # Triple-quoted raw string: copy verbatim through the closing """.
+            if query.startswith('"""', i):
+                end = query.find('"""', i + 3)
+                end = n if end == -1 else end + 3
+                out.append(query[i:end])
+                i = end
+                continue
+            # Double-quoted string: copy through the closing quote, honouring \ escapes.
+            if ch == '"':
+                out.append(ch)
+                i += 1
+                while i < n:
+                    out.append(query[i])
+                    if query[i] == "\\" and i + 1 < n:
+                        out.append(query[i + 1])
+                        i += 2
+                        continue
+                    if query[i] == '"':
+                        i += 1
+                        break
+                    i += 1
+                continue
+            # Line comment (outside any string) -> drop to end of line.
+            if query.startswith("//", i):
+                eol = query.find("\n", i)
+                i = n if eol == -1 else eol
+                continue
+            # Block comment (outside any string) -> drop through */.
+            if query.startswith("/*", i):
+                end = query.find("*/", i + 2)
+                i = n if end == -1 else end + 2
+                continue
+            out.append(ch)
+            i += 1
+        query = "".join(out)
 
         # Normalize whitespace (but preserve newlines for readability in logs)
         query = re.sub(r"[ \t]+", " ", query)
@@ -734,7 +960,7 @@ class ESQLClient(SearchClientBase):
             result_tokens=result.get("tokens_used", 0),
             hits_count=result.get("hits_count", 0),
             execution_time_ms=result.get("execution_time_ms", 0),
-            timestamp=datetime.utcnow(),
+            timestamp=datetime.now(timezone.utc),
         )
 
         # Keep last 100 executions

@@ -231,6 +231,41 @@ class VelociraptorClient:
         results = await self.run_vql(vql)
         return results[0] if results else None
 
+    async def list_clients(self, limit: int = 200) -> list[dict[str, Any]]:
+        """
+        List all enrolled Velociraptor clients (the endpoint fleet).
+
+        Discovery entry point: a caller that does not yet know a hostname uses
+        this to enumerate enrolled endpoints, then feeds a ``client_id`` into the
+        host-level tools. Mirrors :meth:`find_client` field-for-field but without
+        the hostname filter, ordered most-recently-seen first.
+
+        Args:
+            limit: Maximum number of clients to return (clamped to 1..1000).
+
+        Returns:
+            List of client metadata dicts (client_id, Hostname, OSType, ...).
+        """
+        # `limit` is hard-clamped to an int in [1, 1000] before interpolation, so it
+        # cannot carry a VQL-injection payload. VQL over the gRPC API has no
+        # bound-parameter placeholder (unlike DBAPI ?/%s), so validating/clamping the
+        # value at this boundary is the correct mitigation — consistent with how every
+        # other query in this client is built.
+        limit = max(1, min(int(limit), 1000))
+        vql = (
+            "SELECT client_id,"
+            "timestamp(epoch=first_seen_at) as FirstSeen,"
+            "timestamp(epoch=last_seen_at) as LastSeen,"
+            "os_info.hostname as Hostname,"
+            "os_info.fqdn as Fqdn,"
+            "os_info.system as OSType,"
+            "os_info.release as OS,"
+            "os_info.machine as Machine,"
+            "agent_information.version as AgentVersion "
+            f"FROM clients() ORDER BY LastSeen DESC LIMIT {limit}"  # nosemgrep: clamped int, no VQL placeholder API
+        )
+        return await self.run_vql(vql)
+
     async def collect_realtime(
         self,
         client_id: str,
@@ -238,6 +273,7 @@ class VelociraptorClient:
         parameters: str = "",
         fields: str = "*",
         result_scope: str = "",
+        timeout: float | None = None,
     ) -> list[dict[str, Any]]:
         """
         Collect an artifact in real-time and return results.
@@ -248,6 +284,11 @@ class VelociraptorClient:
             parameters: Comma-separated key='value' pairs
             fields: Comma-separated field names or '*'
             result_scope: Sub-scope within artifact results (e.g. '/Analysis')
+            timeout: Optional max seconds to wait for the collection to complete.
+                None (default) preserves the original unbounded long-poll on
+                ``watch_monitoring(System.Flow.Completion)``. When set, a slow or
+                hung collection returns ``[]`` gracefully instead of blocking
+                forever (the orphaned gRPC stream finishes in its own thread).
 
         Returns:
             List of result dicts
@@ -274,7 +315,20 @@ class VelociraptorClient:
             f"row=get_monitoring,query=get_results)"
         )
 
-        return await self.run_vql(vql)
+        if timeout is None:
+            return await self.run_vql(vql)
+
+        try:
+            return await asyncio.wait_for(self.run_vql(vql), timeout=timeout)
+        except (asyncio.TimeoutError, TimeoutError):
+            logger.warning(
+                "collect_realtime timed out after %ss (artifact=%s, client=%s); "
+                "returning empty result.",
+                timeout,
+                artifact,
+                client_id,
+            )
+            return []
 
     async def start_collection(
         self,

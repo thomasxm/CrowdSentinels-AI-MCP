@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import platform
+import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -349,6 +350,39 @@ def _check_velociraptor() -> ConnectorStatus:
     )
 
 
+def _check_osquery() -> ConnectorStatus:
+    """osquery side tool: Fleet env > local osqueryi binary. Socket-free (env/which only)."""
+    fleet_url = os.environ.get("OSQUERY_FLEET_URL")
+    fleet_token = os.environ.get("OSQUERY_FLEET_TOKEN")
+    binary = shutil.which(os.environ.get("OSQUERY_BIN", "osqueryi"))
+    caps = ["live SQL telemetry", "process/socket/user state", "SIEM confirmation source"]
+
+    if fleet_url and fleet_token:
+        return ConnectorStatus(
+            id="osquery", name="osquery telemetry", category="endpoint",
+            status=STATUS_CONFIGURED, configured=True,
+            summary="osquery Fleet endpoint configured; live connectivity checked when tools run.",
+            capabilities=caps,
+            details={"mode": "fleet", "configured_env_vars": ["OSQUERY_FLEET_URL", "OSQUERY_FLEET_TOKEN"]},
+        )
+    if binary:
+        return ConnectorStatus(
+            id="osquery", name="osquery telemetry", category="endpoint",
+            status=STATUS_AVAILABLE, configured=True,
+            summary="Local osqueryi binary found; read-only SQL telemetry available.",
+            capabilities=caps,
+            details={"mode": "local", "binary": binary, "configured_env_vars": []},
+        )
+    return ConnectorStatus(
+        id="osquery", name="osquery telemetry", category="endpoint",
+        status=STATUS_DISABLED, configured=False,
+        summary="osquery disabled: no OSQUERY_FLEET_URL/OSQUERY_FLEET_TOKEN and no osqueryi binary.",
+        capabilities=caps,
+        details={"mode": "unavailable", "configured_env_vars": []},
+        remediation="Install osqueryi or set OSQUERY_FLEET_URL + OSQUERY_FLEET_TOKEN.",
+    )
+
+
 def _check_threat_intel() -> ConnectorStatus:
     provider_vars = {
         "abuseipdb": "ABUSEIPDB_API_KEY",
@@ -470,6 +504,7 @@ def build_connector_statuses(engine_type: str = "elasticsearch") -> list[Connect
         _check_chainsaw(),
         _check_wireshark(),
         _check_velociraptor(),
+        _check_osquery(),
         _check_threat_intel(),
         _check_misp(),
         _check_investigation_storage(),

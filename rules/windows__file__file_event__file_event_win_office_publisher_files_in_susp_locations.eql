@@ -1,1 +1,1 @@
-any where (file.path like~ ("*\\AppData\\Local\\Temp\*", "*\\Users\\Public\*", "*\\Windows\\Temp\*", "*C:\\Temp\*")) and file.path:"*.pub"
+any where (file.path like~ ("*\\AppData\\Local\\Temp\\*", "*\\Users\\Public\\*", "*\\Windows\\Temp\\*", "*C:\\Temp\\*")) and file.path:"*.pub"

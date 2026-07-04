@@ -36,6 +36,8 @@ class ThreatIntelTools:
             min_priority: int = 2,
             providers: list[str] | None = None,
             max_iocs: int = 20,
+            tags: list[str] | None = None,
+            source_filter: str | None = None,
         ) -> dict[str, Any]:
             """
             Enrich IoCs from the active investigation with external threat intelligence.
@@ -56,14 +58,21 @@ class ThreatIntelTools:
                 min_priority: Minimum Pyramid of Pain priority (default: 2)
                 providers: Specific providers to use (default: all configured)
                 max_iocs: Maximum IoCs to enrich (default: 50)
+                tags: Scope to IoCs carrying ANY of these tags (e.g. ["attacker", "c2"]).
+                    Use to target the current hunt's IoCs, not benign live-host noise.
+                source_filter: Scope to IoCs captured by this tool (e.g. "threat_hunt_search").
 
             Returns:
                 Enrichment summary with verdicts and provider statistics
 
             Example:
                 enrich_iocs(ioc_types=["ip", "hash"], min_priority=3)
+                enrich_iocs(source_filter="threat_hunt_search")  # current hunt only
+                enrich_iocs(tags=["attacker"])                    # attacker IoCs only
             """
-            return self._enrich_iocs(investigation_id, ioc_types, min_priority, providers, max_iocs)
+            return self._enrich_iocs(
+                investigation_id, ioc_types, min_priority, providers, max_iocs, tags, source_filter
+            )
 
         @mcp.tool()
         def lookup_ioc(
@@ -165,6 +174,8 @@ class ThreatIntelTools:
         min_priority: int,
         providers: list[str] | None,
         max_iocs: int,
+        tags: list[str] | None = None,
+        source_filter: str | None = None,
     ) -> dict[str, Any]:
         """Enrich IoCs from an investigation."""
         client = get_investigation_client()
@@ -179,6 +190,14 @@ class ThreatIntelTools:
             type_filter = {t for t in ioc_types if t in valid_types}
             iocs = [i for i in iocs if i.type.value in type_filter]
 
+        # Scope to the current hunt so we don't burn lookups on benign live-host
+        # IoCs: by the tool that captured them and/or by tag.
+        if source_filter:
+            iocs = [i for i in iocs if any(s.tool == source_filter for s in i.sources)]
+        if tags:
+            tagset = set(tags)
+            iocs = [i for i in iocs if tagset & set(i.tags)]
+
         # Hard cap to prevent runaway enrichment (VT rate limit: 4/min)
         hard_limit = min(max_iocs, 200)
         iocs = iocs[:hard_limit]
@@ -187,7 +206,12 @@ class ThreatIntelTools:
             return {
                 "enriched_count": 0,
                 "message": "No IoCs matched the filters",
-                "filters": {"ioc_types": ioc_types, "min_priority": min_priority},
+                "filters": {
+                    "ioc_types": ioc_types,
+                    "min_priority": min_priority,
+                    "tags": tags,
+                    "source_filter": source_filter,
+                },
             }
 
         # Enrich each IoC

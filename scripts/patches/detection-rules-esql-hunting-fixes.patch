@@ -1,0 +1,52 @@
+diff --git a/hunting/aws/queries/servicequotas_discovery_multi_region_get_service_quota_calls.toml b/hunting/aws/queries/servicequotas_discovery_multi_region_get_service_quota_calls.toml
+index d10520f..db35bf6 100644
+--- a/hunting/aws/queries/servicequotas_discovery_multi_region_get_service_quota_calls.toml
++++ b/hunting/aws/queries/servicequotas_discovery_multi_region_get_service_quota_calls.toml
+@@ -22,7 +22,7 @@ from logs-aws.cloudtrail-*
+ | where @timestamp > now() - 7 day
+ 
+ // filter for GetServiceQuota API calls
+-| where event.dataset == "aws.cloudtrail" and event.provider = "servicequotas.amazonaws.com" and event.action == "GetServiceQuota"
++| where event.dataset == "aws.cloudtrail" and event.provider == "servicequotas.amazonaws.com" and event.action == "GetServiceQuota"
+ 
+ // truncate the timestamp to a 30-second window
+ | eval target_time_window = DATE_TRUNC(30 seconds, @timestamp)
+diff --git a/hunting/azure/queries/entra_authentication_attempts_behind_rare_user_agents.toml b/hunting/azure/queries/entra_authentication_attempts_behind_rare_user_agents.toml
+index 50718cc..adb47a5 100644
+--- a/hunting/azure/queries/entra_authentication_attempts_behind_rare_user_agents.toml
++++ b/hunting/azure/queries/entra_authentication_attempts_behind_rare_user_agents.toml
+@@ -62,7 +62,7 @@ from logs-azure.signinlogs*
+         to_lower(user_agent.original) LIKE "%curio%" or
+         to_lower(user_agent.original) LIKE "%hyper%" or
+         to_lower(user_agent.original) LIKE "%kali%" or
+-        to_lower(user_agent.original) LIKE "%hydra%" or
++        to_lower(user_agent.original) LIKE "%hydra%"
+     )
+ // count the number of unique user login attempts
+ | stats
+diff --git a/hunting/okta/queries/credential_access_rapid_reset_password_requests_for_different_users.toml b/hunting/okta/queries/credential_access_rapid_reset_password_requests_for_different_users.toml
+index f74cf14..96f65e4 100644
+--- a/hunting/okta/queries/credential_access_rapid_reset_password_requests_for_different_users.toml
++++ b/hunting/okta/queries/credential_access_rapid_reset_password_requests_for_different_users.toml
+@@ -27,7 +27,7 @@ from logs-okta.system*
+ // Count the number of reset password attempts for each user
+ | stats
+     user_count = count_distinct(user.target.full_name),
+-    reset_counts = by okta.actor.alternate_id, source.user.full_name, okta.debug_context.debug_data.dt_hash
++    reset_counts = count(*) by okta.actor.alternate_id, source.user.full_name, okta.debug_context.debug_data.dt_hash
+ 
+ // Filter for more than 10 unique users and more than 15 reset password attempts by the source
+ | where user_count > 10 and reset_counts > 15
+diff --git a/hunting/windows/queries/execution_via_windows_scheduled_task_with_low_occurrence_frequency.toml b/hunting/windows/queries/execution_via_windows_scheduled_task_with_low_occurrence_frequency.toml
+index 4ba24de..2d29599 100644
+--- a/hunting/windows/queries/execution_via_windows_scheduled_task_with_low_occurrence_frequency.toml
++++ b/hunting/windows/queries/execution_via_windows_scheduled_task_with_low_occurrence_frequency.toml
+@@ -16,7 +16,7 @@ mitre = [ "T1053", "T1053.005"]
+ query = [
+ '''
+ from logs-endpoint.events.process-*, logs-windows.sysmon_operational-*
+-| where  @timestamp > now(-) - 7 day
++| where @timestamp > now() - 7 day
+ | where host.os.family == "windows" and event.category == "process" and
+   event.action in ("start", "Process creation") and process.code_signature.trusted != true and
+   /* child process of the Tasks Schedule service */

@@ -128,6 +128,38 @@ class TestExtractIocsFromVelociraptor:
         assert IoCType.FILE_PATH in types
         assert IoCType.HASH in types
 
+    def test_extract_from_autoruns(self, extractor):
+        """Autoruns must yield FILE_PATH / REGISTRY_KEY / HASH / COMMANDLINE IoCs.
+
+        Regression: the Windows.Sysinternals.Autoruns artifact uses SPACE-named columns
+        ('Image Path', 'Launch String', 'Entry Location', 'SHA-1') — none were in the field map,
+        so 1,229 rows produced 0 IoCs in a live IR. Column names verified against live data.
+        """
+        results = {
+            "events": [
+                {
+                    "Entry": "autocheck autochk",
+                    "Entry Location": "HKLM\\System\\CurrentControlSet\\Control\\Session Manager\\BootExecute",
+                    "Image Path": "C:\\ProgramData\\evil\\updater.exe",
+                    "Launch String": "C:\\ProgramData\\evil\\updater.exe -silent",
+                    "SHA-1": "d49925dd4c7b9661b68d79f0b3bf95c9f7c5b957",
+                    "Category": "Logon",
+                    "Enabled": "enabled",
+                    "Signer": "(Not verified)",
+                },
+            ]
+        }
+
+        iocs = extractor.extract_iocs_from_velociraptor(results, "velociraptor_autoruns")
+
+        assert iocs, "autoruns must produce IoCs (was 0 before the space-named-column fix)"
+        types = {ioc.type for ioc in iocs}
+        assert IoCType.FILE_PATH in types
+        assert IoCType.REGISTRY_KEY in types
+        assert IoCType.HASH in types
+        file_values = {ioc.value for ioc in iocs if ioc.type == IoCType.FILE_PATH}
+        assert "C:\\ProgramData\\evil\\updater.exe" in file_values
+
     def test_extract_from_registry_artifacts(self, extractor):
         """Registry artifacts (shellbags, recentdocs) should yield REGISTRY_KEY IoCs."""
         results = {

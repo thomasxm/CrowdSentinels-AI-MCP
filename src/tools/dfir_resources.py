@@ -57,6 +57,15 @@ DATA_SOURCES = """
 - **Prerequisites**: `VELOCIRAPTOR_API_CONFIG` env var pointing to `api_client.yaml`
 - **Note**: Only available when Velociraptor is configured
 
+## osquery (Live SQL Telemetry)
+- **What**: Always-on SQL over current host state ("what is true now") — complements Velociraptor's "what happened"
+- **IoC extraction**: Process, file path, command line, IP, user, hash
+- **When to use**: A second, fast endpoint-confirmation source for a SIEM IoC; near-real-time process/socket/user state
+- **Key tools**: `osquery_processes`, `osquery_sockets`, `osquery_users`, `osquery_query` (read-only single-SELECT, allowlisted tables)
+- **Prerequisites**: a local `osqueryi` binary OR `OSQUERY_FLEET_URL` + `OSQUERY_FLEET_TOKEN`
+- **Licensing**: osquery Apache-2.0; Fleet core MIT (paid `/ee` commercial)
+- **Note**: Optional/feature-flagged; degrades to DISABLED in the connector doctor when absent
+
 ## Threat Intelligence (External Enrichment)
 - **What**: External IoC enrichment via VirusTotal, AbuseIPDB, Shodan, MISP
 - **IoC enrichment**: Reputation scores, threat context, known malware families
@@ -237,6 +246,32 @@ Step-by-step workflows that pivot between data sources for complete investigatio
 5. `velociraptor_evidence_of_download` — were staging/archival tools downloaded?
 6. `pcap_dns_analysis` — check for DNS tunneling
 7. `correlate_siem_with_endpoint` — comprehensive cross-source validation
+
+---
+
+## Playbook 6: Bidirectional Pivot — One IoC, Both Worlds
+
+**Trigger**: Any confirmed IoC where you want to know "is this elsewhere?" in both the
+SIEM and on the endpoint. Requires an ACTIVE investigation (`create_investigation` first)
+so both legs persist and merge in the shared store.
+
+**Elastic -> endpoint**:
+1. From a SIEM hit, take the IoC (hash/process/ip/file_path).
+2. `endpoint_hunt_from_ioc` — run the matching Velociraptor artefact on the endpoint;
+   matches are captured to the active investigation.
+
+**Endpoint -> Elastic**:
+3. `endpoint_to_siem_pivot(auto_search=true)` — collect an endpoint artefact, extract
+   IoCs, and auto-search Elastic for each across all hosts; both legs persist.
+4. A hash seen on the endpoint AND in the SIEM now lives as ONE IoC carrying both
+   `velociraptor` + `elasticsearch` sources (see `get_shared_iocs`).
+
+**Confirm + time-correlate**:
+5. `osquery_processes` / `osquery_sockets` — second, live confirmation source.
+6. `correlate_by_time` — find co-occurring SIEM + endpoint activity in a window,
+   grouped by host/user (cross-source rows first).
+7. `export_iocs -f stix` / `export_to_misp` — every IoC carries its ATT&CK techniques,
+   kill-chain phase, and per-source attribution for handoff.
 
 ---
 

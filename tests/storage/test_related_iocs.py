@@ -11,7 +11,7 @@ Covers:
 """
 
 import sys
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -330,7 +330,7 @@ class TestAddFindingsIntegration:
                             "source": {"ip": "10.7.7.1"},
                             "destination": {"ip": "10.7.7.2"},
                             "event": {"action": "connection_attempted"},
-                            "@timestamp": datetime.utcnow().isoformat(),
+                            "@timestamp": datetime.now(timezone.utc).isoformat(),
                         }
                     },
                     {
@@ -338,7 +338,7 @@ class TestAddFindingsIntegration:
                             "source": {"ip": "10.7.7.3"},
                             "user": {"name": "admin"},
                             "event": {"action": "logon"},
-                            "@timestamp": datetime.utcnow().isoformat(),
+                            "@timestamp": datetime.now(timezone.utc).isoformat(),
                         }
                     },
                 ],

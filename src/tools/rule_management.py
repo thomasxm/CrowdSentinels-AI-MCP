@@ -2,6 +2,133 @@
 
 from fastmcp import FastMCP
 
+from src.utils import sanitize_ip_field_wildcards
+
+# --- execute_multiple_rules batch-summary tuning --------------------------------------------
+# A batch over many rules must NOT embed full _source docs per hit — 10 rules x 50 auditd docs
+# overflowed the 32 KB response cap and got lossily truncated. Instead the batch returns exact
+# counts + distinct IoCs aggregated across ALL matching events + a small DEDUPLICATED sample.
+# Because the IoC lists come from ES terms aggregations (which see every hit, not just the
+# fetched window), a unique indicator can never be buried under a flood of repeated events.
+_IOC_AGG_FIELDS = (
+    "destination.ip",
+    "source.ip",
+    "process.name",
+    "process.executable",
+    "user.name",
+    "file.path",
+)
+# Compact per-event projection for the readable (deduplicated) sample.
+_IOC_SOURCE_FIELDS = (
+    "@timestamp",
+    "host.name",
+    "user.name",
+    "process.name",
+    "process.executable",
+    "process.title",
+    "process.args",
+    "process.command_line",
+    "destination.ip",
+    "destination.port",
+    "source.ip",
+    "file.path",
+    "event.action",
+    "event.code",
+    "winlog.event_data.CommandLine",
+    "winlog.event_data.Image",
+)
+_BATCH_SAMPLE_CAP = 5  # distinct sample events embedded per rule
+_IOC_BUCKET_SIZE = 25  # distinct values kept per IoC field
+_MAX_ERROR_CHARS = 400  # cap per-rule error text so a batch of broken rules can't overflow the cap
+
+
+def _clip_error(msg) -> str:
+    """Clip a per-rule error to keep the batch response bounded. ES verification/parsing
+    exceptions can be multi-KB (and repeated), which would re-overflow the response cap."""
+    text = str(msg)
+    return text if len(text) <= _MAX_ERROR_CHARS else text[:_MAX_ERROR_CHARS] + " …[truncated]"
+
+
+def _field(source: dict, path: str):
+    """Read an ECS field that may be stored NESTED ({"host":{"os":{"type":...}}}) OR as a flat
+    DOTTED key ("host.os.type") — raw-EVTX corpora (e.g. evtx-attack-samples) use the latter, so
+    nested-only access classified them as 'unknown'. Returns the value or None."""
+    if path in source:
+        return source[path]
+    cur: object = source
+    for part in path.split("."):
+        if isinstance(cur, dict) and part in cur:
+            cur = cur[part]
+        else:
+            return None
+    return cur
+
+
+def _detect_platform_from_source(source: dict) -> str | None:
+    """Classify a sample doc's OS platform (lowercased) or None.
+
+    winlogbeat/auditbeat populate the ECS field ``host.os.type`` (and sometimes
+    ``host.os.family``); ``host.os.platform`` is only one often-absent alias — checking only it
+    made winlogbeat Windows data classify as 'unknown', so suggest_rules_for_data returned no
+    rules. Reads nested OR flat-dotted (see _field). Falls back to agent.type / event.module /
+    winlog presence so sparse docs (e.g. raw EVTX) still classify.
+    """
+    os_plat = _field(source, "host.os.type") or _field(source, "host.os.family") or _field(source, "host.os.platform")
+    if os_plat:
+        return str(os_plat).lower()
+    agent_type = _field(source, "agent.type") or ""
+    module = _field(source, "event.module") or ""
+    if agent_type == "winlogbeat" or module == "sysmon" or _field(source, "winlog.channel") or source.get("winlog"):
+        return "windows"
+    if agent_type in ("auditbeat", "filebeat") or module in ("auditd", "system"):
+        return "linux"
+    return None
+
+
+# Windows event channels / providers -> rule log_source (legacy Windows mapping).
+WINDOWS_CHANNEL_LOG_SOURCES = {
+    "Security": "builtin",
+    "Microsoft-Windows-PowerShell/Operational": "powershell",
+    "Microsoft-Windows-Sysmon/Operational": "sysmon",
+    "System": "builtin",
+    "Application": "builtin",
+    "Microsoft-Windows-RPC": "rpc_firewall",
+}
+# Linux profiling -> rule log_source. ECS auditbeat carries NO winlog.channel, so the
+# Windows mapping alone produced 0 Linux suggestions. The new ECS Linux rules live under
+# log_source ``auditbeat`` (distinct from the 159 raw-auditd ``auditd`` rules, whose
+# ``type:EXECVE``/``a0`` queries do NOT match ECS process.name/process.args).
+LINUX_MODULE_LOG_SOURCES = {"auditd": "auditbeat"}
+LINUX_AGENT_LOG_SOURCES = {"auditbeat": "auditbeat"}
+
+
+def _suggested_log_sources(
+    channels: dict | set,
+    providers: dict | set,
+    modules: dict | set | None = None,
+    agent_types: dict | set | None = None,
+) -> set[str]:
+    """Map a sampled data profile to the rule log_sources that apply to it.
+
+    Pure function (no I/O) so it is unit-testable. Windows data resolves via
+    channel/provider; Linux ECS data (auditbeat) resolves via event.module /
+    agent.type — without this, ``suggest_rules_for_data('auditbeat-*')`` returned 0.
+    """
+    sources: set[str] = set()
+    for channel in channels or ():
+        if channel in WINDOWS_CHANNEL_LOG_SOURCES:
+            sources.add(WINDOWS_CHANNEL_LOG_SOURCES[channel])
+    for provider in providers or ():
+        if provider in WINDOWS_CHANNEL_LOG_SOURCES:
+            sources.add(WINDOWS_CHANNEL_LOG_SOURCES[provider])
+    for module in modules or ():
+        if module in LINUX_MODULE_LOG_SOURCES:
+            sources.add(LINUX_MODULE_LOG_SOURCES[module])
+    for agent_type in agent_types or ():
+        if agent_type in LINUX_AGENT_LOG_SOURCES:
+            sources.add(LINUX_AGENT_LOG_SOURCES[agent_type])
+    return sources
+
 
 class RuleManagementTools:
     """Tools for managing and executing detection rules."""
@@ -41,6 +168,141 @@ class RuleManagementTools:
             return result
         except Exception as e:
             return {"error": f"Failed to execute rule {rule_id}: {e}"}
+
+    @staticmethod
+    def _compact_hit(hit: dict) -> dict:
+        """Flatten an ES hit to the few huntable dotted fields, normalising the command line
+        across schemas (auditd uses process.title/args; winlog uses event_data.CommandLine)."""
+        if not isinstance(hit, dict):
+            return {}
+        src = hit.get("_source", hit)
+
+        def g(path: str):
+            cur = src
+            for part in path.split("."):
+                if isinstance(cur, dict):
+                    cur = cur.get(part)
+                else:
+                    return None
+            return cur
+
+        flat = {}
+        for f in (
+            "@timestamp",
+            "host.name",
+            "user.name",
+            "process.name",
+            "process.executable",
+            "destination.ip",
+            "destination.port",
+            "source.ip",
+            "file.path",
+            "event.action",
+            "event.code",
+        ):
+            v = g(f)
+            if v is not None:
+                flat[f] = v
+        cmd = g("process.command_line") or g("process.title") or g("winlog.event_data.CommandLine")
+        if cmd is None:
+            args = g("process.args")
+            if isinstance(args, list):
+                cmd = " ".join(str(a) for a in args)
+        if cmd is not None:
+            flat["command"] = cmd
+        return flat
+
+    def _summarize_rule_match(self, rule, index: str, timeframe_minutes: int | None, max_results_per_rule: int) -> dict:
+        """Run one rule and return a COMPACT, coverage-preserving summary: exact hit count,
+        distinct IoCs aggregated across ALL matching events, and a small deduplicated sample.
+        Never embeds full _source docs, so the batch response stays well under the size cap."""
+        tf = timeframe_minutes if (timeframe_minutes and timeframe_minutes > 0) else None
+        sample_pool = min(max(max_results_per_rule, 1), 200)
+        base = {"rule_name": rule.display_name, "mitre_tactics": list(rule.mitre_tactics)}
+        distinct: dict = {}
+
+        if rule.rule_type == "lucene":
+            query = sanitize_ip_field_wildcards(rule.query)
+            flt = [{"range": {"@timestamp": {"gte": f"now-{tf}m"}}}] if tf else []
+            body = {
+                "size": sample_pool,
+                "track_total_hits": True,
+                "_source": list(_IOC_SOURCE_FIELDS),
+                "query": {"bool": {"must": [{"query_string": {"query": query}}], "filter": flt}},
+                "sort": [{"@timestamp": {"order": "desc"}}],
+                "aggs": {f"ioc__{f}": {"terms": {"field": f, "size": _IOC_BUCKET_SIZE}} for f in _IOC_AGG_FIELDS},
+            }
+            try:
+                res = self.search_client.search_documents(index=index, body=body, raw=True)
+            except Exception:
+                # A field mapped non-aggregatable in this index can 400 the agg query; retry
+                # without aggs so exact counts + sample still come back.
+                body.pop("aggs", None)
+                try:
+                    res = self.search_client.search_documents(index=index, body=body, raw=True)
+                except Exception as e:
+                    return {**base, "hits": 0, "error": _clip_error(f"rule search failed: {e}")}
+            hits_obj = res.get("hits") or {}
+            total = hits_obj.get("total")
+            exact = total.get("value", 0) if isinstance(total, dict) else (total or 0)
+            raw_hits = hits_obj.get("hits", [])
+            aggs = res.get("aggregations") or {}
+            for f in _IOC_AGG_FIELDS:
+                buckets = (aggs.get(f"ioc__{f}") or {}).get("buckets", [])
+                vals = [{"value": b["key"], "count": b["doc_count"]} for b in buckets if b.get("key") not in (None, "")]
+                if vals:
+                    distinct[f] = vals
+        else:  # eql — no aggregations available; dedup the returned sequence events
+            rr = self._execute_single_rule(rule_id=rule.rule_id, index=index, timeframe_minutes=tf or 0, size=sample_pool)
+            if "error" in rr:
+                return {**base, "hits": 0, "error": _clip_error(rr["error"])}
+            payload = rr.get("response") if isinstance(rr.get("response"), dict) else rr
+            exact = payload.get("total_hits", 0)
+            raw_hits = payload.get("events") or []
+
+        # Deduplicate the sample by IoC signature: a flood of identical events collapses to one,
+        # so the rare/distinct events are what survive into the capped sample.
+        seen: set = set()
+        sample: list = []
+        for h in raw_hits:
+            c = self._compact_hit(h)
+            sig = (
+                c.get("process.name"),
+                c.get("command"),
+                c.get("destination.ip"),
+                c.get("file.path"),
+                c.get("event.action"),
+                c.get("event.code"),
+            )
+            if sig in seen:
+                continue
+            seen.add(sig)
+            if len(sample) < _BATCH_SAMPLE_CAP:
+                sample.append(c)
+
+        # EQL has no aggs — derive distinct IoCs from the deduped pool as best-effort.
+        if rule.rule_type != "lucene":
+            tally: dict = {}
+            for h in raw_hits:
+                c = self._compact_hit(h)
+                for f in ("destination.ip", "source.ip", "process.name", "file.path"):
+                    v = c.get(f)
+                    if v:
+                        tally.setdefault(f, {})
+                        tally[f][v] = tally[f].get(v, 0) + 1
+            distinct = {
+                f: [{"value": k, "count": n} for k, n in sorted(v.items(), key=lambda kv: -kv[1])[:_IOC_BUCKET_SIZE]]
+                for f, v in tally.items()
+            }
+
+        out = {**base, "hits": exact, "distinct_iocs": distinct, "sample_events": sample}
+        if len(seen) > len(sample) or exact > len(raw_hits):
+            out["sample_note"] = (
+                f"sample shows {len(sample)} of {len(seen)} distinct event(s); distinct_iocs aggregate "
+                f"ALL {exact} matching events (no IoC is dropped). Use "
+                f"execute_detection_rule('{rule.rule_id}', '{index}') for the full event list."
+            )
+        return out
 
     def __init__(self, rule_loader, search_client):
         """
@@ -323,32 +585,29 @@ class RuleManagementTools:
             }
 
             for rule_id in rule_ids:
-                # Execute each rule via internal method (not MCP wrapper)
-                rule_result = self._execute_single_rule(
-                    rule_id=rule_id,
-                    index=index,
-                    timeframe_minutes=timeframe_minutes,
-                    size=max_results_per_rule,
-                )
-
                 results["total_rules_executed"] += 1
 
-                if "error" in rule_result:
+                rule = self.rule_loader.get_rule(rule_id)
+                if not rule:
                     results["failed_rules"] += 1
-                    results["results_by_rule"][rule_id] = {"error": rule_result["error"], "hits": 0}
-                else:
-                    hit_count = rule_result.get("total_hits", 0)
-                    results["total_hits"] += hit_count
+                    results["results_by_rule"][rule_id] = {"error": f"Rule not found: {rule_id}", "hits": 0}
+                    continue
 
+                # Coverage-preserving summary: exact count + distinct IoCs (aggregated over ALL
+                # matching events) + a small deduplicated sample. Avoids the old behaviour of
+                # embedding up to `max_results_per_rule` full _source docs per rule, which
+                # overflowed the 32 KB response cap and got lossily truncated.
+                summary = self._summarize_rule_match(rule, index, timeframe_minutes, max_results_per_rule)
+
+                if "error" in summary:
+                    results["failed_rules"] += 1
+                else:
+                    hit_count = summary.get("hits", 0)
+                    results["total_hits"] += hit_count
                     if hit_count > 0:
                         results["rules_with_findings"] += 1
 
-                    results["results_by_rule"][rule_id] = {
-                        "rule_name": rule_result.get("rule_info", {}).get("name", rule_id),
-                        "hits": hit_count,
-                        "events": rule_result.get("events", [])[:max_results_per_rule],
-                        "mitre_tactics": rule_result.get("rule_info", {}).get("mitre_tactics", []),
-                    }
+                results["results_by_rule"][rule_id] = summary
 
             return results
 
@@ -649,7 +908,7 @@ class RuleManagementTools:
                 }
 
         @mcp.tool()
-        def suggest_rules_for_data(index: str, sample_size: int = 100) -> dict:
+        def suggest_rules_for_data(index: str, sample_size: int = 100, max_rules_per_source: int = 25) -> dict:
             """
             Analyze your data and suggest applicable detection rules.
 
@@ -660,6 +919,9 @@ class RuleManagementTools:
             Args:
                 index: Index pattern to analyze (e.g., "winlogbeat-*")
                 sample_size: Number of events to sample (default: 100)
+                max_rules_per_source: Max rules returned per matched log_source
+                    (default: 25). The previous hardcoded 5 hid most of an
+                    applicable pack (e.g. returned 5 of the 10 auditbeat rules).
 
             Returns:
                 Dictionary containing:
@@ -671,13 +933,18 @@ class RuleManagementTools:
                 suggest_rules_for_data(index="winlogbeat-*")
             """
             try:
-                # Sample data to understand its structure
-                sample_result = self.search_client.search_with_lucene(index=index, lucene_query="*", size=sample_size)
+                # Sample data to understand its structure. Use a COMPACT _source projection
+                # (only the fields we profile on) — fetching full docs via search_with_lucene
+                # overflowed the response-size cap (e.g. 100 winlogbeat docs ~ 390KB > 32KB),
+                # returning 0 usable events so EVERY field profiled as "unknown".
+                profile_fields = [
+                    "host.os.type", "host.os.family", "host.os.platform",
+                    "agent.type", "winlog.channel", "event.code", "event.provider", "event.module",
+                ]
+                sample_body = {"size": sample_size, "query": {"match_all": {}}, "_source": profile_fields}
+                sample_result = self.search_client.search_documents(index=index, body=sample_body, raw=True)
 
-                events = sample_result.get("response", {}).get("events", [])
-                if not events:
-                    events = sample_result.get("events", [])
-
+                events = (sample_result.get("hits") or {}).get("hits", [])
                 if not events:
                     return {
                         "error": "No data found in the specified index",
@@ -688,56 +955,52 @@ class RuleManagementTools:
                 channels = {}
                 event_codes = {}
                 providers = {}
+                modules = {}
+                agent_types = {}
                 platforms = set()
 
                 for event in events:
                     source = event.get("_source", {})
 
-                    # Count channels
-                    winlog = source.get("winlog", {})
-                    channel = winlog.get("channel", "unknown")
+                    # Read nested OR flat-dotted (see _field) so raw-EVTX corpora profile correctly.
+                    channel = _field(source, "winlog.channel") or "unknown"
                     channels[channel] = channels.get(channel, 0) + 1
 
-                    # Count event codes
-                    event_data = source.get("event", {})
-                    code = str(event_data.get("code", "unknown"))
+                    code = str(_field(source, "event.code") or "unknown")
                     event_codes[code] = event_codes.get(code, 0) + 1
 
-                    # Count providers
-                    provider = event_data.get("provider", "unknown")
+                    provider = _field(source, "event.provider") or "unknown"
                     providers[provider] = providers.get(provider, 0) + 1
 
-                    # Detect platform
-                    host = source.get("host", {})
-                    os_info = host.get("os", {})
-                    if os_info.get("platform"):
-                        platforms.add(os_info["platform"])
+                    # Linux ECS profiling: event.module (auditd) + agent.type (auditbeat) are the
+                    # discriminators auditbeat data carries instead of winlog.channel.
+                    module = _field(source, "event.module") or "unknown"
+                    modules[module] = modules.get(module, 0) + 1
 
-                # Determine primary platform
-                platform = "windows" if "windows" in platforms else list(platforms)[0] if platforms else "unknown"
+                    agent_type = _field(source, "agent.type") or "unknown"
+                    agent_types[agent_type] = agent_types.get(agent_type, 0) + 1
 
-                # Map channels/providers to rule log sources
-                log_source_mapping = {
-                    "Security": "builtin",
-                    "Microsoft-Windows-PowerShell/Operational": "powershell",
-                    "Microsoft-Windows-Sysmon/Operational": "sysmon",
-                    "System": "builtin",
-                    "Application": "builtin",
-                    "Microsoft-Windows-RPC": "rpc_firewall",
-                }
+                    # Detect platform (field precedence + fallbacks in _detect_platform_from_source).
+                    plat = _detect_platform_from_source(source)
+                    if plat:
+                        platforms.add(plat)
 
-                suggested_log_sources = set()
-                for channel in channels:
-                    if channel in log_source_mapping:
-                        suggested_log_sources.add(log_source_mapping[channel])
-                for provider in providers:
-                    if provider in log_source_mapping:
-                        suggested_log_sources.add(log_source_mapping[provider])
+                # Determine primary platform (values are lowercased; sorted() for determinism)
+                platform = (
+                    "windows" if "windows" in platforms
+                    else (sorted(platforms)[0] if platforms else "unknown")
+                )
+
+                # Map the sampled profile (Windows channels/providers AND Linux
+                # module/agent.type) to rule log_sources via the pure helper.
+                suggested_log_sources = _suggested_log_sources(channels, providers, modules, agent_types)
 
                 # Get rules for suggested log sources
                 suggested_rules = []
                 for log_source in suggested_log_sources:
-                    rules = self.rule_loader.search_rules(platform=platform, log_source=log_source, limit=5)
+                    rules = self.rule_loader.search_rules(
+                        platform=platform, log_source=log_source, limit=max_rules_per_source
+                    )
                     for rule in rules:
                         suggested_rules.append(
                             {
@@ -760,6 +1023,7 @@ class RuleManagementTools:
                         "channels": dict(sorted(channels.items(), key=lambda x: -x[1])[:10]),
                         "event_codes": dict(sorted(event_codes.items(), key=lambda x: -x[1])[:10]),
                         "providers": dict(sorted(providers.items(), key=lambda x: -x[1])[:10]),
+                        "modules": dict(sorted(modules.items(), key=lambda x: -x[1])[:10]),
                     },
                     "suggested_log_sources": list(suggested_log_sources),
                     "suggested_rules": suggested_rules[:20],
