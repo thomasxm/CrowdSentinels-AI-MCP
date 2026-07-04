@@ -328,10 +328,21 @@ class ThreatHuntingClient(SearchClientBase):
 
         # Build query
         should_clauses = []
-        for field in fields:
-            # Try both exact match (ECS keyword or text+.keyword) and wildcard
-            should_clauses.append(self._kw_match(field, ioc))
-            should_clauses.append({"wildcard": {field: f"*{ioc}*"}})
+        if ioc_type == "ip":
+            # ES `ip`-typed fields (source.ip / destination.ip / ...) REJECT wildcard
+            # queries ("Can only use wildcard queries on keyword, text and wildcard
+            # fields - not on [source.ip] which is of type [ip]"), which 400'd the whole
+            # request. Use exact/CIDR term matching on the ip fields (term supports both
+            # a bare IP and CIDR), plus a phrase match on `message` for IPs embedded in
+            # log text (e.g. a C2 address inside a command line).
+            for field in fields:
+                should_clauses.append(self._kw_match(field, ioc))
+            should_clauses.append({"match_phrase": {"message": ioc}})
+        else:
+            for field in fields:
+                # Exact match (ECS keyword or text+.keyword) OR substring wildcard.
+                should_clauses.append(self._kw_match(field, ioc))
+                should_clauses.append({"wildcard": {field: f"*{ioc}*"}})
 
         must_clauses = [{"bool": {"should": should_clauses, "minimum_should_match": 1}}]
 
