@@ -1071,6 +1071,69 @@ class SmartExtractor:
             mitre_techniques=list(mitre_techniques),
         )
 
+    # Windows event codes that warrant an elevated timeline severity.
+    _TL_HIGH_CODES = frozenset({"4625", "4672", "4697", "4698"})
+    _TL_MEDIUM_CODES = frozenset({"4624", "4688"})
+
+    def _timeline_descriptor(
+        self, event: dict[str, Any]
+    ) -> tuple[str, str, Severity, str, str | None, str | None]:
+        """Derive (event_type, summary, severity, host, user, mitre) from an ES event.
+
+        Handles both Windows (numeric event.code + winlog.* fields) and ECS/auditbeat
+        (event.action/category + process.* fields). Linux process events carry no
+        numeric event code, so without this they rendered as "Event unknown on
+        unknown"; here they get a real action/process summary instead.
+        """
+        event_code = self._get_nested(event, "event.code") or self._get_nested(event, "winlog.event_id")
+        event_action = self._get_nested(event, "event.action")
+        event_category = self._get_nested(event, "event.category")
+
+        # event_type: numeric Windows code, else the ECS action/category label.
+        event_type = str(event_code) if event_code else (event_action or event_category or "unknown")
+
+        # host/user resolve across both schemas.
+        host = self._get_nested(event, "host.name") or self._get_nested(event, "host.hostname") or "unknown"
+        user = (
+            self._get_nested(event, "user.name")
+            or self._get_nested(event, "winlog.event_data.TargetUserName")
+            or self._get_nested(event, "auditd.data.acct")
+        )
+
+        # Prefer the process/command context (ECS carries it); fall back to the
+        # Windows event id, then the bare ECS action/category label.
+        proc = self._get_nested(event, "process.name") or self._get_nested(event, "process.executable")
+        args = self._get_nested_list(event, "process.args")
+        if isinstance(args, list):
+            cmdline = " ".join(str(a) for a in args)
+        else:
+            cmdline = self._get_nested(event, "process.command_line") or ""
+        if proc:
+            summary = f"{event_action or 'process'}: {proc}"
+            if cmdline and cmdline != proc:
+                summary += f" ({cmdline[:120]})"
+        elif event_code:
+            summary = f"Event {event_code}"
+        else:
+            summary = event_action or event_category or "event"
+        if user:
+            summary += f" by {user}"
+        if host != "unknown":
+            summary += f" on {host}"
+
+        # Severity: Windows codes as before; INFO otherwise.
+        severity = Severity.INFO
+        if event_code and str(event_code) in self._TL_HIGH_CODES:
+            severity = Severity.HIGH
+        elif event_code and str(event_code) in self._TL_MEDIUM_CODES:
+            severity = Severity.MEDIUM
+
+        mitre_technique = None
+        if event_code and str(event_code) in MITRE_EVENT_MAPPING:
+            mitre_technique = MITRE_EVENT_MAPPING[str(event_code)]["technique"]
+
+        return event_type, summary, severity, host, user, mitre_technique
+
     def extract_timeline_events(
         self,
         events: list[dict[str, Any]],
@@ -1094,6 +1157,12 @@ class SmartExtractor:
         timeline = []
 
         for event in events:
+            # Raw ES hits wrap the document under _source; unwrap so field lookups
+            # (host.name, event.action, process.*) resolve on both the raw-hit and
+            # the already-flattened event shape. Keep _index (lives on the hit).
+            if isinstance(event, dict) and isinstance(event.get("_source"), dict):
+                event = {**event["_source"], "_index": event.get("_index")}
+
             # Get timestamp
             timestamp_str = self._get_nested(event, "@timestamp") or self._get_nested(event, "timestamp")
             if not timestamp_str:
@@ -1108,34 +1177,13 @@ class SmartExtractor:
             except ValueError:
                 continue
 
-            # Get event details
-            event_code = (
-                self._get_nested(event, "event.code") or self._get_nested(event, "winlog.event_id") or "unknown"
-            )
-
-            # Determine severity
-            severity = Severity.INFO
-            if str(event_code) in ["4625", "4672", "4697", "4698"]:
-                severity = Severity.HIGH
-            elif str(event_code) in ["4624", "4688"]:
-                severity = Severity.MEDIUM
-
-            # Build summary
-            host = self._get_nested(event, "host.name") or "unknown"
-            user = self._get_nested(event, "user.name") or self._get_nested(event, "winlog.event_data.TargetUserName")
-            summary = f"Event {event_code}"
-            if user:
-                summary += f" by {user}"
-            summary += f" on {host}"
-
-            # Get MITRE technique
-            mitre_technique = None
-            if str(event_code) in MITRE_EVENT_MAPPING:
-                mitre_technique = MITRE_EVENT_MAPPING[str(event_code)]["technique"]
+            # Derive a schema-aware descriptor (Windows event codes OR ECS/auditbeat
+            # process events) so Linux events don't collapse to "unknown on unknown".
+            event_type, summary, severity, host, user, mitre_technique = self._timeline_descriptor(event)
 
             timeline_event = TimelineEvent(
                 timestamp=timestamp,
-                event_type=str(event_code),
+                event_type=event_type,
                 source=source_type,
                 tool=source_tool,
                 summary=summary,
@@ -1144,7 +1192,7 @@ class SmartExtractor:
                 user=user,
                 mitre_technique=mitre_technique,
                 details={
-                    "event_code": event_code,
+                    "event_code": event_type,
                     "original_index": event.get("_index"),
                 },
             )
