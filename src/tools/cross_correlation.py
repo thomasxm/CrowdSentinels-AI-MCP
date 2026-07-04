@@ -111,9 +111,6 @@ class CrossCorrelationTools:
 
             is_linux = os_type.lower() == "linux"
             proc_artefact = "Linux.Sys.Pslist" if is_linux else "Windows.System.Pslist"
-            # VQL env param names are case-sensitive: Linux.Sys.Pslist uses 'processRegex',
-            # Windows.System.Pslist uses 'ProcessRegex'.
-            proc_param = "processRegex" if is_linux else "ProcessRegex"
             users_artefact = "Linux.Sys.Users" if is_linux else "Windows.Sys.Users"
 
             correlations: list[dict[str, Any]] = []
@@ -130,64 +127,60 @@ class CrossCorrelationTools:
             task_iocs = [ioc for ioc in iocs if ioc.type == IoCType.SCHEDULED_TASK]
             user_iocs = [ioc for ioc in iocs if ioc.type == IoCType.USER]
 
-            # Check suspicious processes
-            for ioc in process_iocs[:20]:
+            # Check suspicious processes. ONE pslist collection, then filter all process IoCs
+            # client-side (mirrors the services/tasks/users checks below). Previously this ran a
+            # FULL pslist collection PER IoC (up to 20); combined with the per-hash Amcache loop
+            # that drove correlate to ~10 minutes on an IoC-heavy case.
+            if process_iocs:
                 try:
-                    safe_value = _sanitize_ioc_for_vql(ioc.value)
-                    results = await vr_client.collect_realtime(
-                        client_id,
-                        proc_artefact,
-                        f"{proc_param}='{safe_value}'",
-                        "Pid,Name,Exe,CommandLine,Username",
+                    proc_results = await vr_client.collect_realtime(
+                        client_id, proc_artefact, "", "Pid,Name,Exe,CommandLine,Username"
                     )
-                    checked["processes"] += 1
-                    if results:
-                        correlations.append(
-                            {
-                                "ioc_type": "process",
-                                "ioc_value": ioc.value,
-                                "confirmed": True,
-                                "endpoint_matches": len(results),
-                                "details": results[:5],
-                                "pyramid_priority": ioc.pyramid_priority,
-                            }
-                        )
-                except ValueError as e:
-                    logger.warning("Skipping IoC %s: %s", ioc.value, e)
+                    for ioc in process_iocs[:20]:
+                        checked["processes"] += 1
+                        matching = [r for r in proc_results if ioc.value.lower() in str(r).lower()]
+                        if matching:
+                            correlations.append(
+                                {
+                                    "ioc_type": "process",
+                                    "ioc_value": ioc.value,
+                                    "confirmed": True,
+                                    "endpoint_matches": len(matching),
+                                    "details": matching[:5],
+                                    "pyramid_priority": ioc.pyramid_priority,
+                                }
+                            )
                 except RuntimeError as e:
-                    errors.append(f"gRPC error checking process {ioc.value}: {e}")
-                    logger.error("gRPC error checking process %s: %s", ioc.value, e)
-                    break  # Connection-level error — stop trying
+                    errors.append(f"gRPC error checking processes: {e}")
+                    logger.error("gRPC error checking processes: %s", e)
 
-            # Check suspicious IPs in network connections (Windows artefact; Windows-only).
-            if not is_linux:
-                for ioc in ip_iocs[:20]:
-                    try:
-                        safe_value = _sanitize_ioc_for_vql(ioc.value)
-                        results = await vr_client.collect_realtime(
-                            client_id,
-                            "Windows.Network.NetstatEnriched/Netstat",
-                            f"IPRegex='{safe_value}'",
-                            "Pid,Name,Status,Raddr,Rport,Laddr,Lport",
-                        )
+            # Check suspicious IPs (Windows artefact; Windows-only). ONE netstat collection,
+            # then filter all IP IoCs client-side (was one full netstat collection per IoC).
+            if not is_linux and ip_iocs:
+                try:
+                    net_results = await vr_client.collect_realtime(
+                        client_id,
+                        "Windows.Network.NetstatEnriched/Netstat",
+                        "",
+                        "Pid,Name,Status,Raddr,Rport,Laddr,Lport",
+                    )
+                    for ioc in ip_iocs[:20]:
                         checked["ips"] += 1
-                        if results:
+                        matching = [r for r in net_results if ioc.value.lower() in str(r).lower()]
+                        if matching:
                             correlations.append(
                                 {
                                     "ioc_type": "ip",
                                     "ioc_value": ioc.value,
                                     "confirmed": True,
-                                    "endpoint_matches": len(results),
-                                    "details": results[:5],
+                                    "endpoint_matches": len(matching),
+                                    "details": matching[:5],
                                     "pyramid_priority": ioc.pyramid_priority,
                                 }
                             )
-                    except ValueError as e:
-                        logger.warning("Skipping IoC %s: %s", ioc.value, e)
-                    except RuntimeError as e:
-                        errors.append(f"gRPC error checking IP {ioc.value}: {e}")
-                        logger.error("gRPC error checking IP %s: %s", ioc.value, e)
-                        break
+                except RuntimeError as e:
+                    errors.append(f"gRPC error checking IPs: {e}")
+                    logger.error("gRPC error checking IPs: %s", e)
 
             # Check suspicious services (Windows artefact; Windows-only). One collection,
             # then filter all service IoCs client-side against it (no per-IoC re-collect).
@@ -217,38 +210,36 @@ class CrossCorrelationTools:
                     errors.append(f"gRPC error checking services: {e}")
                     logger.error("gRPC error checking services: %s", e)
 
-            # Check file hashes against Amcache (execution evidence) — regex param match.
-            # Windows-only artefact; skipped on Linux endpoints.
-            if not is_linux:
-                for ioc in hash_iocs[:20]:
-                    try:
-                        safe_value = _sanitize_ioc_for_vql(ioc.value)
-                        results = await vr_client.collect_realtime(
-                            client_id,
-                            "Windows.Detection.Amcache",
-                            f"SHA1Regex='{safe_value}'",
-                            # Validated against the v0.76.6 artefact definition:
-                            # Amcache emits EntryName/EntryPath/SHA1 (not FullPath/LastRunTime).
-                            "EntryName,EntryPath,SHA1",
-                        )
+            # Check file hashes against Amcache (execution evidence). ONE Amcache collection,
+            # then filter all hash IoCs client-side. Previously this ran a full Amcache parse
+            # PER hash (up to 20); Amcache parsing is expensive, so it was the dominant cost of
+            # the ~10-minute correlate on an IoC-heavy case. Windows-only; skipped on Linux.
+            if not is_linux and hash_iocs:
+                try:
+                    amcache_results = await vr_client.collect_realtime(
+                        client_id,
+                        "Windows.Detection.Amcache",
+                        "",
+                        # Amcache emits EntryName/EntryPath/SHA1 (v0.76.6 artefact definition).
+                        "EntryName,EntryPath,SHA1",
+                    )
+                    for ioc in hash_iocs[:20]:
                         checked["hashes"] += 1
-                        if results:
+                        matching = [r for r in amcache_results if ioc.value.lower() in str(r).lower()]
+                        if matching:
                             correlations.append(
                                 {
                                     "ioc_type": "hash",
                                     "ioc_value": ioc.value,
                                     "confirmed": True,
-                                    "endpoint_matches": len(results),
-                                    "details": results[:5],
+                                    "endpoint_matches": len(matching),
+                                    "details": matching[:5],
                                     "pyramid_priority": ioc.pyramid_priority,
                                 }
                             )
-                    except ValueError as e:
-                        logger.warning("Skipping hash IoC %s: %s", ioc.value, e)
-                    except RuntimeError as e:
-                        errors.append(f"gRPC error checking hash {ioc.value}: {e}")
-                        logger.error("gRPC error checking hash %s: %s", ioc.value, e)
-                        break
+                except RuntimeError as e:
+                    errors.append(f"gRPC error checking hashes: {e}")
+                    logger.error("gRPC error checking hashes: %s", e)
 
             # Check scheduled tasks (Windows-only). One collection, filter all task IoCs
             # client-side by name against it (Analysis source: OSPath holds the task path).

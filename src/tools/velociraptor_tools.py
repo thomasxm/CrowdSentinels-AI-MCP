@@ -649,7 +649,11 @@ class VelociraptorTools:
             """
             IdRegex = _sanitize_regex(IdRegex)
             client = tools_instance._get_client()
-            parameters = f"IdRegex='{IdRegex}'" if IdRegex and IdRegex != "." else ""
+            # The Windows.EventLogs.Evtx artifact's event-ID filter parameter is `IDRegex`
+            # (capital D) — NOT `IdRegex`. Sending the wrong casing set an unknown env var,
+            # so the artifact kept its default `.` and returned EVERY event (an 80MB dump).
+            # Keep the public tool arg named `IdRegex`, but pass the artifact's real name.
+            parameters = f"IDRegex='{IdRegex}'" if IdRegex and IdRegex != "." else ""
             results = await client.collect_realtime(client_id, "Windows.EventLogs.Evtx", parameters, Fields)
             return tools_instance._wrap_results(results, "velociraptor_evtx", "EVTX records")
 
