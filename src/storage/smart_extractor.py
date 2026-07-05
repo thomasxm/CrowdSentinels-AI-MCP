@@ -118,6 +118,20 @@ _VR_MAX_IOCS_PER_ARTIFACT = 300
 # Their own kernel-thread / core-daemon allowlist (_is_vr_noise_value) still trims noise.
 _VR_LIVE_STATE_TOOLS = ("pslist", "netstat")
 
+# Command/launch-string fields on a VR row that may carry an executed payload (scheduled
+# tasks, autoruns, services), and substrings that mark that payload as attacker-abused.
+# A row matching these must NOT be suppressed by signature/location — a signed LOLBin
+# launched with an encoded/download payload is trusted by binary but malicious by command.
+_VR_COMMAND_FIELDS = ("Command", "ExpandedCommand", "Arguments", "CommandLine", "Launch String")
+# High-confidence attacker markers only — deliberately EXCLUDES common-in-benign flags like
+# -NoProfile / -ExecutionPolicy Bypass / bare https URLs (the range's SSM/winlogbeat install
+# tasks use those), so tightening trust here doesn't re-flood the case with benign OS tasks.
+_VR_SUSPICIOUS_CMD_INDICATORS = (
+    "-encodedcommand", "-enc ", "frombase64string", "frombase64", "[convert]::from",
+    "downloadstring", "downloadfile", ".downloaddata", "webclient", "invoke-webrequest",
+    "iex(", "iex ", "invoke-expression", "certutil", "bitsadmin", "mshta ", "regsvr32 /i:http",
+)
+
 # Red #3 (pslist extension) — velociraptor_pslist enumerates EVERY running process, so a
 # Linux host floods the case with kernel threads and core OS daemons (a live IR captured
 # ~178 such PROCESS IoCs). Linux `comm` names are truncated to 15 chars. Kernel-thread
@@ -475,9 +489,12 @@ class SmartExtractor:
                 continue
 
             event_code = event.get("EventID") or event.get("EventId")
-            # Live-state rows are never benign-suppressed; bulk artifacts are suppressed
-            # by signature (Signer/publisher) OR by system-binary location.
-            row_benign = (not live_state) and (
+            # Live-state rows are never benign-suppressed; bulk artifacts are suppressed by
+            # signature (Signer/publisher) OR by system-binary location — UNLESS the row
+            # carries a suspicious command payload. A scheduled task / autorun that launches
+            # a SIGNED LOLBin (e.g. powershell.exe -EncodedCommand ...) is Authenticode-trusted
+            # by binary but malicious by command, so it must not be dropped on signature alone.
+            row_benign = (not live_state) and not self._vr_row_has_suspicious_command(event) and (
                 self._vr_row_is_trusted(event) or self._vr_row_is_system_binary(event)
             )
 
@@ -594,6 +611,10 @@ class SmartExtractor:
         payload is NEVER treated as benign here — even inside the OS namespace — so a
         payload-backed masquerade is still captured. Judged by path + content, not name.
         """
+        # A payload-backed row (signed LOLBin launched with an abused command) is never
+        # benign — check the command BEFORE trusting the binary signature.
+        if cls._vr_row_has_suspicious_command(event):
+            return False
         if cls._vr_row_is_trusted(event):
             return True
         if artefact == "Windows.System.TaskScheduler":
@@ -604,6 +625,17 @@ class SmartExtractor:
             if in_os_namespace and not command and com_handler:
                 return True
         return False
+
+    @staticmethod
+    def _vr_row_has_suspicious_command(event: dict[str, Any]) -> bool:
+        """True when a VR row's command/launch-string carries an attacker-abuse marker
+        (encoded PowerShell, download cradle, LOLBin download). Such a row must never be
+        suppressed by signature or location — the binary may be a signed LOLBin, but the
+        command is the attack (Codex P1)."""
+        if not isinstance(event, dict):
+            return False
+        blob = " ".join(str(event.get(f) or "") for f in _VR_COMMAND_FIELDS).lower()
+        return bool(blob.strip()) and any(ind in blob for ind in _VR_SUSPICIOUS_CMD_INDICATORS)
 
     @staticmethod
     def _vr_row_is_system_binary(event: dict[str, Any]) -> bool:
@@ -1319,6 +1351,10 @@ class SmartExtractor:
             raw = event.get(ts_field)
             ts_values = raw if isinstance(raw, list) else [raw]
             label = event.get("Name") or event.get("OSPath") or event.get("FullPath") or artefact
+            # A payload-backed row (e.g. a task launching encoded PowerShell) is real endpoint
+            # signal — mark it MEDIUM so the benign-VR timeline cap (which only trims INFO)
+            # never suppresses it, even past position 30 (Codex P2).
+            severity = Severity.MEDIUM if self._vr_row_has_suspicious_command(event) else Severity.INFO
             for ts in ts_values:
                 parsed = self._parse_timestamp(ts)
                 if not parsed:
@@ -1330,7 +1366,7 @@ class SmartExtractor:
                         source=SourceType.VELOCIRAPTOR,
                         tool=source_tool,
                         summary=f"{activity}: {label}",
-                        severity=Severity.INFO,
+                        severity=severity,
                         mitre_technique=technique,
                         details={"artefact": artefact, "activity": activity},
                     )

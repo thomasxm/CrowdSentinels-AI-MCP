@@ -557,20 +557,23 @@ class FieldMapper:
         or_kw = "OR" if lang == "esql" else "or"
         gate = f'(event.code == "1" {or_kw} event.code == "4688")'
 
-        # 1) Category/type gate -> process-creation event-code gate (only if moved to winlog).
-        for field, value in self._WINLOG_CATEGORY_GATES:
-            if not self._moved_to_winlog(substitutions, field):
-                continue
-            pattern = rf'{re.escape(field)}\s*==\s*"{re.escape(value)}"'
-            if re.search(pattern, result):
-                result = re.sub(pattern, gate, result)
-                notes.append(f'{field}=="{value}" -> {gate}')
-
-        # 2) EQL category head -> `any where`. Widen only on a Sysmon/winlogbeat feed —
-        # signalled by ANY field being pushed to winlog.* — where the head's implicit
-        # event.category cannot be satisfied. On an ECS feed nothing is substituted, the
-        # head is left intact, and the native `process where` matches.
+        # A winlog feed is signalled by ANY field being pushed to winlog.*. On such a feed
+        # the ECS category/type VALUES have no equivalent, so both gates must be neutralised
+        # even when the specific field (e.g. event.type) has no winlog alias to substitute
+        # to — otherwise a dead `event.type == "start"` predicate zero-hits the query.
         on_winlog_feed = any(t.startswith("winlog.") for t in substitutions.values())
+
+        # 1) Category/type gate -> process-creation event-code gate (whenever on a winlog feed).
+        if on_winlog_feed:
+            for field, value in self._WINLOG_CATEGORY_GATES:
+                pattern = rf'{re.escape(field)}\s*==\s*"{re.escape(value)}"'
+                if re.search(pattern, result):
+                    result = re.sub(pattern, gate, result)
+                    notes.append(f'{field}=="{value}" -> {gate}')
+
+        # 2) EQL category head -> `any where`. Widen only on a Sysmon/winlogbeat feed, where
+        # the head's implicit event.category cannot be satisfied. On an ECS feed nothing is
+        # substituted, the head is left intact, and the native `process where` matches.
         if lang == "eql" and on_winlog_feed:
             head = re.match(r"\s*(process|network|file|registry|authentication|library|dns|iam|threat)\s+where\b", result)
             if head:
