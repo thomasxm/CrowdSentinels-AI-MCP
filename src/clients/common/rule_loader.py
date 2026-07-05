@@ -16,6 +16,16 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
+# Tokens that only appear when a Sigma->Lucene/EQL conversion leaked a Python object repr
+# into the compiled query instead of a real pattern (OBS12). None of these can occur in a
+# valid Lucene/EQL query, so their presence marks the rule as unconverted → skip it.
+_SIGMA_REPR_LEAK_MARKERS = (
+    "SigmaRegularExpression",
+    "SigmaString",
+    "SigmaCompareExpression",
+    "SpecialChars.WILDCARD",
+)
+
 
 @dataclass
 class DetectionRule:
@@ -470,6 +480,15 @@ class RuleLoader:
 
         if not query:
             self.logger.warning(f"Empty rule file: {file_path}")
+            return None
+
+        # Reject rules whose query carries a leaked Sigma-converter repr (OBS12). The
+        # Sigma->Lucene/EQL conversion emitted a Python object repr
+        # (SigmaRegularExpression(regexp=SigmaString([...])), SpecialChars.WILDCARD_*)
+        # instead of a compiled pattern. Such a query matches garbage — the
+        # obfuscation-stdin rule fired ~387 false positives — so it must never load.
+        if any(marker in query for marker in _SIGMA_REPR_LEAK_MARKERS):
+            self.logger.warning(f"Skipping rule with leaked Sigma-converter repr (unconverted): {file_path.name}")
             return None
 
         # Parse filename: platform__log_source__category__rule_name.type
