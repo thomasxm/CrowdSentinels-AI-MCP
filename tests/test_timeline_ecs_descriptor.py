@@ -52,6 +52,24 @@ def test_raw_es_hit_with_source_wrapper_is_unwrapped():
     assert tl[0].details["original_index"] == "auditbeat-000001"
 
 
+def test_simplified_short_keys_unknown_but_full_source_resolves():
+    # Why threat_hunt_search must feed the timeline extractor the FULL _source, not its
+    # simplified sample_events: _simplify_hit collapses host.name->name / event.code->code,
+    # so short-key events resolve to "unknown on unknown" (the live build_unified_timeline
+    # symptom); the full doc resolves correctly.
+    simplified = {"@timestamp": "2026-07-04T10:00:00Z", "code": "4688", "name": "jdoe", "action": "created"}
+    full = {
+        "@timestamp": "2026-07-04T10:00:00Z",
+        "event": {"code": "4688"},
+        "host": {"name": "WIN-01"},
+        "process": {"name": "cmd.exe"},
+    }
+    s = _extract([simplified])[0]
+    f = _extract([full])[0]
+    assert s.event_type == "unknown" and s.host == "unknown"
+    assert f.event_type == "4688" and f.host == "WIN-01" and "unknown" not in f.summary
+
+
 def test_windows_event_code_path_unchanged():
     events = [{
         "@timestamp": "2026-07-04T10:02:00Z",
