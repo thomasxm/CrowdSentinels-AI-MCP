@@ -171,44 +171,36 @@ class ChainsawClient:
             self.mappings = None
             self.sample_evtx = Path(ENV_EVTX_SAMPLES_PATH) if ENV_EVTX_SAMPLES_PATH else None
 
-    def _resolve_evtx_path(self, evtx_path: str) -> str:
-        """Resolve an EVTX path, trying multiple locations if relative.
+    def _resolve_path(self, path: str, kind: str = "path") -> str:
+        """Resolve a possibly-relative data path (EVTX / Sigma rules / mapping).
 
-        Resolution order:
-            1. As given (absolute or relative to cwd)
-            2. Under ~/.crowdsentinel/ (e.g., chainsaw/EVTX-ATTACK-SAMPLES)
-            3. Under the chainsaw directory (e.g., EVTX-ATTACK-SAMPLES)
-            4. Return as-is and let chainsaw report the error
+        Chainsaw runs as a subprocess with NO cwd override, so a relative path resolves
+        against the MCP server's cwd — which is why a relative sigma_rules_path silently
+        failed. Try, in order: as given, under ~/.crowdsentinel/, under the chainsaw dir,
+        then the basename under the chainsaw dir; fall back to the input.
         """
-        p = Path(evtx_path)
+        p = Path(path)
         if p.exists():
             return str(p.resolve())
 
         from src.paths import get_user_data_dir
 
         user_dir = get_user_data_dir()
-
-        # Try under ~/.crowdsentinel/
-        candidate = user_dir / evtx_path
-        if candidate.exists():
-            logger.info("Resolved EVTX path: %s → %s", evtx_path, candidate)
-            return str(candidate)
-
-        # Try under chainsaw directory
+        candidates = [user_dir / path]
         if self.chainsaw_dir:
-            candidate = self.chainsaw_dir / evtx_path
+            candidates.append(self.chainsaw_dir / path)
+            candidates.append(self.chainsaw_dir / Path(path).name)
+        for candidate in candidates:
             if candidate.exists():
-                logger.info("Resolved EVTX path: %s → %s", evtx_path, candidate)
+                logger.info("Resolved %s path: %s → %s", kind, path, candidate)
                 return str(candidate)
 
-            # Try just the basename under chainsaw dir
-            candidate = self.chainsaw_dir / Path(evtx_path).name
-            if candidate.exists():
-                logger.info("Resolved EVTX path: %s → %s", evtx_path, candidate)
-                return str(candidate)
+        logger.warning("%s path not found: %s", kind, path)
+        return path
 
-        logger.warning("EVTX path not found: %s", evtx_path)
-        return evtx_path
+    def _resolve_evtx_path(self, evtx_path: str) -> str:
+        """Resolve an EVTX path against the crowdsentinel data roots (see _resolve_path)."""
+        return self._resolve_path(evtx_path, "EVTX")
 
     def hunt(
         self,
@@ -250,15 +242,16 @@ class ChainsawClient:
         # Build command
         cmd = [str(self.chainsaw_path), "hunt", resolved_evtx]
 
-        # Add sigma rules path
+        # Add sigma rules path — resolve relative paths against the data roots (the
+        # subprocess has no cwd override, so a bare "chainsaw/sigma/..." otherwise failed).
         if sigma_path:
-            cmd.extend(["-s", sigma_path])
+            cmd.extend(["-s", self._resolve_path(sigma_path, "Sigma rules")])
         elif self.sigma_rules.exists():
             cmd.extend(["-s", str(self.sigma_rules)])
 
         # Add mapping
         if mapping_path:
-            cmd.extend(["--mapping", mapping_path])
+            cmd.extend(["--mapping", self._resolve_path(mapping_path, "mapping")])
         elif self.mappings.exists():
             default_mapping = self.mappings / "sigma-event-logs-all.yml"
             if default_mapping.exists():
