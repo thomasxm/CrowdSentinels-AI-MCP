@@ -5,12 +5,40 @@ import logging
 from fastmcp import FastMCP
 
 from ..clients.common.schemas import (
+    ECS_SCHEMA,
     SYSMON_SCHEMA,
     LogSourceSchema,
     detect_schema_from_index,
     get_schema,
 )
 from ..clients.common.schemas.query_builder import SchemaAwareQueryBuilder
+
+
+def _population_correct_schema(schema, field_mapper, index: str):
+    """Switch a winlog schema to ECS when its structured process fields are empty (OBS26).
+
+    detect_schema_from_index picks Sysmon for winlogbeat-*, but an ECS-populated winlogbeat
+    feed leaves winlog.event_data.Image/NewProcessName empty while process.name holds the
+    data — the Sysmon query then matches 0 rows (and errors on the absent field). Probe doc
+    counts; if the winlog process fields are unpopulated but ECS process.name is, return the
+    ECS schema. Never raises — a probe failure keeps the detected schema.
+    """
+    if schema is None or not str(getattr(schema, "field_prefix", "")).startswith("winlog"):
+        return schema
+    try:
+        counts = field_mapper.get_field_counts(
+            index, {"winlog.event_data.Image", "winlog.event_data.NewProcessName", "process.name"}
+        )
+        winlog_pop = max(
+            counts.get("winlog.event_data.Image", -1),
+            counts.get("winlog.event_data.NewProcessName", -1),
+        )
+        if winlog_pop == 0 and counts.get("process.name", -1) > 0:
+            logger.info("winlog.event_data process fields empty but ECS populated — using ECS schema (OBS26)")
+            return ECS_SCHEMA
+    except Exception as exc:  # population probe must never break the hunt
+        logger.debug(f"schema population probe failed, keeping {getattr(schema, 'schema_id', '?')}: {exc}")
+    return schema
 
 logger = logging.getLogger(__name__)
 
@@ -618,6 +646,10 @@ class ESQLHuntingTools:
                 # Default to Sysmon for winlogbeat indices
                 schema = SYSMON_SCHEMA
                 logger.info(f"Using default Sysmon schema for index '{process_index}'")
+
+            # Population-aware correction (OBS26): see _population_correct_schema.
+            if not schema_hint:
+                schema = _population_correct_schema(schema, self.esql_client.field_mapper, process_index)
 
             results["schema_used"] = {
                 "schema_id": schema.schema_id,

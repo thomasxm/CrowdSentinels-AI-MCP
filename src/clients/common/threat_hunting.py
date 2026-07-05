@@ -9,6 +9,121 @@ from src.utils import limit_response_size, sanitize_ip_field_wildcards
 logger = logging.getLogger(__name__)
 
 
+def _dig(src: dict, *paths: str):
+    """First non-empty value across dotted paths, tolerating nested or flat-dotted keys.
+
+    Lets one summarizer read both Windows (winlog.event_data.*) and ECS/auditbeat
+    (process.*, user.name) documents without caring which schema produced the hit.
+    """
+    for path in paths:
+        if not isinstance(src, dict):
+            break
+        if path in src:
+            value = src[path]
+        else:
+            value = src
+            for key in path.split("."):
+                value = value.get(key) if isinstance(value, dict) else None
+                if value is None:
+                    break
+        if isinstance(value, list):
+            value = " ".join(str(v) for v in value) if value else None
+        if value not in (None, ""):
+            return value
+    return None
+
+
+def _summarize_process_events(events: list[dict], top: int = 15) -> dict:
+    """Aggregate process-creation hits into a compact, schema-agnostic summary.
+
+    Surfaces the signal (top processes / command lines / hosts / users) instead of a
+    raw ES-doc dump — the raw envelope (_index/_id/_score/sort) both bloated the
+    response and buried the interesting rows past the size cap.
+    """
+    from collections import Counter
+
+    procs: Counter = Counter()
+    cmds: Counter = Counter()
+    hosts: Counter = Counter()
+    users: Counter = Counter()
+    for src in events:
+        proc = _dig(src, "process.name", "winlog.event_data.NewProcessName", "process.executable")
+        cmd = _dig(src, "process.command_line", "winlog.event_data.CommandLine", "process.args")
+        host = _dig(src, "host.name", "host.hostname")
+        user = _dig(src, "user.name", "winlog.event_data.TargetUserName")
+        if proc:
+            procs[str(proc)] += 1
+        if cmd:
+            cmds[str(cmd)[:200]] += 1
+        if host:
+            hosts[str(host)] += 1
+        if user:
+            users[str(user)] += 1
+
+    def fmt(counter: Counter) -> list[dict]:
+        return [{"value": value, "count": count} for value, count in counter.most_common(top)]
+
+    return {
+        "event_count": len(events),
+        "top_processes": fmt(procs),
+        "top_command_lines": fmt(cmds),
+        "hosts": fmt(hosts),
+        "users": fmt(users),
+    }
+
+
+def _slim_process_hit(src: dict) -> dict:
+    """Flatten an ES hit to the few fields an analyst reads, dropping the
+    _index/_id/_score/sort envelope and the long raw winlog blob that bloat responses."""
+    row = {
+        "@timestamp": _dig(src, "@timestamp"),
+        "host": _dig(src, "host.name", "host.hostname"),
+        "user": _dig(src, "user.name", "winlog.event_data.TargetUserName"),
+        "process": _dig(src, "process.name", "winlog.event_data.NewProcessName", "process.executable"),
+        "command_line": (_dig(src, "process.command_line", "winlog.event_data.CommandLine", "process.args") or "")[:200],
+    }
+    return {k: v for k, v in row.items() if v}
+
+
+def _summarize_host_timeline(events: list[dict], top: int = 15) -> dict:
+    """Compact, schema-agnostic summary of one host's activity.
+
+    A host timeline of 1000+ raw hits hard-truncated past the 32KB cap; this surfaces
+    the event-type distribution, time span and processes/users seen instead.
+    """
+    from collections import Counter
+
+    types: Counter = Counter()
+    procs: Counter = Counter()
+    users: Counter = Counter()
+    timestamps: list[str] = []
+    for src in events:
+        etype = _dig(src, "event.code", "event.action")
+        if etype:
+            types[str(etype)] += 1
+        proc = _dig(src, "process.name", "winlog.event_data.NewProcessName", "process.executable")
+        if proc:
+            procs[str(proc)] += 1
+        user = _dig(src, "user.name", "winlog.event_data.TargetUserName")
+        if user:
+            users[str(user)] += 1
+        ts = _dig(src, "@timestamp")
+        if ts:
+            timestamps.append(str(ts))
+
+    def fmt(counter: Counter) -> list[dict]:
+        return [{"value": value, "count": count} for value, count in counter.most_common(top)]
+
+    timestamps.sort()
+    return {
+        "event_count": len(events),
+        "time_span": {"first": timestamps[0], "last": timestamps[-1]} if timestamps else {},
+        "by_event_type": fmt(types),
+        "top_processes": fmt(procs),
+        "users": fmt(users),
+    }
+
+
 class ThreatHuntingClient(SearchClientBase):
     """Client for threat hunting operations and incident response."""
 
@@ -143,16 +258,22 @@ class ThreatHuntingClient(SearchClientBase):
 
             try:
                 result = self.client.search(index=index, body=query)
+                # Strip the ES envelope and summarize instead of dumping raw hits: nested
+                # under attack_patterns, the raw hits can't be structurally slimmed by
+                # limit_response_size, so a busy pattern (575KB seen live) was hard-truncated
+                # into an unparseable string. Aggregate + a compact slim sample keep it valid.
+                events = [hit.get("_source", hit) for hit in result["hits"]["hits"]]
                 findings["attack_patterns"][attack_type] = {
                     "description": pattern["description"],
                     "total_hits": result["hits"]["total"]["value"],
-                    "events": result["hits"]["hits"][:50],  # Limit to 50 events per attack type
+                    "summary": _summarize_process_events(events),
+                    "sample_events": [_slim_process_hit(s) for s in events[:10]],
                 }
             except Exception as e:
                 self.logger.error(f"Failed to hunt for {attack_type}: {e}")
                 findings["attack_patterns"][attack_type] = {"error": str(e)}
 
-        # Apply response size limiting to entire result
+        # Structural size cap as a backstop (payload is already compact after slimming).
         return limit_response_size(findings)
 
     def _build_attack_query(self, pattern: dict, start_time: str, end_time: str, host: str | None = None) -> dict:
@@ -171,17 +292,20 @@ class ThreatHuntingClient(SearchClientBase):
         if host:
             must_clauses.append(self._kw_match("host.name", host))
 
-        # Process name filter
+        # Process name filter — match BOTH Windows (winlog.event_data.NewProcessName) and
+        # ECS/auditbeat (process.name/executable) fields so the process-based patterns
+        # (suspicious_process, credential_access, ...) work on Linux, not just Windows.
         if "processes" in pattern:
-            process_clauses = []
             for proc in pattern["processes"]:
-                process_clauses.append({"wildcard": {"winlog.event_data.NewProcessName": f"*{proc}*"}})
-            should_clauses.extend(process_clauses)
+                for field in ("winlog.event_data.NewProcessName", "process.name", "process.executable"):
+                    should_clauses.append({"wildcard": {field: f"*{proc}*"}})
 
-        # Command line indicators
+        # Command-line indicators — Windows CommandLine + ECS/auditbeat process.command_line
+        # and process.args (auditbeat stores the invocation in process.args).
         if "indicators" in pattern:
             for indicator in pattern["indicators"]:
-                should_clauses.append({"wildcard": {"winlog.event_data.CommandLine": f"*{indicator}*"}})
+                for field in ("winlog.event_data.CommandLine", "process.command_line", "process.args"):
+                    should_clauses.append({"wildcard": {field: f"*{indicator}*"}})
 
         query = {
             "query": {
@@ -262,16 +386,27 @@ class ThreatHuntingClient(SearchClientBase):
         Returns:
             Process creation analysis
         """
-        must_clauses = [
-            {"term": {"event.code": "4688"}},
+        # Match process creation across schemas, not just Windows Security 4688:
+        # Sysmon EID 1, and ECS/auditbeat (event.category:process + event.type:start,
+        # or an auditd execve action). Hardcoding 4688 made this Linux-blind — it
+        # returned 0 on auditbeat even during an active intrusion.
+        creation_should = [
+            {"term": {"event.code": "4688"}},  # Windows Security
+            {"term": {"event.code": "1"}},  # Sysmon process create
+            {"bool": {"must": [{"term": {"event.category": "process"}}, {"term": {"event.type": "start"}}]}},  # ECS
+            {"term": {"event.action": "executed"}},  # auditd execve
+        ]
+        must_clauses: list[dict] = [
+            {"bool": {"should": creation_should, "minimum_should_match": 1}},
             {"range": {"@timestamp": {"gte": f"now-{timeframe_minutes}m"}}},
         ]
 
-        # Add process filter if provided
+        # Add process filter if provided — match Windows AND ECS process-name fields.
         if process_filter:
-            should_clauses = [
-                {"wildcard": {"winlog.event_data.NewProcessName": f"*{proc}*"}} for proc in process_filter
-            ]
+            should_clauses = []
+            for proc in process_filter:
+                for field in ("winlog.event_data.NewProcessName", "process.name", "process.executable"):
+                    should_clauses.append({"wildcard": {field: f"*{proc}*"}})
             must_clauses.append({"bool": {"should": should_clauses, "minimum_should_match": 1}})
 
         query = {
@@ -282,18 +417,30 @@ class ThreatHuntingClient(SearchClientBase):
                 "@timestamp",
                 "host.name",
                 "user.name",
+                "event.code",
+                "event.action",
                 "winlog.event_data.NewProcessName",
                 "winlog.event_data.CommandLine",
                 "winlog.event_data.ParentProcessName",
+                "process.name",
+                "process.executable",
+                "process.args",
+                "process.command_line",
+                "process.parent.name",
             ],
         }
 
         try:
             result = self.client.search(index=index, body=query)
+            # Strip the ES envelope (_index/_id/_score/sort) and surface an aggregated
+            # summary + the documents under "events" so IoC auto-capture (which reads
+            # results["events"]) works and the raw dump no longer buries the signal.
+            events = [hit.get("_source", hit) for hit in result["hits"]["hits"]]
             return {
                 "total_processes": result["hits"]["total"]["value"],
-                "processes": result["hits"]["hits"],
                 "timeframe_minutes": timeframe_minutes,
+                "summary": _summarize_process_events(events),
+                "events": events,
             }
         except Exception as e:
             self.logger.error(f"Failed to analyze process creation: {e}")
@@ -328,10 +475,21 @@ class ThreatHuntingClient(SearchClientBase):
 
         # Build query
         should_clauses = []
-        for field in fields:
-            # Try both exact match (ECS keyword or text+.keyword) and wildcard
-            should_clauses.append(self._kw_match(field, ioc))
-            should_clauses.append({"wildcard": {field: f"*{ioc}*"}})
+        if ioc_type == "ip":
+            # ES `ip`-typed fields (source.ip / destination.ip / ...) REJECT wildcard
+            # queries ("Can only use wildcard queries on keyword, text and wildcard
+            # fields - not on [source.ip] which is of type [ip]"), which 400'd the whole
+            # request. Use exact/CIDR term matching on the ip fields (term supports both
+            # a bare IP and CIDR), plus a phrase match on `message` for IPs embedded in
+            # log text (e.g. a C2 address inside a command line).
+            for field in fields:
+                should_clauses.append(self._kw_match(field, ioc))
+            should_clauses.append({"match_phrase": {"message": ioc}})
+        else:
+            for field in fields:
+                # Exact match (ECS keyword or text+.keyword) OR substring wildcard.
+                should_clauses.append(self._kw_match(field, ioc))
+                should_clauses.append({"wildcard": {field: f"*{ioc}*"}})
 
         must_clauses = [{"bool": {"should": should_clauses, "minimum_should_match": 1}}]
 
@@ -386,20 +544,37 @@ class ThreatHuntingClient(SearchClientBase):
                 "@timestamp",
                 "event.code",
                 "event.action",
+                "host.name",
+                "host.hostname",
                 "user.name",
                 "process.name",
+                "process.executable",
+                "process.args",
+                "process.command_line",
+                "process.parent.name",
                 "winlog.event_data.NewProcessName",
                 "winlog.event_data.CommandLine",
+                "winlog.event_data.TargetUserName",
             ],
         }
 
         try:
             result = self.client.search(index=index, body=query)
+            # Strip the ES envelope and surface an aggregated summary + the documents
+            # under "events" (auto-capture and timeline extraction both read
+            # results["events"]) instead of hard-truncating a 1000-hit raw dump.
+            events = [hit.get("_source", hit) for hit in result["hits"]["hits"]]
+            # The hunt is scoped to one host — guarantee every event carries it so timeline
+            # extraction never records host "unknown" (some rows omit host.name).
+            for ev in events:
+                if isinstance(ev, dict) and not (ev.get("host") or {}).get("name"):
+                    ev.setdefault("host", {})["name"] = hostname
             return {
                 "hostname": hostname,
                 "timeframe": {"start": start_time, "end": end_time},
                 "total_events": result["hits"]["total"]["value"],
-                "timeline": result["hits"]["hits"],
+                "summary": _summarize_host_timeline(events),
+                "events": events,
             }
         except Exception as e:
             self.logger.error(f"Failed to get host timeline: {e}")

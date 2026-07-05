@@ -41,6 +41,77 @@ def test_taskscheduler_persistence_event_with_technique():
     assert out[0].event_type == "Windows.System.TaskScheduler"
 
 
+def test_signed_os_tasks_dropped_from_timeline_unsigned_kept():
+    """Red #3 timeline parity: signature-trusted OS enumeration rows (verified Microsoft
+    scheduled tasks) are benign noise and must NOT flood the timeline as T1053.005; an
+    unsigned task with the same shape is real persistence and stays."""
+    ex = SmartExtractor()
+    events = [
+        {  # benign: Authenticode-trusted Microsoft OS task -> dropped
+            "Name": "MicrosoftEdgeUpdateTaskMachineCore",
+            "OSPath": r"C:\Windows\System32\Tasks\MicrosoftEdgeUpdateTaskMachineCore",
+            "Mtime": "2026-07-04T12:47:44Z",
+            "Authenticode": {"Trusted": "trusted"},
+        },
+        {  # benign: (Verified) signer via Autoruns-style row -> dropped
+            "Name": "SignedTask",
+            "OSPath": r"C:\Windows\System32\Tasks\SignedTask",
+            "Mtime": "2026-07-04T12:47:45Z",
+            "Signer": "(Verified) Microsoft Windows",
+        },
+        {  # malicious: no signature signal -> kept
+            "Name": "EvilTask",
+            "OSPath": r"C:\Users\Public\EvilTask",
+            "Mtime": "2026-07-04T13:05:00Z",
+        },
+    ]
+    out = ex.extract_timeline_events_from_velociraptor(
+        events, "velociraptor_scheduled_tasks", "Windows.System.TaskScheduler"
+    )
+    labels = [e.summary for e in out]
+    assert len(out) == 1, f"expected only the unsigned task, got {labels}"
+    assert out[0].summary.endswith("EvilTask")
+    assert out[0].mitre_technique == "T1053.005"
+
+
+def test_com_handler_os_tasks_dropped_payload_backed_kept():
+    """COM-handler OS tasks under \\Microsoft\\Windows\\ carry no signature (Command empty,
+    ComHandler GUID) — the signature check alone missed them and they flooded the timeline.
+    They are dropped; a payload-backed task in the SAME namespace is still kept."""
+    ex = SmartExtractor()
+    events = [
+        {  # benign OS COM-handler task, no signature -> dropped
+            "OSPath": r"C:\Windows\System32\Tasks\Microsoft\Windows\Maps\MapsToastTask",
+            "Mtime": "2026-07-02T13:25:23Z",
+            "Command": "",
+            "ComHandler": "{9885AEF2-BD9F-41E0-B15E-B3141395E803}",
+            "Authenticode": None,
+        },
+        {  # attacker task masquerading INSIDE the OS namespace but payload-backed -> kept
+            "OSPath": r"C:\Windows\System32\Tasks\Microsoft\Windows\Maps\Updater",
+            "Mtime": "2026-07-04T13:05:00Z",
+            "Command": r"C:\Users\Public\evil.exe",
+            "ComHandler": None,
+            "Authenticode": None,
+        },
+        {  # attacker task at the Tasks root (the range's spawn pattern) -> kept
+            "OSPath": r"C:\Windows\System32\Tasks\spawn",
+            "Mtime": "2026-07-04T13:06:00Z",
+            "Command": r"C:\Windows\system32\cmd.exe",
+            "ComHandler": None,
+            "Authenticode": None,
+        },
+    ]
+    out = ex.extract_timeline_events_from_velociraptor(
+        events, "velociraptor_scheduled_tasks", "Windows.System.TaskScheduler"
+    )
+    kept = [e.summary for e in out]
+    assert len(out) == 2, f"expected the 2 payload-backed tasks kept, got {kept}"
+    assert any(s.endswith("Updater") for s in kept)
+    assert any(s.endswith("spawn") for s in kept)
+    assert not any("MapsToastTask" in s for s in kept)
+
+
 def test_unknown_artefact_returns_empty():
     ex = SmartExtractor()
     assert ex.extract_timeline_events_from_velociraptor([{"X": "y"}], "t", "Not.An.Artefact") == []

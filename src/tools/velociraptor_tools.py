@@ -7,6 +7,7 @@ automatic IoC extraction and integration with the investigation state system.
 import asyncio
 import logging
 import os
+import re
 from typing import Any
 
 from fastmcp import FastMCP
@@ -19,6 +20,36 @@ from src.clients.velociraptor_client import (
 from src.storage.auto_capture import auto_capture_velociraptor_results
 
 logger = logging.getLogger(__name__)
+
+# Fields a bulk-artefact row (shimcache/amcache/tasks/autoruns) may carry a name/path in.
+_VR_NAME_FIELDS = (
+    "Name", "EntryName", "OriginalFileName", "Path", "EntryPath", "OSPath", "FullPath",
+    "Exe", "Binary", "Image Path", "ImagePath", "Command", "ExpandedCommand", "Arguments",
+    "Launch String", "CommandLine", "Entry Location", "Key", "DisplayName",
+)
+
+
+def _filter_vr_rows_by_name(rows: list[dict[str, Any]], name_filter: str) -> list[dict[str, Any]]:
+    """Keep only VR rows whose name/path fields match name_filter (case-insensitive regex).
+
+    Lets an analyst reach a specific attacker row in a bulk artefact instead of losing it
+    past the response-size truncation / per-artefact IoC cap (there was no way to target a
+    row by name). Empty filter -> rows unchanged; an invalid regex falls back to a literal
+    substring so a bad pattern never drops everything silently.
+    """
+    if not name_filter:
+        return rows
+    try:
+        pattern = re.compile(name_filter, re.IGNORECASE)
+    except re.error:
+        pattern = re.compile(re.escape(name_filter), re.IGNORECASE)
+    out = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        if any(row.get(f) and pattern.search(str(row.get(f))) for f in _VR_NAME_FIELDS):
+            out.append(row)
+    return out
 
 VELOCIRAPTOR_GUIDE = """
 # Velociraptor Endpoint Forensics Guide
@@ -361,6 +392,7 @@ class VelociraptorTools:
         async def velociraptor_scheduled_tasks(
             client_id: str,
             Fields: str = "OSPath,Mtime,Command,ExpandedCommand,Arguments,ComHandler,UserId,StartBoundary,Authenticode",
+            name_filter: str = "",
         ) -> dict:
             """
             List scheduled tasks (persistence) on a Windows endpoint.
@@ -374,6 +406,7 @@ class VelociraptorTools:
             """
             client = tools_instance._get_client()
             results = await client.collect_realtime(client_id, "Windows.System.TaskScheduler", "", Fields, "/Analysis")
+            results = _filter_vr_rows_by_name(results, name_filter)
             return tools_instance._wrap_results(results, "velociraptor_scheduled_tasks", "Scheduled tasks")
 
         @mcp.tool()
@@ -418,6 +451,7 @@ class VelociraptorTools:
         async def velociraptor_shimcache(
             client_id: str,
             Fields: str = "Position,ModificationTime,Path,ExecutionFlag,ControlSet",
+            name_filter: str = "",
         ) -> dict:
             """
             Parse ShimCache (AppCompatCache) entries from the registry.
@@ -433,12 +467,14 @@ class VelociraptorTools:
             """
             client = tools_instance._get_client()
             results = await client.collect_realtime(client_id, "Windows.Registry.AppCompatCache", "", Fields)
+            results = _filter_vr_rows_by_name(results, name_filter)
             return tools_instance._wrap_results(results, "velociraptor_shimcache", "ShimCache entries")
 
         @mcp.tool()
         async def velociraptor_amcache(
             client_id: str,
             Fields: str = "EntryName,EntryPath,OriginalFileName,SHA1,Publisher,Version,BinaryType,KeyMTime",
+            name_filter: str = "",
         ) -> dict:
             """
             Collect evidence of execution from Amcache on a Windows endpoint.
@@ -452,6 +488,7 @@ class VelociraptorTools:
             """
             client = tools_instance._get_client()
             results = await client.collect_realtime(client_id, "Windows.Detection.Amcache", "", Fields)
+            results = _filter_vr_rows_by_name(results, name_filter)
             return tools_instance._wrap_results(results, "velociraptor_amcache", "Amcache execution evidence")
 
         @mcp.tool()
@@ -590,7 +627,7 @@ class VelociraptorTools:
             return tools_instance._wrap_results(results, "velociraptor_ntfs_mft", f"MFT search: {FileRegex}")
 
         @mcp.tool()
-        async def velociraptor_autoruns(client_id: str, Fields: str = "*") -> dict:
+        async def velociraptor_autoruns(client_id: str, Fields: str = "*", name_filter: str = "") -> dict:
             """
             Enumerate Windows auto-start persistence (Autoruns / Run keys / services).
 
@@ -610,6 +647,7 @@ class VelociraptorTools:
             """
             client = tools_instance._get_client()
             results = await client.collect_realtime(client_id, "Windows.Sysinternals.Autoruns", "", Fields)
+            results = _filter_vr_rows_by_name(results, name_filter)
             return tools_instance._wrap_results(results, "velociraptor_autoruns", "Autoruns persistence")
 
         @mcp.tool()
@@ -649,7 +687,11 @@ class VelociraptorTools:
             """
             IdRegex = _sanitize_regex(IdRegex)
             client = tools_instance._get_client()
-            parameters = f"IdRegex='{IdRegex}'" if IdRegex and IdRegex != "." else ""
+            # The Windows.EventLogs.Evtx artifact's event-ID filter parameter is `IDRegex`
+            # (capital D) — NOT `IdRegex`. Sending the wrong casing set an unknown env var,
+            # so the artifact kept its default `.` and returned EVERY event (an 80MB dump).
+            # Keep the public tool arg named `IdRegex`, but pass the artifact's real name.
+            parameters = f"IDRegex='{IdRegex}'" if IdRegex and IdRegex != "." else ""
             results = await client.collect_realtime(client_id, "Windows.EventLogs.Evtx", parameters, Fields)
             return tools_instance._wrap_results(results, "velociraptor_evtx", "EVTX records")
 

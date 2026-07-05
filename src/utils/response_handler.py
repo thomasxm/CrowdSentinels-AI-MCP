@@ -218,6 +218,75 @@ def summarize_events_response(response: dict, max_events: int = MAX_HITS_DEFAULT
     return result
 
 
+# Investigation-report payloads (generate_investigation_report) carry their bulk in the
+# `timeline` and `all_iocs` arrays, NOT `hits`/`events`. They therefore missed both
+# structured summarizers and fell through to hard string truncation, which cut the JSON
+# mid-array (unparseable) and silently dropped the fields that come AFTER `timeline` in
+# insertion order — `severity` and `recommendations`. These are preserved verbatim; only
+# the bulky arrays are trimmed.
+_REPORT_PRESERVE_KEYS = (
+    "report_id",
+    "generated_at",
+    "investigation_context",
+    "executive_summary",
+    "total_queries_executed",
+    "severity",
+    "severity_assessment",
+    "affected_hosts",
+    "affected_users",
+    "all_techniques",
+    "recommendations",
+    "ioc_caps",
+    "investigation_id",
+)
+
+
+def is_report_response(response: Any) -> bool:
+    """True for a generate_investigation_report payload (has report_id + a timeline array)."""
+    return isinstance(response, dict) and "report_id" in response and isinstance(response.get("timeline"), list)
+
+
+def summarize_report_response(response: dict, max_timeline: int = 25, max_iocs: int = 50) -> dict:
+    """Trim an investigation-report dict to fit the size budget WITHOUT breaking JSON.
+
+    Preserves every headline scalar field (executive_summary, severity, recommendations,
+    techniques) and caps only the bulky ``timeline`` / ``all_iocs`` arrays, recording what
+    was dropped. Keeps the MOST RECENT timeline rows (the tail of a time-sorted timeline is
+    the latest activity) and the FIRST all_iocs rows (already prioritized upstream).
+    """
+    if not isinstance(response, dict):
+        return response
+
+    result: dict[str, Any] = {}
+    for key in _REPORT_PRESERVE_KEYS:
+        if key in response:
+            result[key] = response[key]
+
+    timeline = response.get("timeline")
+    if isinstance(timeline, list):
+        total = len(timeline)
+        result["timeline"] = timeline[-max_timeline:] if total > max_timeline else timeline
+        result["timeline_truncated"] = total > max_timeline
+        if total > max_timeline:
+            result["timeline_total"] = total
+
+    iocs = response.get("all_iocs")
+    if isinstance(iocs, list):
+        total = len(iocs)
+        result["all_iocs"] = iocs[:max_iocs] if total > max_iocs else iocs
+        result["all_iocs_truncated"] = total > max_iocs
+        if total > max_iocs:
+            result["all_iocs_total"] = total
+
+    # Carry over any remaining small keys we didn't explicitly preserve or trim.
+    handled = set(_REPORT_PRESERVE_KEYS) | {"timeline", "all_iocs"}
+    for key, value in response.items():
+        if key not in handled and key not in result:
+            result[key] = value
+
+    return result
+
+
 def limit_response_size(response: Any, max_chars: int = MAX_RESPONSE_CHARS) -> dict:
     """
     Limit response size with automatic truncation and summarization.
@@ -287,6 +356,87 @@ def limit_response_size(response: Any, max_chars: int = MAX_RESPONSE_CHARS) -> d
                             "message": (
                                 f"Response summarized to {min(cap, total_events)} of {total_events} events "
                                 f"due to size — narrow Fields or paginate for the rest"
+                            ),
+                        },
+                    }
+
+        # Handle ES|QL tabular results (columns + results/values rows). These match neither
+        # the "hits" nor "events" branch, so without this they fell through to string
+        # truncation — a JSON blob cut mid-array, unparseable. Drop rows while keeping the
+        # columns and structure intact, same idea as the events branch.
+        elif isinstance(response, dict) and "columns" in response and (
+            isinstance(response.get("results"), list) or isinstance(response.get("values"), list)
+        ):
+            rows_key = "results" if isinstance(response.get("results"), list) else "values"
+            total_rows = len(response[rows_key])
+            for cap in (100, 50, 25, 10, 5, 2, 1):
+                trimmed = {**response, rows_key: response[rows_key][:cap]}
+                trimmed_str = json.dumps(trimmed, default=str, indent=2)
+                if len(trimmed_str) <= max_chars or cap == 1:
+                    return {
+                        "response": trimmed,
+                        "metadata": {
+                            "size_bytes": len(trimmed_str),
+                            "estimated_tokens": estimate_tokens(trimmed_str),
+                            "truncated": cap < total_rows,
+                            "original_size_bytes": len(response_str),
+                            "rows_returned": min(cap, total_rows),
+                            "total_rows": total_rows,
+                            "message": (
+                                f"ES|QL result trimmed to {min(cap, total_rows)} of {total_rows} rows "
+                                f"due to size — add LIMIT / narrow columns, or use lean=True"
+                            ),
+                        },
+                    }
+
+        # Lean ES|QL results ({hits_count, summary, sample_results}) — the row dicts echo
+        # EVERY ECS field, mostly null, so a few rows blow past the cap and hit string
+        # truncation. Drop the null fields (pure bloat) and trim rows, keeping it a
+        # parseable dict.
+        elif isinstance(response, dict) and isinstance(response.get("sample_results"), list):
+            slim_rows = [
+                {k: v for k, v in row.items() if v is not None} for row in response["sample_results"] if isinstance(row, dict)
+            ]
+            total_rows = len(response["sample_results"])
+            for cap in (50, 25, 10, 5, 2, 1):
+                trimmed = {**response, "sample_results": slim_rows[:cap]}
+                trimmed_str = json.dumps(trimmed, default=str, indent=2)
+                if len(trimmed_str) <= max_chars or cap == 1:
+                    return {
+                        "response": trimmed,
+                        "metadata": {
+                            "size_bytes": len(trimmed_str),
+                            "estimated_tokens": estimate_tokens(trimmed_str),
+                            "truncated": cap < total_rows,
+                            "original_size_bytes": len(response_str),
+                            "rows_returned": min(cap, total_rows),
+                            "total_rows": total_rows,
+                            "message": (
+                                f"Lean ES|QL result: null fields dropped and rows trimmed to "
+                                f"{min(cap, total_rows)} of {total_rows} — narrow with KEEP or add LIMIT"
+                            ),
+                        },
+                    }
+
+        # Investigation-report payloads: trim `timeline`/`all_iocs` while keeping the
+        # payload STRUCTURED and the headline fields (executive_summary, severity,
+        # recommendations) intact — never fall through to string truncation, which cut
+        # the JSON mid-array and silently dropped severity/recommendations.
+        elif is_report_response(response):
+            for tl_cap, ioc_cap in ((25, 50), (15, 40), (10, 25), (5, 15), (2, 10)):
+                summarized = summarize_report_response(response, max_timeline=tl_cap, max_iocs=ioc_cap)
+                summarized_str = json.dumps(summarized, default=str, indent=2)
+                if len(summarized_str) <= max_chars or (tl_cap, ioc_cap) == (2, 10):
+                    return {
+                        "response": summarized,
+                        "metadata": {
+                            "size_bytes": len(summarized_str),
+                            "estimated_tokens": estimate_tokens(summarized_str),
+                            "truncated": True,
+                            "original_size_bytes": len(response_str),
+                            "message": (
+                                "Report timeline/IoCs trimmed to fit the size limit; "
+                                "executive summary, severity and recommendations preserved"
                             ),
                         },
                     }

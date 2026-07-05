@@ -266,12 +266,17 @@ class SmartSearchTools:
             # The simplified sample_events used for the timeline below don't carry the fields
             # the extractor needs, so auto_capture alone yields 0 IoCs — capture result["iocs"].
             grouped_added = capture_grouped_iocs(result.get("iocs"), source_tool="threat_hunt_search")
-            # Add events key for timeline auto-capture, preserve original keys
-            if "sample_events" in result and isinstance(result["sample_events"], list):
+            # Feed timeline extraction the FULL event docs (real host.name/event.code) rather
+            # than the simplified sample_events, then drop them so they don't hit the wire.
+            timeline_events = result.pop("_timeline_events", None)
+            if timeline_events is not None:
+                result["events"] = timeline_events
+            elif "sample_events" in result and isinstance(result["sample_events"], list):
                 result["events"] = result["sample_events"]
             out = auto_capture_elasticsearch_results(
                 result, "threat_hunt_search", f"threat_hunt_search: {query} in {index}", extract_timeline=True
             )
+            out.pop("events", None)  # raw docs were for extraction only; sample_events stays for the user
             # Reflect the grouped IoCs we persisted in capture_info (auto_capture re-extracts
             # from simplified samples and reports 0).
             ci = out.get("capture_info") or {}
@@ -778,6 +783,11 @@ class SmartSearchTools:
             response["sample_events"] = [
                 self._simplify_hit(hit, self._get_default_fields(index)) for hit in hits[:max_sample_events]
             ]
+            # Full event docs for TIMELINE extraction only (dropped before the wire response).
+            # The simplified sample_events above collapse host.name->name / event.code->code, so
+            # the timeline extractor saw no host/event_type and build_unified_timeline rendered
+            # "Event unknown on unknown". Feed it the real _source instead.
+            response["_timeline_events"] = [hit.get("_source", hit) for hit in hits[:max_sample_events]]
 
         # WORKFLOW HINT: Guide the AI to use kill chain analysis
         # (analyze_search_results already called internally above)

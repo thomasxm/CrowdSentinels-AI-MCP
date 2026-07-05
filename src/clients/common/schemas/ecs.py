@@ -40,7 +40,12 @@ ECS_SCHEMA = LogSourceSchema(
     },
     timestamp_field="@timestamp",
     host_field="host.name",
-    event_code_field="event.action",  # ECS uses event.action instead of numeric codes
+    # ECS categorises events with the controlled `event.type` vocabulary (start, end,
+    # connection, creation, modification, deletion, ...), NOT the free-text `event.action`
+    # (which on a Sysmon-via-winlogbeat ECS feed holds "Process Create (rule: ProcessCreate)").
+    # The event_code values below are event.type values, so match on event.type — otherwise
+    # `WHERE event.action == "start"` matched 0 rows while `event.type == "start"` matches.
+    event_code_field="event.type",
     event_types={
         # Process events
         "process_create": EventTypeDefinition(

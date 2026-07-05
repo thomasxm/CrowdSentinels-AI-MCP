@@ -705,9 +705,16 @@ class IoCAnalysisClient(SearchClientBase):
             except Exception:
                 investigation = None
             if investigation is not None and getattr(investigation, "timeline", None):
+                # Benign VR forensic rows (velociraptor + info severity) are emitted per
+                # bulk-artefact row — scheduled tasks / shimcache — and flood the report
+                # timeline (OBS21), often tagged with a technique so they look like signal.
+                # Keep every non-VR / non-info event; cap the benign VR rows.
+                timeline_signal: list[dict] = []
+                timeline_benign_vr: list[dict] = []
                 for event in investigation.timeline:
-                    if event.mitre_technique:
-                        state_technique_ids.update(self._technique_ids_in(event.mitre_technique))
+                    # NOTE: technique roll-up is deferred to the KEPT rows below — counting it
+                    # here would let a benign VR row that is later suppressed by the cap still
+                    # inflate the report's techniques and derived severity (Codex P2).
                     # Count real hosts/users toward scope (even on rows we later drop), but
                     # never let the literal "unknown" placeholder pollute affected_hosts.
                     if event.host and str(event.host).lower() != "unknown":
@@ -719,18 +726,32 @@ class IoCAnalysisClient(SearchClientBase):
                     if self._is_noise_timeline_event(event):
                         continue
                     src = event.source.value if hasattr(event.source, "value") else str(event.source)
-                    report["timeline"].append(
-                        {
-                            "timestamp": event.timestamp.isoformat(),
-                            "source": src,
-                            "tool": event.tool,
-                            "event_type": event.event_type,
-                            "summary": event.summary,
-                            "host": event.host,
-                            "user": event.user,
-                            "mitre_technique": event.mitre_technique,
-                        }
-                    )
+                    sev_obj = getattr(event, "severity", None)
+                    sev = (sev_obj.value if hasattr(sev_obj, "value") else str(sev_obj or "")).lower()
+                    row = {
+                        "timestamp": event.timestamp.isoformat(),
+                        "source": src,
+                        "tool": event.tool,
+                        "event_type": event.event_type,
+                        "summary": event.summary,
+                        "host": event.host,
+                        "user": event.user,
+                        "mitre_technique": event.mitre_technique,
+                    }
+                    (timeline_benign_vr if (src == "velociraptor" and sev == "info") else timeline_signal).append(row)
+
+                _REPORT_VR_CAP = 15
+                suppressed = max(0, len(timeline_benign_vr) - _REPORT_VR_CAP)
+                report["timeline"] = sorted(
+                    timeline_signal + timeline_benign_vr[:_REPORT_VR_CAP], key=lambda r: r["timestamp"]
+                )
+                if suppressed:
+                    report["benign_vr_timeline_suppressed"] = suppressed
+                # Roll techniques up from the KEPT timeline rows only, so suppressed benign VR
+                # rows don't contribute techniques/severity the report never shows.
+                for row in report["timeline"]:
+                    if row.get("mitre_technique"):
+                        state_technique_ids.update(self._technique_ids_in(row["mitre_technique"]))
 
             # Merge the investigation's FULL stored IoC set (not just the timeline) so the report
             # reflects every IoC captured across the hunt via add_iocs_to_investigation /

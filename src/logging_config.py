@@ -448,6 +448,22 @@ def _extract_result_summary(result: Any) -> str:
     if not isinstance(result, dict):
         return f"type={type(result).__name__}"
 
+    # Unwrap the size-limiter envelope {response, metadata} so the trace reflects the
+    # ACTUAL payload and never logs a bare "ok" for a truncated/mangled response. Without
+    # this, an over-limit result (top-level keys response/metadata) matched none of the
+    # fields below and silently logged "ok".
+    suffix = ""
+    if isinstance(result.get("metadata"), dict) and "response" in result:
+        meta = result["metadata"]
+        if meta.get("truncated"):
+            orig, size = meta.get("original_size_bytes"), meta.get("size_bytes")
+            suffix = f" | TRUNCATED({orig}->{size})" if orig else " | TRUNCATED"
+        inner = result["response"]
+        if not isinstance(inner, dict):
+            n = len(inner) if isinstance(inner, str) else "?"
+            return f"truncated-string({n} chars){suffix or ' | TRUNCATED'}"
+        result = inner
+
     parts = []
 
     # Common result fields
@@ -472,7 +488,11 @@ def _extract_result_summary(result: Any) -> str:
     if "severity" in result:
         parts.append(f"severity={result['severity']}")
 
-    return " | ".join(parts) if parts else "ok"
+    # ES|QL results carry hits_count already handled above; note row shape when present.
+    if "results" in result and isinstance(result["results"], list):
+        parts.append(f"rows={len(result['results'])}")
+
+    return (" | ".join(parts) if parts else "ok") + suffix
 
 
 def log_query(logger: logging.Logger, query_type: str, index: str, query: str, timeframe: int | None = None):

@@ -771,14 +771,18 @@ class InvestigationStateClient:
         """
         all_iocs: dict[str, IoC] = {}
 
-        # Get investigations
-        investigations = self.storage.list_investigations(
-            limit=100,
-            status=InvestigationStatus.ACTIVE if active_only else None,
-        )
+        # Collect the investigations to pull from. `active_only` means the CURRENT
+        # active investigation ONLY — NOT every investigation whose status is ACTIVE.
+        # Dozens of cases can be open (status=active) at once, so filtering by status
+        # leaked cross-case and historical IoCs into the current hunt.
+        if active_only:
+            active = self.active_investigation
+            investigations = [active] if active is not None else []
+        else:
+            entries = self.storage.list_investigations(limit=100, status=None)
+            investigations = [self.load_investigation(entry.id) for entry in entries]
 
-        for entry in investigations:
-            investigation = self.load_investigation(entry.id)
+        for investigation in investigations:
             if not investigation:
                 continue
 

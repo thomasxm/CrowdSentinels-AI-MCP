@@ -24,6 +24,21 @@ logger = logging.getLogger(__name__)
 _DS_BACKING_RE = re.compile(r"^\.ds-(.+)-\d{4}\.\d{2}\.\d{2}-\d{6}$")
 
 
+def _value_translation_meta(translations: list[str]) -> dict[str, Any]:
+    """Metadata block explaining the winlogbeat value-semantics rewrites applied to a
+    query, so the analyst sees the query was adapted (and can cross-check with Lucene)."""
+    return {
+        "applied": translations,
+        "count": len(translations),
+        "note": (
+            "Query adapted for winlogbeat value semantics: ECS category/exact-match idioms "
+            "match 0 rows on winlogbeat, so category gates were mapped to the process "
+            "event-code gate and exact path matches to contains. Cross-check with a Lucene "
+            "hunt on message/powershell.file.script_block_text if results look thin."
+        ),
+    }
+
+
 class ESQLNotSupportedError(Exception):
     """Raised when Elasticsearch version does not support ES|QL (requires 8.11+)."""
 
@@ -633,6 +648,7 @@ class ESQLClient(SearchClientBase):
         discovery_attempted = False
         discovered_indices = []
         field_substitutions = {}
+        value_translations: list[str] = []
 
         # If user provided index, substitute it
         if index:
@@ -642,12 +658,21 @@ class ESQLClient(SearchClientBase):
         if field_substitution and used_index:
             available_fields = self.field_mapper.get_index_fields(used_index)
             if available_fields:
-                # Get substitution report for transparency
-                sub_report = self.field_mapper.get_substitution_report(query, available_fields)
+                # Population-aware substitution: probe the ECS/winlog candidate fields so a
+                # query is never pushed onto an empty field (the winlogbeat false-negative).
+                field_counts = self.field_mapper.get_query_field_counts(used_index, query, available_fields)
+                sub_report = self.field_mapper.get_substitution_report(query, available_fields, field_counts)
                 field_substitutions = sub_report.get("substitutions", {})
 
+                # Value-semantics translation is DRIVEN BY the actual substitutions — only
+                # fields being pushed to winlog get rewritten, so this is a no-op on an
+                # ECS-populated feed (where the native query already matches).
+                query, value_translations = self.field_mapper.translate_value_semantics(
+                    query, field_substitutions, "esql"
+                )
+
                 # Apply substitutions
-                query = self.field_mapper.substitute_fields_esql(query, available_fields)
+                query = self.field_mapper.substitute_fields_esql(query, available_fields, field_counts=field_counts)
 
         # Try execution
         result = self.execute(query, lean=lean, rule_id=rule_id)
@@ -671,9 +696,15 @@ class ESQLClient(SearchClientBase):
                     if field_substitution:
                         alt_fields = self.field_mapper.get_index_fields(alt_index)
                         if alt_fields:
-                            sub_report = self.field_mapper.get_substitution_report(alt_query, alt_fields)
+                            alt_counts = self.field_mapper.get_query_field_counts(alt_index, alt_query, alt_fields)
+                            sub_report = self.field_mapper.get_substitution_report(alt_query, alt_fields, alt_counts)
                             field_substitutions = sub_report.get("substitutions", {})
-                            alt_query = self.field_mapper.substitute_fields_esql(alt_query, alt_fields)
+                            alt_query, value_translations = self.field_mapper.translate_value_semantics(
+                                alt_query, field_substitutions, "esql"
+                            )
+                            alt_query = self.field_mapper.substitute_fields_esql(
+                                alt_query, alt_fields, field_counts=alt_counts
+                            )
 
                     logger.info(f"Trying alternative index: {alt_index}")
 
@@ -695,6 +726,8 @@ class ESQLClient(SearchClientBase):
                                 "substitutions": field_substitutions,
                                 "count": len(field_substitutions),
                             }
+                        if value_translations:
+                            alt_result["value_translations"] = _value_translation_meta(value_translations)
                         return alt_result
 
         # Add resolution metadata
@@ -721,6 +754,9 @@ class ESQLClient(SearchClientBase):
                 "count": 0,
                 "note": "No field substitutions needed - fields already match",
             }
+
+        if value_translations:
+            result["value_translations"] = _value_translation_meta(value_translations)
 
         return result
 

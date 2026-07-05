@@ -3,6 +3,7 @@
 from fastmcp import FastMCP
 
 from src.storage.auto_capture import auto_capture_elasticsearch_results
+from src.utils import limit_response_size
 
 
 def _platform_for_index(index: str) -> str:
@@ -134,12 +135,15 @@ class ThreatHuntingTools:
                 index=index, timeframe_minutes=timeframe_minutes, process_filter=process_filter
             )
 
-            # Auto-capture IoCs to active investigation
-            return auto_capture_elasticsearch_results(
+            # Auto-capture IoCs from the FULL event set first, then size-limit the wire
+            # response (structurally slims events, keeps the summary) — capturing before
+            # limiting means all IoCs are stored even when the sample is trimmed.
+            captured = auto_capture_elasticsearch_results(
                 results=result,
                 tool_name="analyze_process_creation",
                 query_description=f"Analyze process creation in {index} (last {timeframe_minutes}m)",
             )
+            return limit_response_size(captured)
 
         @mcp.tool()
         def hunt_for_ioc(index: str, ioc: str, ioc_type: str, timeframe_minutes: int | None = None) -> dict:
@@ -211,13 +215,16 @@ class ThreatHuntingTools:
                 index=index, hostname=hostname, start_time=start_time, end_time=end_time
             )
 
-            # Auto-capture IoCs to active investigation (with timeline extraction)
-            return auto_capture_elasticsearch_results(
+            # Capture IoCs + timeline events from the FULL set first (they live under
+            # results["events"] now), then size-limit the wire response so the 1000-hit
+            # timeline is structurally slimmed rather than hard-truncated.
+            captured = auto_capture_elasticsearch_results(
                 results=result,
                 tool_name="get_host_activity_timeline",
                 query_description=f"Host activity timeline for {hostname}",
                 extract_timeline=True,
             )
+            return limit_response_size(captured)
 
         @mcp.tool()
         def search_with_lucene(

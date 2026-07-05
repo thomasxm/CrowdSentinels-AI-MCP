@@ -16,6 +16,16 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
+# Tokens that only appear when a Sigma->Lucene/EQL conversion leaked a Python object repr
+# into the compiled query instead of a real pattern (OBS12). None of these can occur in a
+# valid Lucene/EQL query, so their presence marks the rule as unconverted → skip it.
+_SIGMA_REPR_LEAK_MARKERS = (
+    "SigmaRegularExpression",
+    "SigmaString",
+    "SigmaCompareExpression",
+    "SpecialChars.WILDCARD",
+)
+
 
 @dataclass
 class DetectionRule:
@@ -151,6 +161,7 @@ class RuleLoader:
         """
         loaded_count = 0
         error_count = 0
+        self._repr_leak_skipped = 0
 
         # Load Lucene + EQL rules from filesystem rules directory
         rules_dir_str = str(self.rules_directory)
@@ -184,18 +195,39 @@ class RuleLoader:
                     error_count += 1
 
             self.logger.info(f"Loaded {loaded_count} Sigma rules successfully ({error_count} errors)")
+            if self._repr_leak_skipped:
+                self.logger.info(
+                    f"Skipped {self._repr_leak_skipped} unconverted rules with a leaked Sigma-converter "
+                    f"repr (pre-existing rule-pack conversion bug — they would match garbage)"
+                )
         elif rules_dir_str:
             self.logger.warning(f"Rules directory not found: {self.rules_directory}")
 
-        # Load hunting EQL rules if hunting directory is configured
+        # Load hunting EQL rules if hunting directory is configured. When configured but
+        # ABSENT, remind the user how to get it instead of silently loading nothing — the
+        # detection-rules/ content is a separate clone of elastic/detection-rules, missing
+        # on a fresh checkout. (We do NOT auto-download: that's a network/side-effect the
+        # operator should own.)
         if self.hunting_directory and self.hunting_directory.exists():
             hunting_count = self._load_hunting_eql_rules()
             loaded_count += hunting_count
+        elif self.hunting_directory:
+            self.logger.warning(
+                f"ES|QL hunting rules directory not found: {self.hunting_directory} — hunting "
+                f"rules unavailable. Populate detection-rules/ (e.g. "
+                f"`git clone https://github.com/elastic/detection-rules.git detection-rules`)."
+            )
 
-        # Load TOML detection rules if directory is configured
+        # Load TOML detection rules if directory is configured (same reminder on absence).
         if self.toml_rules_directory and self.toml_rules_directory.exists():
             toml_count = self._load_toml_detection_rules()
             loaded_count += toml_count
+        elif self.toml_rules_directory:
+            self.logger.warning(
+                f"TOML detection-rules directory not found: {self.toml_rules_directory} — TOML "
+                f"detection rules unavailable. Populate detection-rules/ (e.g. "
+                f"`git clone https://github.com/elastic/detection-rules.git detection-rules`)."
+            )
 
         return loaded_count
 
@@ -470,6 +502,18 @@ class RuleLoader:
 
         if not query:
             self.logger.warning(f"Empty rule file: {file_path}")
+            return None
+
+        # Reject rules whose query carries a leaked Sigma-converter repr (OBS12). The
+        # Sigma->Lucene/EQL conversion emitted a Python object repr
+        # (SigmaRegularExpression(regexp=SigmaString([...])), SpecialChars.WILDCARD_*)
+        # instead of a compiled pattern. Such a query matches garbage — the
+        # obfuscation-stdin rule fired ~387 false positives — so it must never load.
+        if any(marker in query for marker in _SIGMA_REPR_LEAK_MARKERS):
+            # Count silently and log the per-file detail at DEBUG only — a single summary
+            # line is emitted by load_rules(); 37 warnings at startup read like a fire.
+            self._repr_leak_skipped = getattr(self, "_repr_leak_skipped", 0) + 1
+            self.logger.debug("Skipping rule with leaked Sigma-converter repr: %s", file_path.name)
             return None
 
         # Parse filename: platform__log_source__category__rule_name.type

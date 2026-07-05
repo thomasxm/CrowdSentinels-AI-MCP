@@ -147,14 +147,48 @@ def test_no_investigation_error():
 # ---------------------------------------------------------------------------
 
 
-def test_linux_process_uses_lowercase_param_and_artefact():
+def test_linux_process_uses_linux_pslist_collected_once():
     tools, correlate = _register_correlate()
-    _, vr = _run_correlate(correlate, tools, [IoC(type=IoCType.PROCESS, value="evil")],
-                           [{"Name": "evil"}], os_type="linux")
+    result, vr = _run_correlate(correlate, tools, [IoC(type=IoCType.PROCESS, value="evil")],
+                                [{"Name": "evil"}], os_type="linux")
     call = vr.collect_realtime.call_args_list[0]
     assert call.args[1] == "Linux.Sys.Pslist", call.args
-    # VQL param is case-sensitive: Linux uses lowercase 'processRegex'
-    assert call.args[2].startswith("processRegex="), call.args[2]
+    # Collected ONCE with no per-IoC regex param; matching is client-side.
+    assert call.args[2] == "", call.args[2]
+    corr = [c for c in result["correlations"] if c["ioc_type"] == "process"]
+    assert corr and corr[0]["confirmed"]
+
+
+def test_process_block_collects_pslist_once_not_per_ioc():
+    tools, correlate = _register_correlate()
+    procs = [IoC(type=IoCType.PROCESS, value=f"p{i}.exe") for i in range(10)]
+    result, vr = _run_correlate(correlate, tools, procs, [{"Name": "p0.exe", "Exe": "C:/p0.exe"}])
+    pslist_calls = [c for c in vr.collect_realtime.call_args_list if c.args[1] == "Windows.System.Pslist"]
+    assert len(pslist_calls) == 1, f"expected 1 pslist collection for 10 IoCs, got {len(pslist_calls)}"
+    assert result["checks_by_type"]["processes"] == 10
+    corr = [c for c in result["correlations"] if c["ioc_type"] == "process"]
+    assert any(c["ioc_value"] == "p0.exe" and c["confirmed"] for c in corr)
+
+
+def test_ip_block_collects_netstat_once_not_per_ioc():
+    tools, correlate = _register_correlate()
+    ips = [IoC(type=IoCType.IP, value=f"10.0.0.{i}") for i in range(10)]
+    result, vr = _run_correlate(correlate, tools, ips, [{"Raddr": "10.0.0.3", "Rport": 443}])
+    net_calls = [c for c in vr.collect_realtime.call_args_list if "Netstat" in c.args[1]]
+    assert len(net_calls) == 1, f"expected 1 netstat collection for 10 IoCs, got {len(net_calls)}"
+    corr = [c for c in result["correlations"] if c["ioc_type"] == "ip"]
+    assert any(c["ioc_value"] == "10.0.0.3" and c["confirmed"] for c in corr)
+
+
+def test_hash_block_collects_amcache_once_not_per_ioc():
+    tools, correlate = _register_correlate()
+    hashes = [IoC(type=IoCType.HASH, value=f"{i:040x}") for i in range(10)]
+    target = hashes[3].value
+    result, vr = _run_correlate(correlate, tools, hashes, [{"SHA1": target, "EntryName": "evil.exe"}])
+    amcache_calls = [c for c in vr.collect_realtime.call_args_list if "Amcache" in c.args[1]]
+    assert len(amcache_calls) == 1, f"expected 1 Amcache collection for 10 IoCs, got {len(amcache_calls)}"
+    corr = [c for c in result["correlations"] if c["ioc_type"] == "hash"]
+    assert any(c["ioc_value"] == target and c["confirmed"] for c in corr)
 
 
 def test_linux_user_matches_via_wildcard_on_User_column():
