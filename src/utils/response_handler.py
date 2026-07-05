@@ -389,6 +389,35 @@ def limit_response_size(response: Any, max_chars: int = MAX_RESPONSE_CHARS) -> d
                         },
                     }
 
+        # Lean ES|QL results ({hits_count, summary, sample_results}) — the row dicts echo
+        # EVERY ECS field, mostly null, so a few rows blow past the cap and hit string
+        # truncation. Drop the null fields (pure bloat) and trim rows, keeping it a
+        # parseable dict.
+        elif isinstance(response, dict) and isinstance(response.get("sample_results"), list):
+            slim_rows = [
+                {k: v for k, v in row.items() if v is not None} for row in response["sample_results"] if isinstance(row, dict)
+            ]
+            total_rows = len(response["sample_results"])
+            for cap in (50, 25, 10, 5, 2, 1):
+                trimmed = {**response, "sample_results": slim_rows[:cap]}
+                trimmed_str = json.dumps(trimmed, default=str, indent=2)
+                if len(trimmed_str) <= max_chars or cap == 1:
+                    return {
+                        "response": trimmed,
+                        "metadata": {
+                            "size_bytes": len(trimmed_str),
+                            "estimated_tokens": estimate_tokens(trimmed_str),
+                            "truncated": cap < total_rows,
+                            "original_size_bytes": len(response_str),
+                            "rows_returned": min(cap, total_rows),
+                            "total_rows": total_rows,
+                            "message": (
+                                f"Lean ES|QL result: null fields dropped and rows trimmed to "
+                                f"{min(cap, total_rows)} of {total_rows} — narrow with KEEP or add LIMIT"
+                            ),
+                        },
+                    }
+
         # Investigation-report payloads: trim `timeline`/`all_iocs` while keeping the
         # payload STRUCTURED and the headline fields (executive_summary, severity,
         # recommendations) intact — never fall through to string truncation, which cut

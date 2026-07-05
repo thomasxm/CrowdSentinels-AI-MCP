@@ -36,6 +36,27 @@ def test_trace_flags_hard_truncated_string():
     assert "truncated-string" in _extract_result_summary(wrapped)
 
 
+def test_lean_esql_sample_results_trimmed_not_string():
+    # Lean ES|QL echoes every ECS field (mostly null) per row -> huge -> string truncation.
+    # Drop nulls + trim rows, keeping a parseable dict.
+    result = {
+        "hits_count": 500,
+        "summary": {"top_process.name": ["powershell.exe (5)"]},
+        "sample_results": [
+            {"process.name": "powershell.exe", "cmd": "x" * 80, "a": None, "b": None, **{f"n{j}": None for j in range(200)}}
+            for _ in range(500)
+        ],
+    }
+    out = limit_response_size(result, max_chars=32000)
+    resp = out["response"]
+    assert isinstance(resp, dict), "lean result must stay a parseable dict, not a truncated string"
+    assert 0 < len(resp["sample_results"]) < 500
+    assert all(v is not None for row in resp["sample_results"] for v in row.values()), "null fields dropped"
+    assert resp["hits_count"] == 500
+    assert out["metadata"]["truncated"] is True
+    json.loads(json.dumps(resp, default=str))
+
+
 def test_esql_result_trimmed_structurally_not_string():
     # A big ES|QL tabular result must stay a parseable dict with fewer rows.
     result = {

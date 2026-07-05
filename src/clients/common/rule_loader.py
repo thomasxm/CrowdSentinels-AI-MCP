@@ -203,15 +203,31 @@ class RuleLoader:
         elif rules_dir_str:
             self.logger.warning(f"Rules directory not found: {self.rules_directory}")
 
-        # Load hunting EQL rules if hunting directory is configured
+        # Load hunting EQL rules if hunting directory is configured. When configured but
+        # ABSENT, remind the user how to get it instead of silently loading nothing — the
+        # detection-rules/ content is a separate clone of elastic/detection-rules, missing
+        # on a fresh checkout. (We do NOT auto-download: that's a network/side-effect the
+        # operator should own.)
         if self.hunting_directory and self.hunting_directory.exists():
             hunting_count = self._load_hunting_eql_rules()
             loaded_count += hunting_count
+        elif self.hunting_directory:
+            self.logger.warning(
+                f"ES|QL hunting rules directory not found: {self.hunting_directory} — hunting "
+                f"rules unavailable. Populate detection-rules/ (e.g. "
+                f"`git clone https://github.com/elastic/detection-rules.git detection-rules`)."
+            )
 
-        # Load TOML detection rules if directory is configured
+        # Load TOML detection rules if directory is configured (same reminder on absence).
         if self.toml_rules_directory and self.toml_rules_directory.exists():
             toml_count = self._load_toml_detection_rules()
             loaded_count += toml_count
+        elif self.toml_rules_directory:
+            self.logger.warning(
+                f"TOML detection-rules directory not found: {self.toml_rules_directory} — TOML "
+                f"detection rules unavailable. Populate detection-rules/ (e.g. "
+                f"`git clone https://github.com/elastic/detection-rules.git detection-rules`)."
+            )
 
         return loaded_count
 
