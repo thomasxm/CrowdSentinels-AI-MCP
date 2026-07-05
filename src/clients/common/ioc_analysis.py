@@ -725,7 +725,8 @@ class IoCAnalysisClient(SearchClientBase):
                     if self._is_noise_timeline_event(event):
                         continue
                     src = event.source.value if hasattr(event.source, "value") else str(event.source)
-                    sev = (event.severity.value if hasattr(event.severity, "value") else str(event.severity or "")).lower()
+                    sev_obj = getattr(event, "severity", None)
+                    sev = (sev_obj.value if hasattr(sev_obj, "value") else str(sev_obj or "")).lower()
                     row = {
                         "timestamp": event.timestamp.isoformat(),
                         "source": src,
