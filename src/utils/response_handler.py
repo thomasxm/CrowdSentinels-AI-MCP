@@ -291,6 +291,35 @@ def limit_response_size(response: Any, max_chars: int = MAX_RESPONSE_CHARS) -> d
                         },
                     }
 
+        # Handle ES|QL tabular results (columns + results/values rows). These match neither
+        # the "hits" nor "events" branch, so without this they fell through to string
+        # truncation — a JSON blob cut mid-array, unparseable. Drop rows while keeping the
+        # columns and structure intact, same idea as the events branch.
+        elif isinstance(response, dict) and "columns" in response and (
+            isinstance(response.get("results"), list) or isinstance(response.get("values"), list)
+        ):
+            rows_key = "results" if isinstance(response.get("results"), list) else "values"
+            total_rows = len(response[rows_key])
+            for cap in (100, 50, 25, 10, 5, 2, 1):
+                trimmed = {**response, rows_key: response[rows_key][:cap]}
+                trimmed_str = json.dumps(trimmed, default=str, indent=2)
+                if len(trimmed_str) <= max_chars or cap == 1:
+                    return {
+                        "response": trimmed,
+                        "metadata": {
+                            "size_bytes": len(trimmed_str),
+                            "estimated_tokens": estimate_tokens(trimmed_str),
+                            "truncated": cap < total_rows,
+                            "original_size_bytes": len(response_str),
+                            "rows_returned": min(cap, total_rows),
+                            "total_rows": total_rows,
+                            "message": (
+                                f"ES|QL result trimmed to {min(cap, total_rows)} of {total_rows} rows "
+                                f"due to size — add LIMIT / narrow columns, or use lean=True"
+                            ),
+                        },
+                    }
+
         # Last resort: hard truncate
         truncated = truncate_text(response_str, max_chars)
 
