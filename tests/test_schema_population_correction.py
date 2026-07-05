@@ -41,3 +41,18 @@ def test_probe_failure_keeps_schema():
 
 def test_ecs_schema_left_untouched():
     assert _population_correct_schema(ECS_SCHEMA, _fm({}), "auditbeat-*") is ECS_SCHEMA
+
+
+def test_ecs_schema_matches_process_start_via_event_type():
+    # ECS categorises with event.type (start/end/creation/...), not the free-text
+    # event.action — otherwise `WHERE event.action == "start"` matched 0 rows on a
+    # Sysmon-via-winlogbeat ECS feed while event.type == "start" matches (OBS26 part 2).
+    from src.clients.common.schemas.query_builder import SchemaAwareQueryBuilder
+
+    assert ECS_SCHEMA.event_code_field == "event.type"
+    assert ECS_SCHEMA.event_types["process_create"].event_code == "start"
+    q = SchemaAwareQueryBuilder(schema=ECS_SCHEMA, index="winlogbeat-*", max_results=5).build_process_bounds_query(
+        "powershell.exe"
+    ).query
+    assert 'event.type == "start"' in q
+    assert "event.action ==" not in q
