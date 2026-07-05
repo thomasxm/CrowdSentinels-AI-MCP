@@ -161,6 +161,7 @@ class RuleLoader:
         """
         loaded_count = 0
         error_count = 0
+        self._repr_leak_skipped = 0
 
         # Load Lucene + EQL rules from filesystem rules directory
         rules_dir_str = str(self.rules_directory)
@@ -194,6 +195,11 @@ class RuleLoader:
                     error_count += 1
 
             self.logger.info(f"Loaded {loaded_count} Sigma rules successfully ({error_count} errors)")
+            if self._repr_leak_skipped:
+                self.logger.info(
+                    f"Skipped {self._repr_leak_skipped} unconverted rules with a leaked Sigma-converter "
+                    f"repr (pre-existing rule-pack conversion bug — they would match garbage)"
+                )
         elif rules_dir_str:
             self.logger.warning(f"Rules directory not found: {self.rules_directory}")
 
@@ -488,7 +494,10 @@ class RuleLoader:
         # instead of a compiled pattern. Such a query matches garbage — the
         # obfuscation-stdin rule fired ~387 false positives — so it must never load.
         if any(marker in query for marker in _SIGMA_REPR_LEAK_MARKERS):
-            self.logger.warning(f"Skipping rule with leaked Sigma-converter repr (unconverted): {file_path.name}")
+            # Count silently and log the per-file detail at DEBUG only — a single summary
+            # line is emitted by load_rules(); 37 warnings at startup read like a fire.
+            self._repr_leak_skipped = getattr(self, "_repr_leak_skipped", 0) + 1
+            self.logger.debug("Skipping rule with leaked Sigma-converter repr: %s", file_path.name)
             return None
 
         # Parse filename: platform__log_source__category__rule_name.type
