@@ -65,6 +65,40 @@ def test_bypass_noprofile_alone_not_flagged():
 
 
 # ---- P2: payload-backed VR timeline row survives the cap ----
+def test_signed_task_running_staging_script_not_trusted():
+    # cmd.exe /c C:\Users\Public\payload.bat — signed shell, but launches a user-writable
+    # payload; must not be trusted by signature alone (Codex re-review P2).
+    ex = SmartExtractor()
+    row = {
+        "OSPath": "C:\\Windows\\System32\\Tasks\\Updater",
+        "Command": "cmd.exe",
+        "ExpandedCommand": "cmd.exe /c C:\\Users\\Public\\payload.bat",
+        "Signer": "(Verified) Microsoft Windows",
+    }
+    assert ex._vr_row_has_suspicious_command(row) is True
+    assert ex._vr_timeline_row_is_benign(row, "Windows.System.TaskScheduler") is False
+
+
+def test_signed_task_from_programdata_still_benign():
+    # the range's benign SSM tasks run from ProgramData — must NOT be flagged (no re-flood).
+    ex = SmartExtractor()
+    row = {
+        "OSPath": "C:\\Windows\\System32\\Tasks\\Amazon\\SSM\\Update",
+        "ExpandedCommand": "C:\\ProgramData\\Amazon\\SSM\\ssm-agent-worker.exe",
+        "Signer": "(Verified) Amazon.com",
+    }
+    assert ex._vr_row_has_suspicious_command(row) is False
+
+
+def test_embedded_ip_url_extracted_from_process_args():
+    # auditbeat/ECS Linux command lives in process.args array (Codex re-review P2).
+    ex = SmartExtractor()
+    event = {"process": {"args": ["curl", "-s", "http://10.50.1.99/x"]}}
+    iocs = ex.extract_iocs_from_elasticsearch({"events": [event]})
+    assert any(i.type == IoCType.IP and i.value == "10.50.1.99" for i in iocs)
+    assert any(i.type == IoCType.URL and "10.50.1.99" in i.value for i in iocs)
+
+
 def test_payload_task_timeline_event_is_not_info():
     ex = SmartExtractor()
     rows = [{

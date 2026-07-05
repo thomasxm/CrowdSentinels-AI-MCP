@@ -25,6 +25,35 @@ def _fresh_client(tmp):
     return get_client()
 
 
+def test_suppressed_vr_rows_techniques_not_in_report():
+    # A technique carried ONLY by benign VR rows that get suppressed by the cap must not
+    # appear in the report's techniques (else it inflates severity) — Codex re-review P2.
+    from src.clients import create_search_client
+    from src.storage.models import Severity, SourceType, TimelineEvent
+
+    tmp = tempfile.mkdtemp(prefix="obs21t-")
+    try:
+        c = _fresh_client(tmp)
+        c.create_investigation(name="T", description="", severity=Severity.HIGH)
+        inv = c.active_investigation
+        base = datetime(2026, 7, 4, 10, 0, 0, tzinfo=timezone.utc)
+        # First 15 kept benign VR rows carry T1053.005; rows 16..25 (suppressed) carry T1547.001.
+        for i in range(25):
+            tech = "T1053.005" if i < 15 else "T1547.001"
+            inv.add_timeline_event(TimelineEvent(
+                timestamp=base.replace(minute=i), event_type="Windows.System.TaskScheduler",
+                source=SourceType.VELOCIRAPTOR, tool="velociraptor_scheduled_tasks",
+                summary=f"persistence: t{i}", severity=Severity.INFO, mitre_technique=tech,
+            ))
+        sc = create_search_client("elasticsearch", verify_connection=False)
+        report = sc.generate_investigation_report([], "technique rollup", investigation_id=inv.manifest.id)
+        tids = {t.get("technique_id") for t in report.get("all_techniques", [])}
+        assert "T1053.005" in tids, "kept-row technique should be present"
+        assert "T1547.001" not in tids, "suppressed-only technique must NOT be rolled up"
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def test_report_caps_benign_vr_timeline_keeps_es():
     from src.clients import create_search_client
     from src.storage.models import Severity, SourceType, TimelineEvent

@@ -40,6 +40,14 @@ def _hit(ts, code, proc, user):
     }
 
 
+def test_events_carry_scoped_hostname_for_timeline():
+    # the hunt is scoped to one host — events (which lack host in _source here) must be
+    # stamped with it so timeline extraction doesn't record host "unknown" (Codex re-review).
+    hits = [_hit("2026-07-04T10:00:00Z", "4688", "powershell.exe", "jdoe")]
+    out = _client(hits).get_host_activity_timeline("winlogbeat-*", "WIN-DC01", "now-1h")
+    assert out["events"][0]["host"]["name"] == "WIN-DC01"
+
+
 def test_returns_summary_and_events_not_raw_timeline():
     hits = [
         _hit("2026-07-04T10:00:00Z", "4688", "powershell.exe", "jdoe"),

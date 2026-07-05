@@ -712,8 +712,9 @@ class IoCAnalysisClient(SearchClientBase):
                 timeline_signal: list[dict] = []
                 timeline_benign_vr: list[dict] = []
                 for event in investigation.timeline:
-                    if event.mitre_technique:
-                        state_technique_ids.update(self._technique_ids_in(event.mitre_technique))
+                    # NOTE: technique roll-up is deferred to the KEPT rows below — counting it
+                    # here would let a benign VR row that is later suppressed by the cap still
+                    # inflate the report's techniques and derived severity (Codex P2).
                     # Count real hosts/users toward scope (even on rows we later drop), but
                     # never let the literal "unknown" placeholder pollute affected_hosts.
                     if event.host and str(event.host).lower() != "unknown":
@@ -746,6 +747,11 @@ class IoCAnalysisClient(SearchClientBase):
                 )
                 if suppressed:
                     report["benign_vr_timeline_suppressed"] = suppressed
+                # Roll techniques up from the KEPT timeline rows only, so suppressed benign VR
+                # rows don't contribute techniques/severity the report never shows.
+                for row in report["timeline"]:
+                    if row.get("mitre_technique"):
+                        state_technique_ids.update(self._technique_ids_in(row["mitre_technique"]))
 
             # Merge the investigation's FULL stored IoC set (not just the timeline) so the report
             # reflects every IoC captured across the hunt via add_iocs_to_investigation /

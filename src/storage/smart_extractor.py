@@ -131,6 +131,11 @@ _VR_SUSPICIOUS_CMD_INDICATORS = (
     "downloadstring", "downloadfile", ".downloaddata", "webclient", "invoke-webrequest",
     "iex(", "iex ", "invoke-expression", "certutil", "bitsadmin", "mshta ", "regsvr32 /i:http",
 )
+# User-writable staging dirs: a task/autorun command that LAUNCHES a payload from one of
+# these is attacker-backed even without an encoded/download marker (e.g.
+# `cmd.exe /c C:\Users\Public\payload.bat`). Excludes ProgramData / Windows\Temp, where the
+# range's benign SSM / installer tasks legitimately run, to avoid re-flooding the case.
+_VR_COMMAND_STAGING_DIRS = ("\\users\\public\\", "\\appdata\\", "\\downloads\\", "\\users\\default\\")
 
 # Red #3 (pslist extension) — velociraptor_pslist enumerates EVERY running process, so a
 # Linux host floods the case with kernel threads and core OS daemons (a live IR captured
@@ -635,7 +640,11 @@ class SmartExtractor:
         if not isinstance(event, dict):
             return False
         blob = " ".join(str(event.get(f) or "") for f in _VR_COMMAND_FIELDS).lower()
-        return bool(blob.strip()) and any(ind in blob for ind in _VR_SUSPICIOUS_CMD_INDICATORS)
+        if not blob.strip():
+            return False
+        return any(ind in blob for ind in _VR_SUSPICIOUS_CMD_INDICATORS) or any(
+            d in blob for d in _VR_COMMAND_STAGING_DIRS
+        )
 
     @staticmethod
     def _vr_row_is_system_binary(event: dict[str, Any]) -> bool:
@@ -733,12 +742,17 @@ class SmartExtractor:
             or event.get("code")
             or self._get_nested(event, "winlog.event_id")
         )
+        # process.args (auditbeat/ECS) holds the command as an array — join it in, else a
+        # Linux `process.args=["curl","http://10.50.1.99/x"]` yields no embedded URL/IP IoC.
+        args_val = self._get_nested_list(event, "process.args")
+        args_str = " ".join(str(a) for a in args_val) if isinstance(args_val, list) else ""
         content = " ".join(
             part
             for part in (
                 event.get("message"),
                 self._get_nested(event, "process.command_line"),
                 self._get_nested(event, "winlog.event_data.CommandLine"),
+                args_str,
             )
             if part and isinstance(part, str)
         )

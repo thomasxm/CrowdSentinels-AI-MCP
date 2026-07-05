@@ -544,6 +544,8 @@ class ThreatHuntingClient(SearchClientBase):
                 "@timestamp",
                 "event.code",
                 "event.action",
+                "host.name",
+                "host.hostname",
                 "user.name",
                 "process.name",
                 "process.executable",
@@ -562,6 +564,11 @@ class ThreatHuntingClient(SearchClientBase):
             # under "events" (auto-capture and timeline extraction both read
             # results["events"]) instead of hard-truncating a 1000-hit raw dump.
             events = [hit.get("_source", hit) for hit in result["hits"]["hits"]]
+            # The hunt is scoped to one host — guarantee every event carries it so timeline
+            # extraction never records host "unknown" (some rows omit host.name).
+            for ev in events:
+                if isinstance(ev, dict) and not (ev.get("host") or {}).get("name"):
+                    ev.setdefault("host", {})["name"] = hostname
             return {
                 "hostname": hostname,
                 "timeframe": {"start": start_time, "end": end_time},
