@@ -105,29 +105,97 @@ def _sanitize_result_scope(value: str) -> str:
     return value
 
 
-def _sanitize_parameters(value: str) -> str:
-    """Sanitize a VQL env dict parameters string.
+_PARAM_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
-    Validates that the string consists of comma-separated key='value' pairs
-    where keys are identifiers and values are single-quoted strings containing
-    only safe characters. Rejects anything that could inject VQL.
 
-    Examples of valid input:
-        "ProcessRegex='.'"
-        "IPRegex='.',PortRegex='^443$'"
-        ""  (empty)
+def _split_params(value: str) -> list[str]:
+    """Split a parameters string into key=value pairs on top-level commas only.
+
+    A comma is a pair separator *unless* it sits inside a single-quoted span or
+    inside a ``{}`` brace-expansion — so both ``Glob='/tmp/{a,b,c}'`` and the
+    unquoted ``Glob=/tmp/{a,b,c}`` survive as a single pair. This is what makes
+    multi-path FileFinder globs expressible.
     """
-    if not value:
-        return value
-    # Each parameter must be: identifier = 'safe_value'
-    # Split on comma, validate each pair
-    for pair in value.split(","):
-        pair = pair.strip()
-        if not pair:
+    parts: list[str] = []
+    buf: list[str] = []
+    in_quote = False
+    depth = 0
+    for ch in value:
+        if ch == "'":
+            in_quote = not in_quote
+            buf.append(ch)
+        elif ch == "{" and not in_quote:
+            depth += 1
+            buf.append(ch)
+        elif ch == "}" and not in_quote and depth > 0:
+            depth -= 1
+            buf.append(ch)
+        elif ch == "," and not in_quote and depth == 0:
+            parts.append("".join(buf))
+            buf = []
+        else:
+            buf.append(ch)
+    parts.append("".join(buf))
+    return parts
+
+
+def _vql_escape(value: str) -> str:
+    r"""Escape a raw value for inclusion in a VQL single-quoted string literal.
+
+    VQL honours Go-style escapes inside single quotes (verified live against the
+    Velociraptor engine): ``\\`` -> ``\`` and ``\'`` -> ``'``. Escaping backslash
+    first, then the quote, guarantees the value cannot terminate the literal
+    early — the only two breakout characters are both neutralised. Windows paths
+    (``C:\Users\*``) and apostrophes both round-trip faithfully.
+    """
+    return value.replace("\\", "\\\\").replace("'", "\\'")
+
+
+def _sanitize_parameters(value: str) -> str:
+    """Normalise an artifact ``parameters`` string into a VQL-safe env spec.
+
+    Accepts forgiving, human/LLM-friendly input and rebuilds the canonical
+    ``key='value'`` form itself, so callers never have to hand-write VQL string
+    syntax:
+
+      * bare ``key=value`` or quoted ``key='value'`` are both accepted
+      * values may contain commas, braces, backslashes and spaces
+        (``Glob=/tmp/{a,b,c}``, ``Glob=C:\\Users\\*``)
+      * embedded single quotes are escaped, not rejected — injection-safe
+
+    Returns the inner env string for ``dict({...})`` (empty string for no
+    parameters). Raises ``ValueError`` only on structurally invalid input
+    (a fragment with no ``=`` or a non-identifier key).
+
+    Examples:
+        "ProcessRegex=."                         -> "ProcessRegex='.'"
+        "IPRegex=.,PortRegex='^443$'"            -> "IPRegex='.',PortRegex='^443$'"
+        "SearchFilesGlob=/tmp/{a,b,c}"           -> "SearchFilesGlob='/tmp/{a,b,c}'"
+        ""                                       -> ""
+    """
+    if not value or not value.strip():
+        return ""
+
+    rebuilt: list[str] = []
+    for part in _split_params(value):
+        part = part.strip()
+        if not part:
             continue
-        if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*='[^']*'$", pair):
-            raise ValueError(f"Invalid parameter format: {pair!r}. Expected key='value' with no embedded quotes.")
-    return value
+        if "=" not in part:
+            raise ValueError(
+                f"Invalid parameter {part!r}: expected key=value (e.g. SearchFilesGlob=/tmp/* — quotes optional)."
+            )
+        key, _, val = part.partition("=")
+        key = key.strip()
+        val = val.strip()
+        if not _PARAM_KEY_RE.match(key):
+            raise ValueError(f"Invalid parameter key {key!r}: keys must be identifiers.")
+        # Strip one optional layer of caller-supplied single quotes, then
+        # re-quote with our own escaping so the value is always VQL-safe.
+        if len(val) >= 2 and val[0] == "'" and val[-1] == "'":
+            val = val[1:-1]
+        rebuilt.append(f"{key}='{_vql_escape(val)}'")
+    return ",".join(rebuilt)
 
 
 def _sanitize_drive(value: str) -> str:
@@ -322,8 +390,7 @@ class VelociraptorClient:
             return await asyncio.wait_for(self.run_vql(vql), timeout=timeout)
         except (asyncio.TimeoutError, TimeoutError):
             logger.warning(
-                "collect_realtime timed out after %ss (artifact=%s, client=%s); "
-                "returning empty result.",
+                "collect_realtime timed out after %ss (artifact=%s, client=%s); returning empty result.",
                 timeout,
                 artifact,
                 client_id,

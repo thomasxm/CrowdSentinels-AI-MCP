@@ -23,9 +23,25 @@ logger = logging.getLogger(__name__)
 
 # Fields a bulk-artefact row (shimcache/amcache/tasks/autoruns) may carry a name/path in.
 _VR_NAME_FIELDS = (
-    "Name", "EntryName", "OriginalFileName", "Path", "EntryPath", "OSPath", "FullPath",
-    "Exe", "Binary", "Image Path", "ImagePath", "Command", "ExpandedCommand", "Arguments",
-    "Launch String", "CommandLine", "Entry Location", "Key", "DisplayName",
+    "Name",
+    "EntryName",
+    "OriginalFileName",
+    "Path",
+    "EntryPath",
+    "OSPath",
+    "FullPath",
+    "Exe",
+    "Binary",
+    "Image Path",
+    "ImagePath",
+    "Command",
+    "ExpandedCommand",
+    "Arguments",
+    "Launch String",
+    "CommandLine",
+    "Entry Location",
+    "Key",
+    "DisplayName",
 )
 
 
@@ -50,6 +66,7 @@ def _filter_vr_rows_by_name(rows: list[dict[str, Any]], name_filter: str) -> lis
         if any(row.get(f) and pattern.search(str(row.get(f))) for f in _VR_NAME_FIELDS):
             out.append(row)
     return out
+
 
 VELOCIRAPTOR_GUIDE = """
 # Velociraptor Endpoint Forensics Guide
@@ -720,7 +737,7 @@ class VelociraptorTools:
             artifact: str,
             parameters: str = "",
         ) -> dict:
-            """
+            r"""
             Start a generic Velociraptor artifact collection.
 
             Use this for artifacts not covered by the specialized tools.
@@ -729,13 +746,28 @@ class VelociraptorTools:
             Args:
                 client_id: Velociraptor client ID.
                 artifact: Artifact name (e.g. 'Windows.KapeFiles.Targets').
-                parameters: Comma-separated key='value' pairs for the artifact.
+                parameters: Comma-separated key=value pairs for the artifact.
+                    Quotes are OPTIONAL — pass the literal value. Values may
+                    contain commas, braces and backslashes; multi-path
+                    brace-expansion globs work. Examples:
+                      "SearchFilesGlob=/tmp/*"
+                      "SearchFilesGlob=/tmp/{.cache.bin,.sysinfo.cache}"
+                      "SearchFilesGlob=C:\\Users\\*\\*.ps1,Recursive=Y"
 
             Returns:
                 Flow metadata including flow_id and artifact specs.
             """
             client = tools_instance._get_client()
-            results = await client.start_collection(client_id, artifact, parameters)
+            try:
+                results = await client.start_collection(client_id, artifact, parameters)
+            except ValueError as exc:
+                return {
+                    "error": str(exc),
+                    "hint": (
+                        "parameters take comma-separated key=value pairs; quotes are optional "
+                        "(e.g. SearchFilesGlob=/tmp/{a,b,c})."
+                    ),
+                }
             if not results:
                 return {"error": f"Failed to start collection for {artifact}"}
             return results[0] if isinstance(results, list) else results
