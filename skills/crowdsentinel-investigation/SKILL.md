@@ -110,8 +110,8 @@ otherwise **osquery is the fallback for the same step — do not skip it**.
 | `endpoint_to_siem_pivot`, `endpoint_hunt_from_ioc` | Pivot endpoint IoCs back into Elastic (VR) |
 
 **LIVE state ≠ what HAPPENED — collect retrospective execution evidence, not just `pslist`.**
-`pslist`/`netstat` only show what is alive RIGHT NOW. An ephemeral or cleaned attack (ART atomics
-exit in seconds; persistence is reverted; AV may quarantine the binary) leaves NOTHING in live
+`pslist`/`netstat` only show what is alive RIGHT NOW. An ephemeral or cleaned attack (payloads that
+run and exit in seconds; persistence reverted; AV-quarantined binaries) leaves NOTHING in live
 state — so a "clean live host" is NOT "nothing happened". For WHAT EXECUTED, hunt the SIEM and
 collect VR's forensic artifacts:
 
@@ -183,7 +183,9 @@ reporting is not a reason to stop hunting.
 | "This is a simple query, no analysis needed" | ALL queries benefit from analysis tools |
 | "I'll present findings now" | Use `generate_investigation_report` first |
 | "Quick hunt — I'll skip the report" | Law 1: `generate_investigation_report` (with executive summary + summary) is required for EVERY investigation — no exceptions |
-| "This looks like range / test activity" | Investigate it as a REAL intrusion until excluded. Recent live-host (auditbeat) process chains — downloads, base64→shell, /etc/shadow reads, service/cron writes — are in scope, not noise |
+| "This looks like test / simulated activity" | Investigate it as a REAL intrusion until excluded. Recent live-host process chains — downloads, base64→shell, /etc/shadow reads, service/cron/Run-key writes — are in scope, not noise |
+| "That new autostart (cron / systemd unit / .bashrc / Run key / scheduled task) is named like a real service — looks legit" | It is PERSISTENCE until proven otherwise. Adversaries deliberately name persistence after legitimate services/daemons to blend in (masquerading, T1036). Judge it by the WRITE TIMESTAMP (created during the suspicious window?) and the CONTENT, not the name. An autostart created mid-intrusion is in scope even if it looks like an OS component |
+| "Telemetry shows 0 outbound connections → no C2 / exfil" | Your process/file telemetry may not record network connections at all — "no connection events" ≠ no C2/exfil. Also hunt EGRESS COMMAND LINES (curl / wget / nc / certutil / Invoke-WebRequest to an external, non-RFC1918 host) and any network-category events. An external download/upload command IS the C2/exfil evidence even with no socket event |
 
 ## Correct Workflow Example
 
@@ -227,9 +229,10 @@ the high-signal Linux index and use osquery for endpoint validation:
 
 ```python
 # Step 1: Enumerate indices/hosts FIRST, then hunt the richest Linux index.
-# Hunt the BEHAVIOUR, not tool names. Range attack telemetry is intentionally de-labelled (the
-# kill-chain generator strips "atomic"/ART/ATT&CK-ID strings so it reads like a real intrusion) —
-# so do NOT grep for *atomic*; it will match nothing. Hunt what an intrusion actually does:
+# Hunt the BEHAVIOUR, not tool names: real malware rarely labels itself in a way you can rely on,
+# so grepping for framework strings ("atomic" / "mimikatz" / "metasploit" / bare ATT&CK IDs) often
+# matches nothing in a real compromise — a cheap signature pass is fine, but its ABSENCE is not
+# "clean". Hunt what an intrusion actually DOES:
 results = threat_hunt_search(
     index="auditbeat-*",
     query=('process.name:(curl OR wget) AND process.args:*http* '          # ingress download
@@ -257,7 +260,7 @@ timeline = build_unified_timeline()    # no VR required
 
 # Step 5: Report only once the loop is closed
 report = generate_investigation_report(
-    analysis_results=[analysis], investigation_context="Linux ART chain", investigation_id="INV-..."
+    analysis_results=[analysis], investigation_context="Linux intrusion", investigation_id="INV-..."
 )
 ```
 
