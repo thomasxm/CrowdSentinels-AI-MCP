@@ -106,35 +106,42 @@ def _sanitize_result_scope(value: str) -> str:
 
 
 _PARAM_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+# A top-level comma is a pair separator only when the NEXT token is another
+# `key=` — this is what makes the split robust to punctuation inside a value.
+_NEXT_KEY_RE = re.compile(r"\s*[A-Za-z_][A-Za-z0-9_]*\s*=")
 
 
 def _split_params(value: str) -> list[str]:
-    """Split a parameters string into key=value pairs on top-level commas only.
+    r"""Split a parameters string into key=value pairs on top-level commas only.
 
-    A comma is a pair separator *unless* it sits inside a single-quoted span or
-    inside a ``{}`` brace-expansion — so both ``Glob='/tmp/{a,b,c}'`` and the
-    unquoted ``Glob=/tmp/{a,b,c}`` survive as a single pair. This is what makes
-    multi-path FileFinder globs expressible.
+    A comma separates pairs ONLY when it is outside a ``{}`` brace-expansion AND
+    is immediately followed by another ``key=`` token. That keeps multi-path
+    brace globs (``Glob=/tmp/{a,b,c}``) intact and — unlike single-quote
+    tracking — is NOT fooled by a literal apostrophe inside a value: a Windows
+    path like ``C:\Users\O'Brien\*`` no longer swallows the parameter that
+    follows it. (A quoted value whose literal content contains ``,key=`` is the
+    only case this splits that the old tracker did not — a contrived input we
+    accept in exchange for correct apostrophe handling.)
     """
     parts: list[str] = []
     buf: list[str] = []
-    in_quote = False
     depth = 0
-    for ch in value:
-        if ch == "'":
-            in_quote = not in_quote
-            buf.append(ch)
-        elif ch == "{" and not in_quote:
+    i = 0
+    n = len(value)
+    while i < n:
+        ch = value[i]
+        if ch == "{":
             depth += 1
             buf.append(ch)
-        elif ch == "}" and not in_quote and depth > 0:
+        elif ch == "}" and depth > 0:
             depth -= 1
             buf.append(ch)
-        elif ch == "," and not in_quote and depth == 0:
+        elif ch == "," and depth == 0 and _NEXT_KEY_RE.match(value, i + 1):
             parts.append("".join(buf))
             buf = []
         else:
             buf.append(ch)
+        i += 1
     parts.append("".join(buf))
     return parts
 

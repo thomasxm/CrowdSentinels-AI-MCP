@@ -134,3 +134,27 @@ def test_split_params_respects_quotes_and_braces():
     assert _split_params("g='/x/{a,b}'") == ["g='/x/{a,b}'"]
     assert _split_params("g=/x/{a,b,c}") == ["g=/x/{a,b,c}"]
     assert _split_params("g=/x/{a,b},h=2") == ["g=/x/{a,b}", "h=2"]
+
+
+# --- apostrophe / punctuation in values (Codex PR #18 P2) ------------------
+
+
+def test_apostrophe_in_value_does_not_swallow_following_param():
+    # A literal apostrophe in a Windows path used to flip quote-tracking so the
+    # trailing parameter was absorbed into the glob value and the collection ran
+    # with the wrong env — silently. The value must round-trip and Recursive=Y
+    # must survive as its own parameter.
+    out = _sanitize_parameters(r"SearchFilesGlob=C:\Users\O'Brien\*,Recursive=Y")
+    pairs = _split_params(out)
+    assert [p.partition("=")[0] for p in pairs] == ["SearchFilesGlob", "Recursive"]
+    assert _vql_unescape(pairs[0].partition("=")[2][1:-1]) == r"C:\Users\O'Brien\*"
+    assert pairs[1] == "Recursive='Y'"
+
+
+def test_split_params_splits_only_before_a_key():
+    # apostrophe mid-value no longer merges the following key=value
+    assert _split_params(r"g=C:\Users\O'Brien\*,h=2") == [r"g=C:\Users\O'Brien\*", "h=2"]
+    # a comma NOT followed by key= stays inside the value (bare CSV-ish value)
+    assert _split_params("g=a,b,c") == ["g=a,b,c"]
+    # '=' inside a brace glob is preserved; the top-level comma still splits
+    assert _split_params("g=/x/{a=1,b=2},h=3") == ["g=/x/{a=1,b=2}", "h=3"]
