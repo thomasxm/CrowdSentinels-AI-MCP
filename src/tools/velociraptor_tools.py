@@ -18,6 +18,7 @@ from src.clients.velociraptor_client import (
     _sanitize_regex,
 )
 from src.storage.auto_capture import auto_capture_velociraptor_results
+from src.utils.response_handler import slim_velociraptor_event
 
 logger = logging.getLogger(__name__)
 
@@ -196,10 +197,18 @@ class VelociraptorTools:
         return self._client
 
     def _wrap_results(self, results: list[dict[str, Any]], tool_name: str, description: str) -> dict[str, Any]:
-        """Wrap raw Velociraptor results into a standard dict for auto-capture."""
+        """Wrap raw Velociraptor results into a standard dict for auto-capture.
+
+        Rows are slimmed of known bloat (duplicated ChildrenTree, zero-filled
+        Times/MemoryInfo, redundant MD5/SHA1) BEFORE wrapping so a normal host's
+        full process/socket list fits under the response-size cap instead of
+        being silently truncated. Slimming preserves every huntable field, so
+        downstream IoC/timeline auto-capture is unaffected.
+        """
+        slimmed = [slim_velociraptor_event(row) for row in results]
         wrapped = {
-            "events": results,
-            "total_hits": len(results),
+            "events": slimmed,
+            "total_hits": len(slimmed),
             "source": "velociraptor",
             "tool": tool_name,
         }
@@ -291,6 +300,19 @@ class VelociraptorTools:
 
             if os_type.lower() == "linux":
                 artifact = "Linux.Sys.Pslist"
+                if Fields == "*":
+                    # Linux.Sys.Pslist returns a full Hash{MD5,SHA1,SHA256} dict plus
+                    # RSS/CreatedTime per row; the wide default overflowed the 32KB cap and
+                    # silently dropped ~65/115 processes on a normal host. Project to the
+                    # essential columns so the WHOLE list fits — a process *listing* must be
+                    # complete (an attacker row must never hide in the truncated tail).
+                    # Hashes are intentionally omitted (like the Windows pslist default,
+                    # which ships Authenticode.Trusted, not a hash): live-verified that
+                    # keeping SHA256 pushed a 114-proc host to 35KB -> 100/114, whereas
+                    # without it all 114 fit. Pull hashes targeted (amcache) when needed.
+                    # Linux pslist feeds no timeline; its IoCs come from Name/Exe/
+                    # CommandLine/Username — all preserved here.
+                    Fields = "Pid,Ppid,Name,CommandLine,Exe,Username,Deleted"
             else:
                 artifact = "Windows.System.Pslist"
                 if Fields == "*":
@@ -334,6 +356,18 @@ class VelociraptorTools:
             if os_type.lower() == "linux":
                 artifact = "Linux.Network.NetstatEnriched"
                 result_scope = ""
+                if Fields == "*":
+                    # Each Linux.Network.NetstatEnriched row carries a full ProcInfo dict AND
+                    # a ChildrenTree that DUPLICATES it, plus zero-filled Times/MemoryInfo —
+                    # ~2.3KB/row, so a normal host overflowed 32KB and dropped 15/25
+                    # connections. Flatten the process fields and drop the duplicate tree;
+                    # flattening also lets IoC auto-capture see the process Name/CommandLine,
+                    # which were nested under ProcInfo and never captured before.
+                    Fields = (
+                        "Pid,Status,Laddr,Lport,Raddr,Rport,"
+                        "ProcInfo.Name AS Name,ProcInfo.CommandLine AS CommandLine,"
+                        "ProcInfo.Username AS Username,ProcInfo.Exe AS Exe,CallChain"
+                    )
                 parameters = (
                     f"IPRegex='{IPRegex}',"
                     f"PortRegex='{PortRegex}',"
