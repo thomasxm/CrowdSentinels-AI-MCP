@@ -174,6 +174,40 @@ def slim_event(event: dict) -> dict:
     return slim
 
 
+# Velociraptor row keys that are pure bloat/duplication and carry no huntable signal.
+# Dropping them keeps every forensic field (Name/CommandLine/Exe/User/IPs/timestamps)
+# while cutting row size enough that a normal host's process/connection list fits under
+# the response cap instead of being silently truncated away.
+_VR_ROW_DROP_KEYS = ("ChildrenTree",)  # exact duplicate of ProcInfo/CallChain
+_VR_PROCINFO_DROP_KEYS = ("Times", "MemoryInfo")  # zero-filled cpu/mem sub-dicts
+
+
+def slim_velociraptor_event(event: dict) -> dict:
+    """Drop known-bloat keys from a Velociraptor result row (immutably).
+
+    Removes the ``ChildrenTree`` duplicate, the zero-filled ``Times``/``MemoryInfo``
+    sub-dicts inside ``ProcInfo``, and collapses a full ``Hash{MD5,SHA1,SHA256}``
+    dict to SHA256 only. Every huntable field (process name, command line, exe,
+    user, Laddr/Raddr, timestamps) is preserved, so IoC/timeline extraction is
+    unaffected — this ONLY shrinks the payload so fewer rows get truncated away.
+    Non-dict input, and rows without any of these keys, are returned unchanged.
+    """
+    if not isinstance(event, dict):
+        return event
+    slim: dict = {}
+    for key, value in event.items():
+        if key in _VR_ROW_DROP_KEYS:
+            continue
+        if key == "ProcInfo" and isinstance(value, dict):
+            slim[key] = {k: v for k, v in value.items() if k not in _VR_PROCINFO_DROP_KEYS}
+        elif key == "Hash" and isinstance(value, dict):
+            sha = value.get("SHA256") or value.get("SHA-256")
+            slim[key] = {"SHA256": sha} if sha else value
+        else:
+            slim[key] = value
+    return slim
+
+
 def summarize_events_response(response: dict, max_events: int = MAX_HITS_DEFAULT) -> dict:
     """
     Summarize MCP tool response that uses 'events' format.
@@ -340,7 +374,11 @@ def limit_response_size(response: Any, max_chars: int = MAX_RESPONSE_CHARS) -> d
         # large Velociraptor/osquery forensic results).
         elif isinstance(response, dict) and "events" in response:
             total_events = len(response["events"])
-            for cap in (50, 25, 10, 5, 2, 1):
+            # Try large caps first: a normal host's full process/socket list (100+ rows)
+            # should come back WHOLE once rows are slimmed, instead of being clamped to 50
+            # and hiding attacker rows in the dropped tail. Steps stay fine-grained so a
+            # genuinely huge host still lands just under the size limit.
+            for cap in (500, 300, 200, 150, 100, 75, 50, 25, 10, 5, 2, 1):
                 summarized = summarize_events_response(response, max_events=cap)
                 summarized_str = json.dumps(summarized, default=str, indent=2)
                 if len(summarized_str) <= max_chars or cap == 1:
@@ -364,8 +402,10 @@ def limit_response_size(response: Any, max_chars: int = MAX_RESPONSE_CHARS) -> d
         # the "hits" nor "events" branch, so without this they fell through to string
         # truncation — a JSON blob cut mid-array, unparseable. Drop rows while keeping the
         # columns and structure intact, same idea as the events branch.
-        elif isinstance(response, dict) and "columns" in response and (
-            isinstance(response.get("results"), list) or isinstance(response.get("values"), list)
+        elif (
+            isinstance(response, dict)
+            and "columns" in response
+            and (isinstance(response.get("results"), list) or isinstance(response.get("values"), list))
         ):
             rows_key = "results" if isinstance(response.get("results"), list) else "values"
             total_rows = len(response[rows_key])
@@ -395,7 +435,9 @@ def limit_response_size(response: Any, max_chars: int = MAX_RESPONSE_CHARS) -> d
         # parseable dict.
         elif isinstance(response, dict) and isinstance(response.get("sample_results"), list):
             slim_rows = [
-                {k: v for k, v in row.items() if v is not None} for row in response["sample_results"] if isinstance(row, dict)
+                {k: v for k, v in row.items() if v is not None}
+                for row in response["sample_results"]
+                if isinstance(row, dict)
             ]
             total_rows = len(response["sample_results"])
             for cap in (50, 25, 10, 5, 2, 1):

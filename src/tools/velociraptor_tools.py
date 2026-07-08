@@ -18,14 +18,31 @@ from src.clients.velociraptor_client import (
     _sanitize_regex,
 )
 from src.storage.auto_capture import auto_capture_velociraptor_results
+from src.utils.response_handler import slim_velociraptor_event
 
 logger = logging.getLogger(__name__)
 
 # Fields a bulk-artefact row (shimcache/amcache/tasks/autoruns) may carry a name/path in.
 _VR_NAME_FIELDS = (
-    "Name", "EntryName", "OriginalFileName", "Path", "EntryPath", "OSPath", "FullPath",
-    "Exe", "Binary", "Image Path", "ImagePath", "Command", "ExpandedCommand", "Arguments",
-    "Launch String", "CommandLine", "Entry Location", "Key", "DisplayName",
+    "Name",
+    "EntryName",
+    "OriginalFileName",
+    "Path",
+    "EntryPath",
+    "OSPath",
+    "FullPath",
+    "Exe",
+    "Binary",
+    "Image Path",
+    "ImagePath",
+    "Command",
+    "ExpandedCommand",
+    "Arguments",
+    "Launch String",
+    "CommandLine",
+    "Entry Location",
+    "Key",
+    "DisplayName",
 )
 
 
@@ -50,6 +67,7 @@ def _filter_vr_rows_by_name(rows: list[dict[str, Any]], name_filter: str) -> lis
         if any(row.get(f) and pattern.search(str(row.get(f))) for f in _VR_NAME_FIELDS):
             out.append(row)
     return out
+
 
 VELOCIRAPTOR_GUIDE = """
 # Velociraptor Endpoint Forensics Guide
@@ -179,10 +197,18 @@ class VelociraptorTools:
         return self._client
 
     def _wrap_results(self, results: list[dict[str, Any]], tool_name: str, description: str) -> dict[str, Any]:
-        """Wrap raw Velociraptor results into a standard dict for auto-capture."""
+        """Wrap raw Velociraptor results into a standard dict for auto-capture.
+
+        Rows are slimmed of known bloat (duplicated ChildrenTree, zero-filled
+        Times/MemoryInfo, redundant MD5/SHA1) BEFORE wrapping so a normal host's
+        full process/socket list fits under the response-size cap instead of
+        being silently truncated. Slimming preserves every huntable field, so
+        downstream IoC/timeline auto-capture is unaffected.
+        """
+        slimmed = [slim_velociraptor_event(row) for row in results]
         wrapped = {
-            "events": results,
-            "total_hits": len(results),
+            "events": slimmed,
+            "total_hits": len(slimmed),
             "source": "velociraptor",
             "tool": tool_name,
         }
@@ -274,6 +300,19 @@ class VelociraptorTools:
 
             if os_type.lower() == "linux":
                 artifact = "Linux.Sys.Pslist"
+                if Fields == "*":
+                    # Linux.Sys.Pslist returns a full Hash{MD5,SHA1,SHA256} dict plus
+                    # RSS/CreatedTime per row; the wide default overflowed the 32KB cap and
+                    # silently dropped ~65/115 processes on a normal host. Project to the
+                    # essential columns so the WHOLE list fits — a process *listing* must be
+                    # complete (an attacker row must never hide in the truncated tail).
+                    # Hashes are intentionally omitted (like the Windows pslist default,
+                    # which ships Authenticode.Trusted, not a hash): live-verified that
+                    # keeping SHA256 pushed a 114-proc host to 35KB -> 100/114, whereas
+                    # without it all 114 fit. Pull hashes targeted (amcache) when needed.
+                    # Linux pslist feeds no timeline; its IoCs come from Name/Exe/
+                    # CommandLine/Username — all preserved here.
+                    Fields = "Pid,Ppid,Name,CommandLine,Exe,Username,Deleted"
             else:
                 artifact = "Windows.System.Pslist"
                 if Fields == "*":
@@ -317,6 +356,18 @@ class VelociraptorTools:
             if os_type.lower() == "linux":
                 artifact = "Linux.Network.NetstatEnriched"
                 result_scope = ""
+                if Fields == "*":
+                    # Each Linux.Network.NetstatEnriched row carries a full ProcInfo dict AND
+                    # a ChildrenTree that DUPLICATES it, plus zero-filled Times/MemoryInfo —
+                    # ~2.3KB/row, so a normal host overflowed 32KB and dropped 15/25
+                    # connections. Flatten the process fields and drop the duplicate tree;
+                    # flattening also lets IoC auto-capture see the process Name/CommandLine,
+                    # which were nested under ProcInfo and never captured before.
+                    Fields = (
+                        "Pid,Status,Laddr,Lport,Raddr,Rport,"
+                        "ProcInfo.Name AS Name,ProcInfo.CommandLine AS CommandLine,"
+                        "ProcInfo.Username AS Username,ProcInfo.Exe AS Exe,CallChain"
+                    )
                 parameters = (
                     f"IPRegex='{IPRegex}',"
                     f"PortRegex='{PortRegex}',"
@@ -720,7 +771,7 @@ class VelociraptorTools:
             artifact: str,
             parameters: str = "",
         ) -> dict:
-            """
+            r"""
             Start a generic Velociraptor artifact collection.
 
             Use this for artifacts not covered by the specialized tools.
@@ -729,13 +780,28 @@ class VelociraptorTools:
             Args:
                 client_id: Velociraptor client ID.
                 artifact: Artifact name (e.g. 'Windows.KapeFiles.Targets').
-                parameters: Comma-separated key='value' pairs for the artifact.
+                parameters: Comma-separated key=value pairs for the artifact.
+                    Quotes are OPTIONAL — pass the literal value. Values may
+                    contain commas, braces and backslashes; multi-path
+                    brace-expansion globs work. Examples:
+                      "SearchFilesGlob=/tmp/*"
+                      "SearchFilesGlob=/tmp/{.cache.bin,.sysinfo.cache}"
+                      "SearchFilesGlob=C:\\Users\\*\\*.ps1,Recursive=Y"
 
             Returns:
                 Flow metadata including flow_id and artifact specs.
             """
             client = tools_instance._get_client()
-            results = await client.start_collection(client_id, artifact, parameters)
+            try:
+                results = await client.start_collection(client_id, artifact, parameters)
+            except ValueError as exc:
+                return {
+                    "error": str(exc),
+                    "hint": (
+                        "parameters take comma-separated key=value pairs; quotes are optional "
+                        "(e.g. SearchFilesGlob=/tmp/{a,b,c})."
+                    ),
+                }
             if not results:
                 return {"error": f"Failed to start collection for {artifact}"}
             return results[0] if isinstance(results, list) else results

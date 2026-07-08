@@ -1,0 +1,70 @@
+{
+  "name": "Zeek / Corelight (network security monitor)",
+  "schema_id": "zeek",
+  "source_type": "ecs",
+  "description": "Zeek (Bro) / Corelight network logs normalised to ECS — conn, dns, http, ssl. Event type is carried in event.dataset (e.g. zeek.conn).",
+  "index_patterns": ["zeek-*", "corelight-*"],
+  "field_prefix": "",
+  "timestamp_field": "@timestamp",
+  "host_field": "host.name",
+  "event_code_field": "event.dataset",
+  "event_code_alternatives": ["event.action"],
+  "common_fields": {
+    "hostname": "host.name",
+    "timestamp": "@timestamp",
+    "source_ip": "source.ip",
+    "destination_ip": "destination.ip",
+    "community_id": "network.community_id",
+    "uid": "zeek.session_id"
+  },
+  "event_types": {
+    "connection": {
+      "event_code": "zeek.connection",
+      "description": "Network connection (conn.log)",
+      "category": "network",
+      "fields": {
+        "source_ip": "source.ip",
+        "source_port": "source.port",
+        "destination_ip": "destination.ip",
+        "destination_port": "destination.port",
+        "transport": "network.transport",
+        "bytes": "network.bytes",
+        "conn_state": "zeek.connection.state",
+        "community_id": "network.community_id"
+      }
+    },
+    "dns": {
+      "event_code": "zeek.dns",
+      "description": "DNS query (dns.log)",
+      "category": "network",
+      "fields": {
+        "dns_question": "dns.question.name",
+        "dns_answer": "dns.answers.data",
+        "destination_ip": "destination.ip"
+      }
+    },
+    "http": {
+      "event_code": "zeek.http",
+      "description": "HTTP transaction (http.log)",
+      "category": "network",
+      "fields": {
+        "url": "url.original",
+        "host": "url.domain",
+        "http_method": "http.request.method",
+        "status_code": "http.response.status_code",
+        "user_agent": "user_agent.original"
+      }
+    },
+    "ssl": {
+      "event_code": "zeek.ssl",
+      "description": "TLS/SSL handshake (ssl.log)",
+      "category": "network",
+      "fields": {
+        "server_name": "zeek.ssl.server_name",
+        "ja3": "tls.client.ja3",
+        "ja3s": "tls.server.ja3s",
+        "destination_ip": "destination.ip"
+      }
+    }
+  }
+}

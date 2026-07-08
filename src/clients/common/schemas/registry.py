@@ -310,3 +310,22 @@ class SchemaResolver:
         """Clear the schema resolution cache."""
         self._cache.clear()
         logger.debug("Schema resolution cache cleared")
+
+
+# --- Data-driven schemas -------------------------------------------------------
+# Register file-based schema definitions (defs/*.json plus any dir in
+# CROWDSENTINEL_SCHEMA_DIR) AFTER the curated Python built-ins above, so a new
+# log-source feed is a new file rather than new code. Loading is best-effort:
+# a bad file is logged and skipped, and a total failure never breaks import.
+def _load_file_schemas() -> None:
+    try:
+        from .loader import register_file_schemas
+
+        loaded = register_file_schemas(register_schema, set(SCHEMA_REGISTRY.keys()))
+        if loaded:
+            logger.info("Registered %d file-based schema(s): %s", len(loaded), ", ".join(loaded))
+    except Exception as exc:  # noqa: BLE001 — schema loading must never break start-up
+        logger.warning("File-based schema loading failed: %s", exc)
+
+
+_load_file_schemas()

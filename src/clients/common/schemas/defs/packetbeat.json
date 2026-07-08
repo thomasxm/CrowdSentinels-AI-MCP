@@ -1,0 +1,71 @@
+{
+  "name": "Packetbeat (network flows)",
+  "schema_id": "packetbeat",
+  "source_type": "ecs",
+  "description": "Elastic Packetbeat network telemetry (flows, DNS, HTTP, TLS) in ECS. Fields are at root level; event type is carried in the `type` field.",
+  "index_patterns": ["packetbeat-*", ".ds-packetbeat-*"],
+  "field_prefix": "",
+  "timestamp_field": "@timestamp",
+  "host_field": "host.name",
+  "event_code_field": "type",
+  "event_code_alternatives": ["network.protocol", "event.dataset"],
+  "common_fields": {
+    "hostname": "host.name",
+    "timestamp": "@timestamp",
+    "source_ip": "source.ip",
+    "destination_ip": "destination.ip",
+    "community_id": "network.community_id"
+  },
+  "event_types": {
+    "network_flow": {
+      "event_code": "flow",
+      "description": "Network flow record (5-tuple + byte/packet counts)",
+      "category": "network",
+      "fields": {
+        "source_ip": "source.ip",
+        "source_port": "source.port",
+        "destination_ip": "destination.ip",
+        "destination_port": "destination.port",
+        "transport": "network.transport",
+        "bytes": "network.bytes",
+        "packets": "network.packets",
+        "community_id": "network.community_id"
+      }
+    },
+    "dns": {
+      "event_code": "dns",
+      "description": "DNS query/response",
+      "category": "network",
+      "fields": {
+        "dns_question": "dns.question.name",
+        "dns_answer": "dns.answers.data",
+        "dns_type": "dns.question.type",
+        "destination_ip": "destination.ip"
+      }
+    },
+    "http": {
+      "event_code": "http",
+      "description": "HTTP request/response",
+      "category": "network",
+      "fields": {
+        "url": "url.full",
+        "host": "url.domain",
+        "http_method": "http.request.method",
+        "status_code": "http.response.status_code",
+        "user_agent": "user_agent.original",
+        "destination_ip": "destination.ip"
+      }
+    },
+    "tls": {
+      "event_code": "tls",
+      "description": "TLS handshake (SNI / JA3)",
+      "category": "network",
+      "fields": {
+        "server_name": "tls.client.server_name",
+        "ja3": "tls.client.ja3",
+        "ja3s": "tls.server.ja3s",
+        "destination_ip": "destination.ip"
+      }
+    }
+  }
+}
