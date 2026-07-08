@@ -1,0 +1,56 @@
+{
+  "name": "Filebeat system module (syslog/auth)",
+  "schema_id": "filebeat_system",
+  "source_type": "ecs",
+  "description": "Linux syslog and authentication logs shipped by the Filebeat `system` module, normalised to ECS. Auth events (sshd, sudo) carry user/source.ip; the event is identified by event.action.",
+  "index_patterns": ["filebeat-*", ".ds-filebeat-*", "logs-system.auth-*", "logs-system.syslog-*"],
+  "field_prefix": "",
+  "timestamp_field": "@timestamp",
+  "host_field": "host.name",
+  "event_code_field": "event.action",
+  "event_code_alternatives": ["event.dataset", "event.category"],
+  "common_fields": {
+    "hostname": "host.name",
+    "timestamp": "@timestamp",
+    "process": "process.name",
+    "message": "message"
+  },
+  "event_types": {
+    "authentication": {
+      "event_code": "ssh_login",
+      "description": "SSH/PAM authentication attempt (success or failure)",
+      "category": "authentication",
+      "fields": {
+        "user": "user.name",
+        "source_ip": "source.ip",
+        "source_port": "source.port",
+        "event_action": "event.action",
+        "event_outcome": "event.outcome",
+        "process": "process.name",
+        "auth_method": "system.auth.ssh.method"
+      }
+    },
+    "sudo": {
+      "event_code": "sudo",
+      "description": "sudo privilege-escalation event",
+      "category": "authentication",
+      "fields": {
+        "user": "user.name",
+        "target_user": "user.effective.name",
+        "command_line": "system.auth.sudo.command",
+        "tty": "system.auth.sudo.tty",
+        "event_outcome": "event.outcome"
+      }
+    },
+    "syslog": {
+      "event_code": "syslog",
+      "description": "Generic syslog line",
+      "category": "host",
+      "fields": {
+        "process": "process.name",
+        "process_id": "process.pid",
+        "message": "message"
+      }
+    }
+  }
+}
