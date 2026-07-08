@@ -159,6 +159,46 @@ class SchemaTools:
             "populated": ratio >= 0.02,
         }
 
+    def _ecs_normalization(self, index: str, event_filter: dict[str, Any] | None) -> dict[str, Any] | None:
+        """Detect an ECS-NORMALISED winlogbeat feed before assuming message-only.
+
+        When the raw ``winlog.event_data.CommandLine`` is empty on process_create, the
+        feed is usually NOT message-only — the winlogbeat modules + the
+        ``winlogbeat-*-routing`` ingest pipeline move the data to ECS ``process.*``
+        fields. Probing the ECS command-line over the SAME docs (``event_filter``)
+        distinguishes the two: if ECS is populated, the fix is "hunt process.* / use the
+        ecs schema", not "hunt message". Returns the ECS recommendation, or None when the
+        feed is genuinely not ECS-normalised (fall back to the message-only warning).
+        """
+        ecs_schema = get_schema("ecs")
+        if not ecs_schema:
+            return None
+        ecs_field = ecs_schema.get_field("command_line", "process_create")
+        if not ecs_field:
+            return None
+        pop = self._field_population(index, ecs_field, event_filter)
+        if not pop or not pop["populated"]:
+            return None
+        recommended = {
+            sem: ecs_schema.get_field(sem, "process_create")
+            for sem in ("command_line", "source_process", "process", "user")
+        }
+        recommended = {sem: fld for sem, fld in recommended.items() if fld}
+        return {
+            "ecs_normalized": True,
+            "recommended_schema": "ecs",
+            "recommended_strategy": "use_ecs_fields",
+            "recommended_fields": recommended,
+            "ecs_field_population": pop,
+            "hint": (
+                f"This winlogbeat feed is ECS-NORMALISED (winlogbeat modules + the "
+                f"winlogbeat-*-routing ingest pipeline): the structured data lives under ECS "
+                f"'process.*' fields, NOT 'winlog.event_data.*' and NOT only 'message'. Hunt "
+                f"'{ecs_field}' / process.name (or pass schema_hint='ecs') — the raw sysmon "
+                f"fields are empty here and will FALSE-NEGATIVE."
+            ),
+        }
+
     @staticmethod
     def _population_warning(index: str, field: str, pop: dict) -> dict[str, Any]:
         """Build the warning/fallback payload for an unpopulated structured field."""
@@ -393,13 +433,19 @@ class SchemaTools:
                 # detected schema's field-filtered queries will FALSE-NEGATIVE — warn loudly.
                 probe_field = schema.get_field("command_line", "process_create")
                 if probe_field:
-                    pop = self._field_population(
-                        index_pattern, probe_field, self._event_type_filter(schema, "process_create")
-                    )
+                    event_filter = self._event_type_filter(schema, "process_create")
+                    pop = self._field_population(index_pattern, probe_field, event_filter)
                     if pop and not pop["populated"]:
-                        warn = self._population_warning(index_pattern, probe_field, pop)
                         result["structured_fields_populated"] = False
-                        result.update(warn)
+                        # The detected (sysmon/security) schema's raw field is empty. Before
+                        # concluding "message-only", check whether the feed is ECS-normalised
+                        # (data moved to process.*) — the common winlogbeat-modules case — and
+                        # steer to the ECS fields instead of the message-fallback.
+                        ecs = self._ecs_normalization(index_pattern, event_filter)
+                        if ecs:
+                            result.update(ecs)
+                        else:
+                            result.update(self._population_warning(index_pattern, probe_field, pop))
                     elif pop:
                         result["structured_fields_populated"] = True
                         result["field_population"] = pop
