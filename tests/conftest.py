@@ -34,12 +34,17 @@ _TIER_DIRS = {
     "integration": "integration",
     "api": "api",
     "e2e": "e2e",
+    # Pre-existing BYO-range tier: gated too, so a developer with
+    # ELASTICSEARCH_HOSTS exported cannot hit a real cluster from the
+    # default (hermetic) unit run.
+    "system": "system",
 }
 
 _TIER_FLAGS = {
     "integration": "--run-integration",
     "api": "--run-api",
     "e2e": "--run-e2e",
+    "system": "--run-system",
 }
 
 
@@ -62,6 +67,12 @@ def pytest_addoption(parser):
         action="store_true",
         default=False,
         help="Run E2E-tier tests (real MCP client over the wire, full journey)",
+    )
+    group.addoption(
+        "--run-system",
+        action="store_true",
+        default=False,
+        help="Run system-tier tests (BYO Elasticsearch via ELASTICSEARCH_HOSTS + internet access)",
     )
 
 

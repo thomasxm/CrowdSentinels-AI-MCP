@@ -62,7 +62,7 @@ run_stage "e2e (analyst journey)" \
 # -- Stage 6 (opt-in): system tier against a BYO range ----------------------
 if [ "$WITH_SYSTEM" = "1" ]; then
     run_stage "system (BYO ES + internet)" \
-        uv run python -m pytest tests/system -q --tb=short
+        uv run python -m pytest tests/system -q --tb=short --run-system
 fi
 
 echo ""

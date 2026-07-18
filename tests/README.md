@@ -13,7 +13,7 @@ in the pyramid fails loudly.
 | **Integration** | `tests/integration/` | App ↔ Elasticsearch trust boundary: authentication (right/wrong/no creds), permitted protocols only (no silent HTTPS→HTTP downgrade), deterministic request/response on seeded data | Real ES 8.17.2 (testcontainers, security enabled) |
 | **API** | `tests/api/` | MCP-over-HTTP contract: status codes, request/response schemas (validated against official `mcp.types` models), error handling for valid AND invalid inputs, Origin security, every exchange logged | Real ES + the real server subprocess over streamable-http |
 | **E2E** | `tests/e2e/` | Full analyst journey from the user's perspective: connect → discover tools → hunt seeded attack → pivot → survive mistakes → log off; journey reconstructable from server logs | Real ES + real server + real `fastmcp.Client` over the wire |
-| **System** | `tests/system/` (pre-existing) | Full pipeline against a BYO range cluster + live internet enrichment | Your own ES (`ELASTICSEARCH_HOSTS`) |
+| **System** | `tests/system/` (pre-existing) | Full pipeline against a BYO range cluster + live internet enrichment | Your own ES (`ELASTICSEARCH_HOSTS`) — opt in with `--run-system` |
 
 For an MCP server the "browser user" is an MCP client — so the E2E tier's
 Playwright-equivalent is the real `fastmcp.Client`, and the API tier speaks
@@ -32,8 +32,9 @@ make test-e2e           # + real MCP client journey
 make test-suite         # the whole pyramid, bottom-up, with a summary table
 ```
 
-Live tiers are opt-in (`--run-integration` / `--run-api` / `--run-e2e`), so
-plain `pytest tests/` stays exactly as fast as before.
+Live tiers are opt-in (`--run-integration` / `--run-api` / `--run-e2e` /
+`--run-system`), so plain `pytest tests/` stays exactly as fast as before —
+and stays hermetic even when `ELASTICSEARCH_HOSTS` is exported in your shell.
 
 ### Bring your own Elasticsearch
 

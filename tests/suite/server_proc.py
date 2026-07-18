@@ -79,6 +79,23 @@ def start_mcp_server(
     stdout_file = log_dir / f"mcp-server-{port}.stdout"
 
     env = os.environ.copy()
+    # Neutralise every alternate ES endpoint/auth channel the client factory
+    # honours — an inherited ELASTICSEARCH_CLOUD_ID would take precedence over
+    # the test HOSTS and silently point the server at a real cloud cluster.
+    for var in (
+        "ELASTICSEARCH_CLOUD_ID",
+        "CLOUD_ID",
+        "ELASTICSEARCH_API_KEY",
+        "ELASTICSEARCH_BEARER_TOKEN",
+        "BEARER_TOKEN",
+        "ELASTICSEARCH_CA_CERT",
+        "CA_CERT",
+        "ELASTICSEARCH_CLIENT_CERT",
+        "CLIENT_CERT",
+        "ELASTICSEARCH_CLIENT_KEY",
+        "CLIENT_KEY",
+    ):
+        env.pop(var, None)
     env.update(
         {
             "ELASTICSEARCH_HOSTS": es.url,
