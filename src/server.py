@@ -4,6 +4,7 @@ import os
 import sys
 
 from fastmcp import FastMCP
+from starlette.middleware import Middleware
 
 from src.clients import create_search_client
 from src.clients.common.esql_client import ESQLClient
@@ -33,7 +34,26 @@ from src.tools.threat_hunting import ThreatHuntingTools
 from src.tools.threat_intel import ThreatIntelTools
 from src.tools.wireshark_tools import WiresharkTools
 from src.tools.workflow_guidance import WorkflowGuidanceTools
+from src.transport_security import (
+    OriginValidationMiddleware,
+    allowed_origins_from_env,
+    describe_policy,
+)
 from src.version import __version__ as VERSION
+
+
+def apply_server_version(mcp, version):
+    """Report our package version in the MCP handshake.
+
+    FastMCP 2.8.0 takes no version argument, and mcp 1.9.2's lowlevel Server falls
+    back to the mcp package version when none is set, so clients would otherwise
+    see the SDK version in serverInfo. The guard keeps a future FastMCP that drops
+    the private attribute from breaking startup; the unit test catches the silent
+    no-op instead.
+    """
+    mcp_server = getattr(mcp, "_mcp_server", None)
+    if mcp_server is not None:
+        mcp_server.version = version
 
 
 class SearchMCPServer:
@@ -42,6 +62,7 @@ class SearchMCPServer:
         self.engine_type = engine_type
         self.name = "crowdsentinel-mcp-server"
         self.mcp = FastMCP(self.name)
+        apply_server_version(self.mcp, VERSION)
 
         # Configure logging with file output for debugging
         # Logs go to: <tmpdir>/crowdsentinel/mcp-server.log
@@ -315,7 +336,12 @@ def run_search_server(engine_type, transport, host, port, path):
     if transport in ["streamable-http", "sse"]:
         server.logger.info(f"Starting {server.name} with {transport} transport on {host}:{port}{path}")
         server.logger.info("Logs visible in this terminal - tool calls will appear here")
-        server.mcp.run(transport=transport, host=host, port=port, path=path)
+
+        allowed_origins = allowed_origins_from_env()
+        server.logger.info(f"Origin validation: {describe_policy(allowed_origins)}")
+        middleware = [Middleware(OriginValidationMiddleware, allowed_origins=allowed_origins)]
+
+        server.mcp.run(transport=transport, host=host, port=port, path=path, middleware=middleware)
     else:
         # stdio transport - logs go to file since stdout/stderr are captured by MCP client
         log_file = get_log_file_path()
