@@ -112,6 +112,7 @@ dev = [
     "pre-commit>=4.0.0",
     "bandit>=1.8.0",
     "detect-secrets>=1.5.0",
+    "testcontainers>=4.14.2",
 ]
 
 # ---------------------------------------------------------------------------
@@ -122,7 +123,31 @@ dev = [
 markers = [
     "system: Full MCP protocol tests requiring real Elasticsearch and internet access",
     "expects_tool_failure: Suppress log-capture failure for tests that deliberately provoke tool errors",
+    "integration: Trust-boundary tests against a real Elasticsearch (testcontainers or CS_TEST_ES_URL); opt in with --run-integration",
+    "api: MCP-over-HTTP contract tests against a real server subprocess; opt in with --run-api",
+    "e2e: Full analyst-journey tests via a real MCP client over the wire; opt in with --run-e2e",
 ]
+
+# ---------------------------------------------------------------------------
+# Coverage — policy-as-code (see tests/README.md). Enforced by `make coverage`
+# and the test-suite CI workflow, not on every dev pytest run.
+# ---------------------------------------------------------------------------
+
+[tool.coverage.run]
+source = ["src"]
+omit = [
+    "src/rules/*",
+    "src/detection-rules/*",
+    "src/version.py",
+]
+
+[tool.coverage.report]
+show_missing = false
+skip_covered = true
+precision = 1
+# RATCHET, not target: measured coverage was 59.0% on 2026-07-18. Policy target
+# is 80% (tests/README.md). Raise this floor as coverage climbs; NEVER lower it.
+fail_under = 58
 
 [tool.ruff]
 target-version = "py310"

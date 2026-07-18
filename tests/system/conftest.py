@@ -8,7 +8,11 @@ Run with:
     ELASTICSEARCH_USERNAME=elastic \
     ELASTICSEARCH_PASSWORD=<password> \
     VERIFY_CERTS=false \
-    uv run pytest tests/system/ -x -v
+    uv run pytest tests/system/ -x -v --run-system
+
+(--run-system is required: like every live tier, this one is opt-in so the
+default `pytest tests/` run stays hermetic even when ELASTICSEARCH_HOSTS is
+exported — see tests/conftest.py.)
 """
 
 import pytest
