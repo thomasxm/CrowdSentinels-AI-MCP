@@ -63,7 +63,10 @@ class RequestAuditMiddleware:
             return
 
         method = scope.get("method", "?")
-        path = scope.get("path", "")
+        # Uvicorn percent-decodes the request target into scope["path"], so a
+        # hostile client can smuggle %0A newlines or %1B terminal escapes here.
+        # Sanitise once; every log site below uses the clean value.
+        path = sanitise_field(scope.get("path", ""))
 
         if method != "POST":
             # GET opens the SSE stream, DELETE closes a session: session events.

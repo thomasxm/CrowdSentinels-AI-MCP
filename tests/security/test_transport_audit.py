@@ -26,6 +26,31 @@ def _rendered(caplog):
     return [record.getMessage() for record in caplog.records]
 
 
+class TestHostilePathSanitisation:
+    """Uvicorn percent-decodes the request target into scope['path'], so
+    %0A / %1B in a URL reach the middleware as real control characters."""
+
+    def test_percent_encoded_newline_in_path_cannot_forge_get_log(self, caplog):
+        client = _build_client()
+        with caplog.at_level(logging.INFO, logger="crowdsentinel.server"):
+            client.get("/mcp/%0AFORGED-AUDIT-ENTRY")
+        lines = _rendered(caplog)
+        assert lines, "Request must still be logged"
+        for line in lines:
+            assert "\n" not in line
+            assert "\x1b" not in line
+
+    def test_percent_encoded_escapes_in_path_cannot_forge_post_log(self, caplog):
+        client = _build_client()
+        with caplog.at_level(logging.INFO, logger="crowdsentinel.server"):
+            client.post("/mcp/%0Afake%1B[31mred", content=b'{"method":"ping"}')
+        lines = _rendered(caplog)
+        assert any("http=POST" in line for line in lines), "POST must still be logged"
+        for line in lines:
+            assert "\n" not in line
+            assert "\x1b" not in line
+
+
 class TestSanitiseField:
     def test_plain_value_passes_through(self):
         assert sanitise_field("search_documents") == "search_documents"
