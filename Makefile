@@ -1,5 +1,40 @@
 # CrowdSentinel release automation
-.PHONY: release
+.PHONY: release test-unit coverage check-tests test-integration test-api test-e2e test-suite
+
+# ---------------------------------------------------------------------------
+# Test suite (bottom-up pyramid — see tests/README.md)
+# ---------------------------------------------------------------------------
+
+# Fast hermetic unit tier (the default developer loop)
+test-unit:
+	uv run python -m pytest tests/ -q --tb=short \
+		--ignore=tests/test_live_elasticsearch_integration.py \
+		--ignore=tests/wireshark/test_tshark_executor.py
+
+# Unit tier + coverage policy gate (fail_under lives in pyproject.toml)
+coverage:
+	uv run python -m pytest tests/ -q --tb=short \
+		--ignore=tests/test_live_elasticsearch_integration.py \
+		--ignore=tests/wireshark/test_tshark_executor.py \
+		--cov --cov-report=term
+
+# Policy: every new function vs origin/main must be referenced by a test
+check-tests:
+	uv run python scripts/ci/check_test_accompaniment.py --base origin/main
+
+# Live tiers: real ES via testcontainers (or CS_TEST_ES_URL), real MCP server
+test-integration:
+	uv run python -m pytest tests/integration -q --tb=short --run-integration
+
+test-api:
+	uv run python -m pytest tests/api -q --tb=short --run-api
+
+test-e2e:
+	uv run python -m pytest tests/e2e -q --tb=short --run-e2e
+
+# The whole pyramid, bottom-up, with a summary table
+test-suite:
+	./scripts/run_test_suite.sh
 
 release:
 	@if [ -z "$(version)" ]; then \

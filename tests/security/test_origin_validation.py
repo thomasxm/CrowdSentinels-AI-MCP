@@ -15,6 +15,7 @@ from starlette.testclient import TestClient
 from src.transport_security import (
     OriginValidationMiddleware,
     allowed_origins_from_env,
+    describe_policy,
     is_origin_allowed,
     parse_allowed_origins,
 )
@@ -220,3 +221,16 @@ class TestAllowedOriginsFromEnv:
     def test_absent_env_var_is_empty(self, monkeypatch):
         monkeypatch.delenv("MCP_ALLOWED_ORIGINS", raising=False)
         assert allowed_origins_from_env() == frozenset()
+
+
+class TestDescribePolicy:
+    def test_default_policy_is_loopback_only(self):
+        assert describe_policy(frozenset()) == "loopback only (set MCP_ALLOWED_ORIGINS to permit others)"
+
+    def test_wildcard_policy_reads_disabled(self):
+        summary = describe_policy(frozenset({"*"}))
+        assert "DISABLED" in summary
+
+    def test_allowlist_policy_names_origins_deterministically(self):
+        summary = describe_policy(frozenset({"https://b.corp", "https://a.corp"}))
+        assert summary == "loopback + ['https://a.corp', 'https://b.corp']"

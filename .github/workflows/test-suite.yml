@@ -1,0 +1,117 @@
+name: Test Suite
+
+# Bottom-up test pyramid (see tests/README.md):
+#   unit + coverage gate  ->  integration + api (real ES via testcontainers,
+#   real MCP server over HTTP)  ->  e2e (real MCP client journey)
+#
+# Runs pre-merge (pull_request), post-merge (push to main), and on demand
+# (workflow_dispatch) as a self-sufficient full test run.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: test-suite-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unit-coverage:
+    name: Unit + Coverage Gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - uses: astral-sh/setup-uv@v4
+
+      - name: Clone detection-rules (required by hatchling build)
+        run: git clone --depth 1 https://github.com/elastic/detection-rules.git detection-rules
+
+      - name: Install dependencies
+        run: uv sync
+
+      - name: Unit tests with coverage policy gate
+        run: |
+          uv run python -m pytest tests/ -q --tb=short \
+            --ignore=tests/test_live_elasticsearch_integration.py \
+            --ignore=tests/wireshark/test_tshark_executor.py \
+            --cov --cov-report=term --cov-report=xml
+
+      - name: Upload coverage report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-xml
+          path: coverage.xml
+
+  test-accompaniment:
+    name: Policy — new functions have tests
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Check every new function is referenced by a test
+        run: |
+          git fetch origin ${{ github.base_ref }}
+          python scripts/ci/check_test_accompaniment.py --base "origin/${{ github.base_ref }}"
+
+  integration-api:
+    name: Integration + API (real ES, real server)
+    needs: [unit-coverage]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - uses: astral-sh/setup-uv@v4
+
+      - name: Clone detection-rules (required by hatchling build)
+        run: git clone --depth 1 https://github.com/elastic/detection-rules.git detection-rules
+
+      - name: Install dependencies
+        run: uv sync
+
+      - name: Integration tier (ES trust boundaries via testcontainers)
+        run: uv run python -m pytest tests/integration -v --tb=short --run-integration
+
+      - name: API tier (MCP-over-HTTP contract)
+        run: uv run python -m pytest tests/api -v --tb=short --run-api
+
+  e2e:
+    name: E2E (analyst journey over the wire)
+    needs: [integration-api]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - uses: astral-sh/setup-uv@v4
+
+      - name: Clone detection-rules (required by hatchling build)
+        run: git clone --depth 1 https://github.com/elastic/detection-rules.git detection-rules
+
+      - name: Install dependencies
+        run: uv sync
+
+      - name: E2E tier (real MCP client, full journey)
+        run: uv run python -m pytest tests/e2e -v --tb=short --run-e2e
