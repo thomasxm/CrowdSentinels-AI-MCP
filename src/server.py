@@ -34,6 +34,7 @@ from src.tools.threat_hunting import ThreatHuntingTools
 from src.tools.threat_intel import ThreatIntelTools
 from src.tools.wireshark_tools import WiresharkTools
 from src.tools.workflow_guidance import WorkflowGuidanceTools
+from src.transport_audit import RequestAuditMiddleware
 from src.transport_security import (
     OriginValidationMiddleware,
     allowed_origins_from_env,
@@ -339,7 +340,12 @@ def run_search_server(engine_type, transport, host, port, path):
 
         allowed_origins = allowed_origins_from_env()
         server.logger.info(f"Origin validation: {describe_policy(allowed_origins)}")
-        middleware = [Middleware(OriginValidationMiddleware, allowed_origins=allowed_origins)]
+        # Origin check first (reject hostile traffic), then audit-log every
+        # admitted exchange — including ones the tool layer never sees.
+        middleware = [
+            Middleware(OriginValidationMiddleware, allowed_origins=allowed_origins),
+            Middleware(RequestAuditMiddleware),
+        ]
 
         server.mcp.run(transport=transport, host=host, port=port, path=path, middleware=middleware)
     else:
