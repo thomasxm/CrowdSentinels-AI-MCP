@@ -280,6 +280,9 @@ jobs:
 
   codeql:
     name: CodeQL Analysis
+    # Code scanning is only enabled on the public repo; on the private-dev
+    # mirror the SARIF upload gate always fails, so skip the job there.
+    if: github.repository == 'thomasxm/CrowdSentinels-AI-MCP'
     runs-on: ubuntu-latest
     continue-on-error: true
     permissions:
