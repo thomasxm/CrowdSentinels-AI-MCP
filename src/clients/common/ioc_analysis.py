@@ -13,12 +13,15 @@ from src.clients.common.deobfuscate import deobfuscate
 # to plaintext extraction until deobfuscate() peels it — see deobfuscate.py).
 _IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 _URL_RE = re.compile(r"https?://[^\s'\"<>|)]+", re.IGNORECASE)
-# command-line-bearing fields worth decoding (Windows + Linux + PowerShell scriptblock)
+# Fields that may carry an encoded command. `message` matters because threat_hunt_search's
+# condensed sample_events put the whole log line (incl. the -EncodedCommand) THERE, not in a
+# structured command-line field — so omitting it left iocs_found empty on the hunt-output path.
 _CMD_FIELDS = (
     "winlog.event_data.CommandLine",
     "process.command_line",
     "powershell.file.script_block_text",
     "process.title",
+    "message",
 )
 
 

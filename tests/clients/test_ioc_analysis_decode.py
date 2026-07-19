@@ -78,3 +78,19 @@ def test_decode_command_plain_text_returns_not_decoded():
     out = _client().decode_command("Get-Process")
     assert out["decoded"] is False
     assert out.get("iocs", []) == [] or "iocs" not in out
+
+
+def test_hunt_output_message_field_recovers_c2():
+    # threat_hunt_search condensed sample_events carry the command in `message` (flat, no
+    # _source, no structured command-line field) — the shape that regressed on the MCP path.
+    hunt_shaped = {
+        "sample_events": [
+            {"@timestamp": "2026-07-19T10:43:19Z", "code": "4103", "name": "host1",
+             "message": f"Engine state changed. Details: {ENCODED_CMD}"}
+        ],
+        "summary": {"total_hits": 1},
+    }
+    analysis = _client().analyze_search_results(hunt_shaped, context="hunt output")
+    ips = [i["value"] for i in analysis["iocs_found"] if i["type"] == "ip"]
+    assert "10.50.1.99" in ips
+    assert "T1105" in {t["technique_id"] for t in analysis["mitre_attack_techniques"]}
