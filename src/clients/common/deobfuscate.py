@@ -6,10 +6,10 @@ bare base64 pipes, and hex. Plaintext hunting and IoC extraction never see the i
 (a live investigation missed a C2 ``10.50.1.99`` for exactly this reason).
 
 This module peels those layers with the **Python standard library only** (``base64``/``zlib``/
-``codecs``/``binascii``) — no Node, no CyberChef. ``chepy`` (pure-Python, pip-installable) is an
-**optional** soft dependency used only for the long tail (XOR/exotic encodings); its absence
-degrades gracefully. Decode-only: nothing here executes or evaluates decoded content, and output
-is bounded (depth + bytes) so a decompression bomb can't hang or exhaust memory.
+``codecs``/``binascii``) — no Node, no CyberChef, no third-party dependency. base64/hex form the
+core; a base32/45/36 pass covers the long tail. Decode-only: nothing here executes or evaluates
+decoded content, and output is bounded (depth + bytes) so a decompression bomb can't hang or
+exhaust memory.
 
 Design: docs/superpowers/plans/2026-07-19-deobfuscate-encoded-iocs-plan.md
 """
@@ -177,37 +177,69 @@ def _candidates(text: str, max_output: int) -> list[tuple[str, str]]:
     return out
 
 
-def _load_chepy():  # pragma: no cover - exercised only when chepy is installed
-    """Return the chepy module if the optional dependency is installed, else None."""
-    try:
-        import chepy  # type: ignore
-
-        return chepy
-    except Exception:
-        return None
-
-
-# Long-tail base decoders the stdlib core doesn't implement. chepy has NO auto-"magic" in its
-# library API, so we try a curated set; each base alphabet self-gates (non-matching input
-# raises), which keeps false positives low. XOR/ROT are deliberately excluded from the AUTO
-# path — they always "succeed" on any text and would fabricate layers.
-_CHEPY_OPS = (("chepy:base32", "from_base32"), ("chepy:base45", "from_base45"), ("chepy:base36", "from_base36"))
+# ── long-tail base decoders (stdlib only; no third-party dependency) ─────────
+# base32/base45/base36 cover encodings the base64/hex core doesn't. They run ONLY as a fallback
+# (when nothing else decoded) and each self-gates: non-matching input raises and is skipped, so
+# false positives stay low. XOR/ROT are deliberately excluded — they "succeed" on any input and
+# would fabricate layers. (Previously delegated to the optional `chepy` package; that dragged in
+# `pgpy`, which is unimportable on Python 3.13 and poisoned sys.modules — so these are now DIY.)
+_B45_ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:"
+_B45_MAP = {c: i for i, c in enumerate(_B45_ALPHABET)}
 
 
-def _chepy_magic(text: str, max_output: int) -> list[tuple[str, str]]:  # pragma: no cover
-    """Best-effort long-tail decode via chepy's base decoders, if chepy is installed."""
-    chepy = _load_chepy()
-    if chepy is None:
+def _decode_base32(token: str) -> bytes:
+    """RFC 4648 base32 (stdlib). Strip whitespace, uppercase, re-pad so wrapped/unpadded decode."""
+    up = re.sub(r"\s+", "", token).upper()
+    return base64.b32decode(up + "=" * ((-len(up)) % 8))
+
+
+def _decode_base45(token: str) -> bytes:
+    """RFC 9285 base45. 3 chars -> 2 bytes, a trailing 2 chars -> 1 byte."""
+    if len(token) % 3 == 1:
+        raise ValueError("invalid base45 length")
+    out = bytearray()
+    for i in range(0, len(token), 3):
+        chunk = token[i : i + 3]
+        n = sum(_B45_MAP[c] * (45**j) for j, c in enumerate(chunk))
+        if len(chunk) == 3:
+            if n > 0xFFFF:
+                raise ValueError("base45 group out of range")
+            out += n.to_bytes(2, "big")
+        else:
+            if n > 0xFF:
+                raise ValueError("base45 group out of range")
+            out += n.to_bytes(1, "big")
+    return bytes(out)
+
+
+def _decode_base36(token: str) -> bytes:
+    """base36 integer -> bytes. int() self-gates on any non-[0-9A-Za-z] input."""
+    n = int(re.sub(r"\s+", "", token), 36)
+    return n.to_bytes((n.bit_length() + 7) // 8, "big") if n else b""
+
+
+_LONG_TAIL = (("base32", _decode_base32), ("base45", _decode_base45), ("base36", _decode_base36))
+
+
+def _long_tail_bases(text: str, max_output: int) -> list[tuple[str, str]]:
+    """Best-effort base32/45/36 decode of the whole token, stdlib only.
+
+    Passes the raw text to each decoder (no global strip — base45 uses space as a data symbol);
+    base32/base36 strip their own whitespace since it is invalid in those alphabets.
+    """
+    if len(text.strip()) < 8:
         return []
-    for name, method in _CHEPY_OPS:
+    for name, fn in _LONG_TAIL:
         try:
-            val = getattr(chepy.Chepy(text), method)().o
-        except Exception:
+            raw = fn(text)
+        except (ValueError, binascii.Error, KeyError, OverflowError):
+            continue  # self-gate: a char/length outside this base's alphabet just skips it
+        if not raw:
             continue
-        decoded = val.decode("utf-8", "replace") if isinstance(val, bytes) else str(val)
-        # accept only a printable result that actually changed the text (self-gated bases make
-        # garbage input error out; this rejects the rare printable-but-noise decode)
-        if decoded and decoded != text and _printable_ratio(decoded) >= _PRINTABLE_MIN:
+        decoded = raw.decode("utf-8", "replace")
+        # accept only a printable result with a real ASCII run that actually changed the text
+        # (rejects the garbage-but-printable decode a permissive base alphabet can produce)
+        if decoded != text and _printable_ratio(decoded) >= _PRINTABLE_MIN and _ASCII_RUN.search(decoded):
             return [(name, decoded[:max_output])]
     return []
 
@@ -218,13 +250,13 @@ def deobfuscate(
     max_depth: int = 4,
     max_output: int = 1_000_000,
     max_layers: int = 64,
-    use_chepy: bool = True,
+    use_long_tail: bool = True,
 ) -> DeobResult:
     """Peel encoding layers off ``text`` and return the decoded layers + recipe.
 
-    DIY (stdlib) core handles base64 (→UTF-16LE/UTF-8/gzip), ``FromBase64String``, bare base64
-    and hex, recursively up to ``max_depth``. When nothing decodes and ``use_chepy`` is set, an
-    optional ``chepy`` pass covers the long tail. Bounded by depth, layer count and total bytes.
+    Stdlib-only core handles base64 (→UTF-16LE/UTF-8/gzip), ``FromBase64String``, bare base64
+    and hex, recursively up to ``max_depth``. When nothing decodes and ``use_long_tail`` is set,
+    a base32/45/36 pass covers the long tail. Bounded by depth, layer count and total bytes.
     """
     if not text:
         return DeobResult(text or "", ())
@@ -247,7 +279,7 @@ def deobfuscate(
                 break
             frontier.append((decoded, depth + 1))
 
-    if not layers and use_chepy:
-        layers += [DeobLayer(r, t) for r, t in _chepy_magic(text, max_output)]
+    if not layers and use_long_tail:
+        layers += [DeobLayer(r, t) for r, t in _long_tail_bases(text, max_output)]
 
     return DeobResult(text, tuple(layers))
