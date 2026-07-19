@@ -33,6 +33,10 @@ _BARE_B64 = re.compile(r"(?<![A-Za-z0-9+/])([A-Za-z0-9+/]{20,}={0,2})(?![A-Za-z0
 _HEX = re.compile(r"(?:(?:\\x|0x)?[0-9a-fA-F]{2}){8,}")
 
 _PRINTABLE_MIN = 0.85  # a decode is accepted only if this fraction of chars is printable
+# A run of ASCII printable chars — the fingerprint of a real recovered command (a URL, cmdlet,
+# or IP is ASCII by definition). Used to reject base64 garbage that merely decodes to printable
+# CJK when reinterpreted as UTF-16LE.
+_ASCII_RUN = re.compile(r"[\x20-\x7e]{4,}")
 
 
 @dataclass(frozen=True)
@@ -83,6 +87,24 @@ def _bounded_gunzip(raw: bytes, max_output: int) -> str | None:
     return None
 
 
+def _normalise_b64(token: str) -> str:
+    """Pad or trim a base64 token to a decodable length, else "".
+
+    Log pipelines routinely strip ``=`` padding and SIEMs truncate long fields, so a token
+    whose length is not a multiple of four still holds complete, decodable quartets. A
+    remainder of 1 can never be a valid tail, so the incomplete final char is dropped; a
+    remainder of 2/3 is re-padded. Recovering the prefix surfaces mid-string IoCs that an
+    all-or-nothing length check would discard.
+    """
+    core = token.rstrip("=")
+    rem = len(core) % 4
+    if rem == 1:
+        core = core[:-1]  # a lone trailing char cannot be padded into a valid quartet
+    elif rem:
+        core += "=" * (4 - rem)
+    return core if len(core) >= 4 else ""
+
+
 def _decode_base64_token(token: str, max_output: int) -> list[tuple[str, str]]:
     """Decode one base64 token every plausible way; return [(recipe, text)] that look like text."""
     try:
@@ -96,21 +118,32 @@ def _decode_base64_token(token: str, max_output: int) -> list[tuple[str, str]]:
         gz = _bounded_gunzip(raw, max_output)
         if gz and _printable_ratio(gz) >= _PRINTABLE_MIN:
             return [("base64->gzip", gz[:max_output])]
-    # Pick the text codec by null-byte density, not guesswork: UTF-16LE-encoded ASCII (the
-    # PowerShell -EncodedCommand default) is ~50% 0x00; UTF-8 text has none. This avoids
-    # mis-decoding genuine UTF-8 base64 as UTF-16LE (which would yield printable-but-wrong CJK).
+    even = raw[: len(raw) & ~1]  # UTF-16LE needs even length; tolerate a truncated blob
+    # NUL-dense bytes are decisively UTF-16LE-encoded ASCII — the common -EncodedCommand case.
     if raw.count(0) >= len(raw) * 0.25:
-        even = raw[: len(raw) & ~1]  # UTF-16LE needs even length; tolerate a truncated blob
         try:
-            text, name = even.decode("utf-16le"), "base64->utf-16le"
+            text = even.decode("utf-16le")
         except (UnicodeDecodeError, LookupError):
             return []
-    else:
-        try:
-            text, name = raw.decode("utf-8"), "base64->utf-8"
-        except (UnicodeDecodeError, LookupError):
-            return []
-    return [(name, text[:max_output])] if _printable_ratio(text) >= _PRINTABLE_MIN else []
+        return [("base64->utf-16le", text[:max_output])] if _printable_ratio(text) >= _PRINTABLE_MIN else []
+    # Low NUL density: prefer UTF-8. Genuine UTF-8 base64 always decodes here, so it is never
+    # mis-read as UTF-16LE (which would fabricate printable-but-wrong CJK).
+    try:
+        text = raw.decode("utf-8")
+        if _printable_ratio(text) >= _PRINTABLE_MIN:
+            return [("base64->utf-8", text[:max_output])]
+    except (UnicodeDecodeError, LookupError):
+        pass
+    # Only now try UTF-16LE — the non-ASCII -EncodedCommand evasion, where the payload is real
+    # UTF-16LE but too non-ASCII to be NUL-dense. Require a real ASCII run so random base64 tokens
+    # that merely decode to printable CJK are rejected (an IoC worth recovering is ASCII anyway).
+    try:
+        text = even.decode("utf-16le")
+    except (UnicodeDecodeError, LookupError):
+        return []
+    if _printable_ratio(text) >= _PRINTABLE_MIN and _ASCII_RUN.search(text):
+        return [("base64->utf-16le", text[:max_output])]
+    return []
 
 
 def _decode_hex(blob: str, max_output: int) -> list[tuple[str, str]]:
@@ -134,10 +167,11 @@ def _candidates(text: str, max_output: int) -> list[tuple[str, str]]:
     tokens += _BARE_B64.findall(text)
     seen_tok: set[str] = set()
     for tok in tokens:
-        if tok in seen_tok or len(tok) % 4:  # base64 length must be a multiple of 4
+        norm = _normalise_b64(tok)  # pad/trim so unpadded or truncated tokens still decode
+        if not norm or norm in seen_tok:
             continue
-        seen_tok.add(tok)
-        out += _decode_base64_token(tok, max_output)
+        seen_tok.add(norm)
+        out += _decode_base64_token(norm, max_output)
     for hexblob in _HEX.findall(text):
         out += _decode_hex(hexblob, max_output)
     return out

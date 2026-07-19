@@ -13,6 +13,17 @@ from src.clients.common.deobfuscate import deobfuscate
 # to plaintext extraction until deobfuscate() peels it — see deobfuscate.py).
 _IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 _URL_RE = re.compile(r"https?://[^\s'\"<>|)]+", re.IGNORECASE)
+# Cheap "looks encoded" gate for _decoded_iocs — avoids running the decoder on every command.
+# base64 markers OR a long hex run (a hex-encoded command carries no base64 marker but the
+# decoder still cracks it, so the gate must admit it).
+_B64_HINTS = ("-enc", "frombase64", "base64")
+_HEX_HINT_RE = re.compile(r"(?:\\x[0-9a-fA-F]{2}){6,}|[0-9a-fA-F]{16,}")
+
+
+def _looks_encoded(text: str) -> bool:
+    """True if `text` plausibly hides an encoded payload worth handing to the decoder."""
+    low = text.lower()
+    return "==" in text or any(h in low for h in _B64_HINTS) or bool(_HEX_HINT_RE.search(text))
 # Fields that may carry an encoded command. `message` matters because threat_hunt_search's
 # condensed sample_events put the whole log line (incl. the -EncodedCommand) THERE, not in a
 # structured command-line field — so omitting it left iocs_found empty on the hunt-output path.
@@ -236,9 +247,7 @@ class IoCAnalysisClient(SearchClientBase):
         out: list[dict] = []
         for field in _CMD_FIELDS:
             text = self._get_nested_value(source, field)
-            if not text or "==" not in text and not any(
-                m in text.lower() for m in ("-enc", "frombase64", "base64")
-            ):
+            if not text or not _looks_encoded(text):
                 continue  # cheap gate: only pay for deobfuscation on plausibly-encoded text
             result = deobfuscate(text)
             if not result.decoded:
@@ -279,20 +288,23 @@ class IoCAnalysisClient(SearchClientBase):
             "recipe": result.recipe,
             "layers": [{"recipe": layer.recipe, "text": layer.text} for layer in result.layers],
         }
-        if extract_iocs and result.decoded:
+        if result.decoded:
             combined = result.combined_text
-            iocs: list[dict] = []
-            seen: set[str] = set()
-            for value in _URL_RE.findall(combined):
-                if value not in seen:
-                    seen.add(value)
-                    iocs.append({"type": "url", "value": value})
-            for value in _IPV4_RE.findall(combined):
-                if value not in seen:
-                    seen.add(value)
-                    iocs.append({"type": "ip", "value": value})
-            out["iocs"] = iocs
-            # reuse the content-pattern mapper over the decoded text (DownloadString→T1105, …)
+            if extract_iocs:
+                iocs: list[dict] = []
+                seen: set[str] = set()
+                for value in _URL_RE.findall(combined):
+                    if value not in seen:
+                        seen.add(value)
+                        iocs.append({"type": "url", "value": value})
+                for value in _IPV4_RE.findall(combined):
+                    if value not in seen:
+                        seen.add(value)
+                        iocs.append({"type": "ip", "value": value})
+                out["iocs"] = iocs
+            # Technique mapping is independent of IoC extraction (the tool contract lists
+            # `techniques` separately), so it must run even when extract_iocs is False —
+            # reuse the content-pattern mapper over the decoded text (DownloadString→T1105, …).
             out["techniques"] = self._map_to_mitre_attack([{"_source": {"message": combined}}])
         return out
 

