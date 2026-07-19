@@ -80,9 +80,11 @@ crowdsentinel doctor
 ```bash
 # Velociraptor live endpoint forensics (adds 25 MCP tools)
 pip install 'crowdsentinel-mcp-server[velociraptor]'
-```
 
-> Command deobfuscation (base64/UTF-16LE/gzip/hex/base32/base45/base36) is built into the core with the Python standard library — no extra install, no third-party dependency.
+# Long-tail deobfuscation coverage via chepy (XOR, exotic encodings).
+# The stdlib decoder core works without this — chepy only extends it.
+pip install 'crowdsentinel-mcp-server[deobf]'
+```
 
 Detection rules (6,060 Lucene + EQL + ES|QL) are **bundled with the package** — no download needed. The `setup` command downloads additional tools:
 - Chainsaw binary for EVTX analysis
@@ -118,7 +120,7 @@ git clone https://github.com/thomasxm/CrowdSentinels-AI-MCP.git
 cd CrowdSentinels-AI-MCP
 chmod +x setup.sh && ./setup.sh
 
-# Or install everything, including all optional extras (velociraptor)
+# Or install everything, including all optional extras (deobf/chepy, velociraptor)
 ./setup.sh --full
 ```
 
@@ -642,10 +644,10 @@ Persistent IoC tracking across tools and sessions with cross-source correlation 
 
 ### Encoded-Command Deobfuscation
 
-Real intrusions hide C2 addresses and URLs inside encodings the SIEM stores verbatim — most commonly PowerShell `-EncodedCommand` (base64 of UTF-16LE), but also `FromBase64String`, base64→gzip, bare base64, hex blobs, and base32/base45/base36. CrowdSentinel decodes these layers automatically during IoC extraction and via the dedicated `decode_command` tool, so the inner indicators surface instead of staying buried:
+Real intrusions hide C2 addresses and URLs inside encodings the SIEM stores verbatim — most commonly PowerShell `-EncodedCommand` (base64 of UTF-16LE), but also `FromBase64String`, base64→gzip, bare base64, and hex blobs. CrowdSentinel decodes these layers automatically during IoC extraction and via the dedicated `decode_command` tool, so the inner indicators surface instead of staying buried:
 
-- **Zero dependencies** — the entire decoder uses only the Python standard library (`base64`/`zlib`/`codecs`/`binascii`); no third-party package, no extra to install
-- **Evasion-resistant** — recovers non-ASCII UTF-16LE payloads and unpadded/truncated base64 that naive decoders drop
+- **Zero extra dependencies** — the decoder core uses only the Python standard library (`base64`/`zlib`/`codecs`/`binascii`)
+- **Optional long tail** — install the `deobf` extra (`pip install 'crowdsentinel-mcp-server[deobf]'`) to add [chepy](https://github.com/securisec/chepy) for XOR and exotic encodings; its absence degrades gracefully
 - **Provenance** — every decode records its recipe (e.g. `base64->utf-16le`) for the IR report
 - **Safe by design** — decode-only (nothing is executed), with depth and output-size bounds so a decompression bomb cannot hang the server
 
@@ -892,7 +894,7 @@ crowdsentinel-mcp-server/
 │   │       ├── client.py         # Unified SearchClient (multiple inheritance)
 │   │       ├── threat_hunting.py # Threat hunting queries
 │   │       ├── ioc_analysis.py   # IoC extraction & analysis
-│   │       ├── deobfuscate.py    # Encoded-command decoding (stdlib only: base64/16le/gzip/hex/base32/45/36)
+│   │       ├── deobfuscate.py    # Encoded-command decoding (stdlib core + optional chepy)
 │   │       ├── cyber_kill_chain.py # Kill chain logic
 │   │       ├── rule_loader.py    # Detection rule loading
 │   │       ├── chainsaw_client.py # EVTX/Sigma integration
@@ -1046,7 +1048,7 @@ docker-compose -f docker-compose-opensearch.yml up -d
 |:--------|:------:|:------------|
 | **Velociraptor Integration** | **Done** | 25 live endpoint forensics tools + 5 cross-correlation tools via the Velociraptor API |
 | **osquery Integration** | **Done** | SQL-based local host forensics (processes, sockets, users, ad-hoc queries) |
-| **Encoded-Command Deobfuscation** | **Done** | Recover IoCs hidden in base64/UTF-16LE/gzip/hex/base32/base45/base36-encoded commands (stdlib only, no third-party dependency) |
+| **Encoded-Command Deobfuscation** | **Done** | Recover IoCs hidden in base64/UTF-16LE/gzip/hex-encoded commands (optional chepy for the long tail) |
 | **Threat Intel Enrichment** | **Done** | IoC enrichment via Shodan InternetDB, VirusTotal, AbuseIPDB, ThreatFox + STIX 2.1 export |
 | **MISP Integration** | **Done** | Export investigation IoCs as MISP events, search MISP attributes (offline JSON export without a server) |
 | **Zeek Integration** | Partial | Zeek logs indexed into ES are hunted via the data-driven schema registry; native NSM integration planned |
@@ -1283,6 +1285,7 @@ CrowdSentinel stands on the shoulders of outstanding open-source projects. Thank
 - [Velociraptor](https://docs.velociraptor.app/) — live endpoint forensics and DFIR platform by Velocidex/Rapid7
 - [osquery](https://osquery.io/) — SQL-powered host instrumentation by the osquery Foundation
 - [Wireshark / TShark](https://www.wireshark.org/) — network protocol analysis by the Wireshark Foundation
+- [Chepy](https://github.com/securisec/chepy) — CyberChef-like decoding library powering optional long-tail deobfuscation
 - [sqlglot](https://github.com/tobymao/sqlglot) — SQL parser used to safely validate osquery queries
 
 **Detection content**

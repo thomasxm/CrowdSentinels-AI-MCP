@@ -64,6 +64,26 @@ velociraptor = [
     "pyvelociraptor>=0.1.0",
     "grpcio>=1.60.0",
 ]
+# Optional long-tail deobfuscation (XOR/exotic encodings/magic auto-detect). The DIY stdlib
+# core in src/clients/common/deobfuscate.py needs NO extra deps; chepy only augments coverage
+# when installed and degrades gracefully when absent. Install with: pip install '.[deobf]'
+deobf = [
+    "chepy>=6",
+]
+
+# ---------------------------------------------------------------------------
+# uv resolver overrides
+# ---------------------------------------------------------------------------
+# The optional `deobf` extra pulls in chepy, which still pins `pyOpenSSL~=23.2`. In uv's
+# universal lock that stale cap forced `cryptography<42`, downgrading the shared TLS stack
+# from 49.x to 41.0.7 (EOL) for EVERY install — extras or not — and backtracking
+# pyvelociraptor 0.1.14 → 0.1.9. chepy's base decoders (all we use) run fine on a modern
+# pyOpenSSL/cryptography, so we override the cap instead of letting it degrade the whole graph.
+# Enforced by tests/test_dependency_policy.py.
+[tool.uv]
+override-dependencies = [
+    "pyOpenSSL>=24.0.0",
+]
 
 [project.urls]
 Homepage = "https://github.com/thomasxm/CrowdSentinels-AI-MCP"

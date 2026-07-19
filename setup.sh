@@ -37,7 +37,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # Flags
 DRY_RUN=false
 UNINSTALL=false
-FULL_INSTALL=false   # --full: base + ALL optional extras (velociraptor) so every
+FULL_INSTALL=false   # --full: base + ALL optional extras (deobf/chepy, velociraptor) so every
                      # MCP tool's dependencies are present — a production-ready install
 
 # Colours for output
@@ -148,7 +148,7 @@ ${BOLD}USAGE:${NC}
     ./setup.sh [OPTIONS]
 
 ${BOLD}OPTIONS:${NC}
-    --full          Install EVERYTHING (base + all optional extras:
+    --full          Install EVERYTHING (base + all optional extras: deobf/chepy,
                     velociraptor) for a production-ready server where every MCP tool works
     --dry-run       Show what would happen without making changes
     --uninstall     Remove CrowdSentinel MCP configuration
@@ -652,7 +652,7 @@ install_dependencies() {
 
     cd "$SCRIPT_DIR"
 
-    # --full pulls in ALL optional extras (velociraptor, …) so every MCP tool's
+    # --full pulls in ALL optional extras (deobf/chepy, velociraptor, …) so every MCP tool's
     # dependencies are present; the default install stays light (base + dev only).
     local sync_extras=""
     if [ "$FULL_INSTALL" = true ]; then
@@ -662,7 +662,7 @@ install_dependencies() {
     if [ "$DRY_RUN" = true ]; then
         print_dry_run "Would run: uv sync ${sync_extras:+$sync_extras }--python $REQUIRED_PYTHON_VERSION"
         if [ -n "$sync_extras" ]; then
-            print_dry_run "Would include ALL optional extras (velociraptor)"
+            print_dry_run "Would include ALL optional extras (deobf/chepy, velociraptor)"
         else
             print_dry_run "Would install base packages only (re-run with --full for all tool deps)"
         fi
@@ -670,7 +670,7 @@ install_dependencies() {
     fi
 
     if [ -n "$sync_extras" ]; then
-        print_info "Full install: base + ALL optional extras (velociraptor)..."
+        print_info "Full install: base + ALL optional extras (deobf/chepy, velociraptor)..."
     else
         print_info "Installing Python packages with uv (Python $REQUIRED_PYTHON_VERSION)..."
     fi
