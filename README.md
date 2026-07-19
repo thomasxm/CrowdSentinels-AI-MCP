@@ -590,8 +590,8 @@ Persistent IoC tracking across tools and sessions with cross-source correlation 
                           │
                           ▼ (Roadmap)
 ┌───────────────┐ ┌───────────────┐ ┌───────────────┐
-│    Splunk     │ │  Carbon Black │ │     Zeek      │
-│               │ │  (EDR)        │ │   (NSM/IDS)   │
+│    Splunk     │ │     Wazuh     │ │     Zeek      │
+│               │ │  (EDR/XDR)    │ │   (NSM/IDS)   │
 └───────────────┘ └───────────────┘ └───────────────┘
 ```
 
@@ -1052,6 +1052,7 @@ docker-compose -f docker-compose-opensearch.yml up -d
 | **Threat Intel Enrichment** | **Done** | IoC enrichment via Shodan InternetDB, VirusTotal, AbuseIPDB, ThreatFox + STIX 2.1 export |
 | **MISP Integration** | **Done** | Export investigation IoCs as MISP events, search MISP attributes (offline JSON export without a server) |
 | **Zeek Integration** | Partial | Zeek logs indexed into ES are hunted via the data-driven schema registry; native NSM integration planned |
+| **Wazuh Integration** | Planned | Open-source EDR/XDR — its indexer is OpenSearch-based, so CrowdSentinel's existing OpenSearch client can hunt Wazuh alerts and agent telemetry |
 | **Splunk Integration** | Planned | Add Splunk as a data source alongside Elasticsearch |
 | **Sigma Rule Converter** | Planned | Convert Sigma rules to native ES/Splunk queries |
 | **Case Management** | Planned | Export investigations to TheHive, JIRA |
