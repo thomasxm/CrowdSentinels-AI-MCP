@@ -69,6 +69,11 @@ velociraptor = [
 # when installed and degrades gracefully when absent. Install with: pip install '.[deobf]'
 deobf = [
     "chepy>=6",
+    # chepy's transitive dep `pgpy` imports the stdlib `imghdr`, which Python 3.13 removed.
+    # Without it `import pgpy` fails and chepy's lazy proxy poisons sys.modules, crashing
+    # unrelated code (e.g. Elasticsearch client construction). This backport restores `imghdr`
+    # on 3.13+ so chepy imports cleanly; on <=3.12 the stdlib module is used and this is skipped.
+    "standard-imghdr>=3.13; python_version >= '3.13'",
 ]
 
 # ---------------------------------------------------------------------------
