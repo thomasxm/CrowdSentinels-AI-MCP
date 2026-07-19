@@ -1,6 +1,6 @@
 # Contributing to CrowdSentinel MCP Server
 
-Thank you for your interest in contributing to the CrowdSentinel MCP Server! CrowdSentinel is an AI-powered threat hunting and incident response MCP server featuring 79+ tools, 6,060+ detection rules, and baseline behaviour analysis. All kinds of contributions are welcome.
+Thank you for your interest in contributing to the CrowdSentinel MCP Server! CrowdSentinel is an AI-powered threat hunting and incident response MCP server featuring 139 tools, 6,060+ detection rules, and baseline behaviour analysis. All kinds of contributions are welcome.
 
 ## Bug reports
 
