@@ -1,17 +1,17 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-07-09/server.schema.json",
   "name": "io.github.thomasxm/crowdsentinel-mcp-server",
-  "description": "AI-powered threat hunting and incident response MCP server for Elasticsearch/OpenSearch",
+  "description": "AI threat hunting & incident response for Elasticsearch/OpenSearch with endpoint & network forensics",
   "repository": {
     "url": "https://github.com/thomasxm/CrowdSentinels-AI-MCP",
     "source": "github"
   },
-  "version": "0.5.6",
+  "version": "0.6.0",
   "packages": [
     {
       "registryType": "pypi",
       "identifier": "crowdsentinel-mcp-server",
-      "version": "0.5.6",
+      "version": "0.6.0",
       "transport": {
         "type": "stdio"
       },
@@ -61,7 +61,7 @@
         },
         {
           "name": "VERIFY_CERTS",
-          "description": "TLS certificate verification: true (verify CA — production), false (skip — dev/test), or /path/to/ca.crt (custom CA)",
+          "description": "TLS certificate verification: true (verify CA \u2014 production), false (skip \u2014 dev/test), or /path/to/ca.crt (custom CA)",
           "isRequired": false,
           "format": "string",
           "isSecret": false,
