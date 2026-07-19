@@ -1,7 +1,7 @@
 """Deobfuscate encoded command lines so hidden IoCs become recoverable.
 
 Real intrusions hide their C2/URLs inside encodings the SIEM stores verbatim — most commonly a
-PowerShell ``-EncodedCommand`` (base64 of UTF-16LE), but also ``FromBase64String``, base64→gzip,
+PowerShell ``-EncodedCommand`` (base64 of UTF-16LE), but also ``FromBase64String``, base64->gzip,
 bare base64 pipes, and hex. Plaintext hunting and IoC extraction never see the inner indicators
 (a live investigation missed a C2 ``10.50.1.99`` for exactly this reason).
 
@@ -54,7 +54,7 @@ class DeobResult:
 
     @property
     def recipe(self) -> list[str]:
-        """Ordered decode recipe (e.g. ["base64→utf-16le"]) — provenance for the IR report."""
+        """Ordered decode recipe (e.g. ["base64->utf-16le"]) — provenance for the IR report."""
         return [layer.recipe for layer in self.layers]
 
     @property
@@ -95,19 +95,19 @@ def _decode_base64_token(token: str, max_output: int) -> list[tuple[str, str]]:
     if raw[:2] == b"\x1f\x8b" or raw[:1] == b"\x78":
         gz = _bounded_gunzip(raw, max_output)
         if gz and _printable_ratio(gz) >= _PRINTABLE_MIN:
-            return [("base64→gzip", gz[:max_output])]
+            return [("base64->gzip", gz[:max_output])]
     # Pick the text codec by null-byte density, not guesswork: UTF-16LE-encoded ASCII (the
     # PowerShell -EncodedCommand default) is ~50% 0x00; UTF-8 text has none. This avoids
     # mis-decoding genuine UTF-8 base64 as UTF-16LE (which would yield printable-but-wrong CJK).
     if raw.count(0) >= len(raw) * 0.25:
         even = raw[: len(raw) & ~1]  # UTF-16LE needs even length; tolerate a truncated blob
         try:
-            text, name = even.decode("utf-16le"), "base64→utf-16le"
+            text, name = even.decode("utf-16le"), "base64->utf-16le"
         except (UnicodeDecodeError, LookupError):
             return []
     else:
         try:
-            text, name = raw.decode("utf-8"), "base64→utf-8"
+            text, name = raw.decode("utf-8"), "base64->utf-8"
         except (UnicodeDecodeError, LookupError):
             return []
     return [(name, text[:max_output])] if _printable_ratio(text) >= _PRINTABLE_MIN else []
