@@ -203,6 +203,7 @@
 - design CLI MCP parity expansion - ([c981d07](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/c981d07db3e72ec28c1be6d847c907a0eb3e1cca)) - @medjedtxm
 - plan — deobfuscate encoded commands to recover hidden IoCs (DIY + optional chepy) - ([d0c3f54](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/d0c3f54129cd01f7b27be283f6b17ca2d73fdce8)) - @medjedtxm
 - refresh README/ARCHITECTURE to the current 139-tool surface - ([58f81eb](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/58f81ebc889462f996373d4e2fab4cb5aae56ada)) - @medjedtxm
+- update CHANGELOG.md for v0.6.0 - ([598dafe](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/598dafe7de530df556ad8b5be4ff6905899a71ea)) - @github-actions[bot]
 
 ### ⚡ Performance
 
@@ -226,6 +227,7 @@
 
 - **(lock)** reconcile uv.lock with the deobf/chepy extra - ([a86b78f](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/a86b78f6add16a65eeab3fd31335ff96ddbb7a81)) - @medjedtxm
 - **(patches)** vendor durable patch for 4 ES|QL hunting query fixes - ([cc5dc8e](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/cc5dc8e18cbee93682898e51a8dfe5b05dbae067)) - @medjedtxm
+- **(publish-mcp)** bump mcp-publisher v1.5.0 -> v1.8.0 - ([26c3367](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/26c3367aa45c8d11999d76827a36162fdec7c757)) - @medjedtxm
 - **(release)** bump to 0.6.0 and refresh MCP registry description - ([2e082f6](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/2e082f698c50aeaaee98379011c89e9c4520c9cd)) - @medjedtxm
 - **(setup)** install crowdsentinel-investigation skill + clear pre-existing shellcheck debt - ([150024c](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/150024ca405af00cc8dfa06f5d8cb9d819830410)) - @medjedtxm
 - simplify PyPI workflow to single package - ([eb84f35](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/eb84f35c0ee238151709e24905aec0cf5e985711)) - @Your Name
