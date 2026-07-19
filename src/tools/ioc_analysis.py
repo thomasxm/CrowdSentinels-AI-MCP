@@ -74,6 +74,37 @@ class IoCAnalysisTools:
             return self.search_client.analyze_search_results(search_results=search_results, context=context)
 
         @mcp.tool()
+        def decode_command(
+            text: Annotated[
+                str,
+                Field(
+                    description="REQUIRED. An obfuscated command string — a PowerShell `-EncodedCommand`/`-enc` blob, `FromBase64String(...)`, base64→gzip, a base64 pipe, or hex. Decodes it (base64/UTF-16LE/gzip/hex, recursively) and extracts the IoCs it hides."
+                ),
+            ] = None,
+            extract_iocs: bool = True,
+        ) -> dict:
+            """
+            Decode an obfuscated/encoded command line and recover the IoCs + ATT&CK techniques
+            it conceals. Encoded payloads (e.g. `powershell -EncodedCommand <base64>`) hide their
+            C2 IP/URL from plaintext hunting and from analyze_search_results — this tool peels the
+            encoding (stdlib base64/UTF-16LE/gzip/hex; optional `chepy` for the long tail) so the
+            hidden indicators become visible.
+
+            Returns:
+                - decoded: whether any layer decoded
+                - recipe: ordered decode steps (e.g. ["base64→utf-16le"]) for the IR report
+                - layers: each decoded layer's recipe + text
+                - iocs: IPs/URLs recovered from the decoded text (when extract_iocs)
+                - techniques: ATT&CK techniques matched in the decoded text (e.g. T1105)
+
+            Use when threat_hunt_search returns an encoded command but analyze_search_results
+            shows no inner IoCs, or to crack an ad-hoc `-EncodedCommand` you pasted.
+            """
+            if not text:
+                return {"error": "text parameter is required (the encoded command string)."}
+            return self.search_client.decode_command(text=text, extract_iocs=extract_iocs)
+
+        @mcp.tool()
         def generate_investigation_report(
             analysis_results: list[dict] = None,
             investigation_context: str = "",
