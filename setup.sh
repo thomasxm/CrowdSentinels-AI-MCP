@@ -37,6 +37,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # Flags
 DRY_RUN=false
 UNINSTALL=false
+FULL_INSTALL=false   # --full: base + ALL optional extras (deobf/chepy, velociraptor) so every
+                     # MCP tool's dependencies are present — a production-ready install
 
 # Colours for output
 RED='\033[0;31m'
@@ -146,13 +148,16 @@ ${BOLD}USAGE:${NC}
     ./setup.sh [OPTIONS]
 
 ${BOLD}OPTIONS:${NC}
+    --full          Install EVERYTHING (base + all optional extras: deobf/chepy,
+                    velociraptor) for a production-ready server where every MCP tool works
     --dry-run       Show what would happen without making changes
     --uninstall     Remove CrowdSentinel MCP configuration
     --help, -h      Display this help message
     --version, -v   Display version information
 
 ${BOLD}EXAMPLES:${NC}
-    ./setup.sh                  # Run interactive setup
+    ./setup.sh                  # Run interactive setup (light base install)
+    ./setup.sh --full           # Production-ready: base + all optional tool deps
     ./setup.sh --dry-run        # Preview setup without changes
     ./setup.sh --uninstall      # Remove configuration
 
@@ -198,6 +203,10 @@ show_version() {
 parse_args() {
     while [[ $# -gt 0 ]]; do
         case $1 in
+            --full|--all-extras)
+                FULL_INSTALL=true
+                shift
+                ;;
             --dry-run)
                 DRY_RUN=true
                 shift
@@ -637,19 +646,34 @@ install_dependencies() {
 
     cd "$SCRIPT_DIR"
 
+    # --full pulls in ALL optional extras (deobf/chepy, velociraptor, …) so every MCP tool's
+    # dependencies are present; the default install stays light (base + dev only).
+    local sync_extras=""
+    if [ "$FULL_INSTALL" = true ]; then
+        sync_extras="--all-extras"
+    fi
+
     if [ "$DRY_RUN" = true ]; then
-        print_dry_run "Would run: uv sync --python $REQUIRED_PYTHON_VERSION"
-        print_dry_run "Would install packages from pyproject.toml"
+        print_dry_run "Would run: uv sync ${sync_extras:+$sync_extras }--python $REQUIRED_PYTHON_VERSION"
+        if [ -n "$sync_extras" ]; then
+            print_dry_run "Would include ALL optional extras (deobf/chepy, velociraptor)"
+        else
+            print_dry_run "Would install base packages only (re-run with --full for all tool deps)"
+        fi
         return 0
     fi
 
-    print_info "Installing Python packages with uv (Python $REQUIRED_PYTHON_VERSION)..."
+    if [ -n "$sync_extras" ]; then
+        print_info "Full install: base + ALL optional extras (deobf/chepy, velociraptor)..."
+    else
+        print_info "Installing Python packages with uv (Python $REQUIRED_PYTHON_VERSION)..."
+    fi
 
     # Use --python flag to ensure we use the correct Python version
     # This will use uv-managed Python if system Python doesn't match
-    if uv sync --python "$REQUIRED_PYTHON_VERSION" 2>/dev/null; then
+    if uv sync $sync_extras --python "$REQUIRED_PYTHON_VERSION" 2>/dev/null; then
         print_success "All Python dependencies installed"
-    elif uv sync 2>/dev/null; then
+    elif uv sync $sync_extras 2>/dev/null; then
         # Fallback: try without explicit Python version
         print_warning "Installed with default Python (may not be $REQUIRED_PYTHON_VERSION)"
         print_success "Dependencies installed"
