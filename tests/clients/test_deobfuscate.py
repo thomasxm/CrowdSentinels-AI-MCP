@@ -9,6 +9,8 @@ recovers the hidden IoC and the decode recipe, safely, with no third-party depen
 import base64
 import gzip
 
+import pytest
+
 from src.clients.common.deobfuscate import deobfuscate
 
 # The exact cradle recovered from the live range (regression anchor). We encode it the way
@@ -126,3 +128,14 @@ def test_chepy_optional_absent_is_graceful(monkeypatch):
     r = d.deobfuscate(_ps_encoded("hostname"), use_chepy=True)
     assert r.decoded  # DIY core still cracks it
     assert not any(step.startswith("chepy:") for step in r.recipe)
+
+
+def test_chepy_long_tail_base32_when_installed():
+    # the optional long-tail path: chepy cracks a base32 blob the stdlib core doesn't handle.
+    pytest.importorskip("chepy")
+    inner = "http://203.0.113.9/beacon"
+    b32 = base64.b32encode(inner.encode()).decode()
+    r = deobfuscate(b32)
+    assert r.decoded
+    assert inner in r.combined_text
+    assert any(step.startswith("chepy:") for step in r.recipe)

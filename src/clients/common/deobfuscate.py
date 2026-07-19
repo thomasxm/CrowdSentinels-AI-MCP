@@ -153,23 +153,28 @@ def _load_chepy():  # pragma: no cover - exercised only when chepy is installed
         return None
 
 
+# Long-tail base decoders the stdlib core doesn't implement. chepy has NO auto-"magic" in its
+# library API, so we try a curated set; each base alphabet self-gates (non-matching input
+# raises), which keeps false positives low. XOR/ROT are deliberately excluded from the AUTO
+# path — they always "succeed" on any text and would fabricate layers.
+_CHEPY_OPS = (("chepy:base32", "from_base32"), ("chepy:base45", "from_base45"), ("chepy:base36", "from_base36"))
+
+
 def _chepy_magic(text: str, max_output: int) -> list[tuple[str, str]]:  # pragma: no cover
-    """Best-effort long-tail decode via chepy's auto-detect, if chepy is available."""
+    """Best-effort long-tail decode via chepy's base decoders, if chepy is installed."""
     chepy = _load_chepy()
     if chepy is None:
         return []
-    try:
-        c = chepy.Chepy(text)
-        magic = getattr(c, "magic", None)
-        if magic is None:
-            return []
-        res = magic()
-        val = getattr(res, "o", res)
+    for name, method in _CHEPY_OPS:
+        try:
+            val = getattr(chepy.Chepy(text), method)().o
+        except Exception:
+            continue
         decoded = val.decode("utf-8", "replace") if isinstance(val, bytes) else str(val)
+        # accept only a printable result that actually changed the text (self-gated bases make
+        # garbage input error out; this rejects the rare printable-but-noise decode)
         if decoded and decoded != text and _printable_ratio(decoded) >= _PRINTABLE_MIN:
-            return [("chepy:magic", decoded[:max_output])]
-    except Exception:
-        return []
+            return [(name, decoded[:max_output])]
     return []
 
 
