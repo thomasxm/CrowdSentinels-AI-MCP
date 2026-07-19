@@ -2013,8 +2013,12 @@ EOF
     # Run setup steps
     check_and_install_prerequisites
     ensure_python_version
-    install_dependencies
+    # Detection rules MUST be fetched before install_dependencies: the wheel build force-includes
+    # detection-rules/hunting + detection-rules/rules (pyproject [tool.hatch...force-include]), so a
+    # fresh clone (where detection-rules/ doesn't exist yet) fails `uv sync` with
+    # "Forced include not found" until these are cloned. Order fixed after a fresh-container test.
     setup_detection_rules
+    install_dependencies
     # Optional feature steps must never abort the whole install under `set -e` — a fresh machine
     # may lack their tools. Degrade with a warning instead of dying.
     setup_chainsaw || print_warning "Chainsaw setup incomplete — EVTX analysis tools may be unavailable"
