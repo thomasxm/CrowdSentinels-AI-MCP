@@ -20,14 +20,18 @@
 The CrowdSentinel MCP Server is a **Model Context Protocol (MCP)** server that provides programmatic access to Elasticsearch and OpenSearch clusters. It enables AI assistants and other MCP clients to interact with search engines through a standardised protocol.
 
 ### Key Metadata
-- **Version**: 0.3.4
+- **Version**: 0.5.6
 - **Language**: Python 3.10+
 - **Protocol**: MCP (Model Context Protocol)
+- **MCP Surface**: 139 tools across 25 modules, 9 resources
 - **Supported Engines**:
   - Elasticsearch 7.x, 8.x, 9.x
   - OpenSearch 1.x, 2.x, 3.x
+- **Data Sources**: Elasticsearch/OpenSearch (SIEM), Velociraptor (live endpoint forensics), osquery (local host forensics), Chainsaw (EVTX), Wireshark/TShark (PCAP)
 - **Licence**: GPL-3.0-only
 - **Repository**: https://github.com/thomasxm/CrowdSentinels-AI-MCP
+
+> **Scope note:** this guide covers the core server architecture in depth. Detailed subsystem docs live alongside it: the tool inventory and data-source integrations in [README.md](README.md), the test pyramid in `tests/README.md`, and per-feature guides (THREAT_HUNTING_GUIDE.md, CHAINSAW_GUIDE.md, DETECTION_RULES_GUIDE.md).
 
 ---
 
@@ -58,7 +62,7 @@ The CrowdSentinel MCP Server is a **Model Context Protocol (MCP)** server that p
 │  └─────────────────────────┬──────────────────────────────┘ │
 │                            │                                 │
 │  ┌─────────────────────────▼──────────────────────────────┐ │
-│  │              Tool Classes (19)                         │ │
+│  │              Tool Classes (25 modules, 139 tools)      │ │
 │  │                                                        │ │
 │  │  Core Tools:                                           │ │
 │  │  - IndexTools, DocumentTools, ClusterTools              │ │
@@ -67,17 +71,22 @@ The CrowdSentinel MCP Server is a **Model Context Protocol (MCP)** server that p
 │  │  Security/Hunting Tools:                               │ │
 │  │  - ThreatHuntingTools, SmartSearchTools                 │ │
 │  │  - RuleManagementTools, IoCAnalysisTools                │ │
-│  │  - EQLQueryTools                                        │ │
+│  │  - EQLQueryTools, ESQLHuntingTools                      │ │
 │  │                                                        │ │
 │  │  Investigation Tools:                                  │ │
 │  │  - InvestigationStateTools                              │ │
 │  │  - InvestigationPromptsTools                            │ │
-│  │  - WorkflowGuidanceTools                                │ │
+│  │  - WorkflowGuidanceTools, StatusTools                   │ │
 │  │                                                        │ │
 │  │  Analysis Tools:                                       │ │
 │  │  - ChainsawHuntingTools, WiresharkTools                 │ │
-│  │  - ESQLHuntingTools, AssetDiscoveryTools                │ │
-│  │  - SchemaTools                                          │ │
+│  │  - AssetDiscoveryTools, SchemaTools                     │ │
+│  │                                                        │ │
+│  │  Endpoint & Intel Tools (conditional):                 │ │
+│  │  - VelociraptorTools (VELOCIRAPTOR_API_CONFIG)          │ │
+│  │  - OsqueryTools (local osqueryi present)                │ │
+│  │  - CrossCorrelationTools, ThreatIntelTools              │ │
+│  │  - DFIR + Schema MCP Resources (9)                      │ │
 │  └─────────────────────────┬──────────────────────────────┘ │
 │                            │                                 │
 │  ┌─────────────────────────▼──────────────────────────────┐ │
@@ -137,30 +146,59 @@ crowdsentinel-mcp-server/
 ├── src/
 │   ├── server.py                    # Main server entry point
 │   ├── version.py                   # Version constant
-│   ├── risk_config.py              # Risk management configuration
+│   ├── risk_config.py               # Risk management configuration
+│   ├── transport_security.py        # Origin validation for HTTP transports (anti DNS-rebinding)
+│   ├── transport_audit.py           # Transport-level audit logging middleware
+│   ├── logging_config.py            # Logging setup
+│   ├── paths.py                     # Shared filesystem paths (~/.crowdsentinel)
+│   │
+│   ├── cli/                         # Standalone CLI (crowdsentinel command, 15 subcommands)
+│   ├── agent/                       # `analyse --mcp` AI agent mode (multi-provider LLM auth)
+│   ├── config/                      # Connector configuration
 │   │
 │   ├── clients/                     # Client layer
-│   │   ├── __init__.py             # Client factory
-│   │   ├── base.py                 # Base client with auth
-│   │   ├── exceptions.py           # Exception handling decorators
-│   │   └── common/                 # Specialized clients
-│   │       ├── client.py           # Unified SearchClient
-│   │       ├── index.py            # Index operations
-│   │       ├── document.py         # Document operations
-│   │       ├── cluster.py          # Cluster operations
-│   │       ├── alias.py            # Alias operations
-│   │       ├── data_stream.py      # Data stream operations
-│   │       └── general.py          # General API requests
+│   │   ├── __init__.py              # Client factory
+│   │   ├── base.py                  # Base client with auth
+│   │   ├── exceptions.py            # Exception handling decorators
+│   │   └── common/                  # Specialised clients
+│   │       ├── client.py            # Unified SearchClient (multiple inheritance)
+│   │       ├── index.py / document.py / cluster.py / alias.py / data_stream.py / general.py
+│   │       ├── threat_hunting.py    # Threat hunting queries
+│   │       ├── ioc_analysis.py      # IoC extraction & analysis
+│   │       ├── deobfuscate.py       # Encoded-command decoding (stdlib core + optional chepy)
+│   │       ├── cyber_kill_chain.py  # Kill chain logic
+│   │       ├── eql_query.py / esql_client.py / esql_capabilities.py
+│   │       ├── rule_loader.py / hunting_rule_loader.py
+│   │       ├── attack_mapping.py / attack_catalog_data.py  # MITRE ATT&CK mapping
+│   │       ├── chainsaw_client.py   # EVTX/Sigma integration
+│   │       ├── osquery_client.py    # Local osquery execution (sqlglot-validated SQL)
+│   │       ├── misp_client.py       # MISP export/search
+│   │       ├── threat_intel.py      # Shodan/VirusTotal/AbuseIPDB/ThreatFox enrichment
+│   │       ├── field_mapper.py      # Field-convention mapping
+│   │       └── schemas/             # Data-driven schema registry
+│   │           ├── base.py / registry.py / loader.py / query_builder.py
+│   │           ├── ecs.py / sysmon.py / windows_security.py / auditd.py
+│   │           └── defs/            # JSON defs: zeek, packetbeat, aws_cloudtrail, filebeat_system
 │   │
-│   └── tools/                       # MCP tools layer
-│       ├── register.py             # Tool registration system
-│       ├── index.py                # Index tools
-│       ├── document.py             # Document tools
-│       ├── cluster.py              # Cluster tools
-│       ├── alias.py                # Alias tools
-│       ├── data_stream.py          # Data stream tools
-│       └── general.py              # General tools
+│   ├── tools/                       # MCP tools layer (25 modules, 139 tools)
+│   │   ├── register.py              # Tool registration system
+│   │   ├── index.py / document.py / cluster.py / alias.py / data_stream.py / general.py
+│   │   ├── threat_hunting.py / eql_query.py / esql_hunting.py / smart_search.py
+│   │   ├── rule_management.py / ioc_analysis.py / investigation_prompts.py
+│   │   ├── asset_discovery.py / schema_resources.py
+│   │   ├── chainsaw_hunting.py / wireshark_tools.py
+│   │   ├── velociraptor_tools.py / osquery_tools.py / cross_correlation.py
+│   │   ├── threat_intel.py / investigation_state_tools.py
+│   │   └── workflow_guidance.py / status_tools.py / dfir_resources.py
+│   │
+│   ├── storage/                     # Persistent investigation state (8GB FIFO)
+│   ├── utils/                       # Shared utilities
+│   └── wireshark/                   # Network traffic analysis (core/hunting/baseline/extraction/reporting)
 │
+├── rules/                           # 6,060 detection rules (EQL + Lucene)
+├── detection-rules/                 # Elastic TOML rules + hunting queries
+├── tests/                           # Tiered test suite (unit/integration/api/e2e/system)
+├── Makefile                         # Test pyramid + release automation
 ├── pyproject.toml                   # Project configuration
 ├── server.json                      # MCP server metadata
 ├── .env.example                     # Environment template
@@ -170,15 +208,19 @@ crowdsentinel-mcp-server/
 
 ### File Responsibilities
 
-| File | Lines | Purpose |
-|------|-------|---------|
-| `src/server.py` | 167 | Server initialisation, argument parsing, entry points |
-| `src/risk_config.py` | 78 | Risk management for write operations |
-| `src/clients/__init__.py` | 52 | Client factory with env config loading |
-| `src/clients/base.py` | 150 | Base client with authentication & initialisation |
-| `src/clients/exceptions.py` | 69 | Exception handling decorators |
-| `src/clients/common/client.py` | 27 | Unified client combining all capabilities |
-| `src/tools/register.py` | 90 | Tool registration with filtering |
+| File | Purpose |
+|------|---------|
+| `src/server.py` | Server initialisation, argument parsing, conditional tool registration, entry points |
+| `src/risk_config.py` | Risk management for write operations |
+| `src/transport_security.py` | Origin validation for the HTTP transports (DNS-rebinding protection, `MCP_ALLOWED_ORIGINS`) |
+| `src/transport_audit.py` | Bounded, forgery-safe audit logging of every HTTP exchange at the transport boundary |
+| `src/clients/__init__.py` | Client factory with env config loading |
+| `src/clients/base.py` | Base client with authentication & initialisation |
+| `src/clients/exceptions.py` | Exception handling decorators |
+| `src/clients/common/client.py` | Unified client combining all capabilities |
+| `src/clients/common/deobfuscate.py` | Encoded-command decoding (stdlib core, optional chepy, bounded output) |
+| `src/clients/common/schemas/` | Data-driven schema registry adapting hunts to log-source field conventions |
+| `src/tools/register.py` | Tool registration with filtering |
 
 ---
 
@@ -190,8 +232,8 @@ The **Model Context Protocol (MCP)** is a standardised protocol for AI assistant
 
 ### MCP Components Used
 
-1. **Tools**: 79+ tools for threat hunting, detection rules, forensics, and analysis
-2. **Resources**: Workflow documentation exposed via MCP resources (e.g., `crowdsentinel://investigation-workflow`)
+1. **Tools**: 139 tools for threat hunting, detection rules, forensics, endpoint collection, and analysis
+2. **Resources**: 9 MCP resources exposing workflow documentation and schema references (e.g., `crowdsentinel://investigation-workflow`)
 3. **Prompts**: Investigation starter prompts (e.g., `start-investigation`)
 4. **FastMCP Framework**: Uses FastMCP (high-level abstraction over base MCP SDK)
 5. **Transport Protocols**: Supports stdio, streamable-http, and SSE
@@ -342,7 +384,9 @@ Tools are the primary interface for MCP clients to interact with the search engi
 └───────────────────────────────────────────────────────────┘
 ```
 
-### Available Tools (18 Total)
+### Core Elasticsearch Tools (19 of 139 total)
+
+The tables below cover the core Elasticsearch/OpenSearch tools. The remaining 120 tools (threat hunting, EQL/ES|QL, detection rules, IoC analysis & deobfuscation, Chainsaw, Wireshark, Velociraptor, osquery, threat intelligence, investigation state, cross-correlation, workflow guidance) are catalogued in [README.md](README.md#whats-included).
 
 #### Index Tools (4)
 | Tool | Risk Level | Description |
@@ -835,6 +879,14 @@ VERIFY_CERTS=true  # Recommended for production
    ```
 
 7. **Network Security**: Run the server in a secure network segment with firewall rules.
+
+### HTTP Transport Security (`src/transport_security.py`, `src/transport_audit.py`)
+
+The stdio transport inherits the client's process boundary, but the HTTP transports (`streamable-http`, `sse`) expose a network listener, so two dedicated middleware layers harden them:
+
+1. **Origin validation** (`transport_security.py`) — implements the MCP Streamable HTTP requirement to validate the `Origin` header, defeating DNS rebinding (a hostile page whose domain re-resolves to 127.0.0.1 looks same-origin to the browser). Loopback origins are always allowed; additional origins come from `MCP_ALLOWED_ORIGINS` (comma-separated; `*` alone disables the check). Requests without an `Origin` header — every non-browser MCP client — pass through untouched.
+
+2. **Transport-level audit logging** (`transport_audit.py`) — logs every HTTP exchange at the transport boundary, including requests the tool layer never sees (unknown tools, unknown methods, protocol errors). Design constraints, because it runs pre-authentication on every request: bounded memory (request bodies tee into a 64 KB-capped buffer), metadata only (JSON-RPC method, tool name, body size, path — never payloads, which may embed queries or credentials), and forgery-safe (logged fields are control-character-stripped and length-capped).
 
 ---
 

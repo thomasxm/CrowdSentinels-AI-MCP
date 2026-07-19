@@ -37,6 +37,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # Flags
 DRY_RUN=false
 UNINSTALL=false
+FULL_INSTALL=false   # --full: base + ALL optional extras (deobf/chepy, velociraptor) so every
+                     # MCP tool's dependencies are present — a production-ready install
 
 # Colours for output
 RED='\033[0;31m'
@@ -146,13 +148,16 @@ ${BOLD}USAGE:${NC}
     ./setup.sh [OPTIONS]
 
 ${BOLD}OPTIONS:${NC}
+    --full          Install EVERYTHING (base + all optional extras: deobf/chepy,
+                    velociraptor) for a production-ready server where every MCP tool works
     --dry-run       Show what would happen without making changes
     --uninstall     Remove CrowdSentinel MCP configuration
     --help, -h      Display this help message
     --version, -v   Display version information
 
 ${BOLD}EXAMPLES:${NC}
-    ./setup.sh                  # Run interactive setup
+    ./setup.sh                  # Run interactive setup (light base install)
+    ./setup.sh --full           # Production-ready: base + all optional tool deps
     ./setup.sh --dry-run        # Preview setup without changes
     ./setup.sh --uninstall      # Remove configuration
 
@@ -198,6 +203,10 @@ show_version() {
 parse_args() {
     while [[ $# -gt 0 ]]; do
         case $1 in
+            --full|--all-extras)
+                FULL_INSTALL=true
+                shift
+                ;;
             --dry-run)
                 DRY_RUN=true
                 shift
@@ -572,6 +581,12 @@ ensure_python_version() {
 
     # Check if uv is available
     if ! command -v uv &> /dev/null; then
+        # In dry-run on a fresh machine uv isn't installed yet, but the prerequisites step above
+        # would have installed it — continue the preview instead of aborting.
+        if [ "$DRY_RUN" = true ]; then
+            print_dry_run "uv would have been installed in the prerequisites step; continuing preview"
+            return 0
+        fi
         print_error "uv is required but not found"
         print_info "Run setup again to install uv"
         exit 2
@@ -637,19 +652,34 @@ install_dependencies() {
 
     cd "$SCRIPT_DIR"
 
+    # --full pulls in ALL optional extras (deobf/chepy, velociraptor, …) so every MCP tool's
+    # dependencies are present; the default install stays light (base + dev only).
+    local sync_extras=""
+    if [ "$FULL_INSTALL" = true ]; then
+        sync_extras="--all-extras"
+    fi
+
     if [ "$DRY_RUN" = true ]; then
-        print_dry_run "Would run: uv sync --python $REQUIRED_PYTHON_VERSION"
-        print_dry_run "Would install packages from pyproject.toml"
+        print_dry_run "Would run: uv sync ${sync_extras:+$sync_extras }--python $REQUIRED_PYTHON_VERSION"
+        if [ -n "$sync_extras" ]; then
+            print_dry_run "Would include ALL optional extras (deobf/chepy, velociraptor)"
+        else
+            print_dry_run "Would install base packages only (re-run with --full for all tool deps)"
+        fi
         return 0
     fi
 
-    print_info "Installing Python packages with uv (Python $REQUIRED_PYTHON_VERSION)..."
+    if [ -n "$sync_extras" ]; then
+        print_info "Full install: base + ALL optional extras (deobf/chepy, velociraptor)..."
+    else
+        print_info "Installing Python packages with uv (Python $REQUIRED_PYTHON_VERSION)..."
+    fi
 
     # Use --python flag to ensure we use the correct Python version
     # This will use uv-managed Python if system Python doesn't match
-    if uv sync --python "$REQUIRED_PYTHON_VERSION" 2>/dev/null; then
+    if uv sync $sync_extras --python "$REQUIRED_PYTHON_VERSION" 2>/dev/null; then
         print_success "All Python dependencies installed"
-    elif uv sync 2>/dev/null; then
+    elif uv sync $sync_extras 2>/dev/null; then
         # Fallback: try without explicit Python version
         print_warning "Installed with default Python (may not be $REQUIRED_PYTHON_VERSION)"
         print_success "Dependencies installed"
@@ -771,6 +801,13 @@ setup_chainsaw() {
             mkdir -p chainsaw
         fi
         print_info "Created chainsaw directory"
+    fi
+
+    # In dry-run the directory was not created, so skip the fs/prompt work below (which would
+    # `cd` into a non-existent dir and block on a confirm prompt) — just report intent.
+    if [ "$DRY_RUN" = true ]; then
+        print_dry_run "Would ensure the Chainsaw binary is installed (download + extract if missing)"
+        return 0
     fi
 
     cd chainsaw
@@ -954,7 +991,9 @@ verify_tshark() {
         print_info "Network analysis tools (18 tools) will be unavailable"
         print_info "To install: sudo apt install tshark (Debian/Ubuntu)"
         print_info "           brew install wireshark (macOS)"
-        return 1
+        # TShark is OPTIONAL — absence is a documented "unavailable", not a failure. Returning
+        # non-zero here would abort the whole setup under `set -e` on any machine without it.
+        return 0
     fi
 
     local tshark_version
@@ -982,6 +1021,11 @@ verify_tshark() {
 
 configure_data_source() {
     print_header "Data Source Configuration"
+
+    if [ "$DRY_RUN" = true ]; then
+        print_dry_run "Would configure the Elasticsearch/OpenSearch connection (interactive; skipped in dry-run)"
+        return 0
+    fi
 
     echo "CrowdSentinel connects to Elasticsearch or OpenSearch for log analysis."
     echo ""
@@ -1119,6 +1163,11 @@ validate_connection() {
 setup_claude_auth() {
     print_header "Claude CLI Setup"
 
+    if [ "$DRY_RUN" = true ]; then
+        print_dry_run "Would set up Claude CLI authentication (interactive; skipped in dry-run)"
+        return 0
+    fi
+
     # Check if Claude CLI is installed
     if ! command -v claude &> /dev/null; then
         print_warning "Claude CLI not found"
@@ -1225,6 +1274,11 @@ setup_claude_auth() {
 configure_threat_intel() {
     print_header "Threat Intelligence API Keys (Optional)"
 
+    if [ "$DRY_RUN" = true ]; then
+        print_dry_run "Would prompt for optional threat-intel API keys (interactive; skipped in dry-run)"
+        return 0
+    fi
+
     echo "CrowdSentinel can enrich IoCs using external threat intelligence services."
     echo "All services offer free API tiers. You can skip this and configure later."
     echo ""
@@ -1316,6 +1370,11 @@ find_mcp_config() {
 
 configure_mcp_server() {
     print_header "Configuring MCP Server"
+
+    if [ "$DRY_RUN" = true ]; then
+        print_dry_run "Would register the MCP server in the Claude client config (skipped in dry-run)"
+        return 0
+    fi
 
     local MCP_CONFIG
     MCP_CONFIG=$(find_mcp_config)
@@ -1954,10 +2013,16 @@ EOF
     # Run setup steps
     check_and_install_prerequisites
     ensure_python_version
-    install_dependencies
+    # Detection rules MUST be fetched before install_dependencies: the wheel build force-includes
+    # detection-rules/hunting + detection-rules/rules (pyproject [tool.hatch...force-include]), so a
+    # fresh clone (where detection-rules/ doesn't exist yet) fails `uv sync` with
+    # "Forced include not found" until these are cloned. Order fixed after a fresh-container test.
     setup_detection_rules
-    setup_chainsaw
-    verify_tshark
+    install_dependencies
+    # Optional feature steps must never abort the whole install under `set -e` — a fresh machine
+    # may lack their tools. Degrade with a warning instead of dying.
+    setup_chainsaw || print_warning "Chainsaw setup incomplete — EVTX analysis tools may be unavailable"
+    verify_tshark || true
     configure_data_source
 
     # Validate connection
@@ -1969,9 +2034,9 @@ EOF
     fi
 
     setup_claude_auth
-    configure_threat_intel
+    configure_threat_intel || print_warning "Threat-intel API-key setup skipped"
     configure_mcp_server
-    install_crowdsentinel_skills
+    install_crowdsentinel_skills || print_warning "Agent skills installation skipped"
     print_summary
 
     print_success "Setup completed successfully!"

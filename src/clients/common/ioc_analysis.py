@@ -1,11 +1,39 @@
 """IoC Analysis and Decision-Making Client for incident response."""
 
+import re
 from datetime import datetime, timezone
 from typing import Any
 
 from src.clients.base import SearchClientBase
 from src.clients.common.attack_mapping import CONTENT_PATTERNS as _CONTENT_PATTERNS
 from src.clients.common.attack_mapping import EVENT_CODE_MAP as _EVENT_CODE_MAP
+from src.clients.common.deobfuscate import deobfuscate
+
+# Recover IoCs from DECODED command text (a C2 hidden inside -EncodedCommand is invisible
+# to plaintext extraction until deobfuscate() peels it — see deobfuscate.py).
+_IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+_URL_RE = re.compile(r"https?://[^\s'\"<>|)]+", re.IGNORECASE)
+# Cheap "looks encoded" gate for _decoded_iocs — avoids running the decoder on every command.
+# base64 markers OR a long hex run (a hex-encoded command carries no base64 marker but the
+# decoder still cracks it, so the gate must admit it).
+_B64_HINTS = ("-enc", "frombase64", "base64")
+_HEX_HINT_RE = re.compile(r"(?:\\x[0-9a-fA-F]{2}){6,}|[0-9a-fA-F]{16,}")
+
+
+def _looks_encoded(text: str) -> bool:
+    """True if `text` plausibly hides an encoded payload worth handing to the decoder."""
+    low = text.lower()
+    return "==" in text or any(h in low for h in _B64_HINTS) or bool(_HEX_HINT_RE.search(text))
+# Fields that may carry an encoded command. `message` matters because threat_hunt_search's
+# condensed sample_events put the whole log line (incl. the -EncodedCommand) THERE, not in a
+# structured command-line field — so omitting it left iocs_found empty on the hunt-output path.
+_CMD_FIELDS = (
+    "winlog.event_data.CommandLine",
+    "process.command_line",
+    "powershell.file.script_block_text",
+    "process.title",
+    "message",
+)
 
 
 class IoCAnalysisClient(SearchClientBase):
@@ -201,10 +229,84 @@ class IoCAnalysisClient(SearchClientBase):
                 iocs.append({"type": "hostname", "value": hostname, "pyramid_priority": 3, "field": "host.name"})
                 seen.add(hostname)
 
+            # Decode encoded command lines and recover the IoCs the wrapper hid (e.g. a C2 IP
+            # inside -EncodedCommand). Without this, iocs_found is empty for encoded payloads.
+            iocs.extend(self._decoded_iocs(source, seen))
+
         # Sort by pyramid priority (higher priority first)
         iocs.sort(key=lambda x: x["pyramid_priority"], reverse=True)
 
         return iocs
+
+    def _decoded_iocs(self, source: dict, seen: set) -> list[dict]:
+        """Deobfuscate command-line fields and extract IPs/URLs that only exist encoded.
+
+        Each recovered IoC records the decode `recipe` (e.g. ["base64→utf-16le"]) and a
+        `decoded:<field>` provenance, so an analyst sees it came from a decoded payload.
+        """
+        out: list[dict] = []
+        for field in _CMD_FIELDS:
+            text = self._get_nested_value(source, field)
+            if not text or not _looks_encoded(text):
+                continue  # cheap gate: only pay for deobfuscation on plausibly-encoded text
+            result = deobfuscate(text)
+            if not result.decoded:
+                continue
+            decoded_text = "\n".join(layer.text for layer in result.layers)
+            for value in _URL_RE.findall(decoded_text):
+                if value not in seen:
+                    seen.add(value)
+                    out.append({
+                        "type": "url",
+                        "value": value,
+                        "pyramid_priority": self.PYRAMID_OF_PAIN["domain"]["priority"],
+                        "field": f"decoded:{field}",
+                        "decoded_recipe": result.recipe,
+                    })
+            for value in _IPV4_RE.findall(decoded_text):
+                if value not in seen:
+                    seen.add(value)
+                    out.append({
+                        "type": "ip",
+                        "value": value,
+                        "pyramid_priority": self.PYRAMID_OF_PAIN["ip"]["priority"],
+                        "field": f"decoded:{field}",
+                        "decoded_recipe": result.recipe,
+                    })
+        return out
+
+    def decode_command(self, text: str, extract_iocs: bool = True) -> dict:
+        """Decode one obfuscated command string and extract the IoCs/techniques it hides.
+
+        Backs the `decode_command` MCP tool. Returns the decode recipe + layers, and (when
+        `extract_iocs`) the IPs/URLs and ATT&CK techniques recovered from the decoded text —
+        so an analyst can crack an ad-hoc `-EncodedCommand` blob without a full hunt.
+        """
+        result = deobfuscate(text or "")
+        out: dict[str, Any] = {
+            "decoded": result.decoded,
+            "recipe": result.recipe,
+            "layers": [{"recipe": layer.recipe, "text": layer.text} for layer in result.layers],
+        }
+        if result.decoded:
+            combined = result.combined_text
+            if extract_iocs:
+                iocs: list[dict] = []
+                seen: set[str] = set()
+                for value in _URL_RE.findall(combined):
+                    if value not in seen:
+                        seen.add(value)
+                        iocs.append({"type": "url", "value": value})
+                for value in _IPV4_RE.findall(combined):
+                    if value not in seen:
+                        seen.add(value)
+                        iocs.append({"type": "ip", "value": value})
+                out["iocs"] = iocs
+            # Technique mapping is independent of IoC extraction (the tool contract lists
+            # `techniques` separately), so it must run even when extract_iocs is False —
+            # reuse the content-pattern mapper over the decoded text (DownloadString→T1105, …).
+            out["techniques"] = self._map_to_mitre_attack([{"_source": {"message": combined}}])
+        return out
 
     def _map_to_mitre_attack(self, events: list[dict]) -> list[dict]:
         """Map events to MITRE ATT&CK techniques.
@@ -269,6 +371,11 @@ class IoCAnalysisClient(SearchClientBase):
                 )
             )
             if content.strip():
+                # Extend the scanned text with any decoded command layer so signatures inside an
+                # -EncodedCommand (DownloadString→T1105, etc.) match instead of hiding in base64.
+                deob = deobfuscate(content)
+                if deob.decoded:
+                    content = content + "\n" + "\n".join(layer.text for layer in deob.layers)
                 for pattern, mapping in self.MITRE_CONTENT_PATTERNS.items():
                     if pattern.lower() in content.lower():
                         _add_technique(mapping["technique"], mapping)

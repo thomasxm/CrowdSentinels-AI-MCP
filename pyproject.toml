@@ -1,7 +1,7 @@
 [project]
 name = "crowdsentinel-mcp-server"
 version = "0.5.6"
-description = "AI-powered threat hunting and incident response MCP server for Elasticsearch/OpenSearch with 79 tools, 6,060 detection rules, and baseline behaviour analysis"
+description = "AI-powered threat hunting and incident response MCP server for Elasticsearch/OpenSearch with 139 tools, 6,060 detection rules, and baseline behaviour analysis"
 readme = "README.md"
 requires-python = ">=3.10"
 license = {text = "GPL-3.0-only"}
@@ -63,6 +63,31 @@ dependencies = [
 velociraptor = [
     "pyvelociraptor>=0.1.0",
     "grpcio>=1.60.0",
+]
+# Optional long-tail deobfuscation (XOR/exotic encodings/magic auto-detect). The DIY stdlib
+# core in src/clients/common/deobfuscate.py needs NO extra deps; chepy only augments coverage
+# when installed and degrades gracefully when absent. Install with: pip install '.[deobf]'
+deobf = [
+    "chepy>=6",
+    # chepy's transitive dep `pgpy` imports the stdlib `imghdr`, which Python 3.13 removed.
+    # Without it `import pgpy` fails and chepy's lazy proxy poisons sys.modules, crashing
+    # unrelated code (e.g. Elasticsearch client construction). This backport restores `imghdr`
+    # on 3.13+ so chepy imports cleanly; on <=3.12 the stdlib module is used and this is skipped.
+    "standard-imghdr>=3.13; python_version >= '3.13'",
+]
+
+# ---------------------------------------------------------------------------
+# uv resolver overrides
+# ---------------------------------------------------------------------------
+# The optional `deobf` extra pulls in chepy, which still pins `pyOpenSSL~=23.2`. In uv's
+# universal lock that stale cap forced `cryptography<42`, downgrading the shared TLS stack
+# from 49.x to 41.0.7 (EOL) for EVERY install — extras or not — and backtracking
+# pyvelociraptor 0.1.14 → 0.1.9. chepy's base decoders (all we use) run fine on a modern
+# pyOpenSSL/cryptography, so we override the cap instead of letting it degrade the whole graph.
+# Enforced by tests/test_dependency_policy.py.
+[tool.uv]
+override-dependencies = [
+    "pyOpenSSL>=24.0.0",
 ]
 
 [project.urls]
