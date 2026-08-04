@@ -1,3 +1,5 @@
+[![MCP Toplist](https://mcptoplist.com/badge/io.github.thomasxm%2Fcrowdsentinel-mcp-server.svg)](https://mcptoplist.com/server/io.github.thomasxm%2Fcrowdsentinel-mcp-server)
+
 <!-- mcp-name: io.github.thomasxm/crowdsentinel-mcp-server -->
 
 <div align="center">
