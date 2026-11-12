@@ -9,6 +9,7 @@ from __future__ import annotations
 import ipaddress
 import re
 from typing import Literal
+from urllib.parse import urlsplit
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -198,6 +199,30 @@ class RemediationConfig(_Strict):
     approval_backend: Literal["local"] = "local"
 
 
+class ToolStoreConfig(_Strict):
+    """Where pinned tool artefacts come from. Integrity never depends on this: every artefact is
+    checked against the SHA-256 in the packaged lockfile, whichever server delivered it."""
+
+    mirror: str | None = None  # base URL laid out as <mirror>/<tool>/<version>/<file>; null = upstream
+    ca_bundle: str | None = None  # extra CA bundle for TLS-intercepting proxies or internal mirrors
+    max_download_mb: int = Field(default=512, ge=1, le=4096)
+    timeout_seconds: int = Field(default=300, ge=10, le=3600)
+
+    @field_validator("mirror")
+    @classmethod
+    def _http_mirror(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        parts = urlsplit(value)
+        if parts.scheme not in {"https", "http"} or not parts.hostname:
+            raise ValueError("mirror must be an http(s) URL")
+        if parts.username or parts.password:
+            raise ValueError("mirror URL must not embed credentials (they would be logged and recorded)")
+        if parts.query or parts.fragment:
+            raise ValueError("mirror URL must be a plain base URL (no query or fragment)")
+        return value.rstrip("/")
+
+
 class PostureConfig(_Strict):
     """`posture.yaml`. Later phases extend this model; unknown sections are rejected until then."""
 
@@ -206,3 +231,4 @@ class PostureConfig(_Strict):
     inventory: InventoryConfig = Field(default_factory=InventoryConfig)
     executor: ExecutorConfig = Field(default_factory=ExecutorConfig)
     remediation: RemediationConfig = Field(default_factory=RemediationConfig)
+    tool_store: ToolStoreConfig = Field(default_factory=ToolStoreConfig)

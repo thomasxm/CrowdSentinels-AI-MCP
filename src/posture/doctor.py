@@ -13,12 +13,14 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from src.posture.config.loader import load_posture_config, parse_scope, read_limited
-from src.posture.errors import ConfigError, LedgerError
+from src.posture.errors import ConfigError, LedgerError, ToolStoreError
 from src.posture.executors import collections as executor_collections
 from src.posture.executors.collections import WINDOWS_COLLECTION
 from src.posture.inventory.ansible_source import find_ansible_inventory
 from src.posture.ledger import read_entries, recorded_scope_sha, verify_ledger
 from src.posture.scope import ScopeGuard, ScopeStatus
+from src.posture.toolstore.lockfile import load_lockfile
+from src.posture.toolstore.store import ToolStore
 
 if TYPE_CHECKING:
     from src.posture.service import ServiceContext
@@ -182,6 +184,27 @@ def _ansible_collections(ctx: ServiceContext) -> Check:
     )
 
 
+def _tool_store(ctx: ServiceContext) -> Check:
+    try:
+        store = ToolStore(ctx.home, load_lockfile(), load_posture_config(ctx.home).config.tool_store)
+        statuses = store.status()
+    except (ConfigError, ToolStoreError, OSError) as exc:
+        return Check("tool_store", FAIL, str(exc))
+    bad = [s for s in statuses if s.state in {"tampered", "untrusted", "error"}]
+    if bad:
+        advice = {
+            "tampered": "quarantined and replaced by `posture tools install`",
+            "untrusted": "make the store private to the posture user (owner only, no symlinks)",
+            "error": "check file permissions",
+        }
+        details = "; ".join(f"{s.tool_id}: {s.state} ({s.detail}); {advice[s.state]}" for s in bad)
+        return Check("tool_store", FAIL, details)
+    missing = [s.tool_id for s in statuses if s.state == "missing"]
+    if missing:
+        return Check("tool_store", WARN, f"not installed: {', '.join(missing)} (`crowdsentinel posture tools install`)")
+    return Check("tool_store", OK, f"{len(statuses)} pinned tool(s) installed and verified")
+
+
 CHECKS: tuple[Callable[[ServiceContext], Check], ...] = (
     _python,
     _posture_extra,
@@ -194,6 +217,7 @@ CHECKS: tuple[Callable[[ServiceContext], Check], ...] = (
     _scope,
     _inventory_sources,
     _known_hosts,
+    _tool_store,
     _ledger,
     _remediation,
 )

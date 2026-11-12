@@ -27,6 +27,10 @@ class SelectorError(PostureError, ValueError):
     """A host selector is not one of the accepted forms."""
 
 
+class ToolStoreError(PostureError, RuntimeError):
+    """A pinned tool could not be installed, or failed verification."""
+
+
 class ExecutorError(PostureError, RuntimeError):
     """A run could not be carried out. It is recorded in the ledger as `run_finished` with status error."""
 

@@ -119,6 +119,11 @@ jobs:
         run: |
           uv run pytest tests/cli/ -v --tb=short
 
+      - name: Posture lockfile matches upstream release checksums
+        # Re-derives src/posture/setup/lock.yaml from each pinned release's own checksum file, so a
+        # hand-edited hash or URL in a pull request fails here.
+        run: uv run python scripts/posture/update_lock.py --check
+
   sast:
     name: SAST
     needs: [lint]

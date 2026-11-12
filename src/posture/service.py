@@ -25,8 +25,16 @@ from src.posture.home import PostureHome, ensure_private_dir, resolve_home
 from src.posture.inventory.ansible_source import load_inventory
 from src.posture.inventory.models import Host
 from src.posture.inventory.resolve import Resolution, Resolver, dns_resolver, parse_selector, resolve
-from src.posture.ledger import SCOPE_IMPORTED, append_entry, locked_ledger, read_entries, recorded_scope_sha
+from src.posture.ledger import (
+    SCOPE_IMPORTED,
+    append_entry,
+    locked_ledger,
+    read_entries,
+    recorded_scope_sha,
+)
 from src.posture.scope import ALWAYS_EXCLUDED_ASSET_CLASSES, ScopeGuard, ScopeStatus, utc_now
+from src.posture.toolstore.lockfile import Lockfile, load_lockfile
+from src.posture.toolstore.store import ToolStore, controller_platform
 
 __all__ = [
     "LedgerError",
@@ -37,6 +45,8 @@ __all__ = [
     "inventory_resolve",
     "scope_import",
     "scope_summary",
+    "tools_install",
+    "tools_status",
 ]
 
 
@@ -45,6 +55,7 @@ class ServiceContext:
     home: PostureHome
     now: Callable[[], datetime] = utc_now
     resolver: Resolver | None = dns_resolver
+    lock: Lockfile | None = None  # None = the packaged lockfile; tests inject their own
 
     @classmethod
     def from_env(
@@ -312,3 +323,73 @@ def check_access(ctx: ServiceContext, selector_text: str, actor: str) -> dict[st
         "refused": _refused(selection.result),
         "warnings": warnings,
     }
+
+
+def _tool_store(ctx: ServiceContext) -> tuple[ToolStore, Lockfile]:
+    lock = ctx.lock or load_lockfile()
+    return ToolStore(ctx.home, lock, load_posture_config(ctx.home).config.tool_store), lock
+
+
+def tools_status(ctx: ServiceContext) -> dict[str, Any]:
+    """Every lockfile tool with its state: installed (re-hashed now), missing, tampered, ..."""
+    store, _ = _tool_store(ctx)
+    return {"platform": controller_platform(), "tools": [status.to_dict() for status in store.status()]}
+
+
+TOOL_INSTALLED = "tool_installed"
+
+
+def _record_tool(ctx: ServiceContext, installed, actor: str, late: bool) -> None:
+    append_entry(
+        ctx.home.ledger_file,
+        actor=actor,
+        action=TOOL_INSTALLED,
+        subject=f"{installed.tool_id} {installed.version}",
+        detail={
+            "tool": installed.tool_id,
+            "version": installed.version,
+            "platform": installed.platform,
+            "artifact_sha256": installed.artifact_sha256,
+            "binary_sha256": installed.binary_sha256,
+            "source_url": installed.source_url,
+            **({"recorded_late": True} if late else {}),
+        },
+    )
+
+
+def tools_install(ctx: ServiceContext, tool_ids: tuple[str, ...], actor: str) -> dict[str, Any]:
+    """Install pinned tools (default: every bundled one), each recorded in the ledger.
+
+    A damaged ledger stops the command before anything is downloaded. A tool that fails does not
+    stop the others. An installed tool with no ledger record (e.g. the append failed last time) is
+    recorded now, so every tool in use has an entry.
+    """
+    store, lock = _tool_store(ctx)
+    entries = read_entries(ctx.home.ledger_file)  # LedgerError if damaged: nothing is downloaded
+    recorded = {
+        (e["detail"].get("tool"), e["detail"].get("artifact_sha256"))
+        for e in entries
+        if e.get("action") == TOOL_INSTALLED
+    }
+    wanted = tool_ids or tuple(sorted(t for t, tool in lock.tools.items() if tool.distribution == "bundled"))
+    results = []
+    for tool_id in wanted:
+        try:
+            outcome, installed = store.install(tool_id)
+        except (PostureError, OSError) as exc:
+            results.append({"tool": tool_id, "version": None, "result": "failed", "path": None, "detail": str(exc)})
+            continue
+        row = {
+            "tool": tool_id,
+            "version": installed.version,
+            "result": outcome,
+            "path": str(installed.path),
+            "detail": None,
+        }
+        if outcome == "installed" or (tool_id, installed.artifact_sha256) not in recorded:
+            try:
+                _record_tool(ctx, installed, actor, late=outcome != "installed")
+            except (PostureError, OSError) as exc:
+                row = {**row, "result": "installed_unrecorded", "detail": f"ledger entry not written: {exc}"}
+        results.append(row)
+    return {"platform": controller_platform(), "results": results}

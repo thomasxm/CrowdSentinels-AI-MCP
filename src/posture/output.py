@@ -122,12 +122,49 @@ def _access_summary(data: dict[str, Any]) -> str:
     return "\n".join([head, *lines])
 
 
+def _tools_table(data: dict[str, Any]) -> str:
+    rows = [
+        (t["tool"], t["version"], t["state"].upper().replace("_", " "), t["path"] or t["detail"] or "")
+        for t in data["tools"]
+    ]
+    return _table(("TOOL", "VERSION", "STATE", "PATH / DETAIL"), rows)
+
+
+def _tools_summary(data: dict[str, Any]) -> str:
+    counts: dict[str, int] = {}
+    for tool in data["tools"]:
+        counts[tool["state"]] = counts.get(tool["state"], 0) + 1
+    head = f"Tool store ({data['platform']}): " + ", ".join(f"{n} {state}" for state, n in sorted(counts.items()))
+    lines = [
+        f"  {t['state']} {t['tool']} {t['version']}" + (f": {t['detail']}" if t["detail"] else "")
+        for t in data["tools"]
+        if t["state"] != "installed"
+    ]
+    return "\n".join([head, *lines])
+
+
+def _install_table(data: dict[str, Any]) -> str:
+    rows = [
+        (r["tool"], r["version"] or "", r["result"].upper().replace("_", " "), r["path"] or r["detail"] or "")
+        for r in data["results"]
+    ]
+    return _table(("TOOL", "VERSION", "RESULT", "PATH / DETAIL"), rows)
+
+
+def _install_summary(data: dict[str, Any]) -> str:
+    failed = [r for r in data["results"] if r["result"] == "failed"]
+    head = f"Tools ({data['platform']}): {len(data['results']) - len(failed)} ready, {len(failed)} failed"
+    return "\n".join([head, *(f"  failed {r['tool']}: {r['detail']}" for r in failed)])
+
+
 _RENDERERS: dict[str, dict[str, Renderer]] = {
     "doctor": {"table": _doctor_table, "summary": _doctor_summary},
     "scope": {"table": _scope_table, "summary": _scope_summary},
     "scope_import": {"table": _import_table, "summary": _import_summary},
     "resolve": {"table": _resolve_table, "summary": _resolve_summary},
     "check_access": {"table": _access_table, "summary": _access_summary},
+    "tools": {"table": _tools_table, "summary": _tools_summary},
+    "tools_install": {"table": _install_table, "summary": _install_summary},
 }
 
 

@@ -27,7 +27,7 @@ def register(subparsers: Any, output_parent: argparse.ArgumentParser) -> None:
         description="Posture toolset. Nothing here touches a host outside the imported scope.",
     )
     posture.set_defaults(func=_print_help(posture))
-    commands = posture.add_subparsers(dest="posture_command", metavar="{doctor,scope,inventory,check-access}")
+    commands = posture.add_subparsers(dest="posture_command", metavar="{doctor,scope,inventory,check-access,tools}")
 
     doctor = commands.add_parser("doctor", parents=[output_parent], help="Readiness checks (exit 1 if not ready)")
     doctor.set_defaults(func=_cmd_doctor)
@@ -55,6 +55,19 @@ def register(subparsers: Any, output_parent: argparse.ArgumentParser) -> None:
     )
     access.add_argument("selector", help="all | group:<name> | host:<name>")
     access.set_defaults(func=_cmd_check_access)
+
+    tools = commands.add_parser("tools", help="Pinned, hash-verified scanner binaries (tool store)")
+    tools.set_defaults(func=_print_help(tools))
+    tool_commands = tools.add_subparsers(dest="tools_command", metavar="{list,install,verify}")
+    listing = tool_commands.add_parser("list", parents=[output_parent], help="Lockfile tools and their state")
+    listing.set_defaults(func=_cmd_tools_list)
+    install = tool_commands.add_parser("install", parents=[output_parent], help="Download, verify and install")
+    install.add_argument("tools", nargs="*", help="tool ids (default: every bundled tool in the lockfile)")
+    install.set_defaults(func=_cmd_tools_install)
+    verify = tool_commands.add_parser(
+        "verify", parents=[output_parent], help="Re-hash installed tools (exit 1 if tampered)"
+    )
+    verify.set_defaults(func=_cmd_tools_verify)
 
 
 def _print_help(parser: argparse.ArgumentParser) -> Callable[[argparse.Namespace], int]:
@@ -113,3 +126,24 @@ def _all_ok(data: dict[str, Any]) -> bool:
 def _cmd_check_access(args: argparse.Namespace) -> int:
     actor = f"{getpass.getuser()}@{socket.gethostname()}"
     return _run(args, "check_access", lambda svc, ctx: svc.check_access(ctx, args.selector, actor), _all_ok)
+
+
+def _cmd_tools_list(args: argparse.Namespace) -> int:
+    return _run(args, "tools", lambda svc, ctx: svc.tools_status(ctx), lambda _data: True)
+
+
+def _cmd_tools_verify(args: argparse.Namespace) -> int:
+    def all_trusted(data: dict[str, Any]) -> bool:
+        return all(tool["state"] not in {"tampered", "untrusted", "error"} for tool in data["tools"])
+
+    return _run(args, "tools", lambda svc, ctx: svc.tools_status(ctx), all_trusted)
+
+
+def _cmd_tools_install(args: argparse.Namespace) -> int:
+    actor = f"{getpass.getuser()}@{socket.gethostname()}"
+    return _run(
+        args,
+        "tools_install",
+        lambda svc, ctx: svc.tools_install(ctx, tuple(args.tools), actor),
+        lambda data: all(r["result"] in {"installed", "already_installed"} for r in data["results"]),
+    )

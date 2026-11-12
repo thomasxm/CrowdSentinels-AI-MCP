@@ -44,6 +44,10 @@ class PostureHome:
         return self.root / "runs"
 
     @property
+    def tool_store_dir(self) -> Path:
+        return self.root / "tool-store"
+
+    @property
     def known_hosts(self) -> Path:
         """Posture-managed SSH known hosts (host keys or `@cert-authority` lines). The operator's own
         ~/.ssh/known_hosts is never trusted; the system-wide /etc/ssh/ssh_known_hosts still applies."""
