@@ -1,0 +1,206 @@
+"""Configuration schemas (plan §7).
+
+Unknown keys are errors: a typo must never silently widen what posture is allowed to do.
+Defaults are behaviour, never organisation-specific values.
+"""
+
+from __future__ import annotations
+
+import ipaddress
+import re
+from typing import Literal
+
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from src.posture.net import canonical_ip, canonical_name, parse_dn
+
+# An include rule broader than this covers more than any single organisation's allocation, so it
+# is treated as a mistake, not as rules of engagement.
+MIN_INCLUDE_PREFIX = {4: 8, 6: 16}
+_LABEL = r"(?!-)[a-z0-9-]{1,63}(?<!-)"
+_MULTI_LABEL_SUFFIX = re.compile(rf"^{_LABEL}(?:\.{_LABEL})+$")
+_ANY_SUFFIX = re.compile(rf"^{_LABEL}(?:\.{_LABEL})*$")
+
+
+class _Strict(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+def _networks(values: tuple[str, ...], *, enforce_breadth: bool) -> tuple[str, ...]:
+    normalised = []
+    for raw in values:
+        try:
+            network = ipaddress.ip_network(str(raw).strip(), strict=True)
+        except ValueError as exc:
+            raise ValueError(f"invalid CIDR {raw!r} ({exc})") from exc
+        minimum = MIN_INCLUDE_PREFIX[network.version]
+        if enforce_breadth and network.prefixlen < minimum:
+            raise ValueError(f"CIDR {network} is broader than /{minimum}; name the real ranges in scope")
+        normalised.append(str(network))
+    return tuple(normalised)
+
+
+def _suffixes(values: tuple[str, ...], *, multi_label: bool) -> tuple[str, ...]:
+    pattern = _MULTI_LABEL_SUFFIX if multi_label else _ANY_SUFFIX
+    normalised = []
+    for raw in values:
+        suffix = str(raw).strip().strip(".").lower()
+        if not pattern.fullmatch(suffix):
+            need = "at least two DNS labels, e.g. ad.corp.example" if multi_label else "a DNS name"
+            raise ValueError(f"invalid fqdn suffix {raw!r}: needs {need}")
+        normalised.append(suffix)
+    return tuple(normalised)
+
+
+def _hosts(values: tuple[str, ...]) -> tuple[str, ...]:
+    normalised = []
+    for raw in values:
+        value = canonical_ip(raw) or canonical_name(raw)
+        if value is None:
+            raise ValueError(f"invalid host {raw!r}: use a hostname, FQDN or IP address")
+        normalised.append(value)
+    return tuple(normalised)
+
+
+def _organisational_units(values: tuple[str, ...]) -> tuple[str, ...]:
+    for raw in values:
+        try:
+            rdns = parse_dn(raw)
+        except ValueError as exc:
+            raise ValueError(f"invalid AD OU {raw!r} ({exc})") from exc
+        if not any(kind == "ou" for rdn in rdns for kind, _ in rdn):
+            raise ValueError(f"AD OU {raw!r} must name an OU=...; whole domains belong in fqdn_suffixes or cidrs")
+    return tuple(str(raw).strip() for raw in values)
+
+
+class CloudSelector(_Strict):
+    provider: Literal["aws", "azure", "gcp"]
+    account_ids: tuple[str, ...] = ()
+    regions: tuple[str, ...] = ()
+    tags: dict[str, str] = Field(default_factory=dict)
+
+
+class IncludeRules(_Strict):
+    cidrs: tuple[str, ...] = ()
+    fqdn_suffixes: tuple[str, ...] = ()
+    ad_ous: tuple[str, ...] = ()
+    cloud: tuple[CloudSelector, ...] = ()
+
+    @field_validator("cidrs")
+    @classmethod
+    def _valid_cidrs(cls, values: tuple[str, ...]) -> tuple[str, ...]:
+        return _networks(values, enforce_breadth=True)
+
+    @field_validator("fqdn_suffixes")
+    @classmethod
+    def _valid_suffixes(cls, values: tuple[str, ...]) -> tuple[str, ...]:
+        return _suffixes(values, multi_label=True)
+
+    @field_validator("ad_ous")
+    @classmethod
+    def _valid_ous(cls, values: tuple[str, ...]) -> tuple[str, ...]:
+        return _organisational_units(values)
+
+    @field_validator("cloud")
+    @classmethod
+    def _cloud_not_enforced_yet(cls, values: tuple[CloudSelector, ...]) -> tuple[CloudSelector, ...]:
+        if values:
+            raise ValueError("cloud selectors are not enforced yet (needs the cloud inventory adapter); remove them")
+        return values
+
+    def has_perimeter(self) -> bool:
+        """CIDRs or DNS suffixes: the only rules a connection target can be verified against."""
+        return bool(self.cidrs or self.fqdn_suffixes)
+
+
+class ExcludeRules(_Strict):
+    cidrs: tuple[str, ...] = ()
+    fqdn_suffixes: tuple[str, ...] = ()
+    hosts: tuple[str, ...] = ()
+    asset_classes: tuple[str, ...] = ()
+
+    @field_validator("cidrs")
+    @classmethod
+    def _valid_cidrs(cls, values: tuple[str, ...]) -> tuple[str, ...]:
+        return _networks(values, enforce_breadth=False)
+
+    @field_validator("fqdn_suffixes")
+    @classmethod
+    def _valid_suffixes(cls, values: tuple[str, ...]) -> tuple[str, ...]:
+        return _suffixes(values, multi_label=False)
+
+    @field_validator("hosts")
+    @classmethod
+    def _valid_hosts(cls, values: tuple[str, ...]) -> tuple[str, ...]:
+        return _hosts(values)
+
+
+class ScanWindow(_Strict):
+    selector: str
+    cron: str
+    duration: str
+
+
+class NetworkScanning(_Strict):
+    allowed: bool = False
+
+
+class ScopeFile(_Strict):
+    """`scope.yaml`: the rules of engagement. Mandatory before anything touches a host."""
+
+    version: Literal[1]
+    authorised_by: str
+    valid_from: AwareDatetime
+    valid_until: AwareDatetime
+    include: IncludeRules
+    exclude: ExcludeRules = Field(default_factory=ExcludeRules)
+    windows: tuple[ScanWindow, ...] = ()
+    network_scanning: NetworkScanning = Field(default_factory=NetworkScanning)
+
+    @field_validator("authorised_by")
+    @classmethod
+    def _names_an_authority(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("must name the approving authority")
+        return cleaned
+
+    @model_validator(mode="after")
+    def _coherent(self) -> ScopeFile:
+        if self.valid_until <= self.valid_from:
+            raise ValueError("valid_until must be after valid_from")
+        if not self.include.has_perimeter():
+            raise ValueError(
+                "include must name at least one cidr or fqdn suffix: every connection target must be "
+                "verifiable (ad_ous only narrow that perimeter)"
+            )
+        return self
+
+
+class InventoryConfig(_Strict):
+    sources: tuple[str, ...] = ()
+    timeout_seconds: int = Field(default=120, ge=5, le=3600)
+
+
+class AnsibleRunnerConfig(_Strict):
+    forks: int | None = Field(default=None, ge=1)
+
+
+class ExecutorConfig(_Strict):
+    default: Literal["ansible_runner"] = "ansible_runner"  # owner decision D1: the only v1 executor
+    ansible_runner: AnsibleRunnerConfig = Field(default_factory=AnsibleRunnerConfig)
+
+
+class RemediationConfig(_Strict):
+    enabled: bool = False
+    approval_backend: Literal["local"] = "local"
+
+
+class PostureConfig(_Strict):
+    """`posture.yaml`. Later phases extend this model; unknown sections are rejected until then."""
+
+    config_version: Literal[1] = 1
+    tenant: str = Field(default="default", pattern=r"^[a-z0-9][a-z0-9_-]{0,62}$")
+    inventory: InventoryConfig = Field(default_factory=InventoryConfig)
+    executor: ExecutorConfig = Field(default_factory=ExecutorConfig)
+    remediation: RemediationConfig = Field(default_factory=RemediationConfig)

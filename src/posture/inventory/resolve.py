@@ -1,0 +1,111 @@
+"""Selectors (`all`, `group:<name>`, `host:<name>`) resolved against inventory, through the guard.
+
+Hostname connection targets are DNS-resolved (only for the selected hosts, and only when a CIDR
+rule could apply) so the guard checks where Ansible would really connect. DNS can change before a
+run starts, so executors re-check at connect time (later phases).
+"""
+
+from __future__ import annotations
+
+import re
+import socket
+from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, replace
+
+from src.posture.errors import SelectorError
+from src.posture.inventory.models import Host
+from src.posture.net import canonical_ip, canonical_name
+from src.posture.scope import ScopeGuard
+
+__all__ = ["Resolution", "Resolver", "Selector", "SelectorError", "dns_resolver", "parse_selector", "resolve"]
+
+Resolver = Callable[[str], tuple[str, ...]]
+MAX_DNS_WORKERS = 32  # bounded parallelism for large selections; the system resolver does the rest
+_SELECTOR = re.compile(r"all|group:[A-Za-z0-9_][A-Za-z0-9_-]{0,127}|host:[A-Za-z0-9_.:-]{1,253}")
+
+
+@dataclass(frozen=True)
+class Selector:
+    kind: str  # all | group | host
+    value: str | None
+    raw: str
+
+
+@dataclass(frozen=True)
+class Admission:
+    host: Host
+    matched: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class Refusal:
+    host: Host
+    reasons: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class Resolution:
+    selector: Selector
+    matched: int
+    admitted: tuple[Admission, ...]
+    refused: tuple[Refusal, ...]
+
+    @property
+    def in_scope(self) -> tuple[Host, ...]:
+        return tuple(admission.host for admission in self.admitted)
+
+
+def parse_selector(raw: str) -> Selector:
+    text = (raw or "").strip()
+    if not _SELECTOR.fullmatch(text):
+        raise SelectorError(f"invalid selector {text[:80]!r}: use 'all', 'group:<name>' or 'host:<name>'")
+    if text == "all":
+        return Selector(kind="all", value=None, raw=text)
+    kind, value = text.split(":", 1)
+    return Selector(kind=kind, value=value, raw=text)
+
+
+def dns_resolver(name: str) -> tuple[str, ...]:
+    """System resolver: every A/AAAA answer, canonicalised. Failure means no answers."""
+    try:
+        answers = socket.getaddrinfo(name, None, proto=socket.IPPROTO_TCP)
+    except (OSError, UnicodeError):
+        return ()
+    return tuple(dict.fromkeys(a for a in (canonical_ip(info[4][0]) for info in answers) if a))
+
+
+def _matches(selector: Selector, host: Host) -> bool:
+    if selector.kind == "all":
+        return True
+    if selector.kind == "group":
+        return selector.value in host.groups
+    wanted = canonical_ip(selector.value) or canonical_name(selector.value) or (selector.value or "").lower()
+    return wanted in {host.name.lower(), host.fqdn, host.connect_name, *host.addresses}
+
+
+def _with_dns(hosts: Sequence[Host], resolver: Resolver) -> tuple[Host, ...]:
+    names = sorted({host.connect_name for host in hosts if host.connect_name})
+    if not names:
+        return tuple(hosts)
+    with ThreadPoolExecutor(max_workers=min(MAX_DNS_WORKERS, len(names))) as pool:
+        answers = dict(zip(names, pool.map(resolver, names)))
+    return tuple(
+        replace(host, resolved_addresses=tuple(answers.get(host.connect_name, ()))) if host.connect_name else host
+        for host in hosts
+    )
+
+
+def resolve(
+    selector: Selector, hosts: Sequence[Host], guard: ScopeGuard, resolver: Resolver | None = dns_resolver
+) -> Resolution:
+    selected: Sequence[Host] = [host for host in hosts if _matches(selector, host)]
+    if resolver is not None and guard.needs_resolution():
+        selected = _with_dns(selected, resolver)
+    decisions = [(host, guard.check(host)) for host in selected]
+    return Resolution(
+        selector=selector,
+        matched=len(selected),
+        admitted=tuple(Admission(host, d.matched) for host, d in decisions if d.allowed),
+        refused=tuple(Refusal(host, d.reasons) for host, d in decisions if not d.allowed),
+    )

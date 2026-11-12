@@ -1,0 +1,162 @@
+"""Hosts via `ansible-inventory --list`.
+
+Every Ansible inventory source works: static INI/YAML and dynamic plugins (aws_ec2, azure_rm,
+gcp_compute, netbox, microsoft.ad.ldap, ...). Sources come from posture.yaml, which the operator
+controls; they are never taken from MCP tool arguments. The process environment is the
+operator's (cloud plugins need their credentials); the working directory is the posture home,
+so a stray `ansible.cfg` in whatever directory the server was started from is not picked up.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+from src.posture.errors import InventoryError
+from src.posture.inventory.models import UNKNOWN_ASSET_CLASS, Host
+from src.posture.net import canonical_ip, canonical_name
+
+__all__ = ["InventoryError", "find_ansible_inventory", "load_inventory", "parse_inventory_json"]
+
+IMPLICIT_GROUPS = frozenset({"all", "ungrouped"})
+MAX_DETAIL_CHARS = 2000  # enough to diagnose a failing source without unbounded output
+# Fail closed: an inventory source that does not parse is an error, not an empty host list.
+STRICT_PARSE_ENV = {
+    "ANSIBLE_INVENTORY_UNPARSED_FAILED": "True",
+    "ANSIBLE_INVENTORY_ANY_UNPARSED_IS_FAILED": "True",
+    "ANSIBLE_NOCOLOR": "1",
+}
+
+
+def find_ansible_inventory() -> str | None:
+    """Prefer the binary installed next to this interpreter (the posture venv), then PATH."""
+    beside_python = Path(sys.executable).parent / "ansible-inventory"
+    if beside_python.is_file():
+        return str(beside_python)
+    return shutil.which("ansible-inventory")
+
+
+def _run(command: list[str], timeout: int, workdir: Path | None, ansible_config: Path | None) -> str:
+    env = {**os.environ, **STRICT_PARSE_ENV}
+    if ansible_config is not None:
+        env["ANSIBLE_CONFIG"] = str(ansible_config)
+    try:
+        completed = subprocess.run(  # noqa: S603 - fixed argv, no shell
+            command, capture_output=True, text=True, timeout=timeout, check=False, env=env, cwd=workdir
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise InventoryError(f"ansible-inventory timed out after {timeout}s") from exc
+    except OSError as exc:
+        raise InventoryError(f"cannot run ansible-inventory ({exc.strerror})") from exc
+    if completed.returncode != 0:
+        raise InventoryError(
+            f"ansible-inventory failed (exit {completed.returncode})",
+            detail=completed.stderr.strip()[-MAX_DETAIL_CHARS:] or None,
+        )
+    return completed.stdout
+
+
+def load_inventory(
+    sources: Sequence[str],
+    timeout_seconds: int = 120,
+    *,
+    workdir: Path | None = None,
+    ansible_config: Path | None = None,
+) -> tuple[Host, ...]:
+    if not sources:
+        raise InventoryError("no inventory sources configured (posture.yaml: inventory.sources)")
+    paths = [Path(source).expanduser() for source in sources]
+    missing = [str(path) for path in paths if not path.exists()]
+    if missing:
+        raise InventoryError(f"inventory source not found: {', '.join(missing)}")
+    binary = find_ansible_inventory()
+    if binary is None:
+        raise InventoryError("ansible-inventory not found: install the posture extra")
+    command = [binary, "--list", *(arg for path in paths for arg in ("-i", str(path)))]
+    output = _run(command, timeout_seconds, workdir, ansible_config)
+    try:
+        return parse_inventory_json(json.loads(output))
+    except json.JSONDecodeError as exc:
+        raise InventoryError("ansible-inventory returned invalid JSON") from exc
+
+
+def _strings(value: Any) -> tuple[str, ...]:
+    return tuple(str(item) for item in value) if isinstance(value, list | tuple) else ()
+
+
+def parse_inventory_json(data: Any) -> tuple[Host, ...]:
+    """Turn `ansible-inventory --list` output into hosts with transitive group membership."""
+    if not isinstance(data, Mapping):
+        raise InventoryError("unexpected ansible-inventory output (not a JSON object)")
+    meta = data.get("_meta")
+    hostvars = meta.get("hostvars", {}) if isinstance(meta, Mapping) else {}
+    hostvars = hostvars if isinstance(hostvars, Mapping) else {}
+    groups = {str(name): entry for name, entry in data.items() if name != "_meta" and isinstance(entry, Mapping)}
+    direct = {name: _strings(entry.get("hosts")) for name, entry in groups.items()}
+    children = {name: _strings(entry.get("children")) for name, entry in groups.items()}
+    membership = _memberships(direct, children)
+    names = sorted({str(name) for name in hostvars} | {host for hosts in direct.values() for host in hosts})
+    return tuple(_host(name, _vars(hostvars.get(name)), membership.get(name, ())) for name in names)
+
+
+def _vars(value: Any) -> Mapping[str, Any]:
+    return value if isinstance(value, Mapping) else {}
+
+
+def _subtree_hosts(group: str, direct, children, seen: frozenset[str]) -> frozenset[str]:
+    if group in seen:
+        return frozenset()
+    seen = seen | {group}
+    nested = (_subtree_hosts(child, direct, children, seen) for child in children.get(group, ()))
+    return frozenset(direct.get(group, ())).union(*nested)
+
+
+def _memberships(direct, children) -> dict[str, tuple[str, ...]]:
+    pairs = (
+        (host, group)
+        for group in set(direct) | set(children)
+        if group not in IMPLICIT_GROUPS
+        for host in _subtree_hosts(group, direct, children, frozenset())
+    )
+    collected: dict[str, set[str]] = {}
+    for host, group in pairs:
+        collected.setdefault(host, set()).add(group)
+    return {host: tuple(sorted(groups)) for host, groups in collected.items()}
+
+
+def _fqdn(value: Any) -> str | None:
+    if not value or canonical_ip(value) is not None:
+        return None
+    name = canonical_name(value)
+    return name if name and "." in name else None
+
+
+def _addresses(connect_target: str, extra: Any) -> tuple[str, ...]:
+    candidates = (connect_target, *_strings(extra))
+    return tuple(dict.fromkeys(a for a in (canonical_ip(c) for c in candidates) if a))
+
+
+def _optional_str(value: Any) -> str | None:
+    return (str(value).strip() or None) if value is not None else None
+
+
+def _host(name: str, hostvars: Mapping[str, Any], groups: tuple[str, ...]) -> Host:
+    connect_target = str(hostvars.get("ansible_host") or name).strip()
+    connect_is_ip = canonical_ip(connect_target) is not None
+    return Host(
+        name=name,
+        host_id=str(hostvars.get("posture_host_id") or name),
+        fqdn=_fqdn(hostvars.get("posture_fqdn")) or _fqdn(name) or _fqdn(hostvars.get("ansible_host")),
+        addresses=_addresses(connect_target, hostvars.get("posture_addresses")),
+        groups=groups,
+        asset_class=str(hostvars.get("posture_asset_class") or UNKNOWN_ASSET_CLASS),
+        connection=_optional_str(hostvars.get("ansible_connection")),
+        ad_ou=_optional_str(hostvars.get("posture_ad_ou")),
+        connect_name=None if connect_is_ip else canonical_name(connect_target) or connect_target.lower(),
+    )

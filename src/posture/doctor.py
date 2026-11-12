@@ -1,0 +1,166 @@
+"""Readiness checks (plan §11 `posture_doctor`). Later phases add checks for their components."""
+
+from __future__ import annotations
+
+import hashlib
+import importlib.metadata
+import importlib.util
+import stat
+import sys
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from src.posture.config.loader import load_posture_config, parse_scope, read_limited
+from src.posture.errors import ConfigError, LedgerError
+from src.posture.inventory.ansible_source import find_ansible_inventory
+from src.posture.ledger import read_entries, recorded_scope_sha, verify_ledger
+from src.posture.scope import ScopeGuard, ScopeStatus
+
+if TYPE_CHECKING:
+    from src.posture.service import ServiceContext
+
+OK, WARN, FAIL = "ok", "warn", "fail"
+MIN_PYTHON = (3, 11)  # controller floor of the ansible-core range in the posture extra
+EXTRA_HINT = "pip install 'crowdsentinel-mcp-server[posture]'"
+
+
+@dataclass(frozen=True)
+class Check:
+    name: str
+    status: str
+    detail: str
+
+    def to_dict(self) -> dict[str, str]:
+        return {"name": self.name, "status": self.status, "detail": self.detail}
+
+
+def _python(_ctx: ServiceContext) -> Check:
+    version = ".".join(str(part) for part in sys.version_info[:3])
+    if sys.version_info[:2] < MIN_PYTHON:
+        return Check("python", FAIL, f"Python {version}: posture needs >= {MIN_PYTHON[0]}.{MIN_PYTHON[1]}")
+    return Check("python", OK, f"Python {version}")
+
+
+def _posture_extra(_ctx: ServiceContext) -> Check:
+    missing = [name for name in ("yaml", "ansible_runner") if importlib.util.find_spec(name) is None]
+    if missing:
+        return Check("posture_extra", FAIL, f"missing {', '.join(missing)}: {EXTRA_HINT}")
+    return Check("posture_extra", OK, f"ansible-runner {importlib.metadata.version('ansible-runner')}")
+
+
+def _ansible_core(_ctx: ServiceContext) -> Check:
+    try:
+        return Check("ansible_core", OK, f"ansible-core {importlib.metadata.version('ansible-core')}")
+    except importlib.metadata.PackageNotFoundError:
+        return Check("ansible_core", FAIL, f"ansible-core not installed: {EXTRA_HINT}")
+
+
+def _ansible_inventory(_ctx: ServiceContext) -> Check:
+    binary = find_ansible_inventory()
+    return Check("ansible_inventory", OK, binary) if binary else Check("ansible_inventory", FAIL, "not found")
+
+
+def _home(ctx: ServiceContext) -> Check:
+    root = ctx.home.root
+    if not root.exists():
+        return Check("home", WARN, f"{root} does not exist yet (created by `posture scope import` or setup)")
+    mode = stat.S_IMODE(root.stat().st_mode)
+    if mode & (stat.S_IWGRP | stat.S_IWOTH):
+        return Check("home", FAIL, f"{root} is group/world-writable ({oct(mode)}): chmod 700 it")
+    return Check("home", OK, f"{root} ({oct(mode)})")
+
+
+def _posture_config(ctx: ServiceContext) -> Check:
+    try:
+        loaded = load_posture_config(ctx.home)
+    except ConfigError as exc:
+        return Check("posture_config", FAIL, str(exc))
+    if loaded.source == "defaults":
+        return Check("posture_config", WARN, f"{loaded.path} absent: built-in defaults in effect")
+    return Check("posture_config", OK, f"{loaded.path} valid (tenant {loaded.config.tenant})")
+
+
+def _scope(ctx: ServiceContext) -> Check:
+    path = ctx.home.scope_file
+    if not path.exists():
+        return Check(
+            "scope",
+            FAIL,
+            f"scope missing ({path}): every target is refused; import one with `crowdsentinel posture scope import <file>`",
+        )
+    try:
+        content = read_limited(path)
+        scope = parse_scope(content, path)
+    except ConfigError as exc:
+        return Check("scope", FAIL, f"scope invalid: {exc}")
+    status = ScopeGuard(scope, now=ctx.now).status()
+    if status is ScopeStatus.EXPIRED:
+        return Check("scope", FAIL, f"scope expired at {scope.valid_until.isoformat()}: every target is refused")
+    try:
+        recorded = recorded_scope_sha(read_entries(ctx.home.ledger_file))
+    except (LedgerError, OSError):
+        return Check("scope", FAIL, "cannot confirm the scope was recorded: ledger unreadable or damaged (see ledger)")
+    if recorded != hashlib.sha256(content).hexdigest():
+        return Check(
+            "scope", FAIL, f"{path} is not the scope recorded in the ledger (edited outside `posture scope import`?)"
+        )
+    if status is ScopeStatus.NOT_YET_VALID:
+        return Check("scope", WARN, f"scope starts {scope.valid_from.isoformat()}: targets refused until then")
+    return Check("scope", OK, f"active until {scope.valid_until.isoformat()}, authorised by {scope.authorised_by}")
+
+
+def _inventory_sources(ctx: ServiceContext) -> Check:
+    try:
+        sources = load_posture_config(ctx.home).config.inventory.sources
+    except ConfigError:
+        return Check("inventory_sources", FAIL, "posture.yaml invalid (see posture_config)")
+    if not sources:
+        return Check("inventory_sources", WARN, "none configured (posture.yaml: inventory.sources)")
+    missing = [source for source in sources if not Path(source).expanduser().exists()]
+    if missing:
+        return Check("inventory_sources", FAIL, f"not found: {', '.join(missing)}")
+    return Check("inventory_sources", OK, f"{len(sources)} source(s)")
+
+
+def _ledger(ctx: ServiceContext) -> Check:
+    result = verify_ledger(ctx.home.ledger_file)
+    if not result.ok:
+        return Check("ledger", FAIL, f"{ctx.home.ledger_file}: {result.error}")
+    return Check("ledger", OK, f"{result.entries} entr{'y' if result.entries == 1 else 'ies'}, hash chain intact")
+
+
+def _remediation(ctx: ServiceContext) -> Check:
+    try:
+        enabled = load_posture_config(ctx.home).config.remediation.enabled
+    except ConfigError:
+        return Check("remediation", WARN, "unknown: posture.yaml invalid")
+    if enabled:
+        return Check("remediation", WARN, "enabled in posture.yaml, but no remediate_* tools exist before phase P8")
+    return Check("remediation", OK, "disabled: no remediate_* tools are registered")
+
+
+CHECKS: tuple[Callable[[ServiceContext], Check], ...] = (
+    _python,
+    _posture_extra,
+    _ansible_core,
+    _ansible_inventory,
+    _home,
+    _posture_config,
+    _scope,
+    _inventory_sources,
+    _ledger,
+    _remediation,
+)
+
+
+def run_doctor(ctx: ServiceContext) -> dict[str, Any]:
+    checks = tuple(check(ctx) for check in CHECKS)
+    summary = {level: sum(1 for c in checks if c.status == level) for level in (OK, WARN, FAIL)}
+    return {
+        "ready": summary[FAIL] == 0,
+        "home": str(ctx.home.root),
+        "summary": summary,
+        "checks": [check.to_dict() for check in checks],
+    }

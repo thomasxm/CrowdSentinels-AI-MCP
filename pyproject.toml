@@ -75,6 +75,15 @@ deobf = [
     # on 3.13+ so chepy imports cleanly; on <=3.12 the stdlib module is used and this is skipped.
     "standard-imghdr>=3.13; python_version >= '3.13'",
 ]
+# Posture toolset (src/posture, separate MCP server `crowdsentinel-posture-mcp-server`): scanning,
+# findings and patching driven through Ansible. ansible-core needs Python >= 3.11 on the controller,
+# so on 3.10 the extra installs without it and `crowdsentinel posture doctor` reports why.
+# Install with: pip install '.[posture]'
+posture = [
+    "ansible-core>=2.18 ; python_full_version >= '3.11'",
+    "ansible-runner>=2.4 ; python_full_version >= '3.11'",
+    "pyyaml>=6.0",
+]
 
 # ---------------------------------------------------------------------------
 # uv resolver overrides
@@ -100,6 +109,7 @@ Changelog = "https://github.com/thomasxm/CrowdSentinels-AI-MCP/blob/main/CHANGEL
 [project.scripts]
 crowdsentinel-mcp-server = "src.server:elasticsearch_mcp_server"
 crowdsentinel-opensearch-mcp-server = "src.server:opensearch_mcp_server"
+crowdsentinel-posture-mcp-server = "src.posture.server:main"
 crowdsentinel = "src.cli.main:main"
 
 [tool.hatch.build.targets.wheel]
