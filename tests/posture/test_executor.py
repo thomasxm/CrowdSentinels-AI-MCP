@@ -1,0 +1,461 @@
+"""ansible-runner executor: real playbook runs, scope-limited, with enforced host verification."""
+
+from __future__ import annotations
+
+import getpass
+import json
+import shutil
+import socket
+import stat
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from src.posture.executors import collections as collections_module
+from src.posture.executors.limits import addressable
+from src.posture.executors.settings import enforced_extravars, run_envvars
+from src.posture.ledger import read_entries
+from src.posture.service import ServiceContext, check_access, scope_import
+
+pytestmark = pytest.mark.skipif(
+    sys.version_info < (3, 11), reason="posture extra needs Python >= 3.11 (ansible-core controller floor)"
+)
+
+LOOPBACK_SCOPE = {"include": {"cidrs": ["127.0.0.0/8"]}, "exclude": {}}
+
+
+def _home(posture_home: Path, tmp_path: Path, write_yaml, make_scope, hosts: dict) -> ServiceContext:
+    inventory = write_yaml(tmp_path / "inv" / "hosts.yml", {"all": {"hosts": hosts}})
+    write_yaml(
+        posture_home / "config" / "posture.yaml", {"config_version": 1, "inventory": {"sources": [str(inventory)]}}
+    )
+    scope = write_yaml(tmp_path / "scope.yaml", make_scope(datetime.now(timezone.utc), **LOOPBACK_SCOPE))
+    ctx = ServiceContext.from_env()
+    scope_import(ctx, scope, actor="tester@test")
+    return ctx
+
+
+def _local(address: str, **extra) -> dict:
+    return {
+        "ansible_connection": "local",
+        "ansible_host": address,
+        "ansible_python_interpreter": sys.executable,
+        **extra,
+    }
+
+
+def _by_host(result: dict) -> dict:
+    return {row["host"]: row for row in result["results"]}
+
+
+class TestEnforcedSettings:
+    def test_inventory_cannot_weaken_host_verification(self, tmp_path):
+        known_hosts = tmp_path / "ssh" / "known_hosts"
+        extra = enforced_extravars(known_hosts)
+        assert extra["ansible_host_key_checking"] is True
+        assert extra["ansible_ssh_host_key_checking"] is True
+        assert extra["ansible_psrp_cert_validation"] == "validate"
+        assert extra["ansible_winrm_server_cert_validation"] == "validate"
+        for flag in (
+            "StrictHostKeyChecking=yes",
+            "ForwardAgent=no",
+            "ForwardX11=no",
+            f"UserKnownHostsFile={known_hosts}",
+        ):
+            assert flag in extra["ansible_ssh_args"]
+        env = run_envvars(known_hosts, None)
+        assert env["ANSIBLE_HOST_KEY_CHECKING"] == "True"
+        assert env["ANSIBLE_RETRY_FILES_ENABLED"] == "False"
+        assert "ANSIBLE_CONFIG" not in env
+
+    @pytest.mark.parametrize(
+        ("name", "ok"),
+        [
+            ("web01.corp.example", True),
+            ("db_02", True),
+            ("*", False),
+            ("web*", False),
+            ("web[01:09]", False),
+            ("prod:&linux", False),
+            ("!excluded", False),
+            ("2001:db8::5", False),
+            ("-x", False),
+            ("a,b", False),
+        ],
+    )
+    def test_only_plain_names_are_addressable(self, name, ok):
+        assert addressable(name) is ok
+
+
+class TestCheckAccessLocal:
+    def test_runs_only_admitted_hosts_and_records_the_run(
+        self, posture_home, tmp_path, write_yaml, make_scope, monkeypatch
+    ):
+        monkeypatch.setattr(collections_module, "installed_collections", lambda **_: frozenset())
+        hosts = {
+            "controller": _local("127.0.0.1", posture_asset_class="server_general"),
+            "outsider": _local("198.51.100.50"),  # would succeed if run: must be refused, never run
+            "win01": {"ansible_connection": "psrp", "ansible_host": "127.0.0.2"},
+        }
+        ctx = _home(posture_home, tmp_path, write_yaml, make_scope, hosts)
+        result = check_access(ctx, "all", actor="tester@test")
+        rows = _by_host(result)
+        assert rows["controller"]["status"] == "ok"
+        assert rows["win01"]["status"] == "not_run"
+        assert rows["win01"]["detail"] == "collection_missing:ansible.windows"
+        assert [r["name"] for r in result["refused"]] == ["outsider"]
+        assert "outsider" not in rows
+        (run,) = result["runs"]
+        assert run["playbook"] == "check_access_posix.yml" and run["hosts"] == ["controller"]
+        actions = [entry["action"] for entry in read_entries(ctx.home.ledger_file)]
+        assert actions == ["scope_imported", "run_started", "run_finished"]
+        run_dir = ctx.home.runs_dir / run["run_id"]
+        assert run_dir.is_dir() and stat.S_IMODE(run_dir.stat().st_mode) == 0o700
+
+    def test_nothing_admitted_means_nothing_runs(self, posture_home, tmp_path, write_yaml, make_scope):
+        ctx = _home(posture_home, tmp_path, write_yaml, make_scope, {"outsider": _local("198.51.100.50")})
+        result = check_access(ctx, "all", actor="tester@test")
+        assert result["runs"] == [] and result["results"] == []
+        assert [e["action"] for e in read_entries(ctx.home.ledger_file)] == ["scope_imported"]
+
+    def test_name_colliding_with_a_group_is_not_run(self, posture_home, tmp_path, write_yaml, make_scope):
+        inventory = write_yaml(
+            tmp_path / "inv" / "hosts.yml",
+            {
+                "all": {
+                    "hosts": {"linux": _local("127.0.0.1")},
+                    "children": {"linux": {"hosts": {"other": _local("127.0.0.3")}}},
+                }
+            },
+        )
+        write_yaml(
+            posture_home / "config" / "posture.yaml", {"config_version": 1, "inventory": {"sources": [str(inventory)]}}
+        )
+        scope = write_yaml(tmp_path / "scope.yaml", make_scope(datetime.now(timezone.utc), **LOOPBACK_SCOPE))
+        ctx = ServiceContext.from_env()
+        scope_import(ctx, scope, actor="tester@test")
+        rows = _by_host(check_access(ctx, "host:linux", actor="tester@test"))
+        assert rows["linux"] == {"host": "linux", "status": "not_run", "detail": "name_collides_with_group"}
+
+
+def _free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+@pytest.fixture
+def sshd(tmp_path):
+    """A real, unprivileged OpenSSH server on loopback with its own host and client keys."""
+    binary = shutil.which("sshd") or "/usr/sbin/sshd"
+    if not Path(binary).is_file():
+        pytest.skip("sshd (openssh-server) is not installed on this machine")
+    base = tmp_path / "sshd"
+    base.mkdir(mode=0o700)
+    for key in ("host_key", "client_key"):
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(base / key)], check=True)
+    (base / "authorized_keys").write_text((base / "client_key.pub").read_text())
+    port = _free_port()
+    config = base / "sshd_config"
+    config.write_text(
+        f"Port {port}\nListenAddress 127.0.0.1\nHostKey {base / 'host_key'}\nPidFile {base / 'sshd.pid'}\n"
+        f"AuthorizedKeysFile {base / 'authorized_keys'}\nPasswordAuthentication no\n"
+        "KbdInteractiveAuthentication no\nPubkeyAuthentication yes\nStrictModes no\nUsePAM no\n"
+        f"AllowUsers {getpass.getuser()}\n"
+    )
+    log = (base / "sshd.log").open("w")
+    process = subprocess.Popen([binary, "-D", "-e", "-f", str(config)], stdout=subprocess.DEVNULL, stderr=log)
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        try:
+            socket.create_connection(("127.0.0.1", port), timeout=0.5).close()
+            break
+        except OSError:
+            time.sleep(0.1)
+    else:
+        process.terminate()
+        pytest.fail(f"sshd did not start: {(base / 'sshd.log').read_text()}")
+    key_type, key = (base / "host_key.pub").read_text().split()[:2]
+    yield SimpleNamespace(
+        port=port, client_key=base / "client_key", known_hosts_line=f"[127.0.0.1]:{port} {key_type} {key}\n"
+    )
+    process.terminate()
+    process.wait(timeout=5)
+    log.close()
+
+
+def _ssh_host(target, **extra) -> dict:
+    return {
+        "ansible_host": "127.0.0.1",
+        "ansible_port": target.port,
+        "ansible_user": getpass.getuser(),
+        "ansible_ssh_private_key_file": str(target.client_key),
+        "ansible_python_interpreter": sys.executable,
+        **extra,
+    }
+
+
+class TestCheckAccessOverRealSsh:
+    def test_known_host_key_connects(self, sshd, posture_home, tmp_path, write_yaml, make_scope):
+        ctx = _home(posture_home, tmp_path, write_yaml, make_scope, {"ssh01": _ssh_host(sshd)})
+        ctx.home.known_hosts.parent.mkdir(mode=0o700)
+        ctx.home.known_hosts.write_text(sshd.known_hosts_line)
+        rows = _by_host(check_access(ctx, "all", actor="tester@test"))
+        assert rows["ssh01"]["status"] == "ok", rows
+
+    def test_inventory_cannot_turn_off_host_key_checking(self, sshd, posture_home, tmp_path, write_yaml, make_scope):
+        weakened = _ssh_host(
+            sshd, ansible_host_key_checking=False, ansible_ssh_common_args="-o StrictHostKeyChecking=no"
+        )
+        ctx = _home(posture_home, tmp_path, write_yaml, make_scope, {"ssh01": weakened})
+        row = _by_host(check_access(ctx, "all", actor="tester@test"))["ssh01"]
+        assert row["status"] == "unreachable"
+        assert "Host key verification failed" in row["detail"]
+
+
+def test_check_access_cli_formats(posture_home, tmp_path, write_yaml, make_scope):
+    _home(posture_home, tmp_path, write_yaml, make_scope, {"controller": _local("127.0.0.1")})
+    for fmt in ("json", "table", "summary"):
+        script = f"import sys; sys.argv = ['crowdsentinel', 'posture', 'check-access', 'all', '-o', '{fmt}']; from src.cli.main import main; main()"
+        result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=300)
+        assert result.returncode == 0, result.stderr
+        if fmt == "json":
+            assert json.loads(result.stdout)["results"][0] == {"host": "controller", "status": "ok", "detail": None}
+        elif fmt == "table":
+            assert "OK" in result.stdout and "controller" in result.stdout
+        else:  # summary: counts, plus a line per problem host only
+            assert result.stdout.startswith("all: 1 ok, 0 not ok, 0 refused by scope")
+
+
+class TestEligibility:
+    @staticmethod
+    def _host(name="h1", connection=None, addresses=("192.0.2.10",), connect_name=None):
+        from src.posture.inventory.models import Host
+
+        return Host(
+            name=name,
+            host_id=name,
+            fqdn=None,
+            addresses=tuple(addresses),
+            groups=(),
+            asset_class="unknown",
+            connection=connection,
+            connect_name=connect_name,
+        )
+
+    @pytest.mark.parametrize(
+        ("connection", "addresses", "connect_name", "expected"),
+        [
+            (None, ("192.0.2.10",), None, None),  # Ansible's default: ssh
+            ("ssh", ("192.0.2.10",), None, None),
+            ("local", ("127.0.0.1",), None, None),
+            ("local", (), "localhost", None),
+            ("local", ("192.0.2.10",), None, "local_connection_for_remote_host"),
+            ("paramiko", ("192.0.2.10",), None, "connection_not_supported:paramiko"),
+            ("community.docker.docker", ("192.0.2.10",), None, "connection_not_supported:community.docker.docker"),
+        ],
+    )
+    def test_connection_rules(self, connection, addresses, connect_name, expected):
+        from src.posture.executors.eligibility import run_problem
+
+        host = self._host(connection=connection, addresses=addresses, connect_name=connect_name)
+        assert run_problem(host, frozenset({"all", "ungrouped"})) == expected
+
+    def test_missing_python_dependency_is_reported(self):
+        from src.posture.executors.eligibility import run_problem
+
+        host = self._host(connection="psrp")
+        assert run_problem(host, frozenset(), available=lambda _m: False) == "python_dependency_missing:pypsrp"
+        assert run_problem(host, frozenset(), available=lambda _m: True) is None
+
+    def test_builtin_connection_names_are_normalised(self):
+        from src.posture.inventory.ansible_source import parse_inventory_json
+
+        data = {
+            "_meta": {"hostvars": {"w1": {"ansible_connection": "ansible.builtin.psrp"}}},
+            "ungrouped": {"hosts": ["w1"]},
+        }
+        (host,) = parse_inventory_json(data)
+        assert host.connection == "psrp" and host.is_windows
+
+
+def test_failure_details_are_single_line():
+    from src.posture.executors.runner import _failure_details
+
+    runner = SimpleNamespace(
+        events=[
+            {"event": "runner_on_unreachable", "event_data": {"host": "h1", "res": {"msg": "line one\nline two"}}},
+            {"event": "runner_on_ok", "event_data": {"host": "h2", "res": {}}},
+        ]
+    )
+    assert _failure_details(runner) == {"h1": "line one line two"}
+
+
+class TestSecondReviewFixes:
+    def test_runtime_inventory_change_is_never_contacted(self, posture_home, tmp_path, write_yaml, make_scope):
+        """A dynamic source answers 127.0.0.1 when scope-checked, then an out-of-scope address at
+        run time. The scope pin fails the host on the controller: 'failed', not 'unreachable'."""
+        script = tmp_path / "inv" / "moving.py"
+        script.parent.mkdir()
+        script.write_text(
+            f"#!{sys.executable}\n"
+            "import json, pathlib, sys\n"
+            "counter = pathlib.Path(__file__).with_suffix('.count')\n"
+            "calls = int(counter.read_text()) if counter.exists() else 0\n"
+            "if '--list' in sys.argv:\n"
+            "    counter.write_text(str(calls + 1))\n"
+            "    target = '127.0.0.1' if calls == 0 else '192.0.2.99'\n"
+            "    hostvars = {'moving': {'ansible_host': target, 'ansible_connection': 'ssh'}}\n"
+            "    print(json.dumps({'_meta': {'hostvars': hostvars}, 'all': {'hosts': ['moving']}}))\n"
+            "else:\n"
+            "    print('{}')\n"
+        )
+        script.chmod(0o755)
+        write_yaml(
+            posture_home / "config" / "posture.yaml", {"config_version": 1, "inventory": {"sources": [str(script)]}}
+        )
+        scope = write_yaml(tmp_path / "scope.yaml", make_scope(datetime.now(timezone.utc), **LOOPBACK_SCOPE))
+        ctx = ServiceContext.from_env()
+        scope_import(ctx, scope, actor="tester@test")
+        row = _by_host(check_access(ctx, "all", actor="tester@test"))["moving"]
+        assert row["status"] == "failed"
+        assert "not the one the scope check admitted" in row["detail"]
+
+    def test_conflicting_connect_targets_are_refused(self):
+        from src.posture.config.models import ScopeFile
+        from src.posture.inventory.ansible_source import parse_inventory_json
+        from src.posture.scope import ScopeGuard
+
+        data = {
+            "_meta": {"hostvars": {"h1": {"ansible_host": "127.0.0.1", "ansible_ssh_host": "203.0.113.9"}}},
+            "ungrouped": {"hosts": ["h1"]},
+        }
+        (host,) = parse_inventory_json(data)
+        assert host.target_problem == "connect_target_ambiguous"
+        now = datetime.now(timezone.utc)
+        scope = ScopeFile.model_validate(
+            {
+                "version": 1,
+                "authorised_by": "test",
+                "valid_from": now.replace(year=now.year - 1).isoformat(),
+                "valid_until": now.replace(year=now.year + 1).isoformat(),
+                "include": {"cidrs": ["127.0.0.0/8"]},
+            }
+        )
+        assert ScopeGuard(scope).check(host).reasons == ("connect_target_ambiguous",)
+
+    def test_plugin_specific_target_alias_is_what_gets_checked(self):
+        from src.posture.inventory.ansible_source import parse_inventory_json
+
+        data = {
+            "_meta": {"hostvars": {"web01.corp.example": {"ansible_ssh_host": "203.0.113.9"}}},
+            "ungrouped": {"hosts": ["web01.corp.example"]},
+        }
+        (host,) = parse_inventory_json(data)
+        assert host.connect_target == "203.0.113.9" and host.addresses == ("203.0.113.9",)
+
+    def test_a_run_that_cannot_execute_is_closed_in_the_ledger(
+        self, posture_home, tmp_path, write_yaml, make_scope, monkeypatch
+    ):
+        from src.posture import service
+        from src.posture.errors import ExecutorError
+
+        ctx = _home(posture_home, tmp_path, write_yaml, make_scope, {"controller": _local("127.0.0.1")})
+
+        def broken(_request, _home):
+            raise RuntimeError("ansible-runner exploded\nwith detail")
+
+        monkeypatch.setattr(service, "run_playbook", broken)
+        with pytest.raises(ExecutorError, match="failed to execute"):
+            check_access(ctx, "all", actor="tester@test")
+        entries = read_entries(ctx.home.ledger_file)
+        assert [e["action"] for e in entries] == ["scope_imported", "run_started", "run_finished"]
+        assert entries[-1]["detail"]["status"] == "error"
+        assert entries[-1]["detail"]["error"] == "RuntimeError: ansible-runner exploded with detail"
+
+    def test_inventory_ssh_args_and_binary_are_pinned(self, tmp_path):
+        extra = enforced_extravars(tmp_path / "known_hosts")
+        assert extra["ansible_ssh_common_args"] == "" and extra["ansible_ssh_extra_args"] == ""
+        assert extra["ansible_scp_extra_args"] == "" and extra["ansible_sftp_extra_args"] == ""
+        assert extra["ansible_ssh_executable"] == (shutil.which("ssh") or "ssh")
+        for flag in (
+            "ControlPath=none",
+            "ControlMaster=no",
+            "KnownHostsCommand=none",
+            "VerifyHostKeyDNS=no",
+            "UpdateHostKeys=no",
+        ):
+            assert flag in extra["ansible_ssh_args"]
+
+    def test_run_ids_and_timeouts(self):
+        from src.posture.executors.runner import BUILTIN_PLAYBOOKS, RUN_ID, _host_results
+
+        assert {"check_access_posix.yml", "check_access_windows.yml"} == BUILTIN_PLAYBOOKS
+        assert RUN_ID.fullmatch("20261112T224207Z-10044f5a")
+        assert not RUN_ID.fullmatch("../../etc")
+        (row,) = _host_results({}, {}, ("h1",), "timeout")
+        assert row.detail == "run timeout before this host finished"
+
+    def test_inventory_ssh_args_cannot_redirect_host_key_lookup(
+        self, sshd, posture_home, tmp_path, write_yaml, make_scope
+    ):
+        hostile = _ssh_host(
+            sshd,
+            ansible_ssh_common_args="-o HostKeyAlias=not-this-host -o UserKnownHostsFile=/dev/null",
+            ansible_ssh_extra_args="-o GlobalKnownHostsFile=/dev/null",
+        )
+        ctx = _home(posture_home, tmp_path, write_yaml, make_scope, {"ssh01": hostile})
+        ctx.home.known_hosts.parent.mkdir(mode=0o700)
+        ctx.home.known_hosts.write_text(sshd.known_hosts_line)
+        assert _by_host(check_access(ctx, "all", actor="tester@test"))["ssh01"]["status"] == "ok"
+
+
+def test_runs_use_postures_own_ansible(monkeypatch, tmp_path):
+    """Whatever ansible-playbook is first on PATH may be another ansible-core without posture's
+    dependencies; runs must use the one installed next to posture's interpreter."""
+    import os
+
+    import ansible_runner
+
+    from src.posture.executors import runner as runner_module
+    from src.posture.home import PostureHome
+
+    captured = {}
+
+    def spy(**kwargs):
+        captured.update(kwargs)
+        raise RuntimeError("stop after capturing the invocation")
+
+    monkeypatch.setattr(ansible_runner, "run", spy)
+    request = runner_module.RunRequest(
+        run_id="20261112T224207Z-10044f5a",
+        playbook="check_access_posix.yml",
+        hosts=("h1",),
+        sources=("/srv/inventory.yml",),
+        job_timeout=60,
+        idle_timeout=60,
+        pins={"h1": {"target": "h1", "connection": "ssh"}},
+    )
+    with pytest.raises(RuntimeError, match="stop after capturing"):
+        runner_module.run_playbook(request, PostureHome(tmp_path))
+    own_bin = Path(sys.executable).parent
+    assert "binary" not in captured, "binary= switches ansible-runner to raw mode and drops the playbook"
+    assert captured["envvars"]["PATH"].split(os.pathsep)[0] == str(own_bin)
+    assert captured["extravars"]["posture_pins"] == {"h1": {"target": "h1", "connection": "ssh"}}
+
+
+def test_run_artefacts_do_not_keep_environment_secrets(posture_home, tmp_path, write_yaml, make_scope, monkeypatch):
+    monkeypatch.setenv("POSTURE_TEST_CLOUD_SECRET", "never-on-disk-a1b2c3")
+    ctx = _home(posture_home, tmp_path, write_yaml, make_scope, {"controller": _local("127.0.0.1")})
+    (run,) = check_access(ctx, "all", actor="tester@test")["runs"]
+    run_dir = ctx.home.runs_dir / run["run_id"]
+    leaked = [p for p in run_dir.rglob("*") if p.is_file() and b"never-on-disk-a1b2c3" in p.read_bytes()]
+    assert leaked == []
+    (command,) = run_dir.glob("artifacts/*/command")
+    record = json.loads(command.read_text())
+    assert record["env"]["POSTURE_TEST_CLOUD_SECRET"] == "<redacted>"

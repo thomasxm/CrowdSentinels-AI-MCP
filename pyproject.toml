@@ -82,7 +82,11 @@ deobf = [
 posture = [
     "ansible-core>=2.18 ; python_full_version >= '3.11'",
     "ansible-runner>=2.4 ; python_full_version >= '3.11'",
+    "pypsrp>=0.8 ; python_full_version >= '3.11'",
     "pyyaml>=6.0",
+]
+posture-kerberos = [
+    "pypsrp[kerberos]>=0.8 ; python_full_version >= '3.11'",
 ]
 
 # ---------------------------------------------------------------------------

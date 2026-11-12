@@ -40,6 +40,16 @@ class PostureHome:
         return self.state_dir / "ledger.jsonl"
 
     @property
+    def runs_dir(self) -> Path:
+        return self.root / "runs"
+
+    @property
+    def known_hosts(self) -> Path:
+        """Posture-managed SSH known hosts (host keys or `@cert-authority` lines). The operator's own
+        ~/.ssh/known_hosts is never trusted; the system-wide /etc/ssh/ssh_known_hosts still applies."""
+        return self.root / "ssh" / "known_hosts"
+
+    @property
     def ansible_config(self) -> Path:
         """Posture-managed ansible.cfg (rendered by the setup engine, plan §17.6 step 7)."""
         return self.root / "ansible" / "ansible.cfg"

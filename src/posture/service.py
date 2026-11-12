@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import secrets
 import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -12,19 +13,26 @@ from pathlib import Path
 from typing import Any
 
 from src.posture.config.loader import load_posture_config, parse_scope, read_limited
-from src.posture.config.models import ScopeFile
+from src.posture.config.models import PostureConfig, ScopeFile
 from src.posture.doctor import run_doctor
-from src.posture.errors import ConfigError, LedgerError, PostureError
+from src.posture.errors import ConfigError, ExecutorError, LedgerError, PostureError
+from src.posture.executors import collections as executor_collections
+from src.posture.executors import eligibility
+from src.posture.executors.collections import WINDOWS_COLLECTION
+from src.posture.executors.limits import group_names
+from src.posture.executors.runner import PLAYBOOK_DIR, HostResult, RunOutcome, RunRequest, run_playbook
 from src.posture.home import PostureHome, ensure_private_dir, resolve_home
 from src.posture.inventory.ansible_source import load_inventory
-from src.posture.inventory.resolve import Resolver, dns_resolver, parse_selector, resolve
-from src.posture.ledger import SCOPE_IMPORTED, locked_ledger, read_entries, recorded_scope_sha
+from src.posture.inventory.models import Host
+from src.posture.inventory.resolve import Resolution, Resolver, dns_resolver, parse_selector, resolve
+from src.posture.ledger import SCOPE_IMPORTED, append_entry, locked_ledger, read_entries, recorded_scope_sha
 from src.posture.scope import ALWAYS_EXCLUDED_ASSET_CLASSES, ScopeGuard, ScopeStatus, utc_now
 
 __all__ = [
     "LedgerError",
     "PostureError",
     "ServiceContext",
+    "check_access",
     "doctor",
     "inventory_resolve",
     "scope_import",
@@ -161,23 +169,146 @@ def scope_import(ctx: ServiceContext, source: Path, actor: str) -> dict[str, Any
     return {"status": "imported", **result, "ledger_entry": entry.sha256}
 
 
-def inventory_resolve(ctx: ServiceContext, selector_text: str) -> dict[str, Any]:
-    """Selector -> hosts, each admitted or refused by the scope guard with its reasons."""
+@dataclass(frozen=True)
+class Selection:
+    """A selector resolved now: fresh config, scope, inventory and DNS."""
+
+    config: PostureConfig
+    guard: ScopeGuard
+    hosts: tuple[Host, ...]
+    result: Resolution
+
+
+def _managed_cfg(ctx: ServiceContext) -> Path | None:
+    return ctx.home.ansible_config if ctx.home.ansible_config.is_file() else None
+
+
+def _absolute_sources(config: PostureConfig) -> tuple[str, ...]:
+    return tuple(str(Path(source).expanduser().resolve()) for source in config.inventory.sources)
+
+
+def _select(ctx: ServiceContext, selector_text: str) -> Selection:
+    """Resolve with the same sources, working directory and ansible.cfg a run will use."""
     selector = parse_selector(selector_text)
     config = load_posture_config(ctx.home).config
     guard = ScopeGuard(_installed_scope(ctx), now=ctx.now)
-    managed_cfg = ctx.home.ansible_config
     hosts = load_inventory(
-        config.inventory.sources,
+        _absolute_sources(config),
         config.inventory.timeout_seconds,
-        workdir=ctx.home.root if ctx.home.root.is_dir() else None,
-        ansible_config=managed_cfg if managed_cfg.is_file() else None,
+        workdir=PLAYBOOK_DIR,
+        ansible_config=_managed_cfg(ctx),
     )
-    result = resolve(selector, hosts, guard, resolver=ctx.resolver)
+    return Selection(config, guard, hosts, resolve(selector, hosts, guard, resolver=ctx.resolver))
+
+
+def _refused(result: Resolution) -> list[dict[str, Any]]:
+    return [{**r.host.to_dict(), "reasons": list(r.reasons)} for r in result.refused]
+
+
+def inventory_resolve(ctx: ServiceContext, selector_text: str) -> dict[str, Any]:
+    """Selector -> hosts, each admitted or refused by the scope guard with its reasons."""
+    selection = _select(ctx, selector_text)
+    result = selection.result
     return {
-        "selector": selector.raw,
-        "scope_status": guard.status().value,
+        "selector": result.selector.raw,
+        "scope_status": selection.guard.status().value,
         "matched": result.matched,
         "in_scope": [{**a.host.to_dict(), "matched_rules": list(a.matched)} for a in result.admitted],
-        "refused": [{**r.host.to_dict(), "reasons": list(r.reasons)} for r in result.refused],
+        "refused": _refused(result),
+    }
+
+
+def _new_run_id(ctx: ServiceContext) -> str:
+    return f"{ctx.now().strftime('%Y%m%dT%H%M%SZ')}-{secrets.token_hex(4)}"
+
+
+def _pins(hosts: tuple[Host, ...]) -> dict[str, dict[str, str]]:
+    return {h.name: {"target": h.connect_target or h.name, "connection": h.connection or "ssh"} for h in hosts}
+
+
+def _recorded_run(
+    ctx: ServiceContext, selection: Selection, playbook: str, hosts: tuple[Host, ...], actor: str
+) -> tuple[RunOutcome, str | None]:
+    """One playbook run, bracketed by ledger entries; returns (outcome, warning).
+
+    A damaged ledger stops the run before it starts. A run that cannot be carried out is still
+    closed in the ledger (`run_finished`, status error). If only the closing entry cannot be
+    written, the results are returned with a warning instead of being lost.
+    """
+    run_id, settings = _new_run_id(ctx), selection.config.executor.ansible_runner
+    names = tuple(h.name for h in hosts)
+    append_entry(
+        ctx.home.ledger_file,
+        actor=actor,
+        action="run_started",
+        subject=run_id,
+        detail={
+            "playbook": playbook,
+            "selector": selection.result.selector.raw,
+            "hosts": list(names),
+            "scope_sha256": _sha256(read_limited(ctx.home.scope_file)),
+        },
+    )
+    request = RunRequest(
+        run_id=run_id,
+        playbook=playbook,
+        hosts=names,
+        sources=_absolute_sources(selection.config),
+        job_timeout=settings.job_timeout_seconds,
+        idle_timeout=settings.idle_timeout_seconds,
+        forks=settings.forks,
+        pins=_pins(hosts),
+    )
+    try:
+        outcome = run_playbook(request, ctx.home)
+    except Exception as exc:
+        error = f"{type(exc).__name__}: {' '.join(str(exc).split())[:300]}"
+        append_entry(
+            ctx.home.ledger_file,
+            actor=actor,
+            action="run_finished",
+            subject=run_id,
+            detail={"run_id": run_id, "playbook": playbook, "status": "error", "error": error},
+        )
+        raise ExecutorError(f"run {run_id} ({playbook}) failed to execute: {error}") from exc
+    finished = {key: value for key, value in outcome.summary().items() if key != "hosts"}
+    try:
+        append_entry(ctx.home.ledger_file, actor=actor, action="run_finished", subject=run_id, detail=finished)
+    except (PostureError, OSError) as exc:
+        return outcome, f"run {run_id} finished but its ledger entry could not be written: {exc}"
+    return outcome, None
+
+
+def check_access(ctx: ServiceContext, selector_text: str, actor: str) -> dict[str, Any]:
+    """Can posture reach and authenticate to the in-scope hosts? Read-only ping per host.
+
+    Scope is re-checked now (fresh inventory, DNS and scope), only admitted, safely addressable
+    hosts are run, and every run is recorded in the ledger.
+    """
+    selection = _select(ctx, selector_text)
+    groups = group_names(selection.hosts)
+    problems = [(host, eligibility.run_problem(host, groups)) for host in selection.result.in_scope]
+    results = [HostResult(host.name, "not_run", problem) for host, problem in problems if problem]
+    runnable = [host for host, problem in problems if problem is None]
+    posix = tuple(h for h in runnable if not h.is_windows)
+    windows = tuple(h for h in runnable if h.is_windows)
+    plan = [("check_access_posix.yml", posix)]
+    if windows and WINDOWS_COLLECTION in executor_collections.installed_collections(ansible_config=_managed_cfg(ctx)):
+        plan.append(("check_access_windows.yml", windows))
+    else:
+        results += [HostResult(h.name, "not_run", f"collection_missing:{WINDOWS_COLLECTION}") for h in windows]
+    runs, warnings = [], []
+    for playbook, hosts in plan:
+        if hosts:
+            outcome, warning = _recorded_run(ctx, selection, playbook, hosts, actor)
+            runs.append(outcome.summary())
+            results += outcome.hosts
+            warnings += [warning] if warning else []
+    return {
+        "selector": selection.result.selector.raw,
+        "scope_status": selection.guard.status().value,
+        "runs": runs,
+        "results": [r.to_dict() for r in sorted(results, key=lambda r: r.host)],
+        "refused": _refused(selection.result),
+        "warnings": warnings,
     }

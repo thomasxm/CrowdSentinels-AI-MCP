@@ -24,6 +24,13 @@ class Host:
     ad_ou: str | None = None
     connect_name: str | None = None  # hostname Ansible connects to, when it is not an IP address
     resolved_addresses: tuple[str, ...] = ()  # DNS answers for connect_name, filled before the guard runs
+    shell_type: str | None = None  # ansible_shell_type (Windows over OpenSSH uses powershell)
+    connect_target: str | None = None  # exactly what Ansible will connect to (pinned at run time)
+    target_problem: str | None = None  # e.g. connect_target_ambiguous: the guard refuses the host
+
+    @property
+    def is_windows(self) -> bool:
+        return self.connection in {"psrp", "winrm"} or self.shell_type in {"powershell", "cmd"}
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -37,4 +44,6 @@ class Host:
             "ad_ou": self.ad_ou,
             "connect_name": self.connect_name,
             "resolved_addresses": list(self.resolved_addresses),
+            "shell_type": self.shell_type,
+            "connect_target": self.connect_target,
         }

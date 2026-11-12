@@ -102,11 +102,32 @@ def _resolve_summary(data: dict[str, Any]) -> str:
     return "\n".join([head, *refused])
 
 
+def _access_table(data: dict[str, Any]) -> str:
+    rows = [(r["status"].upper().replace("_", " "), r["host"], r["detail"] or "") for r in data["results"]]
+    rows += [("REFUSED", h["name"], ", ".join(h["reasons"])) for h in data["refused"]]
+    table = _table(("RESULT", "HOST", "DETAIL"), rows) if rows else f"{data['selector']}: no hosts matched"
+    return "\n".join([table, *(f"WARNING: {w}" for w in data.get("warnings", []))])
+
+
+def _access_summary(data: dict[str, Any]) -> str:
+    ok = sum(1 for r in data["results"] if r["status"] == "ok")
+    problems = [r for r in data["results"] if r["status"] != "ok"]
+    head = (
+        f"{data['selector']}: {ok} ok, {len(problems)} not ok, {len(data['refused'])} refused by scope "
+        f"({len(data['runs'])} run(s), scope {data['scope_status']})"
+    )
+    lines = [f"  {r['status']} {r['host']}: {r['detail']}" for r in problems]
+    lines += [f"  refused {h['name']}: {', '.join(h['reasons'])}" for h in data["refused"]]
+    lines += [f"  WARNING: {w}" for w in data.get("warnings", [])]
+    return "\n".join([head, *lines])
+
+
 _RENDERERS: dict[str, dict[str, Renderer]] = {
     "doctor": {"table": _doctor_table, "summary": _doctor_summary},
     "scope": {"table": _scope_table, "summary": _scope_summary},
     "scope_import": {"table": _import_table, "summary": _import_summary},
     "resolve": {"table": _resolve_table, "summary": _resolve_summary},
+    "check_access": {"table": _access_table, "summary": _access_summary},
 }
 
 

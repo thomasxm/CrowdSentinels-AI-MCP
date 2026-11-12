@@ -14,6 +14,8 @@ from typing import TYPE_CHECKING, Any
 
 from src.posture.config.loader import load_posture_config, parse_scope, read_limited
 from src.posture.errors import ConfigError, LedgerError
+from src.posture.executors import collections as executor_collections
+from src.posture.executors.collections import WINDOWS_COLLECTION
 from src.posture.inventory.ansible_source import find_ansible_inventory
 from src.posture.ledger import read_entries, recorded_scope_sha, verify_ledger
 from src.posture.scope import ScopeGuard, ScopeStatus
@@ -141,15 +143,57 @@ def _remediation(ctx: ServiceContext) -> Check:
     return Check("remediation", OK, "disabled: no remediate_* tools are registered")
 
 
+def _windows_transport(_ctx: ServiceContext) -> Check:
+    if importlib.util.find_spec("pypsrp") is None:
+        return Check("windows_transport", WARN, f"pypsrp missing: Windows over PSRP is not run ({EXTRA_HINT})")
+    if importlib.util.find_spec("gssapi") is None and importlib.util.find_spec("krb5") is None:
+        return Check(
+            "windows_transport",
+            WARN,
+            "pypsrp without Kerberos: domain-joined Windows needs "
+            "pip install 'crowdsentinel-mcp-server[posture-kerberos]' (system Kerberos headers required)",
+        )
+    return Check("windows_transport", OK, "pypsrp with Kerberos support")
+
+
+def _known_hosts(ctx: ServiceContext) -> Check:
+    path = ctx.home.known_hosts
+    if not path.is_file():
+        return Check(
+            "known_hosts",
+            WARN,
+            f"{path} missing: SSH targets fail host verification unless /etc/ssh/ssh_known_hosts knows them "
+            "(add host keys or an @cert-authority line; posture never accepts unknown keys)",
+        )
+    lines = [line.strip() for line in path.read_text(errors="replace").splitlines()]
+    entries = [line for line in lines if line and not line.startswith("#")]
+    authorities = sum(1 for line in entries if line.startswith("@cert-authority"))
+    return Check("known_hosts", OK, f"{len(entries) - authorities} host key(s), {authorities} host CA line(s)")
+
+
+def _ansible_collections(ctx: ServiceContext) -> Check:
+    managed_cfg = ctx.home.ansible_config if ctx.home.ansible_config.is_file() else None
+    if WINDOWS_COLLECTION in executor_collections.installed_collections(ansible_config=managed_cfg):
+        return Check("ansible_collections", OK, f"{WINDOWS_COLLECTION} installed: Windows targets supported")
+    return Check(
+        "ansible_collections",
+        WARN,
+        f"{WINDOWS_COLLECTION} not installed: Windows targets are not run (setup installs it)",
+    )
+
+
 CHECKS: tuple[Callable[[ServiceContext], Check], ...] = (
     _python,
     _posture_extra,
     _ansible_core,
     _ansible_inventory,
+    _ansible_collections,
+    _windows_transport,
     _home,
     _posture_config,
     _scope,
     _inventory_sources,
+    _known_hosts,
     _ledger,
     _remediation,
 )

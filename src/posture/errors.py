@@ -27,6 +27,10 @@ class SelectorError(PostureError, ValueError):
     """A host selector is not one of the accepted forms."""
 
 
+class ExecutorError(PostureError, RuntimeError):
+    """A run could not be carried out. It is recorded in the ledger as `run_finished` with status error."""
+
+
 class LedgerError(PostureError, RuntimeError):
     """The activity ledger is damaged; nothing more is appended until it is investigated."""
 

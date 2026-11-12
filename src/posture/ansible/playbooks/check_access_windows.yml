@@ -1,0 +1,12 @@
+---
+# Read-only. Proves posture can reach and authenticate to each in-scope Windows host (PSRP or
+# OpenSSH, owner decision D3). Needs the ansible.windows collection. Changes nothing.
+- name: Posture access check (Windows)
+  hosts: all
+  gather_facts: false
+  pre_tasks:
+    - name: Posture scope pin
+      ansible.builtin.import_tasks: scope_pin.yml
+  tasks:
+    - name: Reach and authenticate
+      ansible.windows.win_ping:

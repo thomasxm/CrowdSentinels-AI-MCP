@@ -27,7 +27,7 @@ def register(subparsers: Any, output_parent: argparse.ArgumentParser) -> None:
         description="Posture toolset. Nothing here touches a host outside the imported scope.",
     )
     posture.set_defaults(func=_print_help(posture))
-    commands = posture.add_subparsers(dest="posture_command", metavar="{doctor,scope,inventory}")
+    commands = posture.add_subparsers(dest="posture_command", metavar="{doctor,scope,inventory,check-access}")
 
     doctor = commands.add_parser("doctor", parents=[output_parent], help="Readiness checks (exit 1 if not ready)")
     doctor.set_defaults(func=_cmd_doctor)
@@ -47,6 +47,14 @@ def register(subparsers: Any, output_parent: argparse.ArgumentParser) -> None:
     resolve = inventory_commands.add_parser("resolve", parents=[output_parent], help="Which hosts a selector reaches")
     resolve.add_argument("selector", help="all | group:<name> | host:<name>")
     resolve.set_defaults(func=_cmd_inventory_resolve)
+
+    access = commands.add_parser(
+        "check-access",
+        parents=[output_parent],
+        help="Read-only reach/authenticate check on in-scope hosts (exit 1 unless every host is ok)",
+    )
+    access.add_argument("selector", help="all | group:<name> | host:<name>")
+    access.set_defaults(func=_cmd_check_access)
 
 
 def _print_help(parser: argparse.ArgumentParser) -> Callable[[argparse.Namespace], int]:
@@ -96,3 +104,12 @@ def _cmd_scope_import(args: argparse.Namespace) -> int:
 
 def _cmd_inventory_resolve(args: argparse.Namespace) -> int:
     return _run(args, "resolve", lambda svc, ctx: svc.inventory_resolve(ctx, args.selector), lambda _data: True)
+
+
+def _all_ok(data: dict[str, Any]) -> bool:
+    return bool(data["results"]) and all(row["status"] == "ok" for row in data["results"])
+
+
+def _cmd_check_access(args: argparse.Namespace) -> int:
+    actor = f"{getpass.getuser()}@{socket.gethostname()}"
+    return _run(args, "check_access", lambda svc, ctx: svc.check_access(ctx, args.selector, actor), _all_ok)

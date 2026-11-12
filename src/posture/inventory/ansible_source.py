@@ -11,9 +11,7 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import subprocess
-import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -21,10 +19,13 @@ from typing import Any
 from src.posture.errors import InventoryError
 from src.posture.inventory.models import UNKNOWN_ASSET_CLASS, Host
 from src.posture.net import canonical_ip, canonical_name
+from src.posture.tooling import ansible_tool, path_with_posture_first
 
 __all__ = ["InventoryError", "find_ansible_inventory", "load_inventory", "parse_inventory_json"]
 
 IMPLICIT_GROUPS = frozenset({"all", "ungrouped"})
+# Variables connection plugins read as the address to connect to (ssh, psrp, winrm).
+TARGET_VARS = ("ansible_host", "ansible_ssh_host", "ansible_psrp_host", "ansible_winrm_host")
 MAX_DETAIL_CHARS = 2000  # enough to diagnose a failing source without unbounded output
 # Fail closed: an inventory source that does not parse is an error, not an empty host list.
 STRICT_PARSE_ENV = {
@@ -35,15 +36,12 @@ STRICT_PARSE_ENV = {
 
 
 def find_ansible_inventory() -> str | None:
-    """Prefer the binary installed next to this interpreter (the posture venv), then PATH."""
-    beside_python = Path(sys.executable).parent / "ansible-inventory"
-    if beside_python.is_file():
-        return str(beside_python)
-    return shutil.which("ansible-inventory")
+    """posture's own ansible-inventory (see tooling.py), then PATH."""
+    return ansible_tool("ansible-inventory")
 
 
 def _run(command: list[str], timeout: int, workdir: Path | None, ansible_config: Path | None) -> str:
-    env = {**os.environ, **STRICT_PARSE_ENV}
+    env = {**os.environ, **STRICT_PARSE_ENV, "PATH": path_with_posture_first()}
     if ansible_config is not None:
         env["ANSIBLE_CONFIG"] = str(ansible_config)
     try:
@@ -146,17 +144,41 @@ def _optional_str(value: Any) -> str | None:
     return (str(value).strip() or None) if value is not None else None
 
 
+def _connection(value: Any) -> str | None:
+    """`ansible.builtin.psrp` and `psrp` name the same plugin; keep the short form for builtins."""
+    name = _optional_str(value)
+    if name is None:
+        return None
+    lowered = name.lower()
+    for prefix in ("ansible.builtin.", "ansible.legacy."):
+        if lowered.startswith(prefix):
+            return lowered[len(prefix) :]
+    return lowered
+
+
+def _connect_target(name: str, hostvars: Mapping[str, Any]) -> tuple[str, str | None]:
+    """Where Ansible will connect. Connection plugins also read their own aliases, and for ssh
+    `ansible_ssh_host` beats `ansible_host`, so any disagreement between them is refused."""
+    values = {str(hostvars[var]).strip() for var in TARGET_VARS if str(hostvars.get(var) or "").strip()}
+    if len(values) > 1:
+        return name, "connect_target_ambiguous"
+    return (values.pop() if values else name), None
+
+
 def _host(name: str, hostvars: Mapping[str, Any], groups: tuple[str, ...]) -> Host:
-    connect_target = str(hostvars.get("ansible_host") or name).strip()
+    connect_target, target_problem = _connect_target(name, hostvars)
     connect_is_ip = canonical_ip(connect_target) is not None
     return Host(
         name=name,
         host_id=str(hostvars.get("posture_host_id") or name),
-        fqdn=_fqdn(hostvars.get("posture_fqdn")) or _fqdn(name) or _fqdn(hostvars.get("ansible_host")),
+        fqdn=_fqdn(hostvars.get("posture_fqdn")) or _fqdn(name) or _fqdn(connect_target),
         addresses=_addresses(connect_target, hostvars.get("posture_addresses")),
         groups=groups,
         asset_class=str(hostvars.get("posture_asset_class") or UNKNOWN_ASSET_CLASS),
-        connection=_optional_str(hostvars.get("ansible_connection")),
+        connection=_connection(hostvars.get("ansible_connection")),
         ad_ou=_optional_str(hostvars.get("posture_ad_ou")),
         connect_name=None if connect_is_ip else canonical_name(connect_target) or connect_target.lower(),
+        shell_type=_optional_str(hostvars.get("ansible_shell_type")),
+        connect_target=connect_target,
+        target_problem=target_problem,
     )

@@ -1,0 +1,22 @@
+---
+# Imported as the first task of every posture play. `assert` runs on the controller and makes no
+# connection. It fails any host whose run-time inventory differs from what the scope guard admitted
+# (a dynamic source returning another address, a host that appeared since the check), so that host
+# is never contacted. `posture_pins` comes from extra vars: {inventory_hostname: {target, connection}}.
+- name: Posture scope pin (fails closed; makes no connection)
+  ansible.builtin.assert:
+    that:
+      - posture_pins is mapping
+      - inventory_hostname in posture_pins
+      - ansible_host is not defined or (ansible_host | string | trim) == posture_pins[inventory_hostname].target
+      - ansible_ssh_host is not defined or (ansible_ssh_host | string | trim) == posture_pins[inventory_hostname].target
+      - ansible_psrp_host is not defined or (ansible_psrp_host | string | trim) == posture_pins[inventory_hostname].target
+      - ansible_winrm_host is not defined or (ansible_winrm_host | string | trim) == posture_pins[inventory_hostname].target
+      - >-
+        ansible_host is defined or ansible_ssh_host is defined or ansible_psrp_host is defined
+        or ansible_winrm_host is defined or inventory_hostname == posture_pins[inventory_hostname].target
+      - >-
+        (ansible_connection | default('ssh') | string | lower | regex_replace('^ansible[.](builtin|legacy)[.]', ''))
+        == posture_pins[inventory_hostname].connection
+    fail_msg: "posture: host is not the one the scope check admitted; it was not contacted"
+    quiet: true

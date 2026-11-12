@@ -105,8 +105,10 @@ class ScopeGuard:
         status = self.status()
         if status is not ScopeStatus.ACTIVE:
             return _refuse(_STATUS_REASON[status])
-        early = self._asset_class_reason(host) or (
-            None if host.connect_name or host.addresses else "connect_target_unknown"
+        early = (
+            self._asset_class_reason(host)
+            or host.target_problem
+            or (None if host.connect_name or host.addresses else "connect_target_unknown")
         )
         if early:
             return _refuse(early)
