@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import os
 import socket
 import sys
 from collections.abc import Callable
@@ -89,6 +90,27 @@ def register(subparsers: Any, output_parent: argparse.ArgumentParser) -> None:
         "verify", parents=[output_parent], help="Re-hash installed tools (exit 1 if tampered)"
     )
     verify.set_defaults(func=_cmd_tools_verify)
+
+
+OPERATOR_ENV = "CROWDSENTINEL_POSTURE_OPERATOR"  # set by the system-mode operator entry point
+
+
+def _administrator_only(what: str) -> int | None:
+    """EXIT_USAGE when an operator, through the system-mode wrapper, asks for an administrator
+    action. Sudo resets the environment, so an operator cannot clear the marker."""
+    if os.environ.get(OPERATOR_ENV):
+        print(f"Error: {what} is an administrator action: as root, use crowdsentinel-posture-admin", file=sys.stderr)
+        return EXIT_USAGE
+    return None
+
+
+def _actor() -> str:
+    """Who is acting. Through the system-mode wrapper, sudo names the operator in SUDO_USER (sudo
+    resets the environment, so an operator cannot set it)."""
+    operator = os.environ.get("SUDO_USER")
+    user = getpass.getuser()
+    host = socket.gethostname()
+    return f"{operator} as {user}@{host}" if operator and operator != user else f"{user}@{host}"
 
 
 def _step_names(value: str) -> frozenset[str]:
@@ -193,7 +215,10 @@ def _cmd_scope_show(args: argparse.Namespace) -> int:
 
 
 def _cmd_scope_import(args: argparse.Namespace) -> int:
-    actor = f"{getpass.getuser()}@{socket.gethostname()}"
+    refused = _administrator_only("scope import")
+    if refused is not None:
+        return refused
+    actor = _actor()
     return _run(args, "scope_import", lambda svc, ctx: svc.scope_import(ctx, args.file, actor), lambda _data: True)
 
 
@@ -206,7 +231,7 @@ def _all_ok(data: dict[str, Any]) -> bool:
 
 
 def _cmd_check_access(args: argparse.Namespace) -> int:
-    actor = f"{getpass.getuser()}@{socket.gethostname()}"
+    actor = _actor()
     acknowledged = frozenset(args.ack_hold)
     return _run(
         args, "check_access", lambda svc, ctx: svc.check_access(ctx, args.selector, actor, acknowledged), _all_ok
@@ -229,7 +254,10 @@ def _cmd_tools_verify(args: argparse.Namespace) -> int:
 
 
 def _cmd_tools_install(args: argparse.Namespace) -> int:
-    actor = f"{getpass.getuser()}@{socket.gethostname()}"
+    refused = _administrator_only("tools install")
+    if refused is not None:
+        return refused
+    actor = _actor()
     return _run(
         args,
         "tools_install",
@@ -239,7 +267,10 @@ def _cmd_tools_install(args: argparse.Namespace) -> int:
 
 
 def _cmd_findings_import(args: argparse.Namespace) -> int:
-    actor = f"{getpass.getuser()}@{socket.gethostname()}"
+    refused = _administrator_only("findings import")
+    if refused is not None:
+        return refused
+    actor = _actor()
     return _run(
         args,
         "findings_import",
@@ -273,25 +304,30 @@ def _cmd_findings_show(args: argparse.Namespace) -> int:
 
 
 def _cmd_setup(args: argparse.Namespace) -> int:
+    refused = _administrator_only("setup")
+    if refused is not None:
+        return refused
     try:
         from src.posture.errors import PostureError
         from src.posture.output import render, setup_diffs
         from src.posture.setup import engine
         from src.posture.setup.answers import load_answers, resolve_settings
-        from src.posture.setup.steps import STEPS, UNINSTALL_STEPS
+        from src.posture.setup.steps import catalogue
     except ImportError as exc:
         print(f"posture unavailable ({exc}): {EXTRA_HINT}", file=sys.stderr)
         return EXIT_USAGE
-    actor = f"{getpass.getuser()}@{socket.gethostname()}"
+    actor = _actor()
     if args.purge and not (args.uninstall and args.yes):
         print("Error: --purge needs --uninstall and --yes (it deletes the posture home)", file=sys.stderr)
         return EXIT_USAGE
     try:
-        answers = load_answers(args.answers) if args.answers else None
-        answers_dir = args.answers.resolve().parent if args.answers else None
+        from_stdin = args.answers == Path("-")
+        content = sys.stdin.buffer.read(1024 * 1024 + 1) if from_stdin else None
+        answers = load_answers(args.answers, content) if args.answers else None
+        answers_dir = None if from_stdin or not args.answers else args.answers.resolve().parent
         settings = resolve_settings(answers, answers_dir=answers_dir, mode_flag=args.mode, purge=args.purge)
         ctx = engine.SetupContext.create(settings, check=args.check, actor=actor)
-        steps = UNINSTALL_STEPS if args.uninstall else STEPS
+        steps = catalogue(system=settings.mode == "system", uninstall=args.uninstall)
         report = engine.run_setup(ctx, steps, only=args.steps, skip=args.skip_steps, uninstall=args.uninstall)
     except engine.SetupBusyError as exc:
         print(f"Error: {exc}", file=sys.stderr)

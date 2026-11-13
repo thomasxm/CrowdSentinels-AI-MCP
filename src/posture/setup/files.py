@@ -37,8 +37,9 @@ def sha256(content: bytes) -> str:
     return hashlib.sha256(content).hexdigest()
 
 
-def read_regular(path: Path, max_bytes: int = MAX_MANAGED_BYTES) -> bytes | None:
-    """Content of a regular file we own, None if absent. Never follows a symlink."""
+def read_regular(path: Path, max_bytes: int = MAX_MANAGED_BYTES, owner: int | None = None) -> bytes | None:
+    """Content of a regular file owned by `owner` (default: us), None if absent. Never follows a
+    symlink."""
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
@@ -51,7 +52,7 @@ def read_regular(path: Path, max_bytes: int = MAX_MANAGED_BYTES) -> bytes | None
         info = os.fstat(handle.fileno())
         if not stat.S_ISREG(info.st_mode):
             raise UnsafeFileError(f"{path} is not a regular file")
-        if info.st_uid != os.geteuid():
+        if info.st_uid != (os.geteuid() if owner is None else owner):
             raise UnsafeFileError(f"{path} is owned by uid {info.st_uid}, not by the posture user")
         if info.st_size > max_bytes:
             raise UnsafeFileError(f"{path} is larger than {max_bytes} bytes")

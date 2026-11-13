@@ -5,7 +5,7 @@ documented defaults. "Values already installed" is handled by the steps themselv
 out (or null) never resets something the operator already configured.
 
 Unknown keys are errors, so a typo never silently drops an answer. Keys for features a later
-phase adds (upstreams, the Elasticsearch store, data feeds, system mode, ...) are refused until
+phase adds (upstreams, the Elasticsearch store, data feeds, service units, ...) are refused until
 then rather than accepted and ignored. Secrets have no place in this file: there is no key that
 could hold one.
 """
@@ -25,10 +25,13 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 from src.posture.config.loader import read_limited
 from src.posture.errors import ConfigError, validation_problems
 from src.posture.home import ENV_HOME, PostureHome
+from src.posture.setup.layout import SystemLayout
 
 MCP_CLIENTS = ("claude-code", "claude-desktop", "none")
 DEFAULT_MCP_CLIENTS = ("claude-code",)
 _TOOL_ID = r"^[a-z0-9][a-z0-9-]{0,40}$"
+_USER_NAME = re.compile(r"[a-z_][a-z0-9_-]{0,31}")
+MAX_ANSWERS_BYTES = 1024 * 1024
 
 
 class _Strict(BaseModel):
@@ -37,6 +40,13 @@ class _Strict(BaseModel):
 
 class InstallAnswers(_Strict):
     mode: Literal["user", "system"] | None = None
+    operators: tuple[str, ...] | None = None  # system mode: users added to the operators group
+
+    @model_validator(mode="after")
+    def _user_names(self) -> InstallAnswers:
+        if self.operators and not all(_USER_NAME.fullmatch(name) for name in self.operators):
+            raise ValueError("operators must be local user names")
+        return self
 
 
 class KnownHostsAnswers(_Strict):
@@ -89,8 +99,12 @@ class Answers(_Strict):
     network: NetworkAnswers = Field(default_factory=NetworkAnswers)
 
 
-def load_answers(path: Path) -> Answers:
-    content = read_limited(path)
+def load_answers(path: Path, content: bytes | None = None) -> Answers:
+    """Parse an answers file (`content` given when it came from stdin, named `path` in errors)."""
+    if content is None:
+        content = read_limited(path)
+    elif len(content) > MAX_ANSWERS_BYTES:
+        raise ConfigError(f"{path}: larger than {MAX_ANSWERS_BYTES} bytes")
     try:
         data = yaml.safe_load(content.decode("utf-8"))
     except (UnicodeDecodeError, yaml.YAMLError) as exc:
@@ -113,7 +127,7 @@ class KnownHostsSource:
 class Settings:
     """Desired state for one setup run, after precedence is applied."""
 
-    mode: Literal["user"]
+    mode: Literal["user", "system"]
     home: PostureHome
     user_home: Path
     claude_config_dir: Path  # Claude Code keeps user-scope MCP servers in <this>/.claude.json
@@ -123,6 +137,8 @@ class Settings:
     bundled_tools: Literal["all"] | tuple[str, ...]
     mcp_clients: tuple[str, ...]
     purge: bool = False  # uninstall only: also remove <home>
+    layout: SystemLayout = SystemLayout()  # system mode only
+    operators: tuple[str, ...] = ()  # system mode: members of the operators group
 
 
 def _path(raw: str | None, base: Path) -> Path | None:
@@ -160,21 +176,24 @@ def resolve_settings(
     mode_flag: str | None = None,
     env: Mapping[str, str] | None = None,
     purge: bool = False,
+    layout: SystemLayout | None = None,
 ) -> Settings:
     source = os.environ if env is None else env
     answers = answers or Answers(setup_version=1)
     user_home = Path(source.get("HOME") or Path.home())
     base = answers_dir or Path.cwd()
     mode = mode_flag or answers.install.mode or "user"
-    if mode != "user":
-        raise ConfigError(
-            "system mode (service account and systemd units) is not available in this release; use --mode user"
-        )
+    layout = layout or SystemLayout()
+    home = _home(answers, base, source, user_home)
+    if mode == "system":
+        if source.get(ENV_HOME) or answers.posture.home:
+            raise ConfigError(f"system mode keeps posture data in {layout.home}; do not set the posture home")
+        home = PostureHome(layout.home)
     known = answers.posture.ssh.known_hosts
     known_path = known.host_ca_pubkey_file if known.source == "host_ca" else known.file
     return Settings(
-        mode="user",
-        home=_home(answers, base, source, user_home),
+        mode="system" if mode == "system" else "user",
+        home=home,
         user_home=user_home,
         claude_config_dir=Path(source["CLAUDE_CONFIG_DIR"]).expanduser()
         if source.get("CLAUDE_CONFIG_DIR")
@@ -187,4 +206,30 @@ def resolve_settings(
         bundled_tools=answers.posture.tools.bundled or "all",
         mcp_clients=answers.posture.mcp_clients or DEFAULT_MCP_CLIENTS,
         purge=purge,
+        layout=layout,
+        operators=answers.install.operators or (),
     )
+
+
+def delegated_answers(settings: Settings) -> str:
+    """The answers for the home's steps, run as the service account in system mode. Every path is
+    absolute; MCP clients are left to each operator; nothing here can hold a secret."""
+    overrides = dict(settings.config_overrides)
+    tools: dict[str, Any] = {"bundled": "all" if settings.bundled_tools == "all" else list(settings.bundled_tools)}
+    if ("tool_store", "mirror") in overrides:
+        tools["mirror"] = overrides[("tool_store", "mirror")]
+    posture: dict[str, Any] = {"mcp_clients": ["none"], "tools": tools}
+    if settings.scope_file is not None:
+        posture["scope_file"] = str(settings.scope_file)
+    if ("inventory", "sources") in overrides:
+        posture["inventory_sources"] = list(overrides[("inventory", "sources")])
+    if ("remediation", "enabled") in overrides:
+        posture["remediation_enabled"] = overrides[("remediation", "enabled")]
+    known = settings.known_hosts
+    if known.source is not None and known.path is not None:
+        key = "host_ca_pubkey_file" if known.source == "host_ca" else "file"
+        posture["ssh"] = {"known_hosts": {"source": known.source, key: str(known.path)}}
+    data: dict[str, Any] = {"setup_version": 1, "install": {"mode": "user"}, "posture": posture}
+    if ("tool_store", "ca_bundle") in overrides:
+        data["network"] = {"ca_bundle": overrides[("tool_store", "ca_bundle")]}
+    return yaml.safe_dump(data, sort_keys=False)

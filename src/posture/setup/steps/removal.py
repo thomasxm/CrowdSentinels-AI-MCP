@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import stat
 from pathlib import Path
@@ -29,6 +30,11 @@ from src.posture.setup.steps.system import HOME_MARKER, HOME_MARKER_TEXT
 
 class UnregisterClientsStep(Step):
     id = "unregister_clients"
+
+    def skip_reason(self, ctx: SetupContext) -> str | None:
+        if ctx.system:
+            return f"each operator removes their own entry: claude mcp remove --scope user {SERVER_NAME}"
+        return None
 
     def plan(self, ctx: SetupContext) -> tuple[Change, ...]:
         changes = []
@@ -80,6 +86,17 @@ class PurgeHomeStep(Step):
             return None
         return f"{ctx.home.root} kept (config, ledger, findings, keys); --purge --yes removes it"
 
+    def _owner(self, ctx: SetupContext) -> int:
+        """The posture user: the service account in system mode (setup itself runs as root)."""
+        if ctx.system:
+            from src.posture.setup.steps.system_mode import lookup_user
+
+            account = lookup_user(ctx.settings.layout.account)
+            if account is None:
+                raise StepError(f"service account {ctx.settings.layout.account} not found")
+            return account.pw_uid
+        return os.geteuid()
+
     def _refusal(self, ctx: SetupContext) -> str | None:
         root = ctx.home.root
         if root.is_symlink():
@@ -90,7 +107,7 @@ class PurgeHomeStep(Step):
         protected = {Path("/"), ctx.settings.user_home.resolve(), *ctx.settings.user_home.resolve().parents}
         if resolved in protected:
             return f"refusing to remove {root}: it is / or a home directory"
-        if read_regular(root / HOME_MARKER) != HOME_MARKER_TEXT:
+        if read_regular(root / HOME_MARKER, owner=self._owner(ctx)) != HOME_MARKER_TEXT:
             return f"refusing to remove {root}: no {HOME_MARKER} marker, so it is not a posture home setup created"
         return None
 

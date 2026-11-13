@@ -88,9 +88,54 @@ class TestAnswers:
         assert moved.claude_config_dir == tmp_path / "cfg"
         assert resolve_settings(None, env={"HOME": str(tmp_path)}).claude_config_dir == tmp_path
 
-    def test_system_mode_is_refused_until_it_exists(self, tmp_path):
-        with pytest.raises(ConfigError, match="system mode"):
-            resolve_settings(None, mode_flag="system", env={"HOME": str(tmp_path)})
+    def test_system_mode_uses_the_system_layout(self, tmp_path):
+        path = _answers_file(tmp_path, {"setup_version": 1, "install": {"mode": "system", "operators": ["alice"]}})
+        settings = resolve_settings(load_answers(path), env={"HOME": "/root"})
+        assert settings.mode == "system" and settings.operators == ("alice",)
+        assert settings.home.root == Path("/var/lib/crowdsentinel/posture")
+
+    @pytest.mark.parametrize(
+        ("answers", "env"),
+        [
+            ({"setup_version": 1, "posture": {"home": "/srv/posture"}}, {}),
+            ({"setup_version": 1}, {"CROWDSENTINEL_POSTURE_HOME": "/srv/posture"}),
+        ],
+    )
+    def test_system_mode_refuses_a_custom_home(self, tmp_path, answers, env):
+        with pytest.raises(ConfigError, match="system mode keeps posture data"):
+            resolve_settings(
+                load_answers(_answers_file(tmp_path, answers)), mode_flag="system", env={"HOME": "/root", **env}
+            )
+
+    def test_operator_names_are_validated(self, tmp_path):
+        with pytest.raises(ConfigError, match="operators"):
+            load_answers(_answers_file(tmp_path, {"setup_version": 1, "install": {"operators": ["alice; rm -rf /"]}}))
+
+    def test_delegated_answers_round_trip_with_absolute_paths(self, tmp_path):
+        from src.posture.setup.answers import delegated_answers
+
+        path = _answers_file(
+            tmp_path,
+            {
+                "setup_version": 1,
+                "install": {"mode": "system"},
+                "posture": {
+                    "scope_file": "scope.yaml",
+                    "inventory_sources": ["inv.yml"],
+                    "remediation_enabled": False,
+                    "ssh": {"known_hosts": {"source": "host_ca", "host_ca_pubkey_file": "ca.pub"}},
+                    "tools": {"bundled": ["trivy"], "mirror": "https://mirror.corp.example/t"},
+                    "mcp_clients": ["claude-code"],
+                },
+                "network": {"ca_bundle": "ca.pem"},
+            },
+        )
+        system = resolve_settings(load_answers(path), answers_dir=path.parent, env={"HOME": "/root"})
+        text = delegated_answers(system)
+        child = resolve_settings(load_answers(Path("-"), text.encode()), answers_dir=Path("/"), env={"HOME": "/x"})
+        assert child.mode == "user" and child.mcp_clients == ("none",)
+        assert child.scope_file == path.parent / "scope.yaml" and child.known_hosts == system.known_hosts
+        assert dict(child.config_overrides) == dict(system.config_overrides) and child.bundled_tools == ("trivy",)
 
     def test_answers_map_onto_posture_yaml_keys(self, tmp_path):
         path = _answers_file(
@@ -251,6 +296,11 @@ class TestEngine:
         steps = (FakeStep(id="a"), FakeStep(id="b", requires=("a",), pending={"y"}))
         report = run_setup(ctx_for(), steps, only=frozenset({"b"}))
         assert _statuses(report) == {"a": "ok", "b": "changed"}
+
+    def test_explicitly_skipped_dependencies_are_not_probed(self, ctx_for):
+        steps = (FakeStep(id="a", explode="would fail"), FakeStep(id="b", requires=("a",), pending={"x"}))
+        report = run_setup(ctx_for(), steps, only=frozenset({"b"}), skip=frozenset({"a"}))
+        assert _statuses(report) == {"a": "skipped", "b": "changed"}
 
     def test_skip_steps(self, ctx_for):
         steps = (FakeStep(id="a", pending={"x"}), FakeStep(id="b", pending={"y"}))

@@ -89,10 +89,25 @@ class Change:
 Runner = Callable[..., "subprocess.CompletedProcess[str]"]
 
 
-def run_command(argv: Sequence[str], *, timeout: int = COMMAND_TIMEOUT) -> subprocess.CompletedProcess[str]:
-    """Run a fixed argv (no shell), stdin closed, output captured."""
+def run_command(
+    argv: Sequence[str],
+    *,
+    timeout: int = COMMAND_TIMEOUT,
+    env: dict[str, str] | None = None,
+    input: str | None = None,  # noqa: A002 - mirrors subprocess.run
+    cwd: str | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """Run a fixed argv (no shell), output captured. stdin is `input`, or closed."""
     return subprocess.run(  # noqa: S603 - argv built by the steps, no shell
-        list(argv), capture_output=True, text=True, timeout=timeout, check=False, stdin=subprocess.DEVNULL
+        list(argv),
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+        input=input,
+        stdin=None if input is not None else subprocess.DEVNULL,
+        env=env,
+        cwd=cwd,
     )
 
 
@@ -111,6 +126,19 @@ class SetupContext:
     @property
     def home(self) -> PostureHome:
         return self.settings.home
+
+    @property
+    def system(self) -> bool:
+        return self.settings.mode == "system"
+
+    @property
+    def lock_path(self) -> Path:
+        """System mode runs as root and must not create the service account's home to lock it."""
+        return self.settings.layout.lock if self.system else self.home.state_dir / "setup.lock"
+
+    @property
+    def log_dir(self) -> Path:
+        return self.settings.layout.log_dir if self.system else self.home.logs_dir
 
     @classmethod
     def create(cls, settings: Settings, *, check: bool, actor: str, **overrides: Any) -> SetupContext:
@@ -252,10 +280,10 @@ def _exit_code(results: Sequence[StepResult], check: bool) -> int:
 def _run_lock(ctx: SetupContext, *, create: bool) -> Iterator[None]:
     """Exclusive per-home lock for applying runs. Check mode is read-only and takes no lock, and
     an uninstall never creates the home just to lock it."""
-    if ctx.check or (not create and not ctx.home.state_dir.is_dir()):
+    if ctx.check or (not create and not ctx.lock_path.parent.is_dir()):
         yield
         return
-    path = ensure_private_dir(ctx.home.state_dir) / "setup.lock"
+    path = ensure_private_dir(ctx.lock_path.parent) / ctx.lock_path.name
     fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
         try:
@@ -275,7 +303,7 @@ def _lock_digest() -> str:
 
 
 def _write_log(ctx: SetupContext, results: Sequence[StepResult], summary: dict[str, Any]) -> Path:
-    logs = ensure_private_dir(ctx.home.logs_dir)
+    logs = ensure_private_dir(ctx.log_dir)
     path = logs / f"setup-{ctx.now().strftime('%Y%m%dT%H%M%SZ')}-{ctx.run_id[:8]}.jsonl"
     lines = [
         {
@@ -313,7 +341,7 @@ def run_setup(
     if only is not None and not only:
         raise ConfigError(f"no setup step selected (known: {', '.join(known)})")
     selected = {step_id for step_id in known if (only is None or step_id in only) and step_id not in skip}
-    needed = _dependencies(steps, selected)
+    needed = _dependencies(steps, selected) - skip  # an explicitly skipped step is the operator's call
     results: dict[str, StepResult] = {}
     with _run_lock(ctx, create=not uninstall):
         for step in steps:
@@ -321,7 +349,7 @@ def run_setup(
         ordered = [results[step_id] for step_id in known]
         counts = {status: sum(1 for r in ordered if r.status == status) for status in STATUSES}
         summary = {**counts, "exit_code": _exit_code(ordered, ctx.check)}
-        keep_log = not ctx.check and (not uninstall or ctx.home.logs_dir.is_dir())
+        keep_log = not ctx.check and (not uninstall or ctx.log_dir.is_dir())
         log = str(_write_log(ctx, ordered, summary)) if keep_log else None
     return {
         "run_id": ctx.run_id,
