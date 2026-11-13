@@ -311,6 +311,63 @@ def _finding_summary(data: dict[str, Any]) -> str:
     )
 
 
+_SETUP_MARK = {
+    "ok": "OK",
+    "changed": "CHANGED",
+    "pending": "PENDING",
+    "skipped": "SKIP",
+    "blocked": "BLOCKED",
+    "manual": "MANUAL",
+    "failed": "FAIL",
+}
+_SETUP_HEADLINE = {
+    0: "converged",
+    1: "FAILED",
+    3: "PREFLIGHT FAILED (nothing changed)",
+    4: "installed; manual actions outstanding",
+    10: "changes pending (check mode: nothing changed)",
+}
+
+
+def _change_line(change: dict[str, Any]) -> str:
+    text = f"{'[manual] ' if change['manual'] else ''}{change['action']} {change['target']}"
+    return f"{text}: {change['detail']}" if change["detail"] else text
+
+
+def _setup_table(data: dict[str, Any]) -> str:
+    rows: list[tuple[str, str, str]] = []
+    for step in data["steps"]:
+        rows.append((_SETUP_MARK.get(step["status"]) or str(step["status"]), step["id"], step["detail"]))
+        rows.extend(("", "", f"- {_change_line(change)}") for change in step["changes"])
+    table = "\n".join(line.rstrip() for line in _table(("STATUS", "STEP", "DETAIL"), rows).splitlines())
+    return table + "\n\n" + _setup_counts(data)
+
+
+def _setup_counts(data: dict[str, Any]) -> str:
+    counts = ", ".join(
+        f"{data[key]} {key}" for key in ("changed", "pending", "manual", "failed", "blocked") if data[key]
+    )
+    head = f"Posture setup{' --check' if data['check'] else ''}: {_SETUP_HEADLINE.get(data['exit_code'], 'done')}"
+    tail = f" (exit {data['exit_code']}{'; ' + counts if counts else ''})"
+    log = f"\nlog: {data['log']}" if data["log"] else ""
+    return head + tail + log
+
+
+def _setup_summary(data: dict[str, Any]) -> str:
+    lines = [_setup_counts(data)]
+    for step in data["steps"]:
+        if step["status"] in {"ok", "skipped"} and not step["changes"]:
+            continue
+        lines.append(f"  [{step['status']}] {step['id']}{': ' + step['detail'] if step['detail'] else ''}")
+        lines.extend(f"      - {_change_line(change)}" for change in step["changes"])
+    return "\n".join(lines)
+
+
+def setup_diffs(data: dict[str, Any]) -> str:
+    diffs = [change["diff"] for step in data["steps"] for change in step["changes"] if change.get("diff")]
+    return "\n".join(diffs) if diffs else "(no file diffs)"
+
+
 _RENDERERS: dict[str, dict[str, Renderer]] = {
     "doctor": {"table": _doctor_table, "summary": _doctor_summary},
     "scope": {"table": _scope_table, "summary": _scope_summary},
@@ -323,6 +380,7 @@ _RENDERERS: dict[str, dict[str, Renderer]] = {
     "finding": {"table": _finding_table, "summary": _finding_summary},
     "tools": {"table": _tools_table, "summary": _tools_summary},
     "tools_install": {"table": _install_table, "summary": _install_summary},
+    "setup": {"table": _setup_table, "summary": _setup_summary},
 }
 
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import tempfile
 from pathlib import Path
 
 from src.posture.tooling import ansible_tool, path_with_posture_first
@@ -23,14 +24,22 @@ def installed_collections(*, timeout_seconds: int = 60, ansible_config: Path | N
         return frozenset()
     env_override = {"ANSIBLE_CONFIG": str(ansible_config)} if ansible_config else {}
     try:
-        completed = subprocess.run(  # noqa: S603 - fixed argv, no shell
-            [binary, "collection", "list", "--format", "json"],
-            capture_output=True,
-            text=True,
-            timeout=timeout_seconds,
-            check=False,
-            env={**os.environ, **env_override, "PATH": path_with_posture_first()},
-        )
+        # A read-only probe: Ansible's scratch and Galaxy cache go to a throwaway directory instead
+        # of creating ~/.ansible (doctor and `setup --check` must change nothing).
+        with tempfile.TemporaryDirectory(prefix="posture-galaxy-") as scratch:
+            scratch_env = {"ANSIBLE_LOCAL_TEMP": f"{scratch}/tmp", "ANSIBLE_GALAXY_CACHE_DIR": f"{scratch}/cache"}
+            if not (Path.home() / ".ansible").exists():
+                # Ansible creates its home on startup. With none yet, it holds no collections, so
+                # pointing it at the scratch directory changes nothing that the listing could find.
+                scratch_env["ANSIBLE_HOME"] = scratch
+            completed = subprocess.run(  # noqa: S603 - fixed argv, no shell
+                [binary, "collection", "list", "--format", "json"],
+                capture_output=True,
+                text=True,
+                timeout=timeout_seconds,
+                check=False,
+                env={**os.environ, **env_override, **scratch_env, "PATH": path_with_posture_first()},
+            )
         listing = json.loads(completed.stdout) if completed.returncode == 0 else {}
     except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
         return frozenset()

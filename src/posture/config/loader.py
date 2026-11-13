@@ -13,7 +13,15 @@ from src.posture.config.models import PostureConfig, ScopeFile
 from src.posture.errors import ConfigError
 from src.posture.home import PostureHome
 
-__all__ = ["ConfigError", "LoadedPostureConfig", "load_posture_config", "load_scope", "parse_scope", "read_limited"]
+__all__ = [
+    "ConfigError",
+    "LoadedPostureConfig",
+    "load_posture_config",
+    "load_scope",
+    "parse_posture_config",
+    "parse_scope",
+    "read_limited",
+]
 
 MAX_CONFIG_BYTES = 1024 * 1024  # config files are small; anything bigger is a mistake
 ModelT = TypeVar("ModelT", bound=BaseModel)
@@ -70,6 +78,12 @@ def load_posture_config(home: PostureHome) -> LoadedPostureConfig:
         return LoadedPostureConfig(config=PostureConfig(), source="defaults", path=path)
     config = _validate(PostureConfig, _mapping(read_limited(path), path), path)
     return LoadedPostureConfig(config=config, source="file", path=path)
+
+
+def parse_posture_config(content: bytes, origin: Path) -> tuple[dict[str, Any], PostureConfig]:
+    """The raw mapping (for setup, which edits it) and the validated model."""
+    data = _mapping(content, origin)
+    return data, _validate(PostureConfig, data, origin)
 
 
 def parse_scope(content: bytes, origin: Path) -> ScopeFile:

@@ -229,7 +229,8 @@ def _ansible_collections(ctx: ServiceContext) -> Check:
     return Check(
         "ansible_collections",
         WARN,
-        f"{WINDOWS_COLLECTION} not installed: Windows targets are not run (setup installs it)",
+        f"{WINDOWS_COLLECTION} not installed: Windows targets are not run "
+        f"(install it with: ansible-galaxy collection install {WINDOWS_COLLECTION})",
     )
 
 

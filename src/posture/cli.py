@@ -4,6 +4,8 @@ Imports only the standard library at module level, so the IR CLI keeps working w
 posture extra is not installed (enforced by tests/posture/test_boundaries.py).
 
 Exit codes: 0 ok; 1 not ready (doctor) or no usable scope (scope show); 2 usage/config error.
+`posture setup` has its own (plan §17.2): 0 converged, 1 failed or locked, 2 usage, 3 preflight,
+4 manual actions outstanding, 10 check found pending changes.
 """
 
 from __future__ import annotations
@@ -28,8 +30,10 @@ def register(subparsers: Any, output_parent: argparse.ArgumentParser) -> None:
     )
     posture.set_defaults(func=_print_help(posture))
     commands = posture.add_subparsers(
-        dest="posture_command", metavar="{doctor,scope,inventory,check-access,holds,tools}"
+        dest="posture_command", metavar="{setup,doctor,scope,inventory,check-access,holds,findings,tools}"
     )
+
+    _register_setup(commands, output_parent)
 
     doctor = commands.add_parser("doctor", parents=[output_parent], help="Readiness checks (exit 1 if not ready)")
     doctor.set_defaults(func=_cmd_doctor)
@@ -85,6 +89,38 @@ def register(subparsers: Any, output_parent: argparse.ArgumentParser) -> None:
         "verify", parents=[output_parent], help="Re-hash installed tools (exit 1 if tampered)"
     )
     verify.set_defaults(func=_cmd_tools_verify)
+
+
+def _step_names(value: str) -> frozenset[str]:
+    names = frozenset(part.strip() for part in value.split(",") if part.strip())
+    if not names:
+        raise argparse.ArgumentTypeError("name at least one step")
+    return names
+
+
+def _register_setup(commands: Any, output_parent: argparse.ArgumentParser) -> None:
+    setup = commands.add_parser(
+        "setup",
+        parents=[output_parent],
+        help="Install and enable posture on this controller (safe to re-run)",
+        description="Converge this controller to the declared posture state. A re-run changes nothing "
+        "when the host already matches. Secrets are never read from the answers file.",
+    )
+    setup.add_argument("--answers", type=Path, metavar="FILE", help="answers file (setup.answers.yaml)")
+    setup.add_argument("--mode", choices=["user", "system"], help="user (default): per-user install, no root")
+    setup.add_argument(
+        "--non-interactive", action="store_true", help="never prompt (setup asks nothing; accepted for setup.sh)"
+    )
+    setup.add_argument(
+        "--check", "--dry-run", dest="check", action="store_true", help="probe only; exit 10 if changes are pending"
+    )
+    setup.add_argument("--diff", action="store_true", help="also print file diffs (table/summary output)")
+    setup.add_argument("--json", action="store_true", help="same as -o json")
+    setup.add_argument(
+        "--steps", type=_step_names, metavar="A,B", help="run only these steps (dependencies are probed)"
+    )
+    setup.add_argument("--skip-steps", type=_step_names, default=frozenset(), metavar="A,B", help="skip these steps")
+    setup.set_defaults(func=_cmd_setup)
 
 
 def _register_findings(commands: Any, output_parent: argparse.ArgumentParser) -> None:
@@ -231,3 +267,36 @@ def _cmd_findings_list(args: argparse.Namespace) -> int:
 
 def _cmd_findings_show(args: argparse.Namespace) -> int:
     return _run(args, "finding", lambda svc, ctx: svc.findings_show(ctx, args.fingerprint), lambda _data: True)
+
+
+def _cmd_setup(args: argparse.Namespace) -> int:
+    try:
+        from src.posture.errors import PostureError
+        from src.posture.output import render, setup_diffs
+        from src.posture.setup import engine
+        from src.posture.setup.answers import load_answers, resolve_settings
+        from src.posture.setup.steps import STEPS
+    except ImportError as exc:
+        print(f"posture unavailable ({exc}): {EXTRA_HINT}", file=sys.stderr)
+        return EXIT_USAGE
+    actor = f"{getpass.getuser()}@{socket.gethostname()}"
+    try:
+        answers = load_answers(args.answers) if args.answers else None
+        answers_dir = args.answers.resolve().parent if args.answers else None
+        settings = resolve_settings(answers, answers_dir=answers_dir, mode_flag=args.mode)
+        ctx = engine.SetupContext.create(settings, check=args.check, actor=actor)
+        report = engine.run_setup(ctx, STEPS, only=args.steps, skip=args.skip_steps)
+    except engine.SetupBusyError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return engine.EXIT_FAILED
+    except PostureError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+    except OSError as exc:
+        print(f"Error: {exc.strerror or exc}{f' ({exc.filename})' if exc.filename else ''}", file=sys.stderr)
+        return engine.EXIT_FAILED
+    fmt = "json" if args.json else args.output
+    print(render("setup", report, fmt))
+    if args.diff and fmt != "json":
+        print(setup_diffs(report))
+    return int(report["exit_code"])

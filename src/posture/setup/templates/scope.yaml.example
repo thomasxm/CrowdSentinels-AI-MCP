@@ -1,0 +1,27 @@
+# Example rules of engagement (plan §12). Nothing touches a host until a real scope is imported.
+#
+# 1. Copy this file and replace every placeholder with the ranges and names your approving
+#    authority signed off. The values below are documentation-only (RFC 5737 / RFC 2606).
+# 2. Set a validity window: posture refuses every target outside it. The dates below are in the
+#    past on purpose, so this example cannot be imported unchanged.
+# 3. Import it:  crowdsentinel posture scope import <your-scope.yaml>
+#    (or name it as posture.scope_file in the setup answers file).
+#
+# OT/ICS assets are always excluded, whatever this file says.
+version: 1
+authorised_by: "Name and role of the approving authority"
+valid_from: "2026-01-01T00:00:00+00:00"
+valid_until: "2026-01-31T00:00:00+00:00"
+include:
+  cidrs:
+    - 192.0.2.0/24
+  fqdn_suffixes:
+    - corp.example
+  ad_ous: []
+exclude:
+  cidrs: []
+  fqdn_suffixes: []
+  hosts: []
+  asset_classes: []
+network_scanning:
+  allowed: false

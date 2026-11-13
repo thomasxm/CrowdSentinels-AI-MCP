@@ -613,3 +613,10 @@ class TestZipArtefacts:
     def test_unsafe_zip_members_are_refused(self, tmp_path, mirror, members, symlink, message):
         with pytest.raises(ToolStoreError, match=message):
             self._install(tmp_path, mirror, self._zip(members, symlink))
+
+
+def test_an_install_leaves_no_staging_behind(tmp_path, mirror):
+    sha = _publish(mirror, "scanner-a", "1.2.3", "scanner-a.tar.gz", _tarball({"scanner": BINARY}))
+    store = _store(tmp_path, _lock("scanner-a", "scanner-a.tar.gz", sha), mirror)
+    store.install("scanner-a", PLATFORM)
+    assert not (tmp_path / "home" / "tool-store" / ".staging").exists()

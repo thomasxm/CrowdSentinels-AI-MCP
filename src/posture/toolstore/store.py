@@ -20,6 +20,7 @@ Integrity rules:
 
 from __future__ import annotations
 
+import contextlib
 import fcntl
 import hashlib
 import json
@@ -269,8 +270,9 @@ class ToolStore:
         if state == "installed":
             self._point_current(tool_id, tool, artifact)
             return "already_installed", self._describe(tool_id, tool, artifact, platform, slot)
-        staging = self._root / ".staging" / secrets.token_hex(8)
-        os.makedirs(staging, mode=0o700)
+        staging_root = ensure_private_dir(self._root / ".staging")  # makedirs would apply the umask to it
+        staging = staging_root / secrets.token_hex(8)
+        os.mkdir(staging, mode=0o700)
         try:
             installed = self._stage(tool_id, tool, artifact, platform, staging)
             for directory in (self._root / tool_id, slot.parent):
@@ -283,6 +285,8 @@ class ToolStore:
             os.replace(staging, slot)
         finally:
             shutil.rmtree(staging, ignore_errors=True)
+            with contextlib.suppress(OSError):
+                staging_root.rmdir()  # only if empty: nothing is left behind after an install
         self._point_current(tool_id, tool, artifact)
         return "installed", replace(installed, path=slot / tool.binary)
 

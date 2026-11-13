@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -79,4 +80,6 @@ def ensure_private_dir(path: Path) -> Path:
             directory.mkdir(mode=PRIVATE_DIR_MODE)
         except FileExistsError:
             continue
+    if not path.is_dir():  # e.g. a dangling symlink, which exists() reports as missing
+        raise NotADirectoryError(errno.ENOTDIR, "not a directory (a dangling symlink?)", str(path))
     return path
