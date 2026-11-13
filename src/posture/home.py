@@ -40,6 +40,10 @@ class PostureHome:
         return self.state_dir / "ledger.jsonl"
 
     @property
+    def findings_db(self) -> Path:
+        return self.state_dir / "findings.db"
+
+    @property
     def runs_dir(self) -> Path:
         return self.root / "runs"
 

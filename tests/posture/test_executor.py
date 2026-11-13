@@ -229,7 +229,7 @@ def test_check_access_cli_formats(posture_home, tmp_path, write_yaml, make_scope
         elif fmt == "table":
             assert "OK" in result.stdout and "controller" in result.stdout
         else:  # summary: counts, plus a line per problem host only
-            assert result.stdout.startswith("all: 1 ok, 0 not ok, 0 refused by scope")
+            assert result.stdout.startswith("all: 1 ok, 0 not ok, 0 refused (scope or IR hold)")
 
 
 class TestEligibility:

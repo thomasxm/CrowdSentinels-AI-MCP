@@ -93,32 +93,78 @@ def _resolve_table(data: dict[str, Any]) -> str:
     )
 
 
+def _holds_note(data: dict[str, Any]) -> str:
+    holds = data.get("ir_holds") or {}
+    if not holds.get("path"):
+        return "IR holds not configured"
+    return f"{holds['active']} active IR hold(s)"
+
+
 def _resolve_summary(data: dict[str, Any]) -> str:
     head = (
         f"{data['selector']}: {data['matched']} matched, {len(data['in_scope'])} in scope, "
-        f"{len(data['refused'])} refused (scope {data['scope_status']})"
+        f"{len(data['refused'])} refused (scope {data['scope_status']}; {_holds_note(data)})"
     )
     refused = [f"  refused {h['name']}: {', '.join(h['reasons'])}" for h in data["refused"]]
     return "\n".join([head, *refused])
+
+
+def _acknowledged_lines(data: dict[str, Any], indent: str = "") -> list[str]:
+    return [
+        f"{indent}IR hold acknowledged on {host}: {', '.join(ids)}"
+        for host, ids in sorted(data.get("acknowledged_holds", {}).items())
+    ]
 
 
 def _access_table(data: dict[str, Any]) -> str:
     rows = [(r["status"].upper().replace("_", " "), r["host"], r["detail"] or "") for r in data["results"]]
     rows += [("REFUSED", h["name"], ", ".join(h["reasons"])) for h in data["refused"]]
     table = _table(("RESULT", "HOST", "DETAIL"), rows) if rows else f"{data['selector']}: no hosts matched"
-    return "\n".join([table, *(f"WARNING: {w}" for w in data.get("warnings", []))])
+    return "\n".join([table, *_acknowledged_lines(data), *(f"WARNING: {w}" for w in data.get("warnings", []))])
 
 
 def _access_summary(data: dict[str, Any]) -> str:
     ok = sum(1 for r in data["results"] if r["status"] == "ok")
     problems = [r for r in data["results"] if r["status"] != "ok"]
     head = (
-        f"{data['selector']}: {ok} ok, {len(problems)} not ok, {len(data['refused'])} refused by scope "
+        f"{data['selector']}: {ok} ok, {len(problems)} not ok, {len(data['refused'])} refused (scope or IR hold) "
         f"({len(data['runs'])} run(s), scope {data['scope_status']})"
     )
     lines = [f"  {r['status']} {r['host']}: {r['detail']}" for r in problems]
     lines += [f"  refused {h['name']}: {', '.join(h['reasons'])}" for h in data["refused"]]
+    lines += _acknowledged_lines(data, "  ")
     lines += [f"  WARNING: {w}" for w in data.get("warnings", [])]
+    return "\n".join([head, *lines])
+
+
+def _held_host(host: dict[str, Any]) -> str:
+    return host.get("fqdn") or host.get("name") or host.get("id") or ", ".join(host.get("addresses", []))
+
+
+def _holds_table(data: dict[str, Any]) -> str:
+    if not data["configured"]:
+        return "IR holds: not configured (posture.yaml ir_bridge.holds_file)"
+    rows = [
+        (
+            "ACTIVE" if h["active"] else "RELEASED",
+            h["investigation_id"],
+            _held_host(h["host"]),
+            h["held_at"],
+            h["held_by"],
+            h["reason"][:60],
+        )
+        for h in data["holds"]
+    ]
+    if not rows:
+        return f"IR holds: none recorded ({data['path']})"
+    return _table(("STATE", "INVESTIGATION", "HOST", "HELD AT", "BY", "REASON"), rows)
+
+
+def _holds_summary(data: dict[str, Any]) -> str:
+    if not data["configured"]:
+        return "IR holds: not configured (posture.yaml ir_bridge.holds_file); held hosts are not protected"
+    head = f"IR holds ({data['path']}): {data['active']} active, {len(data['holds']) - data['active']} released"
+    lines = [f"  {h['investigation_id']} holds {_held_host(h['host'])}" for h in data["holds"] if h["active"]]
     return "\n".join([head, *lines])
 
 
@@ -157,12 +203,124 @@ def _install_summary(data: dict[str, Any]) -> str:
     return "\n".join([head, *(f"  failed {r['tool']}: {r['detail']}" for r in failed)])
 
 
+def _counts(counts: dict[str, int]) -> str:
+    return ", ".join(f"{n} {key}" for key, n in counts.items()) or "none"
+
+
+def _findings_import_table(data: dict[str, Any]) -> str:
+    rows = [
+        ("status", data["status"]),
+        ("run_id", data["run_id"]),
+        ("scanner", data["scanner"]),
+        ("observed_at", data["observed_at"]),
+        ("coverage", f"{data['coverage']} host/layer(s), {data['complete_coverage']} complete"),
+        *data["counts"].items(),
+        ("batch_sha256", data["batch_sha256"]),
+    ]
+    table = _key_values(rows)
+    return "\n".join([table, f"WARNING: {data['warning']}"]) if data["warning"] else table
+
+
+def _findings_import_summary(data: dict[str, Any]) -> str:
+    head = f"Findings batch {data['run_id']} ({data['scanner']}): {data['status']}; {_counts(data['counts'])}"
+    return "\n".join([head, f"  WARNING: {data['warning']}"]) if data["warning"] else head
+
+
+def _issue(finding: dict[str, Any]) -> str:
+    return (finding.get("vulnerability") or finding.get("rule") or {}).get("id", "")
+
+
+def _severity(finding: dict[str, Any]) -> str:
+    return (finding.get("vulnerability") or finding.get("rule") or {}).get("severity", "unknown")
+
+
+def _package(finding: dict[str, Any]) -> str:
+    package = finding.get("package") or {}
+    return " ".join(part for part in (package.get("name"), package.get("version")) if part)
+
+
+def _findings_table(data: dict[str, Any]) -> str:
+    if not data["findings"]:
+        return f"No findings match ({data['total']} total)."
+    rows = [
+        (
+            _severity(f).upper(),
+            f["posture"]["state"] + (" !" if f["posture"]["conflict"] else ""),
+            f["host"]["name"],
+            f["posture"]["layer"],
+            _issue(f),
+            _package(f)[:48],
+            f["posture"]["fingerprint"][:12],
+        )
+        for f in data["findings"]
+    ]
+    start = data["offset"] + 1
+    footer = f"Showing {start}-{data['offset'] + data['returned']} of {data['total']} (! = scanners disagree)"
+    return "\n".join([_table(("SEVERITY", "STATE", "HOST", "LAYER", "ISSUE", "PACKAGE", "FINGERPRINT"), rows), footer])
+
+
+def _findings_summary(data: dict[str, Any]) -> str:
+    counts = data["counts"]
+    order = ["critical", "high", "medium", "low", "info", "unknown"]
+    severities = {k: counts["by_severity"][k] for k in order if k in counts["by_severity"]}
+    lines = [
+        f"Findings ({data['tenant']}): {data['total']} match; by state: {_counts(counts['by_state'])}; "
+        f"by severity: {_counts(severities)}"
+    ]
+    lines += [
+        f"  {_severity(f)} {_issue(f)} on {f['host']['name']} ({f['posture']['layer']}, {f['posture']['state']})"
+        for f in data["findings"][:10]
+    ]
+    return "\n".join(lines)
+
+
+def _finding_table(data: dict[str, Any]) -> str:
+    posture = data["posture"]
+    rows = [
+        ("fingerprint", posture["fingerprint"]),
+        ("host", f"{data['host']['name']} ({data['host']['id']})"),
+        ("layer", posture["layer"]),
+        ("issue", _issue(data)),
+        ("severity", _severity(data)),
+        ("package", _package(data)),
+        ("state", posture["state"]),
+        ("first_seen", posture["first_seen"]),
+        ("last_seen", posture["last_seen"]),
+        ("fixed_at", posture["fixed_at"] or ""),
+        ("conflict", posture["conflict"]),
+        (
+            "fix",
+            (posture.get("fix") or {}).get("version")
+            or ("available" if (posture.get("fix") or {}).get("available") else ""),
+        ),
+        (
+            "sources",
+            [f"{s['scanner']} {s['version']} ({'present' if s['present'] else 'absent'})" for s in posture["sources"]],
+        ),
+        ("title (untrusted)", (posture.get("untrusted") or {}).get("title", "")),
+    ]
+    return _key_values(rows)
+
+
+def _finding_summary(data: dict[str, Any]) -> str:
+    posture = data["posture"]
+    sources = ", ".join(s["scanner"] for s in posture["sources"] if s["present"]) or "none present"
+    return (
+        f"{_severity(data)} {_issue(data)} on {data['host']['name']} ({posture['layer']}): {posture['state']}, "
+        f"first seen {posture['first_seen']}, sources: {sources}"
+    )
+
+
 _RENDERERS: dict[str, dict[str, Renderer]] = {
     "doctor": {"table": _doctor_table, "summary": _doctor_summary},
     "scope": {"table": _scope_table, "summary": _scope_summary},
     "scope_import": {"table": _import_table, "summary": _import_summary},
     "resolve": {"table": _resolve_table, "summary": _resolve_summary},
     "check_access": {"table": _access_table, "summary": _access_summary},
+    "holds": {"table": _holds_table, "summary": _holds_summary},
+    "findings_import": {"table": _findings_import_table, "summary": _findings_import_summary},
+    "findings": {"table": _findings_table, "summary": _findings_summary},
+    "finding": {"table": _finding_table, "summary": _finding_summary},
     "tools": {"table": _tools_table, "summary": _tools_summary},
     "tools_install": {"table": _install_table, "summary": _install_summary},
 }

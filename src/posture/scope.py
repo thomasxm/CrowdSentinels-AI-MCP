@@ -2,8 +2,9 @@
 
 Fails closed, in this order, each refusal carrying a machine-readable reason:
 1. The scope must be present and inside its validity window.
-2. Asset class: `ot_ics` is always excluded; `under_investigation` needs IR's acknowledgement
-   (plan §15.2, not wired yet), so it is refused.
+2. Asset class: `ot_ics` is always excluded. `under_investigation` set in the inventory is
+   refused too: it names no investigation an operator could acknowledge. IR holds (plan §15.2,
+   src/posture/holds.py) are the acknowledgeable form, applied after this guard.
 3. The connection target must be known, and no address may be ambiguous (zone index, 6to4,
    Teredo, NAT64). IPv4-mapped IPv6 counts as the IPv4 address it maps.
 4. Exclusions beat everything: excluded hosts, CIDRs and DNS suffixes.
@@ -135,7 +136,7 @@ class ScopeGuard:
         if host.asset_class in excluded:
             return f"asset_class_excluded:{host.asset_class}"
         if host.asset_class == IR_HOLD_ASSET_CLASS:
-            return "under_investigation_requires_ir_ack"
+            return "asset_class_under_investigation"
         return None
 
     @staticmethod

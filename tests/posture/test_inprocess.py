@@ -100,6 +100,11 @@ async def test_installed_entry_point_over_stdio(configured_home):
     async with Client(transport) as client:
         tools = await client.list_tools()
         content = await client.call_tool("posture_inventory_resolve", {"selector": "group:windows"})
-    assert {tool.name for tool in tools} == {"posture_doctor", "posture_scope_summary", "posture_inventory_resolve"}
+    assert {tool.name for tool in tools} == {
+        "posture_doctor",
+        "posture_scope_summary",
+        "posture_inventory_resolve",
+        "posture_findings_query",
+    }
     assert [host["name"] for host in json.loads(content[0].text)["in_scope"]] == ["ws01.corp.example"]
     assert (configured_home / "logs" / "mcp-server.log").exists(), "posture must log into its own home"

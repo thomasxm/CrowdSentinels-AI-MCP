@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import importlib.metadata
 import importlib.util
+import sqlite3
 import stat
 import sys
 from collections.abc import Callable
@@ -13,9 +14,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from src.posture.config.loader import load_posture_config, parse_scope, read_limited
-from src.posture.errors import ConfigError, LedgerError, ToolStoreError
+from src.posture.errors import ConfigError, FindingsError, HoldsError, LedgerError, ToolStoreError
 from src.posture.executors import collections as executor_collections
 from src.posture.executors.collections import WINDOWS_COLLECTION
+from src.posture.findings.store import FindingsStore
+from src.posture.holds import load_ir_holds
 from src.posture.inventory.ansible_source import find_ansible_inventory
 from src.posture.ledger import read_entries, recorded_scope_sha, verify_ledger
 from src.posture.scope import ScopeGuard, ScopeStatus
@@ -135,6 +138,52 @@ def _ledger(ctx: ServiceContext) -> Check:
     return Check("ledger", OK, f"{result.entries} entr{'y' if result.entries == 1 else 'ies'}, hash chain intact")
 
 
+def _ir_holds(ctx: ServiceContext) -> Check:
+    try:
+        loaded = load_ir_holds(load_posture_config(ctx.home).config)
+    except ConfigError:
+        return Check("ir_holds", FAIL, "posture.yaml invalid (see posture_config)")
+    except HoldsError as exc:
+        return Check("ir_holds", FAIL, f"{exc}: host selection is refused until this is fixed")
+    if loaded.path is None:
+        return Check(
+            "ir_holds",
+            WARN,
+            "not configured (posture.yaml ir_bridge.holds_file): hosts IR is investigating are only protected "
+            "if the inventory marks them under_investigation",
+        )
+    if not loaded.present:
+        return Check(
+            "ir_holds",
+            WARN,
+            f"{loaded.path} does not exist: treated as no holds. If IR should have written it, check the path "
+            "(set ir_bridge.holds_required to make a missing file an error)",
+        )
+    active = len(loaded.active(ctx.now()))
+    return Check("ir_holds", OK, f"{loaded.path}: {active} active hold(s), {len(loaded.holds) - active} released")
+
+
+def _findings_store(ctx: ServiceContext) -> Check:
+    path = ctx.home.findings_db
+    store = FindingsStore(path)
+    if not store.exists():
+        return Check("findings_store", OK, f"{path}: empty (created by the first `posture findings import` or scan)")
+    mode = stat.S_IMODE(path.lstat().st_mode)
+    if path.is_symlink() or mode & (stat.S_IRWXG | stat.S_IRWXO):
+        return Check("findings_store", FAIL, f"{path} must be a private file (0600, not a symlink); it is {oct(mode)}")
+    try:
+        stats = store.stats()
+    except (FindingsError, sqlite3.Error, OSError) as exc:
+        return Check("findings_store", FAIL, f"{path}: {exc}")
+    if stats["integrity"] != "ok":
+        return Check("findings_store", FAIL, f"{path}: integrity check failed ({stats['integrity']})")
+    return Check(
+        "findings_store",
+        OK,
+        f"{stats['findings']} finding(s), {stats['active']} active, from {stats['batches']} batch(es)",
+    )
+
+
 def _remediation(ctx: ServiceContext) -> Check:
     try:
         enabled = load_posture_config(ctx.home).config.remediation.enabled
@@ -215,9 +264,11 @@ CHECKS: tuple[Callable[[ServiceContext], Check], ...] = (
     _home,
     _posture_config,
     _scope,
+    _ir_holds,
     _inventory_sources,
     _known_hosts,
     _tool_store,
+    _findings_store,
     _ledger,
     _remediation,
 )

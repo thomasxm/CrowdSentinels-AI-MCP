@@ -223,6 +223,27 @@ class ToolStoreConfig(_Strict):
         return value.rstrip("/")
 
 
+class IrBridgeConfig(_Strict):
+    """Where IR records host holds (plan §15.2). Posture only reads that file."""
+
+    holds_file: str | None = None  # null: no holds source; doctor warns that held hosts are unprotected
+    holds_required: bool = False  # true: a missing holds file is an error, not "no holds"
+    holds_owners: tuple[str, ...] = ()  # users besides root and the posture user trusted to own it (IR's account)
+
+    @field_validator("holds_file")
+    @classmethod
+    def _absolute(cls, value: str | None) -> str | None:
+        if value is not None and not (value.startswith("/") or value.startswith("~")):
+            raise ValueError("holds_file must be an absolute path (or start with ~)")
+        return value
+
+    @model_validator(mode="after")
+    def _required_needs_file(self) -> IrBridgeConfig:
+        if self.holds_required and self.holds_file is None:
+            raise ValueError("holds_required needs holds_file")
+        return self
+
+
 class PostureConfig(_Strict):
     """`posture.yaml`. Later phases extend this model; unknown sections are rejected until then."""
 
@@ -232,3 +253,4 @@ class PostureConfig(_Strict):
     executor: ExecutorConfig = Field(default_factory=ExecutorConfig)
     remediation: RemediationConfig = Field(default_factory=RemediationConfig)
     tool_store: ToolStoreConfig = Field(default_factory=ToolStoreConfig)
+    ir_bridge: IrBridgeConfig = Field(default_factory=IrBridgeConfig)

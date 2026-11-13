@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import string
+
 
 class PostureError(Exception):
     """Base class: the CLI prints these and exits 2; MCP tools return them as tool errors."""
@@ -41,3 +43,32 @@ class LedgerError(PostureError, RuntimeError):
     def __init__(self, message: str, line: int | None = None) -> None:
         super().__init__(message)
         self.line = line
+
+
+class HoldsError(PostureError, RuntimeError):
+    """IR host holds could not be read safely. Host selection stops rather than ignore them."""
+
+
+class FindingsError(PostureError, RuntimeError):
+    """A findings batch is invalid or stale, or the findings store cannot be used."""
+
+
+_SAFE_KEY = frozenset(string.ascii_letters + string.digits + "_")
+
+
+def _location(parts: tuple[object, ...]) -> str:
+    """Field path of a validation error. Keys come from the input file, so anything that is not a
+    plain short identifier is replaced: errors must not carry terminal escapes or injected text."""
+    shown = [
+        str(part)
+        if isinstance(part, int) or (isinstance(part, str) and 0 < len(part) <= 40 and set(part) <= _SAFE_KEY)
+        else "<key>"
+        for part in parts
+    ]
+    return ".".join(shown)
+
+
+def validation_problems(exc: Exception, *, limit: int = 10) -> str:
+    """'field.path: message; ...' from a pydantic ValidationError, never echoing input values."""
+    errors = exc.errors(include_url=False, include_input=False, include_context=False)  # type: ignore[attr-defined]
+    return "; ".join(f"{_location(tuple(e['loc'])) or '(top level)'}: {e['msg']}" for e in errors[:limit])

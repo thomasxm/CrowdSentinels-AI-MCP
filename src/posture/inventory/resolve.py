@@ -14,9 +14,11 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 
 from src.posture.errors import SelectorError
+from src.posture.holds import holds_on, needs_addresses
 from src.posture.inventory.models import Host
 from src.posture.net import canonical_ip, canonical_name
 from src.posture.scope import ScopeGuard
+from src.shared.holds_schema import Hold
 
 __all__ = ["Resolution", "Resolver", "Selector", "SelectorError", "dns_resolver", "parse_selector", "resolve"]
 
@@ -36,6 +38,7 @@ class Selector:
 class Admission:
     host: Host
     matched: tuple[str, ...]
+    acknowledged_holds: tuple[str, ...] = ()  # investigation ids the operator acknowledged for this run
 
 
 @dataclass(frozen=True)
@@ -50,6 +53,7 @@ class Resolution:
     matched: int
     admitted: tuple[Admission, ...]
     refused: tuple[Refusal, ...]
+    held_investigations: frozenset[str] = frozenset()  # holds found on hosts the scope admits
 
     @property
     def in_scope(self) -> tuple[Host, ...]:
@@ -97,15 +101,37 @@ def _with_dns(hosts: Sequence[Host], resolver: Resolver) -> tuple[Host, ...]:
 
 
 def resolve(
-    selector: Selector, hosts: Sequence[Host], guard: ScopeGuard, resolver: Resolver | None = dns_resolver
+    selector: Selector,
+    hosts: Sequence[Host],
+    guard: ScopeGuard,
+    resolver: Resolver | None = dns_resolver,
+    *,
+    holds: Sequence[Hold] = (),
+    acknowledged: frozenset[str] = frozenset(),
 ) -> Resolution:
+    """Scope guard first, then IR holds (`holds` = the active ones): a held host is admitted only
+    when every investigation holding it is in `acknowledged`."""
     selected: Sequence[Host] = [host for host in hosts if _matches(selector, host)]
-    if resolver is not None and guard.needs_resolution():
+    if resolver is not None and (guard.needs_resolution() or needs_addresses(holds)):
         selected = _with_dns(selected, resolver)
-    decisions = [(host, guard.check(host)) for host in selected]
+    admitted, refused, held = [], [], set()
+    for host in selected:
+        decision = guard.check(host)
+        if not decision.allowed:
+            refused.append(Refusal(host, decision.reasons))
+            continue
+        found = holds_on(host, holds)
+        held.update(found.investigations)
+        reasons = [f"ir_hold:{i}" for i in found.held if i not in acknowledged]
+        reasons += [f"ir_hold_unverifiable:{i}" for i in found.unverifiable if i not in acknowledged]
+        if reasons:
+            refused.append(Refusal(host, tuple(reasons)))
+        else:
+            admitted.append(Admission(host, decision.matched, found.investigations))
     return Resolution(
         selector=selector,
         matched=len(selected),
-        admitted=tuple(Admission(host, d.matched) for host, d in decisions if d.allowed),
-        refused=tuple(Refusal(host, d.reasons) for host, d in decisions if not d.allowed),
+        admitted=tuple(admitted),
+        refused=tuple(refused),
+        held_investigations=frozenset(held),
     )

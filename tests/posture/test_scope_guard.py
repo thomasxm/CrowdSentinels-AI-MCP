@@ -179,9 +179,9 @@ class TestExclusion:
         g = guard(exclude={})
         assert g.check(_host("plc01", ["192.0.2.20"], asset_class="ot_ics")).reasons == ("asset_class_excluded:ot_ics",)
 
-    def test_under_investigation_needs_ir_acknowledgement(self, guard):
+    def test_inventory_marked_under_investigation_is_refused(self, guard):
         host = _host("pc7", ["192.0.2.70"], asset_class="under_investigation")
-        assert guard().check(host).reasons == ("under_investigation_requires_ir_ack",)
+        assert guard().check(host).reasons == ("asset_class_under_investigation",)
 
 
 class TestOrganisationalUnits:

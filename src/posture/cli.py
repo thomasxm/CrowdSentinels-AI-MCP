@@ -27,7 +27,9 @@ def register(subparsers: Any, output_parent: argparse.ArgumentParser) -> None:
         description="Posture toolset. Nothing here touches a host outside the imported scope.",
     )
     posture.set_defaults(func=_print_help(posture))
-    commands = posture.add_subparsers(dest="posture_command", metavar="{doctor,scope,inventory,check-access,tools}")
+    commands = posture.add_subparsers(
+        dest="posture_command", metavar="{doctor,scope,inventory,check-access,holds,tools}"
+    )
 
     doctor = commands.add_parser("doctor", parents=[output_parent], help="Readiness checks (exit 1 if not ready)")
     doctor.set_defaults(func=_cmd_doctor)
@@ -54,7 +56,22 @@ def register(subparsers: Any, output_parent: argparse.ArgumentParser) -> None:
         help="Read-only reach/authenticate check on in-scope hosts (exit 1 unless every host is ok)",
     )
     access.add_argument("selector", help="all | group:<name> | host:<name>")
+    access.add_argument(
+        "--ack-hold",
+        action="append",
+        default=[],
+        metavar="INVESTIGATION_ID",
+        help="acknowledge IR holds of this investigation for this run (repeatable; recorded in the ledger)",
+    )
     access.set_defaults(func=_cmd_check_access)
+
+    holds = commands.add_parser("holds", help="IR host holds (read-only: IR records and releases them)")
+    holds.set_defaults(func=_print_help(holds))
+    holds_commands = holds.add_subparsers(dest="holds_command", metavar="{list}")
+    holds_list = holds_commands.add_parser("list", parents=[output_parent], help="Holds IR has recorded")
+    holds_list.set_defaults(func=_cmd_holds_list)
+
+    _register_findings(commands, output_parent)
 
     tools = commands.add_parser("tools", help="Pinned, hash-verified scanner binaries (tool store)")
     tools.set_defaults(func=_print_help(tools))
@@ -68,6 +85,32 @@ def register(subparsers: Any, output_parent: argparse.ArgumentParser) -> None:
         "verify", parents=[output_parent], help="Re-hash installed tools (exit 1 if tampered)"
     )
     verify.set_defaults(func=_cmd_tools_verify)
+
+
+def _register_findings(commands: Any, output_parent: argparse.ArgumentParser) -> None:
+    findings = commands.add_parser("findings", help="Findings store: import scanner batches, query findings")
+    findings.set_defaults(func=_print_help(findings))
+    sub = findings.add_subparsers(dest="findings_command", metavar="{import,list,show}")
+    load = sub.add_parser("import", parents=[output_parent], help="Import a scanner findings batch (JSON)")
+    load.add_argument("file", type=Path, help="findings batch (batch_version 1)")
+    load.set_defaults(func=_cmd_findings_import)
+    listing = sub.add_parser("list", parents=[output_parent], help="Query findings (default: active ones)")
+    listing.add_argument("--host", action="append", default=[], help="host id or name (repeatable)")
+    listing.add_argument("--layer", action="append", default=[], help="e.g. os_packages, config (repeatable)")
+    states = listing.add_mutually_exclusive_group()
+    states.add_argument("--state", action="append", help="new, open, reopened, fixed (repeatable)")
+    states.add_argument("--all-states", action="store_true", help="include fixed findings")
+    listing.add_argument("--severity", action="append", default=[], help="critical, high, ... (repeatable)")
+    listing.add_argument("--issue", help="CVE/advisory id or check id")
+    listing.add_argument("--scanner", help="only findings this scanner reported")
+    listing.add_argument("--package", help="package name")
+    listing.add_argument("--conflict", action="store_true", help="only findings the scanners disagree on")
+    listing.add_argument("--limit", type=int, default=50, help="page size (max 500)")
+    listing.add_argument("--offset", type=int, default=0)
+    listing.set_defaults(func=_cmd_findings_list)
+    show = sub.add_parser("show", parents=[output_parent], help="One finding with its sources")
+    show.add_argument("fingerprint", help="fingerprint or its first 8+ hex characters")
+    show.set_defaults(func=_cmd_findings_show)
 
 
 def _print_help(parser: argparse.ArgumentParser) -> Callable[[argparse.Namespace], int]:
@@ -125,7 +168,14 @@ def _all_ok(data: dict[str, Any]) -> bool:
 
 def _cmd_check_access(args: argparse.Namespace) -> int:
     actor = f"{getpass.getuser()}@{socket.gethostname()}"
-    return _run(args, "check_access", lambda svc, ctx: svc.check_access(ctx, args.selector, actor), _all_ok)
+    acknowledged = frozenset(args.ack_hold)
+    return _run(
+        args, "check_access", lambda svc, ctx: svc.check_access(ctx, args.selector, actor, acknowledged), _all_ok
+    )
+
+
+def _cmd_holds_list(args: argparse.Namespace) -> int:
+    return _run(args, "holds", lambda svc, ctx: svc.holds_list(ctx), lambda _data: True)
 
 
 def _cmd_tools_list(args: argparse.Namespace) -> int:
@@ -147,3 +197,37 @@ def _cmd_tools_install(args: argparse.Namespace) -> int:
         lambda svc, ctx: svc.tools_install(ctx, tuple(args.tools), actor),
         lambda data: all(r["result"] in {"installed", "already_installed"} for r in data["results"]),
     )
+
+
+def _cmd_findings_import(args: argparse.Namespace) -> int:
+    actor = f"{getpass.getuser()}@{socket.gethostname()}"
+    return _run(
+        args,
+        "findings_import",
+        lambda svc, ctx: svc.findings_import(ctx, args.file, actor),
+        lambda data: data["warning"] is None,
+    )
+
+
+def _cmd_findings_list(args: argparse.Namespace) -> int:
+    def query(svc: Any, ctx: Any) -> dict[str, Any]:
+        states = svc.ALL_STATES if args.all_states else (tuple(args.state) if args.state else None)
+        filters = svc.make_filters(
+            hosts=tuple(args.host),
+            layers=tuple(args.layer),
+            states=states,
+            severities=tuple(args.severity),
+            issue=args.issue,
+            scanner=args.scanner,
+            package=args.package,
+            conflict_only=args.conflict,
+            limit=args.limit,
+            offset=args.offset,
+        )
+        return svc.findings_query(ctx, filters)
+
+    return _run(args, "findings", query, lambda _data: True)
+
+
+def _cmd_findings_show(args: argparse.Namespace) -> int:
+    return _run(args, "finding", lambda svc, ctx: svc.findings_show(ctx, args.fingerprint), lambda _data: True)

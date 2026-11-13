@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import secrets
 import tempfile
 from collections.abc import Callable
@@ -15,12 +16,15 @@ from typing import Any
 from src.posture.config.loader import load_posture_config, parse_scope, read_limited
 from src.posture.config.models import PostureConfig, ScopeFile
 from src.posture.doctor import run_doctor
-from src.posture.errors import ConfigError, ExecutorError, LedgerError, PostureError
+from src.posture.errors import ConfigError, ExecutorError, FindingsError, HoldsError, LedgerError, PostureError
 from src.posture.executors import collections as executor_collections
 from src.posture.executors import eligibility
 from src.posture.executors.collections import WINDOWS_COLLECTION
 from src.posture.executors.limits import group_names
 from src.posture.executors.runner import PLAYBOOK_DIR, HostResult, RunOutcome, RunRequest, run_playbook
+from src.posture.findings.models import LAYERS, MAX_BATCH_BYTES, SEVERITIES, STATES, parse_batch
+from src.posture.findings.store import Filters, FindingsStore, ts
+from src.posture.holds import LoadedHolds, holds_on, load_ir_holds
 from src.posture.home import PostureHome, ensure_private_dir, resolve_home
 from src.posture.inventory.ansible_source import load_inventory
 from src.posture.inventory.models import Host
@@ -42,6 +46,10 @@ __all__ = [
     "ServiceContext",
     "check_access",
     "doctor",
+    "findings_import",
+    "findings_query",
+    "findings_show",
+    "holds_list",
     "inventory_resolve",
     "scope_import",
     "scope_summary",
@@ -182,12 +190,13 @@ def scope_import(ctx: ServiceContext, source: Path, actor: str) -> dict[str, Any
 
 @dataclass(frozen=True)
 class Selection:
-    """A selector resolved now: fresh config, scope, inventory and DNS."""
+    """A selector resolved now: fresh config, scope, inventory, DNS and IR holds."""
 
     config: PostureConfig
     guard: ScopeGuard
     hosts: tuple[Host, ...]
     result: Resolution
+    holds: LoadedHolds
 
 
 def _managed_cfg(ctx: ServiceContext) -> Path | None:
@@ -198,18 +207,40 @@ def _absolute_sources(config: PostureConfig) -> tuple[str, ...]:
     return tuple(str(Path(source).expanduser().resolve()) for source in config.inventory.sources)
 
 
-def _select(ctx: ServiceContext, selector_text: str) -> Selection:
-    """Resolve with the same sources, working directory and ansible.cfg a run will use."""
+def _select(ctx: ServiceContext, selector_text: str, acknowledged: frozenset[str] = frozenset()) -> Selection:
+    """Resolve with the same sources, working directory and ansible.cfg a run will use.
+
+    IR holds are read before the inventory: if they cannot be read safely, nothing is selected.
+    """
     selector = parse_selector(selector_text)
     config = load_posture_config(ctx.home).config
     guard = ScopeGuard(_installed_scope(ctx), now=ctx.now)
+    holds = load_ir_holds(config)
     hosts = load_inventory(
         _absolute_sources(config),
         config.inventory.timeout_seconds,
         workdir=PLAYBOOK_DIR,
         ansible_config=_managed_cfg(ctx),
     )
-    return Selection(config, guard, hosts, resolve(selector, hosts, guard, resolver=ctx.resolver))
+    result = resolve(
+        selector, hosts, guard, resolver=ctx.resolver, holds=holds.active(ctx.now()), acknowledged=acknowledged
+    )
+    unknown = sorted(acknowledged - result.held_investigations)
+    if unknown:
+        raise HoldsError(
+            f"acknowledged investigation(s) {', '.join(unknown)} hold none of the selected in-scope hosts; "
+            "check the id (`crowdsentinel posture holds list`)"
+        )
+    return Selection(config, guard, hosts, result, holds)
+
+
+def _holds_source(ctx: ServiceContext, selection: Selection) -> dict[str, Any]:
+    loaded = selection.holds
+    return {
+        "path": str(loaded.path) if loaded.path else None,
+        "present": loaded.present,
+        "active": len(loaded.active(ctx.now())),
+    }
 
 
 def _refused(result: Resolution) -> list[dict[str, Any]]:
@@ -217,15 +248,43 @@ def _refused(result: Resolution) -> list[dict[str, Any]]:
 
 
 def inventory_resolve(ctx: ServiceContext, selector_text: str) -> dict[str, Any]:
-    """Selector -> hosts, each admitted or refused by the scope guard with its reasons."""
+    """Selector -> hosts, each admitted or refused (scope guard, then IR holds) with its reasons."""
     selection = _select(ctx, selector_text)
     result = selection.result
     return {
         "selector": result.selector.raw,
         "scope_status": selection.guard.status().value,
+        "ir_holds": _holds_source(ctx, selection),
         "matched": result.matched,
         "in_scope": [{**a.host.to_dict(), "matched_rules": list(a.matched)} for a in result.admitted],
         "refused": _refused(result),
+    }
+
+
+def holds_list(ctx: ServiceContext) -> dict[str, Any]:
+    """IR's host holds as posture reads them (active first). Read-only."""
+    loaded = load_ir_holds(load_posture_config(ctx.home).config)
+    now = ctx.now()
+    rows = [
+        {
+            "investigation_id": hold.investigation_id,
+            "active": hold.active(now),
+            "host": hold.host.model_dump(exclude_none=True),
+            "reason": hold.reason,
+            "held_by": hold.held_by,
+            "held_at": hold.held_at.isoformat(),
+            "released_at": hold.released_at.isoformat() if hold.released_at else None,
+            "released_by": hold.released_by,
+            "evidence_collected": hold.evidence_collected,
+        }
+        for hold in sorted(loaded.holds, key=lambda h: (not h.active(now), h.held_at))
+    ]
+    return {
+        "path": str(loaded.path) if loaded.path else None,
+        "configured": loaded.path is not None,
+        "present": loaded.present,
+        "active": sum(1 for row in rows if row["active"]),
+        "holds": rows,
     }
 
 
@@ -235,6 +294,11 @@ def _new_run_id(ctx: ServiceContext) -> str:
 
 def _pins(hosts: tuple[Host, ...]) -> dict[str, dict[str, str]]:
     return {h.name: {"target": h.connect_target or h.name, "connection": h.connection or "ssh"} for h in hosts}
+
+
+def _acknowledged(selection: Selection, hosts: tuple[Host, ...]) -> dict[str, list[str]]:
+    by_host = {a.host.name: list(a.acknowledged_holds) for a in selection.result.admitted if a.acknowledged_holds}
+    return {h.name: by_host[h.name] for h in hosts if h.name in by_host}
 
 
 def _recorded_run(
@@ -258,6 +322,7 @@ def _recorded_run(
             "selector": selection.result.selector.raw,
             "hosts": list(names),
             "scope_sha256": _sha256(read_limited(ctx.home.scope_file)),
+            "acknowledged_holds": _acknowledged(selection, hosts),
         },
     )
     request = RunRequest(
@@ -290,13 +355,32 @@ def _recorded_run(
     return outcome, None
 
 
-def check_access(ctx: ServiceContext, selector_text: str, actor: str) -> dict[str, Any]:
+def _still_releasable(
+    ctx: ServiceContext, selection: Selection, hosts: tuple[Host, ...], acknowledged: frozenset[str]
+) -> tuple[tuple[Host, ...], list[HostResult]]:
+    """Re-read IR holds just before a run: a hold recorded since selection stops that host."""
+    if not hosts or selection.holds.path is None:
+        return hosts, []
+    active = load_ir_holds(selection.config).active(ctx.now())
+    keep, stopped = [], []
+    for host in hosts:
+        pending = [i for i in holds_on(host, active).investigations if i not in acknowledged]
+        if pending:
+            stopped.append(HostResult(host.name, "not_run", f"ir_hold_appeared:{','.join(pending)}"))
+        else:
+            keep.append(host)
+    return tuple(keep), stopped
+
+
+def check_access(
+    ctx: ServiceContext, selector_text: str, actor: str, acknowledged: frozenset[str] = frozenset()
+) -> dict[str, Any]:
     """Can posture reach and authenticate to the in-scope hosts? Read-only ping per host.
 
-    Scope is re-checked now (fresh inventory, DNS and scope), only admitted, safely addressable
-    hosts are run, and every run is recorded in the ledger.
+    Scope and IR holds are re-checked now (fresh inventory, DNS, scope and holds); only admitted,
+    safely addressable hosts are run; acknowledged holds and every run are recorded in the ledger.
     """
-    selection = _select(ctx, selector_text)
+    selection = _select(ctx, selector_text, acknowledged)
     groups = group_names(selection.hosts)
     problems = [(host, eligibility.run_problem(host, groups)) for host in selection.result.in_scope]
     results = [HostResult(host.name, "not_run", problem) for host, problem in problems if problem]
@@ -309,7 +393,9 @@ def check_access(ctx: ServiceContext, selector_text: str, actor: str) -> dict[st
     else:
         results += [HostResult(h.name, "not_run", f"collection_missing:{WINDOWS_COLLECTION}") for h in windows]
     runs, warnings = [], []
-    for playbook, hosts in plan:
+    for playbook, planned in plan:
+        hosts, newly_held = _still_releasable(ctx, selection, planned, acknowledged)
+        results += newly_held
         if hosts:
             outcome, warning = _recorded_run(ctx, selection, playbook, hosts, actor)
             runs.append(outcome.summary())
@@ -321,6 +407,7 @@ def check_access(ctx: ServiceContext, selector_text: str, actor: str) -> dict[st
         "runs": runs,
         "results": [r.to_dict() for r in sorted(results, key=lambda r: r.host)],
         "refused": _refused(selection.result),
+        "acknowledged_holds": _acknowledged(selection, selection.result.in_scope),
         "warnings": warnings,
     }
 
@@ -393,3 +480,157 @@ def tools_install(ctx: ServiceContext, tool_ids: tuple[str, ...], actor: str) ->
                 row = {**row, "result": "installed_unrecorded", "detail": f"ledger entry not written: {exc}"}
         results.append(row)
     return {"platform": controller_platform(), "results": results}
+
+
+FINDINGS_INGESTED = "findings_ingested"
+ALL_STATES = STATES
+MAX_LEDGER_HOSTS = 1000  # a ledger entry names at most this many hosts (plus the total)
+MAX_PAGE, MAX_OFFSET = 500, 10_000_000
+_FINGERPRINT_PREFIX = re.compile(r"[0-9a-f]{8,64}")
+MAX_FILTER_CHARS = 256
+
+
+def _read_batch(source: Path) -> bytes:
+    try:
+        if source.stat().st_size > MAX_BATCH_BYTES:
+            raise FindingsError(f"{source}: batch larger than {MAX_BATCH_BYTES} bytes")
+        return source.read_bytes()
+    except FileNotFoundError as exc:
+        raise FindingsError(f"{source}: file not found") from exc
+    except OSError as exc:
+        raise FindingsError(f"{source}: cannot read ({exc.strerror})") from exc
+
+
+def findings_import(ctx: ServiceContext, source: Path, actor: str) -> dict[str, Any]:
+    """Ingest one scanner batch into the findings store and record it in the ledger.
+
+    A damaged ledger stops the import before the store changes. Re-importing the same batch
+    changes nothing (and records it only if an earlier record was lost).
+    """
+    content = _read_batch(source)
+    batch = parse_batch(content, str(source))
+    tenant = load_posture_config(ctx.home).config.tenant
+    digest = _sha256(content)
+    hosts = sorted({c.host_id for c in batch.coverage})
+    with locked_ledger(ctx.home.ledger_file) as ledger:
+        entries = ledger.entries()
+        result = FindingsStore(ctx.home.findings_db).ingest(tenant, batch, digest, ctx.now())
+        row: dict[str, Any] = {
+            "status": result["status"],
+            "run_id": batch.run_id,
+            "scanner": f"{batch.scanner.name} {batch.scanner.version}",
+            "observed_at": ts(batch.observed_at),
+            "coverage": len(batch.coverage),
+            "complete_coverage": sum(1 for c in batch.coverage if c.complete),
+            "batch_sha256": digest,
+            "counts": result["counts"],
+            "warning": None,
+        }
+        recorded = any(
+            e.get("action") == FINDINGS_INGESTED and (e.get("detail") or {}).get("batch_sha256") == digest
+            for e in entries
+        )
+        if result["status"] == "ingested" or not recorded:
+            try:
+                ledger.append(
+                    actor=actor,
+                    action=FINDINGS_INGESTED,
+                    subject=batch.run_id,
+                    detail={
+                        "scanner": batch.scanner.name,
+                        "scanner_version": batch.scanner.version,
+                        "batch_sha256": digest,
+                        "source": str(source),
+                        "tenant": tenant,
+                        "host_count": len(hosts),
+                        "hosts": hosts[:MAX_LEDGER_HOSTS],
+                        "counts": result["counts"],
+                        **({"recorded_late": True} if result["status"] != "ingested" else {}),
+                    },
+                )
+            except (PostureError, OSError) as exc:
+                row["warning"] = f"findings stored but the ledger entry could not be written: {exc}"
+    return row
+
+
+def _bounded(value: str | None, what: str) -> str | None:
+    if value is not None and (not value.strip() or len(value) > MAX_FILTER_CHARS):
+        raise FindingsError(f"{what} filter must be 1-{MAX_FILTER_CHARS} characters")
+    return value.strip() if value else None
+
+
+def _known(values: tuple[str, ...], allowed: tuple[str, ...], what: str) -> tuple[str, ...]:
+    unknown = sorted(set(values) - set(allowed))
+    if unknown:
+        raise FindingsError(f"unknown {what} {', '.join(unknown)} (known: {', '.join(allowed)})")
+    return values
+
+
+def make_filters(
+    *,
+    hosts: tuple[str, ...] = (),
+    layers: tuple[str, ...] = (),
+    states: tuple[str, ...] | None = None,
+    severities: tuple[str, ...] = (),
+    issue: str | None = None,
+    scanner: str | None = None,
+    package: str | None = None,
+    conflict_only: bool = False,
+    limit: int = 50,
+    offset: int = 0,
+) -> Filters:
+    """Validated query filters shared by the CLI and MCP. `states=None` = the active states."""
+    return Filters(
+        hosts=tuple(h for h in (_bounded(h, "host") for h in hosts) if h),
+        layers=_known(layers, LAYERS, "layer"),
+        states=_known(states, STATES, "state") if states is not None else Filters().states,
+        severities=_known(severities, SEVERITIES, "severity"),
+        issue=_bounded(issue, "issue"),
+        scanner=_bounded(scanner, "scanner"),
+        package=_bounded(package, "package"),
+        conflict_only=conflict_only,
+        limit=max(1, min(int(limit), MAX_PAGE)),
+        offset=max(0, min(int(offset), MAX_OFFSET)),
+    )
+
+
+def findings_query(ctx: ServiceContext, filters: Filters) -> dict[str, Any]:
+    """Findings for this tenant, most severe first, paginated. Read-only (opens the store read-only)."""
+    tenant = load_posture_config(ctx.home).config.tenant
+    store = FindingsStore(ctx.home.findings_db)
+    if not store.exists():
+        empty = {"by_state": {}, "by_severity": {}}
+        result = {
+            "total": 0,
+            "offset": filters.offset,
+            "limit": filters.limit,
+            "returned": 0,
+            "counts": empty,
+            "findings": [],
+        }
+    else:
+        result = store.query(tenant, filters)
+    return {"tenant": tenant, "filters": _filters_dict(filters), **result}
+
+
+def _filters_dict(filters: Filters) -> dict[str, Any]:
+    return {
+        "hosts": list(filters.hosts),
+        "layers": list(filters.layers),
+        "states": list(filters.states),
+        "severities": list(filters.severities),
+        "issue": filters.issue,
+        "scanner": filters.scanner,
+        "package": filters.package,
+        "conflict_only": filters.conflict_only,
+    }
+
+
+def findings_show(ctx: ServiceContext, fingerprint_prefix: str) -> dict[str, Any]:
+    prefix = (fingerprint_prefix or "").strip().lower()
+    if not _FINGERPRINT_PREFIX.fullmatch(prefix):
+        raise FindingsError("give a fingerprint or at least its first 8 hex characters")
+    store = FindingsStore(ctx.home.findings_db)
+    if not store.exists():
+        raise FindingsError("no findings imported yet")
+    return store.get(load_posture_config(ctx.home).config.tenant, prefix)

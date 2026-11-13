@@ -16,7 +16,7 @@ pytestmark = pytest.mark.skipif(
     sys.version_info < (3, 11), reason="posture extra needs Python >= 3.11 (ansible-core controller floor)"
 )
 
-EXPECTED_TOOLS = {"posture_doctor", "posture_scope_summary", "posture_inventory_resolve"}
+EXPECTED_TOOLS = {"posture_doctor", "posture_scope_summary", "posture_inventory_resolve", "posture_findings_query"}
 
 
 def _payload(content) -> dict:
