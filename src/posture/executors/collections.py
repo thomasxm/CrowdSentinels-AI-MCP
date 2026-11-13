@@ -17,7 +17,9 @@ def _galaxy() -> str | None:
     return ansible_tool("ansible-galaxy")
 
 
-def installed_collections(*, timeout_seconds: int = 60, ansible_config: Path | None = None) -> frozenset[str]:
+def installed_collections(
+    *, timeout_seconds: int = 60, ansible_config: Path | None = None, overrides: dict[str, str] | None = None
+) -> frozenset[str]:
     """Collection names visible to Ansible; empty if they cannot be listed (callers fail closed)."""
     binary = _galaxy()
     if binary is None:
@@ -38,7 +40,13 @@ def installed_collections(*, timeout_seconds: int = 60, ansible_config: Path | N
                 text=True,
                 timeout=timeout_seconds,
                 check=False,
-                env={**os.environ, **env_override, **scratch_env, "PATH": path_with_posture_first()},
+                env={
+                    **os.environ,
+                    **env_override,
+                    **(overrides or {}),
+                    **scratch_env,
+                    "PATH": path_with_posture_first(),
+                },
             )
         listing = json.loads(completed.stdout) if completed.returncode == 0 else {}
     except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):

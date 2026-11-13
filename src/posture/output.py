@@ -347,7 +347,9 @@ def _setup_counts(data: dict[str, Any]) -> str:
     counts = ", ".join(
         f"{data[key]} {key}" for key in ("changed", "pending", "manual", "failed", "blocked") if data[key]
     )
-    head = f"Posture setup{' --check' if data['check'] else ''}: {_SETUP_HEADLINE.get(data['exit_code'], 'done')}"
+    operation = data.get("operation", "setup")
+    headline = "done" if operation == "uninstall" and data["exit_code"] == 0 else _SETUP_HEADLINE.get(data["exit_code"])
+    head = f"Posture {operation}{' --check' if data['check'] else ''}: {headline or 'done'}"
     tail = f" (exit {data['exit_code']}{'; ' + counts if counts else ''})"
     log = f"\nlog: {data['log']}" if data["log"] else ""
     return head + tail + log

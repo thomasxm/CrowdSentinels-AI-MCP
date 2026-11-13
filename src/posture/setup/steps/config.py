@@ -17,6 +17,7 @@ from src.posture.scope import ScopeGuard, ScopeStatus
 from src.posture.setup.engine import Change, SetupContext, Step, StepError
 from src.posture.setup.files import atomic_write, plan_managed, read_regular, replace_block, sha256
 from src.posture.setup.steps._common import apply_managed, managed_changes
+from src.posture.toolstore.galaxy import collections_path_value
 
 TEMPLATES = Path(__file__).resolve().parent.parent / "templates"
 SCOPE_EXAMPLE = TEMPLATES / "scope.yaml.example"
@@ -221,6 +222,9 @@ def render_ansible_cfg(ctx: SetupContext) -> bytes:
         "retry_files_enabled = False",
         "nocolor = True",
         f"local_tmp = {ctx.home.root / 'ansible' / 'tmp'}",
+        # Posture's pinned collections first; Ansible's defaults stay after them so inventory
+        # plugins the operator installed (cloud inventories, ...) keep working.
+        f"collections_path = {collections_path_value(ctx.home)}",
         *([f"forks = {forks}"] if forks else []),
         "",
     ]

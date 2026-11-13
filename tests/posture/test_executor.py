@@ -447,6 +447,9 @@ def test_runs_use_postures_own_ansible(monkeypatch, tmp_path):
     assert "binary" not in captured, "binary= switches ansible-runner to raw mode and drops the playbook"
     assert captured["envvars"]["PATH"].split(os.pathsep)[0] == str(own_bin)
     assert captured["extravars"]["posture_pins"] == {"h1": {"target": "h1", "connection": "ssh"}}
+    # pinned collections win over an operator's ANSIBLE_COLLECTIONS_PATH, and no bytecode is written
+    assert captured["envvars"]["ANSIBLE_COLLECTIONS_PATH"].startswith(f"{tmp_path}/ansible/collections:")
+    assert captured["envvars"]["PYTHONDONTWRITEBYTECODE"] == "1"
 
 
 def test_run_artefacts_do_not_keep_environment_secrets(posture_home, tmp_path, write_yaml, make_scope, monkeypatch):

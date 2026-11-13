@@ -23,6 +23,7 @@ from typing import Any
 from src.posture.executors.settings import enforced_extravars, run_envvars
 from src.posture.home import PostureHome, ensure_private_dir
 from src.posture.tooling import ansible_tool
+from src.posture.toolstore.galaxy import ansible_env
 
 PLAYBOOK_DIR = Path(__file__).resolve().parent.parent / "ansible" / "playbooks"
 PIN_TASKS = "scope_pin.yml"
@@ -167,7 +168,7 @@ def _invoke(ansible_runner: Any, request: RunRequest, home: PostureHome, data_di
             **enforced_extravars(home.known_hosts),
             "posture_pins": {k: dict(v) for k, v in request.pins.items()},
         },
-        envvars=run_envvars(home.known_hosts, managed_cfg),
+        envvars=run_envvars(home.known_hosts, managed_cfg, ansible_env(home)),
         settings={"job_timeout": request.job_timeout, "idle_timeout": request.idle_timeout},
         quiet=True,
         **optional,

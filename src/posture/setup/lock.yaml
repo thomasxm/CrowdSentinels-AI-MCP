@@ -56,3 +56,11 @@ tools:
         url: https://github.com/google/osv-scanner/releases/download/v2.7.1/osv-scanner_linux_arm64
         sha256: 983d22fbad9724514e3fcc6acc83b5fa64c5ffa6b0d9f510028f22c1b223ff81
         format: binary
+collections:
+  ansible.windows:
+    version: 3.9.2
+    license: GPL-3.0-or-later
+    url: https://galaxy.ansible.com/api/v3/plugin/ansible/content/published/collections/artifacts/ansible-windows-3.9.2.tar.gz
+    sha256: d1452eb1fa6b55ec75a81be32daa08e9ab0d5086dc3ad5ec8687e3a80b366422
+    manifest_sha256: 20d18146ecd262cdaf57323e272d6bc8dd0d95fdaa483507082013b141797a82
+    requires_ansible: '>=2.16.0'

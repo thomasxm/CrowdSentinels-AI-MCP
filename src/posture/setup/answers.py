@@ -122,6 +122,7 @@ class Settings:
     known_hosts: KnownHostsSource
     bundled_tools: Literal["all"] | tuple[str, ...]
     mcp_clients: tuple[str, ...]
+    purge: bool = False  # uninstall only: also remove <home>
 
 
 def _path(raw: str | None, base: Path) -> Path | None:
@@ -158,6 +159,7 @@ def resolve_settings(
     answers_dir: Path | None = None,
     mode_flag: str | None = None,
     env: Mapping[str, str] | None = None,
+    purge: bool = False,
 ) -> Settings:
     source = os.environ if env is None else env
     answers = answers or Answers(setup_version=1)
@@ -184,4 +186,5 @@ def resolve_settings(
         ),
         bundled_tools=answers.posture.tools.bundled or "all",
         mcp_clients=answers.posture.mcp_clients or DEFAULT_MCP_CLIENTS,
+        purge=purge,
     )

@@ -12,6 +12,7 @@ from pathlib import Path
 
 from src.posture.home import ensure_private_dir
 from src.posture.setup.engine import Change, SetupContext, Step, StepError
+from src.posture.setup.files import atomic_write, read_regular
 from src.posture.setup.steps._common import PRIVATE_DIR, chmod_nofollow, owned_problem
 
 MIN_PYTHON = (3, 11)  # controller floor of the ansible-core range in the posture extra
@@ -21,6 +22,8 @@ MODULES = {"ansible": "ansible-core", "ansible_runner": "ansible-runner", "yaml"
 BINARIES = {"ssh": "openssh-client (Debian/Ubuntu) or openssh-clients (EL)"}
 BINARIES["ssh-keygen"] = BINARIES["ssh"]
 HOME_DIRS = ("config", "state", "runs", "tool-store", "cache", "logs", "secrets", "ansible", "ssh")
+HOME_MARKER = ".posture-home"  # identifies a posture home; uninstall --purge removes nothing without it
+HOME_MARKER_TEXT = b"CrowdSentinel posture home (written by setup; `setup --uninstall --purge` checks for it)\n"
 
 
 def controller() -> tuple[str, str]:
@@ -93,11 +96,17 @@ class Dirs(Step):
             mode = stat.S_IMODE(info.st_mode)
             if mode != PRIVATE_DIR:
                 changes.append(Change("chmod", str(path), f"{oct(mode)} -> {oct(PRIVATE_DIR)}"))
+        marker = ctx.home.root / HOME_MARKER
+        if read_regular(marker) != HOME_MARKER_TEXT:
+            changes.append(Change("write_marker", str(marker), "marks this directory as a posture home"))
         return tuple(changes)
 
     def apply(self, ctx: SetupContext, changes: tuple[Change, ...]) -> None:
         for change in changes:
             path = Path(change.target)
+            if change.action == "write_marker":
+                atomic_write(path, HOME_MARKER_TEXT)
+                continue
             if change.action == "create_dir":
                 ensure_private_dir(path)
             if path == ctx.home.root and path.is_symlink():

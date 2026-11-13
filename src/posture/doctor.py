@@ -22,6 +22,7 @@ from src.posture.holds import load_ir_holds
 from src.posture.inventory.ansible_source import find_ansible_inventory
 from src.posture.ledger import read_entries, recorded_scope_sha, verify_ledger
 from src.posture.scope import ScopeGuard, ScopeStatus
+from src.posture.toolstore.galaxy import ansible_env, collection_problem
 from src.posture.toolstore.lockfile import load_lockfile
 from src.posture.toolstore.store import ToolStore
 
@@ -223,15 +224,38 @@ def _known_hosts(ctx: ServiceContext) -> Check:
 
 
 def _ansible_collections(ctx: ServiceContext) -> Check:
+    """Pinned collections are verified file by file (the same probe setup uses)."""
+    try:
+        pinned = (ctx.lock or load_lockfile()).collections
+    except ConfigError as exc:
+        return Check("ansible_collections", FAIL, str(exc))
     managed_cfg = ctx.home.ansible_config if ctx.home.ansible_config.is_file() else None
-    if WINDOWS_COLLECTION in executor_collections.installed_collections(ansible_config=managed_cfg):
-        return Check("ansible_collections", OK, f"{WINDOWS_COLLECTION} installed: Windows targets supported")
-    return Check(
-        "ansible_collections",
-        WARN,
-        f"{WINDOWS_COLLECTION} not installed: Windows targets are not run "
-        f"(install it with: ansible-galaxy collection install {WINDOWS_COLLECTION})",
-    )
+    verified, problems, unpinned = [], [], []
+    for name, collection in sorted(pinned.items()):
+        problem = collection_problem(ctx.home, name, collection)
+        if problem is None:
+            verified.append(f"{name} {collection.version}")
+        elif problem != "not installed":
+            problems.append(f"{name}: {problem}")
+        elif name in executor_collections.installed_collections(
+            ansible_config=managed_cfg, overrides=ansible_env(ctx.home)
+        ):
+            unpinned.append(name)
+        else:
+            problems.append(f"{name}: not installed")
+    if any("not installed" not in p for p in problems):
+        return Check(
+            "ansible_collections", FAIL, "; ".join(problems) + " (`crowdsentinel posture setup` reinstalls it)"
+        )
+    if problems or unpinned:
+        notes = problems + [f"{name}: an unpinned copy is in use" for name in unpinned]
+        return Check(
+            "ansible_collections",
+            WARN,
+            "; ".join(notes) + f" ({WINDOWS_COLLECTION} is needed for Windows; "
+            "`crowdsentinel posture setup` installs the pinned version)",
+        )
+    return Check("ansible_collections", OK, f"{', '.join(verified)}: pinned, every file verified")
 
 
 def _tool_store(ctx: ServiceContext) -> Check:

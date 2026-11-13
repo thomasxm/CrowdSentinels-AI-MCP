@@ -37,6 +37,7 @@ from src.posture.ledger import (
     recorded_scope_sha,
 )
 from src.posture.scope import ALWAYS_EXCLUDED_ASSET_CLASSES, ScopeGuard, ScopeStatus, utc_now
+from src.posture.toolstore.galaxy import ansible_env
 from src.posture.toolstore.lockfile import Lockfile, load_lockfile
 from src.posture.toolstore.store import ToolStore, controller_platform
 
@@ -388,7 +389,9 @@ def check_access(
     posix = tuple(h for h in runnable if not h.is_windows)
     windows = tuple(h for h in runnable if h.is_windows)
     plan = [("check_access_posix.yml", posix)]
-    if windows and WINDOWS_COLLECTION in executor_collections.installed_collections(ansible_config=_managed_cfg(ctx)):
+    if windows and WINDOWS_COLLECTION in executor_collections.installed_collections(
+        ansible_config=_managed_cfg(ctx), overrides=ansible_env(ctx.home)
+    ):
         plan.append(("check_access_windows.yml", windows))
     else:
         results += [HostResult(h.name, "not_run", f"collection_missing:{WINDOWS_COLLECTION}") for h in windows]

@@ -65,7 +65,7 @@ def env(tmp_path, mirror, write_yaml, make_scope):  # noqa: F811 - pytest fixtur
             }
             return write_yaml(tmp_path / "operator" / "setup.answers.yaml", data)
 
-        def ctx(self, check: bool = False, claude: bool = False, **posture) -> SetupContext:
+        def ctx(self, check: bool = False, claude: bool = False, lock_override=None, **posture) -> SetupContext:
             path = self.answers(**posture)
             environ = {"HOME": str(user_home), "CROWDSENTINEL_POSTURE_HOME": str(self.home)}
             settings = resolve_settings(load_answers(path), answers_dir=path.parent, env=environ)
@@ -76,7 +76,12 @@ def env(tmp_path, mirror, write_yaml, make_scope):  # noqa: F811 - pytest fixtur
                 return shutil.which(name)
 
             return SetupContext.create(
-                settings, check=check, actor="tester@controller", lock=lock, which=which, run=self.fake_run
+                settings,
+                check=check,
+                actor="tester@controller",
+                lock=lock_override or lock,
+                which=which,
+                run=self.fake_run,
             )
 
         def fake_run(self, argv, timeout=120):

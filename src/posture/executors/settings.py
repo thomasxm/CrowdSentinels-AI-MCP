@@ -60,8 +60,11 @@ def enforced_extravars(known_hosts: Path) -> dict[str, Any]:
     }
 
 
-def run_envvars(known_hosts: Path, ansible_config: Path | None) -> dict[str, str]:
+def run_envvars(
+    known_hosts: Path, ansible_config: Path | None, overrides: dict[str, str] | None = None
+) -> dict[str, str]:
     env = {
+        **(overrides or {}),
         "ANSIBLE_HOST_KEY_CHECKING": "True",
         "ANSIBLE_SSH_ARGS": ssh_args(known_hosts),
         "ANSIBLE_RETRY_FILES_ENABLED": "False",

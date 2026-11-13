@@ -18,6 +18,9 @@
 #   ./setup.sh --dry-run    # Show what would happen without changes
 #   ./setup.sh --help       # Display usage information
 #   ./setup.sh --uninstall  # Remove CrowdSentinel configuration
+#   ./setup.sh --with posture                      # IR setup as above, then the posture toolset
+#   ./setup.sh --only posture --non-interactive --answers setup.answers.yaml
+#                                                  # posture only (scan/patch controllers)
 #
 # Version: 0.3.0
 ################################################################################
@@ -39,6 +42,11 @@ DRY_RUN=false
 UNINSTALL=false
 FULL_INSTALL=false   # --full: base + ALL optional extras (deobf/chepy, velociraptor) so every
                      # MCP tool's dependencies are present — a production-ready install
+
+# Posture toolset (scan/patch, plan §17). Empty = IR only, exactly as before.
+POSTURE_COMPONENT=""   # "with" (IR, then posture) | "only" (posture only)
+POSTURE_ARGS=()        # passed through to `crowdsentinel posture setup`
+NON_INTERACTIVE=false  # never prompt, clear the screen or print the banner
 
 # Colours for output
 RED='\033[0;31m'
@@ -155,6 +163,20 @@ ${BOLD}OPTIONS:${NC}
     --help, -h      Display this help message
     --version, -v   Display version information
 
+${BOLD}POSTURE TOOLSET (scan/patch; separate from IR):${NC}
+    --with posture        Run the IR setup above, then set up posture
+    --only posture        Set up posture only (no detection rules, Chainsaw or TShark)
+    --non-interactive     Never prompt (posture only); a missing answer is an error (exit 2)
+    --answers FILE        Answers file (setup.answers.yaml); never put secrets in it
+    --check               Probe only; list pending changes, exit 10 if any (--dry-run too)
+    --diff | --json       File diffs / machine-readable report
+    --steps A,B | --skip-steps A,B
+    --uninstall [--purge --yes]
+                          With --only posture: remove posture's MCP entries (--purge also
+                          deletes the posture home: config, ledger, findings, keys)
+    Exit codes: 0 done, 1 failed or locked, 2 usage, 3 preflight, 4 manual actions
+    outstanding, 10 check found pending changes.
+
 ${BOLD}EXAMPLES:${NC}
     ./setup.sh                  # Run interactive setup (light base install)
     ./setup.sh --full           # Production-ready: base + all optional tool deps
@@ -215,6 +237,39 @@ parse_args() {
                 UNINSTALL=true
                 shift
                 ;;
+            --with|--only)
+                if [ "${2:-}" != "posture" ]; then
+                    print_error "$1 takes one component: posture"
+                    exit 2
+                fi
+                POSTURE_COMPONENT="${1#--}"
+                shift 2
+                ;;
+            --non-interactive)
+                NON_INTERACTIVE=true
+                POSTURE_ARGS+=("--non-interactive")
+                shift
+                ;;
+            --check)
+                DRY_RUN=true
+                shift
+                ;;
+            --answers|--mode|--steps|--skip-steps)
+                if [ -z "${2:-}" ] || [[ "${2:-}" == --* ]]; then
+                    print_error "$1 needs a value"
+                    exit 2
+                fi
+                POSTURE_ARGS+=("$1" "$2")
+                shift 2
+                ;;
+            --diff|--json|--purge|--yes)
+                POSTURE_ARGS+=("$1")
+                shift
+                ;;
+            --source|--bundle|--bundle-pubkey|--upgrade|--rollback|--onboard-targets|--install-system-packages|--secret-stdin)
+                print_error "$1 is not available in this release"
+                exit 2
+                ;;
             --help|-h)
                 show_help
                 ;;
@@ -224,7 +279,7 @@ parse_args() {
             *)
                 print_error "Unknown option: $1"
                 echo "Use --help for usage information"
-                exit 1
+                exit 2
                 ;;
         esac
     done
@@ -1791,6 +1846,154 @@ uninstall() {
 }
 
 ################################################################################
+# Posture toolset (plan §17): a thin layer. It prepares the Python environment
+# from uv.lock, then hands over to `crowdsentinel posture setup`, which does the
+# idempotent work and owns the exit codes.
+################################################################################
+
+validate_posture_args() {
+    if [ -z "$POSTURE_COMPONENT" ] && { [ "${#POSTURE_ARGS[@]}" -gt 0 ] || [ "$NON_INTERACTIVE" = true ]; }; then
+        print_error "posture options need --with posture or --only posture"
+        exit 2
+    fi
+    if [ "$POSTURE_COMPONENT" = "with" ] && [ "$NON_INTERACTIVE" = true ]; then
+        print_error "the IR setup is interactive: use --only posture for non-interactive installs"
+        exit 2
+    fi
+}
+
+posture_preflight() {
+    if [ ! -f "$SCRIPT_DIR/uv.lock" ] || [ ! -f "$SCRIPT_DIR/pyproject.toml" ]; then
+        print_error "posture setup runs from a source checkout (uv.lock not found in $SCRIPT_DIR)"
+        exit 2
+    fi
+    if [ "$UNINSTALL" = true ]; then
+        return 0  # uninstall needs only the installed CLI, not uv
+    fi
+    if ! command -v uv &> /dev/null; then
+        print_error "uv not found: install uv $REQUIRED_UV_VERSION (https://docs.astral.sh/uv/getting-started/installation/)"
+        exit 3
+    fi
+}
+
+# The wheel build force-includes detection-rules/{hunting,rules} for the IR server. A posture-only
+# controller does not need them, so empty placeholders let the package build. The IR setup later
+# finds a non-git directory and offers to replace it with the real clone.
+posture_rules_placeholder() {
+    local rules="$SCRIPT_DIR/detection-rules"
+    if [ -d "$rules/hunting" ] && [ -d "$rules/rules" ]; then
+        return 0
+    fi
+    if [ -e "$rules" ] && [ ! -d "$rules" ]; then
+        print_error "$rules exists but is not a directory"
+        exit 1
+    fi
+    mkdir -p "$rules/hunting" "$rules/rules"
+    printf '%s\n' "Placeholder created by ./setup.sh --only posture so the package builds." \
+        "The IR toolset needs the real rules: run ./setup.sh (it offers to clone them here)." \
+        > "$rules/POSTURE_PLACEHOLDER.txt"
+}
+
+posture_installed() {
+    [ -x "$SCRIPT_DIR/.venv/bin/crowdsentinel" ] &&
+        "$SCRIPT_DIR/.venv/bin/python" -c 'import ansible, ansible_runner' &> /dev/null
+}
+
+posture_wants_json() {
+    local arg
+    for arg in "${POSTURE_ARGS[@]}"; do
+        if [ "$arg" = "--json" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Returns 10 in check mode when the posture extra is not installed yet (nothing is changed).
+posture_prepare_env() {
+    local sync=(uv sync --frozen --inexact --no-dev --extra posture)
+    if [ "$DRY_RUN" = true ]; then
+        if posture_installed; then
+            return 0
+        fi
+        local detail="the posture extra is not installed (would run: ${sync[*]})"
+        if posture_wants_json; then
+            printf '{"operation": "setup", "check": true, "exit_code": 10, "pending": 1, "steps": [{"id": "python_env", "status": "pending", "detail": "%s"}]}\n' "$detail"
+        else
+            echo "Posture setup --check: changes pending (exit 10)"
+            echo "  [pending] python_env: $detail"
+        fi
+        return 10
+    fi
+    posture_rules_placeholder
+    if [ ! -x "$SCRIPT_DIR/.venv/bin/python" ]; then
+        sync+=(--python "$REQUIRED_PYTHON_VERSION")  # a new venv gets the pinned interpreter
+    fi
+    if [ "$NON_INTERACTIVE" != true ]; then
+        print_info "Installing the posture extra from uv.lock (hash-checked)..."
+    fi
+    if ! (cd "$SCRIPT_DIR" && "${sync[@]}" --quiet); then
+        print_error "uv sync failed: the posture extra is not installed"
+        exit 1
+    fi
+}
+
+posture_engine() {
+    local cli="$SCRIPT_DIR/.venv/bin/crowdsentinel"
+    local args=("${POSTURE_ARGS[@]}")
+    if [ "$DRY_RUN" = true ]; then
+        args+=("--check")
+    fi
+    if [ "$UNINSTALL" = true ]; then
+        args+=("--uninstall")
+    fi
+    if ! posture_wants_json; then
+        args=(-o summary "${args[@]}")
+    fi
+    "$cli" posture setup "${args[@]}"
+}
+
+# Uninstall when the posture CLI is gone (e.g. the venv was removed first): say exactly what is
+# left, and exit 4 (manual actions outstanding) rather than claim success.
+posture_manual_uninstall() {
+    local home="${CROWDSENTINEL_POSTURE_HOME:-$HOME/.crowdsentinel/posture}"
+    print_warning "the posture CLI is not installed in $SCRIPT_DIR/.venv, so nothing was removed automatically"
+    echo "  - MCP entry, if registered:  claude mcp remove --scope user crowdsentinel-posture"
+    if [ -d "$home" ]; then
+        echo "  - posture data (config, ledger, findings, keys), if no longer needed:  rm -rf $home"
+    fi
+    exit 4
+}
+
+posture_only() {
+    posture_preflight
+    local status=0
+    if [ "$UNINSTALL" = true ]; then
+        if [ ! -x "$SCRIPT_DIR/.venv/bin/crowdsentinel" ]; then
+            posture_manual_uninstall
+        fi
+    else
+        posture_prepare_env || exit $?
+    fi
+    posture_engine || status=$?
+    exit "$status"
+}
+
+posture_after_ir() {
+    print_header "Posture Toolset"
+    posture_preflight
+    local status=0
+    posture_prepare_env || status=$?
+    if [ "$status" -eq 0 ]; then
+        posture_engine || status=$?
+    fi
+    if [ "$status" -ne 0 ]; then
+        print_warning "posture setup exited $status (see above); the IR setup itself completed"
+    fi
+    return "$status"
+}
+
+################################################################################
 # Print Summary
 ################################################################################
 
@@ -1962,9 +2165,19 @@ print_summary() {
 main() {
     # Parse command line arguments
     parse_args "$@"
+    validate_posture_args
+
+    # Posture only: no banner, IR prompts or IR steps (plan §17.1)
+    if [ "$POSTURE_COMPONENT" = "only" ]; then
+        posture_only
+    fi
 
     # Handle uninstall
     if [ "$UNINSTALL" = true ]; then
+        if [ "$POSTURE_COMPONENT" = "with" ]; then
+            posture_preflight
+            posture_engine || print_warning "posture uninstall did not complete (see above)"
+        fi
         uninstall
     fi
 
@@ -2037,9 +2250,14 @@ EOF
     configure_threat_intel || print_warning "Threat-intel API-key setup skipped"
     configure_mcp_server
     install_crowdsentinel_skills || print_warning "Agent skills installation skipped"
+    local posture_status=0
+    if [ "$POSTURE_COMPONENT" = "with" ]; then
+        posture_after_ir || posture_status=$?
+    fi
     print_summary
 
     print_success "Setup completed successfully!"
+    return "$posture_status"
 }
 
 ################################################################################

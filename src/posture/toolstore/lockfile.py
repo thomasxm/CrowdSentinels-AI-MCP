@@ -12,7 +12,7 @@ from typing import Literal
 from urllib.parse import urlsplit
 
 import yaml
-from pydantic import BaseModel, ConfigDict, ValidationError, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from src.posture.errors import ConfigError
 
@@ -126,9 +126,59 @@ class Tool(_Strict):
         return value
 
 
+_COLLECTION = re.compile(r"[a-z0-9_]{1,64}\.[a-z0-9_]{1,64}")
+
+
+class Collection(_Strict):
+    """An Ansible collection pinned to one Galaxy artefact. `manifest_sha256` is the digest of the
+    MANIFEST.json inside that artefact: it anchors the per-file checksums of the installed copy."""
+
+    version: str
+    license: str
+    url: str
+    sha256: str
+    manifest_sha256: str
+    requires_ansible: str | None = None
+
+    @field_validator("version")
+    @classmethod
+    def _version(cls, value: str) -> str:
+        if not _VERSION.fullmatch(value):
+            raise ValueError(f"invalid version {value!r}")
+        return value
+
+    @field_validator("url")
+    @classmethod
+    def _url(cls, value: str) -> str:
+        _https(value)
+        if not value.endswith(".tar.gz") or not _FILENAME.fullmatch(value.rsplit("/", 1)[-1]):
+            raise ValueError(f"collection URL must end in a plain .tar.gz file name: {value!r}")
+        return value
+
+    @field_validator("sha256", "manifest_sha256")
+    @classmethod
+    def _digest(cls, value: str) -> str:
+        if not _SHA256.fullmatch(value):
+            raise ValueError("digests must be 64 lower-case hex digits")
+        return value
+
+    @property
+    def filename(self) -> str:
+        return self.url.rsplit("/", 1)[-1]
+
+
 class Lockfile(_Strict):
     lock_version: Literal[1]
     tools: dict[str, Tool]
+    collections: dict[str, Collection] = Field(default_factory=dict)
+
+    @field_validator("collections")
+    @classmethod
+    def _collection_names(cls, value: dict[str, Collection]) -> dict[str, Collection]:
+        bad = [name for name in value if not _COLLECTION.fullmatch(name)]
+        if bad:
+            raise ValueError(f"invalid collection names {bad} (namespace.name)")
+        return value
 
     @field_validator("tools")
     @classmethod

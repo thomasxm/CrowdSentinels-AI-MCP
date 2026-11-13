@@ -351,7 +351,15 @@ class TestCli:
         assert not (tmp_path / "ph").exists()
 
     def test_install_then_rerun_in_every_output_format(self, tmp_path, cli_answers):
-        base = ("posture", "setup", "--non-interactive", "--answers", str(cli_answers), "--skip-steps", "tool_store")
+        base = (
+            "posture",
+            "setup",
+            "--non-interactive",
+            "--answers",
+            str(cli_answers),
+            "--skip-steps",
+            "tool_store,collections",
+        )
         first = _cli(tmp_path, *base, "-o", "summary")
         assert first.returncode == EXIT_OK, first.stdout + first.stderr
         assert first.stdout.startswith("Posture setup: converged") and "[changed] scope" in first.stdout

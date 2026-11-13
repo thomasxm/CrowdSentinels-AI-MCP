@@ -249,9 +249,10 @@ def _exit_code(results: Sequence[StepResult], check: bool) -> int:
 
 
 @contextmanager
-def _run_lock(ctx: SetupContext) -> Iterator[None]:
-    """Exclusive per-home lock for applying runs. Check mode is read-only and takes no lock."""
-    if ctx.check:
+def _run_lock(ctx: SetupContext, *, create: bool) -> Iterator[None]:
+    """Exclusive per-home lock for applying runs. Check mode is read-only and takes no lock, and
+    an uninstall never creates the home just to lock it."""
+    if ctx.check or (not create and not ctx.home.state_dir.is_dir()):
         yield
         return
     path = ensure_private_dir(ctx.home.state_dir) / "setup.lock"
@@ -294,9 +295,16 @@ def _write_log(ctx: SetupContext, results: Sequence[StepResult], summary: dict[s
 
 
 def run_setup(
-    ctx: SetupContext, steps: Sequence[Step], *, only: frozenset[str] | None = None, skip: frozenset[str] = frozenset()
+    ctx: SetupContext,
+    steps: Sequence[Step],
+    *,
+    only: frozenset[str] | None = None,
+    skip: frozenset[str] = frozenset(),
+    uninstall: bool = False,
 ) -> dict[str, Any]:
-    """Run the step catalogue (or a subset; dependencies of selected steps are still probed)."""
+    """Run the step catalogue (or a subset; dependencies of selected steps are still probed).
+
+    With `uninstall`, the home is never created: no lock or log unless it already exists."""
     _check_order(steps)
     known = [step.id for step in steps]
     unknown = sorted((set(only or ()) | set(skip)) - set(known))
@@ -307,15 +315,17 @@ def run_setup(
     selected = {step_id for step_id in known if (only is None or step_id in only) and step_id not in skip}
     needed = _dependencies(steps, selected)
     results: dict[str, StepResult] = {}
-    with _run_lock(ctx):
+    with _run_lock(ctx, create=not uninstall):
         for step in steps:
             results[step.id] = _run_step(ctx, step, results, selected=step.id in selected, needed=step.id in needed)
         ordered = [results[step_id] for step_id in known]
         counts = {status: sum(1 for r in ordered if r.status == status) for status in STATUSES}
         summary = {**counts, "exit_code": _exit_code(ordered, ctx.check)}
-        log = None if ctx.check else str(_write_log(ctx, ordered, summary))
+        keep_log = not ctx.check and (not uninstall or ctx.home.logs_dir.is_dir())
+        log = str(_write_log(ctx, ordered, summary)) if keep_log else None
     return {
         "run_id": ctx.run_id,
+        "operation": "uninstall" if uninstall else "setup",
         "mode": ctx.settings.mode,
         "check": ctx.check,
         "home": str(ctx.home.root),

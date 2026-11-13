@@ -116,6 +116,9 @@ def _register_setup(commands: Any, output_parent: argparse.ArgumentParser) -> No
     )
     setup.add_argument("--diff", action="store_true", help="also print file diffs (table/summary output)")
     setup.add_argument("--json", action="store_true", help="same as -o json")
+    setup.add_argument("--uninstall", action="store_true", help="remove what setup created (keeps the posture home)")
+    setup.add_argument("--purge", action="store_true", help="with --uninstall: also remove the posture home")
+    setup.add_argument("--yes", action="store_true", help="confirm destructive actions (required by --purge)")
     setup.add_argument(
         "--steps", type=_step_names, metavar="A,B", help="run only these steps (dependencies are probed)"
     )
@@ -275,17 +278,21 @@ def _cmd_setup(args: argparse.Namespace) -> int:
         from src.posture.output import render, setup_diffs
         from src.posture.setup import engine
         from src.posture.setup.answers import load_answers, resolve_settings
-        from src.posture.setup.steps import STEPS
+        from src.posture.setup.steps import STEPS, UNINSTALL_STEPS
     except ImportError as exc:
         print(f"posture unavailable ({exc}): {EXTRA_HINT}", file=sys.stderr)
         return EXIT_USAGE
     actor = f"{getpass.getuser()}@{socket.gethostname()}"
+    if args.purge and not (args.uninstall and args.yes):
+        print("Error: --purge needs --uninstall and --yes (it deletes the posture home)", file=sys.stderr)
+        return EXIT_USAGE
     try:
         answers = load_answers(args.answers) if args.answers else None
         answers_dir = args.answers.resolve().parent if args.answers else None
-        settings = resolve_settings(answers, answers_dir=answers_dir, mode_flag=args.mode)
+        settings = resolve_settings(answers, answers_dir=answers_dir, mode_flag=args.mode, purge=args.purge)
         ctx = engine.SetupContext.create(settings, check=args.check, actor=actor)
-        report = engine.run_setup(ctx, STEPS, only=args.steps, skip=args.skip_steps)
+        steps = UNINSTALL_STEPS if args.uninstall else STEPS
+        report = engine.run_setup(ctx, steps, only=args.steps, skip=args.skip_steps, uninstall=args.uninstall)
     except engine.SetupBusyError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return engine.EXIT_FAILED
