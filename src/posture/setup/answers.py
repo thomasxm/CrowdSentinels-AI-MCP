@@ -91,6 +91,25 @@ class StoreAnswers(_Strict):
     retention_findings_days: int | None = None
 
 
+class ServiceAuthAnswers(_Strict):
+    issuer: str | None = None
+    audience: str | None = None
+    jwks_uri: str | None = None
+    public_key_file: str | None = None
+    max_token_lifetime_hours: int | None = None
+
+
+class ServiceAnswers(_Strict):
+    """posture.yaml `service`: stdio (default) or streamable-http with JWT auth (setup/steps/service.py)."""
+
+    transport: Literal["stdio", "streamable-http"] | None = None
+    host: str | None = None
+    port: int | None = None
+    tls_cert_file: str | None = None
+    tls_key_file: str | None = None
+    auth: ServiceAuthAnswers = Field(default_factory=ServiceAuthAnswers)
+
+
 class PostureAnswers(_Strict):
     home: str | None = None
     scope_file: str | None = None
@@ -99,6 +118,7 @@ class PostureAnswers(_Strict):
     ssh: SshAnswers = Field(default_factory=SshAnswers)
     tools: ToolsAnswers = Field(default_factory=ToolsAnswers)
     store: StoreAnswers = Field(default_factory=StoreAnswers)
+    service: ServiceAnswers = Field(default_factory=ServiceAnswers)
     mcp_clients: tuple[Literal["claude-code", "claude-desktop", "none"], ...] | None = None
 
 
@@ -173,7 +193,27 @@ def _overrides(answers: Answers, base: Path) -> tuple[tuple[tuple[str, ...], Any
         wanted.append((("tool_store", "mirror"), posture.tools.mirror))
     if answers.network.ca_bundle is not None:
         wanted.append((("tool_store", "ca_bundle"), str(_path(answers.network.ca_bundle, base))))
-    return tuple(wanted) + _store_overrides(posture.store, base)
+    return tuple(wanted) + _store_overrides(posture.store, base) + _service_overrides(posture.service, base)
+
+
+def _service_overrides(service: ServiceAnswers, base: Path) -> tuple[tuple[tuple[str, ...], Any], ...]:
+    auth = service.auth
+    values: list[tuple[tuple[str, ...], Any]] = [
+        (("service", "transport"), service.transport),
+        (("service", "host"), service.host),
+        (("service", "port"), service.port),
+        (("service", "auth", "issuer"), auth.issuer),
+        (("service", "auth", "audience"), auth.audience),
+        (("service", "auth", "jwks_uri"), auth.jwks_uri),
+        (("service", "auth", "max_token_lifetime_hours"), auth.max_token_lifetime_hours),
+    ]
+    files = (
+        (("service", "tls_cert_file"), service.tls_cert_file),
+        (("service", "tls_key_file"), service.tls_key_file),
+        (("service", "auth", "public_key_file"), auth.public_key_file),
+    )
+    values += [(key, str(_path(raw, base)) if raw is not None else None) for key, raw in files]
+    return tuple((key, value) for key, value in values if value is not None)
 
 
 def _store_overrides(store: StoreAnswers, base: Path) -> tuple[tuple[tuple[str, ...], Any], ...]:
@@ -263,6 +303,16 @@ def _delegated_store(overrides: dict[tuple[str, ...], Any], admin: Path | None) 
     return store
 
 
+def _delegated_service(overrides: dict[tuple[str, ...], Any]) -> dict[str, Any]:
+    service: dict[str, Any] = {}
+    for key, value in overrides.items():
+        if key[0] != "service":
+            continue
+        target = service.setdefault("auth", {}) if key[1] == "auth" else service
+        target[key[-1]] = value
+    return service
+
+
 def delegated_answers(settings: Settings) -> str:
     """The answers for the home's steps, run as the service account in system mode. Every path is
     absolute; MCP clients are left to each operator; nothing here can hold a secret."""
@@ -276,6 +326,9 @@ def delegated_answers(settings: Settings) -> str:
     store = _delegated_store(overrides, settings.store_admin_key_file)
     if store:
         posture["store"] = store
+    service = _delegated_service(overrides)
+    if service:
+        posture["service"] = service
     if ("inventory", "sources") in overrides:
         posture["inventory_sources"] = list(overrides[("inventory", "sources")])
     if ("remediation", "enabled") in overrides:

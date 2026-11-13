@@ -80,6 +80,7 @@ def system(tmp_path, monkeypatch):
         sbin_dir=tmp_path / "usr" / "local" / "sbin",
         sudoers_dir=tmp_path / "etc" / "sudoers.d",
         log_dir=tmp_path / "var" / "log" / "crowdsentinel",
+        systemd_dir=tmp_path / "etc" / "systemd" / "system",
         root_uid=ME,
     )
     accounts = FakeAccounts(layout.var_dir)
@@ -542,3 +543,103 @@ def _empty_wheel(out_dir: Path) -> Path:
     with zipfile.ZipFile(wheel, "w") as archive:
         archive.writestr("x.dist-info/RECORD", "")
     return wheel
+
+
+class TestSystemService:
+    ONLY = frozenset({"service"})
+    SKIP = frozenset({"preflight", "service_account", "system_venv", "access", "service_home"})
+
+    def _run(self, system, **posture):
+        return run_setup(system.ctx(**posture), SYSTEM_STEPS, only=self.ONLY, skip=self.SKIP)
+
+    def test_http_installs_a_sandboxed_unit_run_as_the_service_account(self, system):
+        report = self._run(system, service={"transport": "streamable-http"})
+        assert _step(report, "service")["status"] == "changed", report
+        layout = system.layout
+        unit = layout.system_unit.read_text()
+        for line in (
+            "User=crowdsentinel",
+            f"ExecStart={layout.http_entry}",
+            f"ReadWritePaths={layout.home}",
+            "ProtectSystem=strict",
+            "NoNewPrivileges=yes",
+            "CapabilityBoundingSet=",
+            "SystemCallFilter=@system-service",
+        ):
+            assert line in unit.splitlines(), line
+        systemctl = [call[1:] for call in system.accounts.calls if call[0] == "systemctl"]
+        assert ["daemon-reload"] in systemctl and ["enable", "crowdsentinel-posture.service"] in systemctl
+        assert not any("--user" in call for call in systemctl)
+        assert self._run(system, service={"transport": "streamable-http"})["changed"] == 0
+
+    def test_a_reinstalled_package_restarts_the_service(self, system):
+        self._run(system, service={"transport": "streamable-http"})
+        record = (
+            system.layout.venv
+            / "lib"
+            / "python3.13"
+            / "site-packages"
+            / "crowdsentinel_mcp_server-0.6.0.dist-info"
+            / "RECORD"
+        )
+        record.parent.mkdir(parents=True)
+        record.write_text("src/posture/x.py,sha256=abc,1\n")
+        system.accounts.calls.clear()
+        report = self._run(system, service={"transport": "streamable-http"})
+        assert _step(report, "service")["status"] == "changed"
+        assert ["systemctl", "restart", "crowdsentinel-posture.service"] in system.accounts.calls
+
+    def test_switching_back_to_stdio_removes_the_unit(self, system):
+        self._run(system, service={"transport": "streamable-http"})
+        report = self._run(system, service={"transport": "stdio"})
+        assert _step(report, "service")["status"] == "changed" and not system.layout.system_unit.exists()
+
+    def test_uninstall_removes_the_unit(self, system):
+        self._run(system, service={"transport": "streamable-http"})
+        report = run_setup(system.ctx(), SYSTEM_UNINSTALL_STEPS, only=frozenset({"remove_service"}), uninstall=True)
+        assert _step(report, "remove_service")["status"] == "changed" and not system.layout.system_unit.exists()
+
+    def test_the_http_entry_point_is_system_managed(self, system):
+        content = managed_files(system.layout)[system.layout.http_entry][0]
+        assert "CROWDSENTINEL_POSTURE_SYSTEM=1" in content and "--transport streamable-http" in content
+        assert "CROWDSENTINEL_POSTURE_OPERATOR" not in content
+
+
+def test_uv_lock_file_is_the_one_writable_exception(tmp_path):
+    """uv makes `.venv/.lock` 0666 whatever the umask; anything else writable is still refused."""
+    root = tmp_path / "checkout"
+    (root / ".venv" / "bin").mkdir(parents=True)
+    lock = root / ".venv" / ".lock"
+    lock.write_text("")
+    lock.chmod(0o666)
+    for path in (root, root / ".venv", root / ".venv" / "bin"):
+        path.chmod(0o755)
+    assert system_mode.checkout_problems(root, ME) == []
+    script = root / ".venv" / "bin" / "crowdsentinel"
+    script.write_text("#!/bin/sh\n")
+    script.chmod(0o666)
+    assert system_mode.checkout_problems(root, ME) and str(script) in system_mode.checkout_problems(root, ME)[0]
+    script.chmod(0o755)
+    (root / ".venv").chmod(0o777)
+    problems = system_mode.checkout_problems(root, ME)
+    assert problems and str(root / ".venv") in problems[0]
+
+
+def test_system_service_refuses_files_its_sandbox_cannot_read(system):
+    report = run_setup(
+        system.ctx(
+            service={
+                "transport": "streamable-http",
+                "host": "0.0.0.0",
+                "tls_cert_file": "/home/alice/c.pem",
+                "tls_key_file": "/etc/crowdsentinel/k.pem",
+            }
+        ),
+        SYSTEM_STEPS,
+        only=TestSystemService.ONLY,
+        skip=TestSystemService.SKIP,
+    )
+    step = _step(report, "service")
+    assert (
+        step["status"] == "failed" and "/home/alice/c.pem" in step["detail"] and "/etc/crowdsentinel" in step["detail"]
+    )

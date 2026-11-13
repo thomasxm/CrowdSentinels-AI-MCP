@@ -71,6 +71,16 @@ def python_version() -> str:
 CHECKOUT_SKIP = frozenset({".git", "__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache"})
 
 
+def _uv_lock(root: Path, path: Path, info: os.stat_result, owner: int) -> bool:
+    """uv creates `.venv/.lock` mode 0666 whatever the umask. It is an empty file uv only flocks,
+    never executed or imported, in a directory only root can change: writable content there is
+    harmless, so it is the one exception."""
+    if path != root / ".venv" / ".lock" or not stat.S_ISREG(info.st_mode) or info.st_uid != owner:
+        return False
+    parent = path.parent.lstat()
+    return parent.st_uid == owner and not parent.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+
+
 def checkout_problems(root: Path, owner: int, limit: int = 3) -> list[str]:
     """Root runs and builds code from the checkout, so nobody but root may be able to change it:
     every file and directory must be owned by root and not writable by group or others."""
@@ -82,7 +92,10 @@ def checkout_problems(root: Path, owner: int, limit: int = 3) -> list[str]:
             info = path.lstat()
             if stat.S_ISLNK(info.st_mode):
                 continue
-            if info.st_uid != owner or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+            writable = info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+            if writable and _uv_lock(root, path, info, owner):
+                writable = 0
+            if info.st_uid != owner or writable:
                 found.append(str(path))
                 if len(found) >= limit:
                     break
@@ -251,7 +264,10 @@ def writable_by_others(root: Path, owner: int) -> list[str]:
             info = path.lstat()
             if stat.S_ISLNK(info.st_mode):
                 continue
-            if info.st_uid != owner or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+            writable = info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+            if writable and _uv_lock(root, path, info, owner):
+                writable = 0
+            if info.st_uid != owner or writable:
                 found.append(str(path))
                 if len(found) >= 5:
                     return found

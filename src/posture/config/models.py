@@ -7,8 +7,9 @@ Defaults are behaviour, never organisation-specific values.
 from __future__ import annotations
 
 import ipaddress
+import os
 import re
-from typing import Literal
+from typing import Annotated, Literal
 from urllib.parse import urlsplit, urlunsplit
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -331,6 +332,114 @@ class StoresConfig(_Strict):
     elasticsearch: ElasticsearchStoreConfig = Field(default_factory=ElasticsearchStoreConfig)
 
 
+_SCOPE = r"^[a-z][a-z0-9:_.-]{0,63}$"
+
+
+class ServiceAuthConfig(_Strict):
+    """JWT bearer tokens for the HTTP transport (RS256 only). Tokens come from the organisation's
+    identity provider (`jwks_uri` or `public_key_file`), or, when neither is set, from
+    `crowdsentinel posture token create`, signed with a key setup keeps in `<home>/secrets`."""
+
+    issuer: str = Field(default="crowdsentinel-posture", min_length=1, max_length=512)
+    audience: str = Field(default="crowdsentinel-posture", min_length=1, max_length=512)
+    jwks_uri: str | None = None
+    public_key_file: str | None = None  # PEM public key of the token issuer
+    required_scopes: tuple[Annotated[str, Field(pattern=_SCOPE)], ...] = Field(default=("posture:read",), min_length=1)
+    max_token_lifetime_hours: int = Field(default=24, ge=1, le=720)  # tokens valid for longer are refused
+
+    @field_validator("jwks_uri")
+    @classmethod
+    def _https_jwks(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        parts = urlsplit(_store_url(value))
+        if parts.scheme != "https":
+            raise ValueError("jwks_uri must be https")
+        return value
+
+    @field_validator("public_key_file")
+    @classmethod
+    def _absolute_key(cls, value: str | None) -> str | None:
+        if value is not None and not (value.startswith("/") or value.startswith("~")):
+            raise ValueError("must be an absolute path (or start with ~)")
+        return value
+
+    @model_validator(mode="after")
+    def _one_source(self) -> ServiceAuthConfig:
+        if self.jwks_uri and self.public_key_file:
+            raise ValueError("give jwks_uri or public_key_file, not both")
+        return self
+
+    @property
+    def local_issuer(self) -> bool:
+        """Tokens are issued by `posture token create` with setup's signing key."""
+        return self.jwks_uri is None and self.public_key_file is None
+
+
+class ServiceConfig(_Strict):
+    """How the posture MCP server is reached (plan §12.1, §17.7). stdio: MCP clients start it, no
+    listener. streamable-http: a long-running service; it never starts without token auth, and
+    off loopback it never starts without TLS."""
+
+    transport: Literal["stdio", "streamable-http"] = "stdio"
+    host: str = "127.0.0.1"
+    port: int = Field(default=8001, ge=1, le=65535)  # the IR server defaults to 8000
+    path: str = Field(default="/mcp/", pattern=r"^/[a-z0-9/_-]{0,63}$")
+    tls_cert_file: str | None = None
+    tls_key_file: str | None = None
+    allowed_origins: tuple[str, ...] = ()  # browser origins allowed besides loopback (e.g. https://soc.corp.example)
+    auth: ServiceAuthConfig = Field(default_factory=ServiceAuthConfig)
+
+    @field_validator("host")
+    @classmethod
+    def _bind(cls, value: str) -> str:
+        normalised = canonical_ip(value) or canonical_name(value)
+        if normalised is None:
+            raise ValueError(f"invalid bind address {value!r}")
+        return normalised
+
+    @field_validator("allowed_origins")
+    @classmethod
+    def _origins(cls, values: tuple[str, ...]) -> tuple[str, ...]:
+        for value in values:
+            parts = urlsplit(value)
+            plain = not (parts.username or parts.password or parts.query or parts.fragment)
+            printable = all(ch.isprintable() and not ch.isspace() for ch in value)
+            if (
+                parts.scheme not in {"https", "http"}
+                or not parts.hostname
+                or parts.path not in {"", "/"}
+                or not (plain and printable)
+            ):
+                raise ValueError(f"{value!r} is not an origin (scheme://host[:port])")
+        return values
+
+    @field_validator("tls_cert_file", "tls_key_file")
+    @classmethod
+    def _absolute_tls(cls, value: str | None) -> str | None:
+        if value is not None and not (value.startswith("/") or value.startswith("~")):
+            raise ValueError("must be an absolute path (or start with ~)")
+        return value
+
+    @model_validator(mode="after")
+    def _tls_off_loopback(self) -> ServiceConfig:
+        if (self.tls_cert_file is None) != (self.tls_key_file is None):
+            raise ValueError("give both tls_cert_file and tls_key_file, or neither")
+        if self.transport != "stdio" and not _loopback(self.host) and self.tls_cert_file is None:
+            raise ValueError("an HTTP listener off loopback needs tls_cert_file and tls_key_file")
+        return self
+
+    @property
+    def tls(self) -> bool:
+        return self.tls_cert_file is not None
+
+    def hidden_from_system_sandbox(self) -> list[str]:
+        """Files the system unit must read that its ProtectHome=yes sandbox hides."""
+        wanted = (self.tls_cert_file, self.tls_key_file, self.auth.public_key_file)
+        hidden = ("/home/", "/root/", "/run/user/")
+        return [name for name in wanted if name and os.path.expanduser(name).startswith(hidden)]
+
+
 class PostureConfig(_Strict):
     """`posture.yaml`. Later phases extend this model; unknown sections are rejected until then."""
 
@@ -342,3 +451,4 @@ class PostureConfig(_Strict):
     tool_store: ToolStoreConfig = Field(default_factory=ToolStoreConfig)
     ir_bridge: IrBridgeConfig = Field(default_factory=IrBridgeConfig)
     stores: StoresConfig = Field(default_factory=StoresConfig)
+    service: ServiceConfig = Field(default_factory=ServiceConfig)

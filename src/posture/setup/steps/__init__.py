@@ -16,6 +16,7 @@ from src.posture.setup.steps.config import AnsibleConfigStep, ConfigStep, ScopeS
 from src.posture.setup.steps.generation import GenerationStep
 from src.posture.setup.steps.packages import CollectionsStep, PythonEnvStep
 from src.posture.setup.steps.removal import PurgeHomeStep, UnregisterClientsStep
+from src.posture.setup.steps.service import RemoveUserUnitStep, ServiceStep
 from src.posture.setup.steps.store import StoreStep
 from src.posture.setup.steps.system import Dirs, Preflight
 from src.posture.setup.steps.system_access import (
@@ -26,6 +27,7 @@ from src.posture.setup.steps.system_access import (
     SystemClientsStep,
 )
 from src.posture.setup.steps.system_mode import ServiceAccountStep, SystemPreflight, SystemVenvStep
+from src.posture.setup.steps.system_service import RemoveSystemUnitStep, SystemServiceStep
 
 STEPS: tuple[Step, ...] = (
     Preflight(),
@@ -39,21 +41,24 @@ STEPS: tuple[Step, ...] = (
     StoreStep(),
     SecretsStep(),
     IdentitiesStep(),
+    ServiceStep(),
     McpClientsStep(),
     DoctorStep(),
     GenerationStep(),
 )
 STEP_IDS = tuple(step.id for step in STEPS)
-UNINSTALL_STEPS: tuple[Step, ...] = (UnregisterClientsStep(), PurgeHomeStep())
+UNINSTALL_STEPS: tuple[Step, ...] = (UnregisterClientsStep(), RemoveUserUnitStep(), PurgeHomeStep())
 SYSTEM_STEPS: tuple[Step, ...] = (
     SystemPreflight(),
     ServiceAccountStep(),
     SystemVenvStep(),
     AccessStep(),
     ServiceHomeStep(),
+    SystemServiceStep(),
     SystemClientsStep(),
 )
 SYSTEM_UNINSTALL_STEPS: tuple[Step, ...] = (
+    RemoveSystemUnitStep(),
     UnregisterClientsStep(),
     RemoveAccessStep(),
     PurgeHomeStep(),

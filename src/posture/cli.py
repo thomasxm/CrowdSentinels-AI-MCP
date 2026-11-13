@@ -31,7 +31,7 @@ def register(subparsers: Any, output_parent: argparse.ArgumentParser) -> None:
     )
     posture.set_defaults(func=_print_help(posture))
     commands = posture.add_subparsers(
-        dest="posture_command", metavar="{setup,doctor,scope,inventory,check-access,holds,findings,tools}"
+        dest="posture_command", metavar="{setup,doctor,scope,inventory,check-access,holds,findings,tools,token}"
     )
 
     _register_setup(commands, output_parent)
@@ -77,6 +77,7 @@ def register(subparsers: Any, output_parent: argparse.ArgumentParser) -> None:
     holds_list.set_defaults(func=_cmd_holds_list)
 
     _register_findings(commands, output_parent)
+    _register_token(commands, output_parent)
 
     tools = commands.add_parser("tools", help="Pinned, hash-verified scanner binaries (tool store)")
     tools.set_defaults(func=_print_help(tools))
@@ -163,6 +164,49 @@ def _register_setup(commands: Any, output_parent: argparse.ArgumentParser) -> No
     )
     setup.add_argument("--skip-steps", type=_step_names, default=frozenset(), metavar="A,B", help="skip these steps")
     setup.set_defaults(func=_cmd_setup)
+
+
+def _register_token(commands: Any, output_parent: argparse.ArgumentParser) -> None:
+    token = commands.add_parser("token", help="Bearer tokens for the HTTP transport (administrators)")
+    token.set_defaults(func=_print_help(token))
+    sub = token.add_subparsers(dest="token_command", metavar="{create,revoke}")
+    create = sub.add_parser(
+        "create", parents=[output_parent], help="Issue a token (printed once; the ledger records who has it)"
+    )
+    create.add_argument("--subject", required=True, help="who the token is for (e.g. alice, soc-dashboard)")
+    create.add_argument("--lifetime", default="8h", help="e.g. 30m, 8h, 1d (default 8h; capped by posture.yaml)")
+    create.add_argument("--scope", action="append", default=[], help="scope (repeatable; default: the required ones)")
+    create.set_defaults(func=_cmd_token_create)
+    revoke = sub.add_parser("revoke", parents=[output_parent], help="Refuse a token from now on")
+    revoke.add_argument("jti", help="the token id (`token create` printed it; an identity provider's `jti` claim)")
+    revoke.add_argument("--expires-at", help="the token's expiry, for identity provider tokens (else kept for good)")
+    revoke.set_defaults(func=_cmd_token_revoke)
+
+
+def _cmd_token_create(args: argparse.Namespace) -> int:
+    refused = _administrator_only("token create")
+    if refused is not None:
+        return refused
+    actor = _actor()
+    return _run(
+        args,
+        "token",
+        lambda svc, ctx: svc.token_create(ctx, args.subject, args.lifetime, tuple(args.scope), actor),
+        lambda _data: True,
+    )
+
+
+def _cmd_token_revoke(args: argparse.Namespace) -> int:
+    refused = _administrator_only("token revoke")
+    if refused is not None:
+        return refused
+    actor = _actor()
+    return _run(
+        args,
+        "token_revoke",
+        lambda svc, ctx: svc.token_revoke(ctx, args.jti, actor, args.expires_at),
+        lambda _data: True,
+    )
 
 
 def _register_findings(commands: Any, output_parent: argparse.ArgumentParser) -> None:

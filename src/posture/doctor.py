@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import importlib.metadata
 import importlib.util
+import os
 import sqlite3
 import stat
 import sys
@@ -348,6 +349,39 @@ def _elasticsearch(ctx: ServiceContext) -> Check:
     return Check("elasticsearch", OK, f"Elasticsearch {cluster}: templates and ILM current, writer key can write")
 
 
+def _service(ctx: ServiceContext) -> Check:
+    try:
+        service = load_posture_config(ctx.home).config.service
+    except ConfigError as exc:
+        return Check("service", FAIL, str(exc))
+    if service.transport == "stdio":
+        return Check("service", OK, "stdio: MCP clients start the server; no network listener")
+    from src.posture.auth import AuthError, verification_key
+
+    try:
+        verification_key(ctx.home, service.auth)
+    except AuthError as exc:
+        return Check("service", FAIL, f"{exc}: the HTTP server refuses to start without it")
+    for name in (service.tls_cert_file, service.tls_key_file):
+        if name and not os.access(Path(name).expanduser(), os.R_OK):
+            return Check("service", FAIL, f"{name} is not readable by the posture user")
+    hidden = service.hidden_from_system_sandbox()
+    if hidden and not pins_honoured():
+        return Check(
+            "service",
+            FAIL,
+            f"the system service's sandbox hides {', '.join(hidden)}: move them under /etc/crowdsentinel",
+        )
+    key = Path(service.tls_key_file).expanduser() if service.tls_key_file else None
+    if key is not None and key.stat().st_mode & 0o077:
+        return Check("service", WARN, f"{key} is readable by others: chmod 600 it")
+    scheme = "https" if service.tls else "http"
+    issuer = "local signing key (`posture token create`)" if service.auth.local_issuer else "identity provider"
+    return Check(
+        "service", OK, f"{scheme}://{service.host}:{service.port}{service.path}, RS256 tokens from the {issuer}"
+    )
+
+
 CHECKS: tuple[Callable[[ServiceContext], Check], ...] = (
     _python,
     _posture_extra,
@@ -365,6 +399,7 @@ CHECKS: tuple[Callable[[ServiceContext], Check], ...] = (
     _generation,
     _findings_store,
     _elasticsearch,
+    _service,
     _ledger,
     _remediation,
 )

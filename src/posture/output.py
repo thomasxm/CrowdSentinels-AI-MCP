@@ -251,6 +251,21 @@ def _findings_sync_table(data: dict[str, Any]) -> str:
     return _key_values(rows + ([("hint", data["hint"])] if data.get("hint") else []))
 
 
+def _token_table(data: dict[str, Any]) -> str:
+    rows = [(k, data[k]) for k in ("subject", "scopes", "expires_at", "jti")] + [("token", data["token"])]
+    return _key_values(rows)
+
+
+def _token_summary(data: dict[str, Any]) -> str:
+    head = f"Token for {data['subject']} ({' '.join(data['scopes'])}), expires {data['expires_at']}, jti {data['jti']}"
+    return f"{head}\n{data['token']}"
+
+
+def _token_revoke_summary(data: dict[str, Any]) -> str:
+    until = f"until it expires at {data['expires_at']}" if data["expires_at"] else "for good (expiry unknown)"
+    return f"Token {data['jti']} revoked at {data['revoked_at']}, {until} ({data['revoked']} on the list)"
+
+
 def _findings_sync_summary(data: dict[str, Any]) -> str:
     return f"Findings sync: {_store_line(data)}"
 
@@ -408,6 +423,8 @@ _RENDERERS: dict[str, dict[str, Renderer]] = {
     "holds": {"table": _holds_table, "summary": _holds_summary},
     "findings_import": {"table": _findings_import_table, "summary": _findings_import_summary},
     "findings_sync": {"table": _findings_sync_table, "summary": _findings_sync_summary},
+    "token": {"table": _token_table, "summary": _token_summary},
+    "token_revoke": {"table": lambda d: _key_values(list(d.items())), "summary": _token_revoke_summary},
     "findings": {"table": _findings_table, "summary": _findings_summary},
     "finding": {"table": _finding_table, "summary": _finding_summary},
     "tools": {"table": _tools_table, "summary": _tools_summary},

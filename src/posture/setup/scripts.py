@@ -90,6 +90,14 @@ def _entries(layout: SystemLayout) -> dict[Path, tuple[str, int]]:
             ),
             SCRIPT_MODE,
         ),
+        layout.http_entry: (
+            _entry(
+                layout,
+                f"Posture MCP server over HTTP as {layout.account}, started by systemd ({layout.system_unit}).",
+                f"exec env -i {admin_env} {venv}/crowdsentinel-posture-mcp-server --transport streamable-http\n",
+            ),
+            SCRIPT_MODE,
+        ),
         layout.admin_entry: (
             _entry(
                 layout,

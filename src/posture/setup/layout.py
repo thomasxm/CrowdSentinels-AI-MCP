@@ -29,6 +29,7 @@ class SystemLayout:
     sbin_dir: Path = Path("/usr/local/sbin")
     sudoers_dir: Path = Path("/etc/sudoers.d")
     log_dir: Path = Path("/var/log/crowdsentinel")
+    systemd_dir: Path = Path("/etc/systemd/system")
     account: str = "crowdsentinel"
     operators_group: str = "crowdsentinel-posture"
     root_uid: int = field(default=0)  # owner of everything under prefix; tests run as themselves
@@ -60,6 +61,14 @@ class SystemLayout:
     @property
     def admin_entry(self) -> Path:
         return self.libexec / "posture-admin"
+
+    @property
+    def http_entry(self) -> Path:
+        return self.libexec / "posture-http"
+
+    @property
+    def system_unit(self) -> Path:
+        return self.systemd_dir / "crowdsentinel-posture.service"
 
     @property
     def admin_wrapper(self) -> Path:
