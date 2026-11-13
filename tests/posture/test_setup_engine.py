@@ -439,6 +439,9 @@ class TestCli:
             (("--steps", ""), "name at least one step"),
             (("--mode", "system"), "system mode"),
             (("--answers", "/nonexistent/answers.yaml"), "file not found"),
+            (("--rollback",), "nothing to roll back to"),
+            (("--rollback", "--upgrade"), "not allowed with argument"),
+            (("--uninstall", "--rollback"), "not allowed with argument"),
         ],
     )
     def test_usage_errors_exit_2(self, tmp_path, cli_answers, args, message):

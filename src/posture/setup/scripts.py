@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from src.posture.generations import SYSTEM_ENV
 from src.posture.home import ENV_HOME
 from src.posture.setup.layout import MANAGED_HEADER, SystemLayout
 
@@ -45,6 +46,7 @@ def _clean_env(layout: SystemLayout, *, operator: bool) -> str:
         "LANG=C.UTF-8",
         "PYTHONNOUSERSITE=1",
         "PYTHONSAFEPATH=1",
+        f"{SYSTEM_ENV}=1",  # the root-owned package is the trust root: rollback pins in the home are ignored
         *([f"{OPERATOR_ENV}=1"] if operator else []),
     ]
     return " ".join(names) + ' ${SUDO_USER:+SUDO_USER="$SUDO_USER"}'

@@ -9,7 +9,7 @@ from __future__ import annotations
 import ipaddress
 import re
 from typing import Literal
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -244,6 +244,93 @@ class IrBridgeConfig(_Strict):
         return self
 
 
+_ENV_NAME = r"^[A-Z][A-Z0-9_]{0,63}$"
+
+
+def _store_url(value: str) -> str:
+    """https, or http to a loopback address only (a local development cluster); no credentials,
+    query or fragment, because URLs end up in logs and reports. Returned rebuilt from its parts."""
+    if any(ch.isspace() or not ch.isprintable() for ch in value):
+        raise ValueError("store URLs must not contain whitespace or control characters")
+    parts = urlsplit(value)
+    if parts.scheme not in {"https", "http"} or not parts.hostname:
+        raise ValueError(f"{value!r} is not an http(s) URL")
+    if parts.username or parts.password or parts.query or parts.fragment:
+        raise ValueError("store URLs must not carry credentials, a query or a fragment")
+    if parts.scheme == "http" and not _loopback(parts.hostname):
+        raise ValueError(f"{value!r}: plain http is allowed only to a loopback address; use https")
+    try:
+        _ = parts.port  # raises ValueError for a port that is not a number in range
+    except ValueError as exc:
+        raise ValueError(f"{value!r}: invalid port") from exc
+    return urlunsplit((parts.scheme, parts.netloc, parts.path.rstrip("/"), "", ""))
+
+
+# Index prefixes that name other products' data: posture's roles must never cover them.
+RESERVED_INDEX_PREFIXES = frozenset(
+    {"logs", "metrics", "traces", "synthetics", "profiling", "security", "apm", "kibana", "elastic", "fleet"}
+    | {f"{beat}beat" for beat in ("file", "winlog", "audit", "packet", "metric", "heart", "function")}
+)
+
+
+def _loopback(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+class StoreRetention(_Strict):
+    findings_days: int = Field(default=365, ge=1, le=3650)
+
+
+class ElasticsearchStoreConfig(_Strict):
+    """Findings in Elasticsearch data streams (plan §8.5), next to the local store, which stays the
+    source of truth. Hosts are URLs (not secrets); the API key is read from a file at use."""
+
+    enabled: bool = False
+    hosts: tuple[str, ...] = ()
+    hosts_env: str | None = Field(default=None, pattern=_ENV_NAME)  # e.g. ELASTICSEARCH_HOSTS, comma-separated
+    ca_cert: str | None = None  # PEM bundle for the cluster's CA; null = the system trust store
+    api_key_file: str | None = None  # the writer key (encoded API key), 0600, owned by the posture user
+    index_prefix: str = Field(default="crowdsentinel-posture", pattern=r"^[a-z][a-z0-9-]{0,40}[a-z0-9]$")
+    timeout_seconds: int = Field(default=30, ge=1, le=600)
+    retention: StoreRetention = Field(default_factory=StoreRetention)
+
+    @field_validator("hosts")
+    @classmethod
+    def _urls(cls, values: tuple[str, ...]) -> tuple[str, ...]:
+        return tuple(_store_url(value) for value in values)
+
+    @field_validator("index_prefix")
+    @classmethod
+    def _own_prefix(cls, value: str) -> str:
+        if value.split("-")[0] in RESERVED_INDEX_PREFIXES:
+            raise ValueError(f"index_prefix {value!r} would overlap another product's indices")
+        return value
+
+    @field_validator("ca_cert", "api_key_file")
+    @classmethod
+    def _absolute(cls, value: str | None) -> str | None:
+        if value is not None and not (value.startswith("/") or value.startswith("~")):
+            raise ValueError("must be an absolute path (or start with ~)")
+        return value
+
+    @model_validator(mode="after")
+    def _reachable(self) -> ElasticsearchStoreConfig:
+        if self.enabled and not (self.hosts or self.hosts_env):
+            raise ValueError("an enabled store needs hosts or hosts_env")
+        if self.enabled and self.api_key_file is None:
+            raise ValueError("an enabled store needs api_key_file (the writer key)")
+        return self
+
+
+class StoresConfig(_Strict):
+    elasticsearch: ElasticsearchStoreConfig = Field(default_factory=ElasticsearchStoreConfig)
+
+
 class PostureConfig(_Strict):
     """`posture.yaml`. Later phases extend this model; unknown sections are rejected until then."""
 
@@ -254,3 +341,4 @@ class PostureConfig(_Strict):
     remediation: RemediationConfig = Field(default_factory=RemediationConfig)
     tool_store: ToolStoreConfig = Field(default_factory=ToolStoreConfig)
     ir_bridge: IrBridgeConfig = Field(default_factory=IrBridgeConfig)
+    stores: StoresConfig = Field(default_factory=StoresConfig)

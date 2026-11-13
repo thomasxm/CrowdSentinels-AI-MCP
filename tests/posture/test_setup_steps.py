@@ -55,6 +55,7 @@ def env(tmp_path, mirror, write_yaml, make_scope):  # noqa: F811 - pytest fixtur
         home = tmp_path / "ph"
         user = user_home
         scope_file = scope
+        release_lock = lock
         calls: list[list[str]] = []
         failing_adds = 0  # the next N add-json calls fail (as the real CLI can)
 
@@ -65,7 +66,9 @@ def env(tmp_path, mirror, write_yaml, make_scope):  # noqa: F811 - pytest fixtur
             }
             return write_yaml(tmp_path / "operator" / "setup.answers.yaml", data)
 
-        def ctx(self, check: bool = False, claude: bool = False, lock_override=None, **posture) -> SetupContext:
+        def ctx(
+            self, check: bool = False, claude: bool = False, lock_override=None, lock_request=None, **posture
+        ) -> SetupContext:
             path = self.answers(**posture)
             environ = {"HOME": str(user_home), "CROWDSENTINEL_POSTURE_HOME": str(self.home)}
             settings = resolve_settings(load_answers(path), answers_dir=path.parent, env=environ)
@@ -80,6 +83,7 @@ def env(tmp_path, mirror, write_yaml, make_scope):  # noqa: F811 - pytest fixtur
                 check=check,
                 actor="tester@controller",
                 lock=lock_override or lock,
+                lock_request=lock_request,
                 which=which,
                 run=self.fake_run,
             )

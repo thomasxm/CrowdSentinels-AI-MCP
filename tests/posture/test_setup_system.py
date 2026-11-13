@@ -18,6 +18,7 @@ from pathlib import Path
 
 import pytest
 
+from src.posture.errors import ConfigError
 from src.posture.setup import answers as answers_module
 from src.posture.setup.answers import load_answers, resolve_settings
 from src.posture.setup.engine import EXIT_MANUAL, EXIT_PREFLIGHT, SetupContext, run_setup
@@ -89,7 +90,9 @@ def system(tmp_path, monkeypatch):
     # this worktree is the developer's (umask 002); the ownership check has its own test below
     monkeypatch.setattr(system_mode, "checkout_problems", lambda root, owner: [])
 
-    def ctx(check: bool = False, operators=("alice",), purge: bool = False, **posture) -> SetupContext:
+    def ctx(
+        check: bool = False, operators=("alice",), purge: bool = False, lock_request=None, **posture
+    ) -> SetupContext:
         data = {"setup_version": 1, "install": {"mode": "system", "operators": list(operators)}, "posture": posture}
         settings = resolve_settings(
             answers_module.Answers.model_validate(data),
@@ -98,7 +101,12 @@ def system(tmp_path, monkeypatch):
             purge=purge,
         )
         return SetupContext.create(
-            settings, check=check, actor="root@controller", run=accounts.run, which=lambda name: f"/usr/bin/{name}"
+            settings,
+            check=check,
+            actor="root@controller",
+            run=accounts.run,
+            which=lambda name: f"/usr/bin/{name}",
+            lock_request=lock_request,
         )
 
     return type("System", (), {"layout": layout, "accounts": accounts, "ctx": staticmethod(ctx)})
@@ -186,6 +194,25 @@ class TestAccess:
         )
         assert again["changed"] == 0
 
+    def test_temp_files_a_killed_run_left_are_removed(self, system):
+        self._converge_account(system)
+        steps = {"only": frozenset({"service_account", "access"}), "skip": frozenset({"system_venv"})}
+        assert run_setup(system.ctx(), SYSTEM_STEPS, **steps)["exit_code"] == 0
+        layout = system.layout
+        stale = [
+            layout.sudoers.with_name(".crowdsentinel-posture.ab12cd_3.part"),
+            layout.cli_entry.with_name(".posture-cli.zz99yy00.part"),
+        ]
+        for path in stale:
+            path.write_text("half written")
+        unrelated = layout.sudoers.with_name(".someone-else.ab12cd_3.part")
+        unrelated.write_text("not ours")
+        check = run_setup(system.ctx(check=True), SYSTEM_STEPS, **steps)
+        assert {c["target"] for c in _step(check, "access")["changes"]} == {str(p) for p in stale}
+        report = run_setup(system.ctx(), SYSTEM_STEPS, **steps)
+        assert _step(report, "access")["status"] == "changed" and not any(p.exists() for p in stale)
+        assert unrelated.exists(), "only temp copies of files setup manages are removed"
+
     def test_a_rejected_sudoers_file_is_never_installed(self, system):
         self._converge_account(system)
         system.accounts.visudo_rc = 1
@@ -221,9 +248,9 @@ class TestServiceHome:
         system.layout.admin_entry.parent.mkdir(parents=True)
         system.layout.admin_entry.write_text("#!/bin/sh\n")
 
-    def _run(self, system, check=False):
+    def _run(self, system, check=False, lock_request=None):
         return run_setup(
-            system.ctx(check=check, scope_file="/etc/crowdsentinel/scope.yaml"),
+            system.ctx(check=check, scope_file="/etc/crowdsentinel/scope.yaml", lock_request=lock_request),
             SYSTEM_STEPS,
             only=frozenset({"service_home"}),
             skip=frozenset({"preflight", "service_account", "system_venv", "access"}),
@@ -253,6 +280,22 @@ class TestServiceHome:
         delegated = load_answers(Path("-"), system.accounts.inputs[0].encode())
         assert delegated.install.mode == "user" and delegated.posture.scope_file == "/etc/crowdsentinel/scope.yaml"
         assert delegated.posture.mcp_clients == ("none",)
+
+    def test_upgrade_is_passed_to_the_service_account(self, system):
+        self._prepared(system)
+        system.accounts.delegate_reports = [(0, _report(("generation", "ok", "", [])))]
+        report = self._run(system, lock_request="upgrade")
+        assert _step(report, "service_home")["status"] == "ok", report
+        runuser = [call for call in system.accounts.calls if call[0] == "runuser"]
+        assert runuser and all(call[-1] == "--upgrade" for call in runuser)
+
+    def test_rollback_is_refused_in_system_mode(self, system):
+        with pytest.raises(ConfigError, match="system mode rolls back the package"):
+            system.ctx(lock_request="rollback")
+
+    def test_entry_points_mark_system_mode_so_home_pins_are_ignored(self, system):
+        for entry in (system.layout.cli_entry, system.layout.mcp_entry, system.layout.admin_entry):
+            assert "CROWDSENTINEL_POSTURE_SYSTEM=1" in managed_files(system.layout)[entry][0]
 
     def test_manual_items_in_the_home_surface_as_manual(self, system):
         self._prepared(system)

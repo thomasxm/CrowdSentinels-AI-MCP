@@ -41,6 +41,41 @@ class TestLedgerIntegrity:
         head_path(path).unlink()
         assert "anchor missing" in verify_ledger(path).error
 
+    def test_an_append_killed_before_its_anchor_is_accepted_and_repaired(self, tmp_path):
+        path = tmp_path / "ledger.jsonl"
+        for n in range(2):
+            append_entry(path, actor="a", action="x", subject="s", detail={"n": n})
+        anchor = head_path(path).read_bytes()
+        append_entry(path, actor="a", action="x", subject="s", detail={"n": 2})
+        head_path(path).write_bytes(anchor)  # as if killed between the entry and its anchor
+        assert verify_ledger(path).ok and verify_ledger(path).entries == 3
+        append_entry(path, actor="a", action="x", subject="s", detail={"n": 3})
+        assert json.loads(head_path(path).read_bytes())["entries"] == 4 and verify_ledger(path).entries == 4
+
+    def test_a_first_append_killed_before_its_anchor_is_accepted(self, tmp_path):
+        path = tmp_path / "ledger.jsonl"
+        append_entry(path, actor="a", action="x", subject="s", detail={})
+        head_path(path).write_text('{"entries": 0, "sha256": "' + "0" * 64 + '"}')
+        assert verify_ledger(path).ok
+
+    def test_a_torn_last_line_is_ignored_then_cut(self, tmp_path):
+        path = tmp_path / "ledger.jsonl"
+        append_entry(path, actor="a", action="x", subject="s", detail={})
+        with path.open("ab") as handle:
+            handle.write(b'{"ts": "2026-11-13T00:00')  # killed mid-write: no newline
+        assert verify_ledger(path).ok and verify_ledger(path).entries == 1
+        append_entry(path, actor="a", action="x", subject="s", detail={"n": 1})
+        assert verify_ledger(path).entries == 2 and b'2026-11-13T00:00"' not in path.read_bytes()
+
+    def test_an_anchor_two_entries_behind_is_damage(self, tmp_path):
+        path = tmp_path / "ledger.jsonl"
+        append_entry(path, actor="a", action="x", subject="s", detail={})
+        anchor = head_path(path).read_bytes()
+        for n in range(2):
+            append_entry(path, actor="a", action="x", subject="s", detail={"n": n})
+        head_path(path).write_bytes(anchor)
+        assert not verify_ledger(path).ok
+
     def test_non_utf8_bytes_are_reported_not_raised(self, tmp_path):
         path = tmp_path / "ledger.jsonl"
         path.write_bytes(b"\xff\xfe\n")

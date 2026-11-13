@@ -158,3 +158,21 @@ def test_check_with_an_ir_only_venv_reports_pending_json(tmp_path):
     report = json.loads(result.stdout)
     assert report["steps"][0]["id"] == "python_env" and report["steps"][0]["status"] == "pending"
     assert not (root / "detection-rules").exists() and not (tmp_path / "ph").exists()
+
+
+@pytest.mark.parametrize("flag", ["--rollback", "--upgrade"])
+def test_rollback_and_upgrade_reach_the_engine(tmp_path, flag):
+    root = _bare_checkout(tmp_path, {"crowdsentinel": 'echo "ARGS $*"', "python": "exit 0"})
+    if shutil.which("uv") is None:
+        pytest.skip("needs uv on PATH")
+    env = {**os.environ, "HOME": str(tmp_path / "user"), "CROWDSENTINEL_POSTURE_HOME": str(tmp_path / "ph")}
+    result = subprocess.run(
+        ["bash", str(root / "setup.sh"), "--only", "posture", "--non-interactive", "--check", flag],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env=env,
+        stdin=subprocess.DEVNULL,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.strip() == f"ARGS posture setup -o summary --non-interactive {flag} --check"

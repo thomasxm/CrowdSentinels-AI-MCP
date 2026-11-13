@@ -11,8 +11,9 @@ import sys
 from pathlib import Path
 
 from src.posture.home import ensure_private_dir
+from src.posture.ledger import locked_ledger
 from src.posture.setup.engine import Change, SetupContext, Step, StepError
-from src.posture.setup.files import atomic_write, read_regular
+from src.posture.setup.files import atomic_write, is_ledger_temp, is_setup_temp, read_regular
 from src.posture.setup.steps._common import PRIVATE_DIR, chmod_nofollow, owned_problem
 
 MIN_PYTHON = (3, 11)  # controller floor of the ansible-core range in the posture extra
@@ -24,6 +25,8 @@ BINARIES["ssh-keygen"] = BINARIES["ssh"]
 HOME_DIRS = ("config", "state", "runs", "tool-store", "cache", "logs", "secrets", "ansible", "ssh")
 HOME_MARKER = ".posture-home"  # identifies a posture home; uninstall --purge removes nothing without it
 HOME_MARKER_TEXT = b"CrowdSentinel posture home (written by setup; `setup --uninstall --purge` checks for it)\n"
+NOT_SCANNED = frozenset({"tool-store", "runs", "collections"})  # managed by their own locks, or not ours
+MAX_STALE = 200
 
 
 def controller() -> tuple[str, str]:
@@ -99,11 +102,37 @@ class Dirs(Step):
         marker = ctx.home.root / HOME_MARKER
         if read_regular(marker) != HOME_MARKER_TEXT:
             changes.append(Change("write_marker", str(marker), "marks this directory as a posture home"))
+        changes += [Change("remove_temp", str(p), "left by an interrupted run") for p in self._stale(ctx)]
         return tuple(changes)
 
+    def _stale(self, ctx: SetupContext) -> list[Path]:
+        """atomic_write temp files a killed run left in the home (never followed through links)."""
+        if not ctx.home.root.is_dir():
+            return []
+        found = []
+        for directory, dirnames, filenames in os.walk(ctx.home.root, followlinks=False):
+            dirnames[:] = [name for name in dirnames if name not in NOT_SCANNED]
+            found += [Path(directory) / name for name in filenames if is_setup_temp(name) or is_ledger_temp(name)]
+            if len(found) >= MAX_STALE:
+                break
+        return sorted(found)[:MAX_STALE]
+
+    def _remove_temps(self, ctx: SetupContext, paths: list[Path]) -> None:
+        """Our run lock covers atomic_write's temps; the ledger lock covers the others."""
+        for path in (p for p in paths if is_setup_temp(p.name)):
+            path.unlink(missing_ok=True)
+        ledger_temps = [p for p in paths if is_ledger_temp(p.name)]
+        if ledger_temps:
+            with locked_ledger(ctx.home.ledger_file):
+                for path in ledger_temps:
+                    path.unlink(missing_ok=True)
+
     def apply(self, ctx: SetupContext, changes: tuple[Change, ...]) -> None:
+        self._remove_temps(ctx, [Path(c.target) for c in changes if c.action == "remove_temp"])
         for change in changes:
             path = Path(change.target)
+            if change.action == "remove_temp":
+                continue
             if change.action == "write_marker":
                 atomic_write(path, HOME_MARKER_TEXT)
                 continue

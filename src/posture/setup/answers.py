@@ -78,6 +78,19 @@ class ToolsAnswers(_Strict):
         return self
 
 
+class StoreAnswers(_Strict):
+    """posture.yaml `stores.elasticsearch`, plus the admin key setup uses once and never copies."""
+
+    enabled: bool | None = None
+    hosts: tuple[str, ...] | None = None
+    hosts_env: str | None = None
+    ca_cert: str | None = None
+    writer_api_key_file: str | None = None  # the runtime key; it stays where the operator put it
+    admin_api_key_file: str | None = None  # templates, ILM and roles; read by setup only
+    index_prefix: str | None = None
+    retention_findings_days: int | None = None
+
+
 class PostureAnswers(_Strict):
     home: str | None = None
     scope_file: str | None = None
@@ -85,6 +98,7 @@ class PostureAnswers(_Strict):
     remediation_enabled: bool | None = None
     ssh: SshAnswers = Field(default_factory=SshAnswers)
     tools: ToolsAnswers = Field(default_factory=ToolsAnswers)
+    store: StoreAnswers = Field(default_factory=StoreAnswers)
     mcp_clients: tuple[Literal["claude-code", "claude-desktop", "none"], ...] | None = None
 
 
@@ -139,6 +153,7 @@ class Settings:
     purge: bool = False  # uninstall only: also remove <home>
     layout: SystemLayout = SystemLayout()  # system mode only
     operators: tuple[str, ...] = ()  # system mode: members of the operators group
+    store_admin_key_file: Path | None = None  # Elasticsearch admin key: setup reads it, nothing stores it
 
 
 def _path(raw: str | None, base: Path) -> Path | None:
@@ -158,7 +173,21 @@ def _overrides(answers: Answers, base: Path) -> tuple[tuple[tuple[str, ...], Any
         wanted.append((("tool_store", "mirror"), posture.tools.mirror))
     if answers.network.ca_bundle is not None:
         wanted.append((("tool_store", "ca_bundle"), str(_path(answers.network.ca_bundle, base))))
-    return tuple(wanted)
+    return tuple(wanted) + _store_overrides(posture.store, base)
+
+
+def _store_overrides(store: StoreAnswers, base: Path) -> tuple[tuple[tuple[str, ...], Any], ...]:
+    prefix = ("stores", "elasticsearch")
+    values: list[tuple[tuple[str, ...], Any]] = [
+        (prefix + ("enabled",), store.enabled),
+        (prefix + ("hosts",), store.hosts),
+        (prefix + ("hosts_env",), store.hosts_env),
+        (prefix + ("index_prefix",), store.index_prefix),
+        (prefix + ("retention", "findings_days"), store.retention_findings_days),
+    ]
+    for key, raw in (("ca_cert", store.ca_cert), ("api_key_file", store.writer_api_key_file)):
+        values.append((prefix + (key,), str(_path(raw, base)) if raw is not None else None))
+    return tuple((key, value) for key, value in values if value is not None)
 
 
 def _home(answers: Answers, base: Path, env: Mapping[str, str], user_home: Path) -> PostureHome:
@@ -208,7 +237,30 @@ def resolve_settings(
         purge=purge,
         layout=layout,
         operators=answers.install.operators or (),
+        store_admin_key_file=_path(answers.posture.store.admin_api_key_file, base),
     )
+
+
+def _delegated_store(overrides: dict[tuple[str, ...], Any], admin: Path | None) -> dict[str, Any]:
+    names = {
+        "enabled": "enabled",
+        "hosts": "hosts",
+        "hosts_env": "hosts_env",
+        "ca_cert": "ca_cert",
+        "api_key_file": "writer_api_key_file",
+        "index_prefix": "index_prefix",
+    }
+    store: dict[str, Any] = {
+        answer: list(value) if isinstance(value, tuple) else value
+        for key, answer in names.items()
+        if (value := overrides.get(("stores", "elasticsearch", key))) is not None
+    }
+    retention = overrides.get(("stores", "elasticsearch", "retention", "findings_days"))
+    if retention is not None:
+        store["retention_findings_days"] = retention
+    if admin is not None:  # a path: the service account reads the file (the operator lends it once)
+        store["admin_api_key_file"] = str(admin)
+    return store
 
 
 def delegated_answers(settings: Settings) -> str:
@@ -221,6 +273,9 @@ def delegated_answers(settings: Settings) -> str:
     posture: dict[str, Any] = {"mcp_clients": ["none"], "tools": tools}
     if settings.scope_file is not None:
         posture["scope_file"] = str(settings.scope_file)
+    store = _delegated_store(overrides, settings.store_admin_key_file)
+    if store:
+        posture["store"] = store
     if ("inventory", "sources") in overrides:
         posture["inventory_sources"] = list(overrides[("inventory", "sources")])
     if ("remediation", "enabled") in overrides:

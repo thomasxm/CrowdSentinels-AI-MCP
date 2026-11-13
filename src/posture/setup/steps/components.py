@@ -13,7 +13,7 @@ from src.posture.home import ensure_private_dir
 from src.posture.setup.engine import Change, SetupContext, Step, StepError
 from src.posture.setup.files import atomic_write, read_regular
 from src.posture.setup.steps._common import PRIVATE_DIR, PRIVATE_FILE, chmod_nofollow, owned_problem
-from src.posture.toolstore.lockfile import Lockfile, load_lockfile
+from src.posture.toolstore.lockfile import Lockfile
 from src.posture.toolstore.store import ToolStore, controller_platform
 
 KEYGEN_HINT = "install openssh-client (Debian/Ubuntu) or openssh-clients (EL)"
@@ -26,7 +26,7 @@ class ToolStoreStep(Step):
     requires = ("dirs", "config")
 
     def _lock(self, ctx: SetupContext) -> Lockfile:
-        return ctx.lock or load_lockfile()
+        return ctx.active_lock
 
     def skip_reason(self, ctx: SetupContext) -> str | None:
         if platform.system() != "Linux":
@@ -54,7 +54,11 @@ class ToolStoreStep(Step):
         changes = []
         for tool_id in self._wanted(ctx, lock):
             status = states[tool_id]
-            if status.state == "installed" or (status.state == "not_for_platform" and not explicit):
+            if status.state == "installed":
+                if not store.current_matches(tool_id):
+                    changes.append(Change("point_current", tool_id, f"{status.version} (already installed)"))
+                continue
+            if status.state == "not_for_platform" and not explicit:
                 continue
             if status.state in {"missing", "tampered"}:
                 note = " (replacing a tampered copy)" if status.state == "tampered" else ""
@@ -66,7 +70,7 @@ class ToolStoreStep(Step):
     def apply(self, ctx: SetupContext, changes: tuple[Change, ...]) -> None:
         from src.posture.service import ServiceContext, tools_install
 
-        service_ctx = ServiceContext(home=ctx.home, now=ctx.now, lock=ctx.lock)
+        service_ctx = ServiceContext(home=ctx.home, now=ctx.now, lock=ctx.active_lock)
         result = tools_install(service_ctx, tuple(change.target for change in changes), ctx.actor)
         failed = [r for r in result["results"] if r["result"] not in {"installed", "already_installed"}]
         if failed:

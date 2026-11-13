@@ -11,6 +11,7 @@ from typing import Any
 import yaml
 
 from src.posture.config.loader import load_posture_config, parse_posture_config, parse_scope, read_limited
+from src.posture.config.models import PostureConfig
 from src.posture.errors import ConfigError, LedgerError
 from src.posture.ledger import read_entries, recorded_scope_sha
 from src.posture.scope import ScopeGuard, ScopeStatus
@@ -79,6 +80,19 @@ class ConfigStep(Step):
 
     def describe(self, ctx: SetupContext) -> str:
         return f"{ctx.home.posture_file} valid (tenant {load_posture_config(ctx.home).config.tenant})"
+
+
+def planned_config(ctx: SetupContext) -> PostureConfig:
+    """posture.yaml as this run leaves it: the installed file, or in check mode the answers applied
+    to it (nothing is written in check mode, so later steps plan against what would be)."""
+    if ctx.check:
+        content = ConfigStep()._desired(ctx)
+        if content is not None:
+            return parse_posture_config(content, ctx.home.posture_file)[1]
+    try:
+        return load_posture_config(ctx.home).config
+    except ConfigError as exc:
+        raise StepError(str(exc)) from exc
 
 
 class ScopeStep(Step):

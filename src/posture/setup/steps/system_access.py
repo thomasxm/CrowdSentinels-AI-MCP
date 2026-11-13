@@ -21,7 +21,7 @@ from pathlib import Path
 from src.posture.errors import PostureError
 from src.posture.setup.answers import delegated_answers
 from src.posture.setup.engine import Change, SetupContext, Step, StepError
-from src.posture.setup.files import read_regular
+from src.posture.setup.files import is_setup_temp, read_regular
 from src.posture.setup.layout import MANAGED_HEADER, SystemLayout
 from src.posture.setup.scripts import managed_files
 from src.posture.setup.steps.system_mode import lookup_user
@@ -35,6 +35,13 @@ def _state(path: Path, layout: SystemLayout) -> tuple[bytes | None, int | None]:
         return read_regular(path, owner=layout.root_uid), stat.S_IMODE(path.lstat().st_mode)
     except FileNotFoundError:
         return None, None
+
+
+def _stale_temps(path: Path) -> list[Path]:
+    """Temp copies of `path` a killed run left beside it (`.<name>.<random>.part`)."""
+    if not path.parent.is_dir():
+        return []
+    return sorted(p for p in path.parent.glob(f".{path.name}.*.part") if is_setup_temp(p.name))
 
 
 class AccessStep(Step):
@@ -51,6 +58,8 @@ class AccessStep(Step):
                 changes.append(Change("create", str(path), oct(mode)))
             elif current != content.encode() or current_mode != mode:
                 changes.append(Change("update", str(path), oct(mode)))
+            for stale in _stale_temps(path):
+                changes.append(Change("remove_temp", str(stale), "left by an interrupted setup run"))
         return tuple(changes)
 
     def _install(self, ctx: SetupContext, path: Path, content: str, mode: int) -> None:
@@ -74,6 +83,9 @@ class AccessStep(Step):
     def apply(self, ctx: SetupContext, changes: tuple[Change, ...]) -> None:
         files = managed_files(ctx.settings.layout)
         for change in changes:
+            if change.action == "remove_temp":
+                Path(change.target).unlink(missing_ok=True)
+                continue
             content, mode = files[Path(change.target)]
             self._install(ctx, Path(change.target), content, mode)
 
@@ -144,6 +156,7 @@ class ServiceHomeStep(Step):
         layout = ctx.settings.layout
         argv = [ctx.which("runuser") or "runuser", "-u", layout.account, "--", str(layout.admin_entry), "setup"]
         argv += ["--non-interactive", "--mode", "user", "--answers", "-", "--json", *(["--check"] if check else [])]
+        argv += [f"--{ctx.lock_request}"] if ctx.lock_request in {"rollback", "upgrade"} else []
         answers = delegated_answers(ctx.settings)
         env = {**CLEAN_ENV, "SUDO_USER": os.environ.get("SUDO_USER") or "root"}  # the ledger names the administrator
         result = ctx.run(argv, timeout=DELEGATE_TIMEOUT, input=answers, env=env, cwd="/")

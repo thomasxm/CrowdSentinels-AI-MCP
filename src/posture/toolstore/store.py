@@ -350,6 +350,15 @@ class ToolStore:
             json.dump(manifest, handle, indent=2)
         return InstalledTool(tool_id, tool.version, platform, binary, artifact.sha256, binary_sha, url)
 
+    def current_matches(self, tool_id: str, platform: str | None = None) -> bool:
+        """Whether `<tool>/current` names this lockfile's version (it moves on upgrade and rollback)."""
+        tool, platform = self._tool(tool_id), platform or controller_platform()
+        artifact = tool.artifacts.get(platform)
+        link = self._root / tool_id / "current"
+        if artifact is None or not link.is_symlink():
+            return False
+        return Path(os.readlink(link)) == Path(tool.version) / artifact.sha256
+
     def _point_current(self, tool_id: str, tool: Tool, artifact: Artifact) -> None:
         link = self._root / tool_id / "current"
         target = Path(tool.version) / artifact.sha256

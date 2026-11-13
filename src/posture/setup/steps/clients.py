@@ -22,7 +22,8 @@ from src.posture.tooling import bin_dir
 SERVER_NAME = "crowdsentinel-posture"
 ENTRY_POINT = "crowdsentinel-posture-mcp-server"
 MAX_CLIENT_CONFIG_BYTES = 256 * 1024 * 1024  # ~/.claude.json carries history and grows large; only read
-OPERATOR_CHECKS = frozenset({"scope"})  # doctor failures only an operator can clear (setup reports them)
+OPERATOR_CHECKS = frozenset({"scope", "elasticsearch"})  # doctor failures only an operator can clear
+LATER_STEP_CHECKS = frozenset({"generation"})  # converged after doctor, by the generation step
 
 
 def server_command() -> str:
@@ -164,10 +165,11 @@ class DoctorStep(Step):
         from src.posture.doctor import run_doctor
         from src.posture.service import ServiceContext
 
-        return run_doctor(ServiceContext(home=ctx.home, now=ctx.now))
+        return run_doctor(ServiceContext(home=ctx.home, now=ctx.now, lock=ctx.active_lock))
 
     def plan(self, ctx: SetupContext) -> tuple[Change, ...]:
-        failures = [check for check in self._report(ctx)["checks"] if check["status"] == "fail"]
+        checks = self._report(ctx)["checks"]
+        failures = [c for c in checks if c["status"] == "fail" and c["name"] not in LATER_STEP_CHECKS]
         hard = [check for check in failures if check["name"] not in OPERATOR_CHECKS]
         if hard:
             raise StepError("doctor: " + "; ".join(f"{check['name']}: {check['detail']}" for check in hard))

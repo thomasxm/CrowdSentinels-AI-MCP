@@ -80,12 +80,24 @@ def _parse(raw: bytes) -> tuple[dict[str, Any], ...]:
     return tuple(records)
 
 
-def _check_head(path: Path, records: tuple[dict[str, Any], ...]) -> None:
+def _split(raw: bytes) -> tuple[bytes, bytes]:
+    """(complete lines, torn tail). Every entry ends with a newline, so bytes after the last one
+    are an append that was killed mid-write."""
+    cut = raw.rfind(b"\n") + 1
+    return raw[:cut], raw[cut:]
+
+
+def _check_head(path: Path, records: tuple[dict[str, Any], ...], torn: bytes = b"") -> bool:
+    """Verify the head anchor; True if it lags the chain by one entry (an append killed between
+    writing its entry and the anchor), which the next locked append repairs.
+
+    The anchor is written before the first entry and after every other, so a missing anchor or
+    one more than one entry behind is never a crash: it is reported as damage."""
     head = head_path(path)
     if not head.exists():
-        if records:
+        if records or torn:
             raise LedgerError("ledger head anchor missing: the ledger may have been replaced")
-        return
+        return False
     try:
         anchor = json.loads(head.read_bytes())
         count, last = int(anchor["entries"]), str(anchor["sha256"])
@@ -93,16 +105,20 @@ def _check_head(path: Path, records: tuple[dict[str, Any], ...]) -> None:
         raise LedgerError("ledger head anchor unreadable") from exc
     if count > len(records):
         raise LedgerError(f"ledger has {len(records)} entries but its head anchor records {count}: truncated")
-    if count < len(records):
-        raise LedgerError(f"ledger has {len(records)} entries, more than its head anchor ({count}): interrupted write?")
-    if last != (records[-1]["sha256"] if records else GENESIS):
-        raise LedgerError("ledger head anchor does not match the last entry: rewritten")
+    if count < len(records) - 1 or (count == len(records) - 1 and torn):
+        raise LedgerError(f"ledger has {len(records)} entries, {len(records) - count} more than its head anchor")
+    if last != (records[count - 1]["sha256"] if count else GENESIS):
+        raise LedgerError("ledger head anchor does not match the chain: rewritten")
+    return count == len(records) - 1
 
 
 def read_entries(path: Path) -> tuple[dict[str, Any], ...]:
-    """All entries, after verifying the chain and the head anchor (LedgerError if damaged)."""
-    records = _parse(path.read_bytes()) if path.exists() else ()
-    _check_head(path, records)
+    """All entries, after verifying the chain and the head anchor (LedgerError if damaged). An
+    append killed mid-way (a torn last line, or an entry the anchor does not count yet) is not
+    damage; the next locked append repairs it."""
+    complete, torn = _split(path.read_bytes()) if path.exists() else (b"", b"")
+    records = _parse(complete)
+    _check_head(path, records, torn)
     return records
 
 
@@ -150,13 +166,23 @@ class LockedLedger:
         self._handle = handle
 
     def entries(self) -> tuple[dict[str, Any], ...]:
+        """Verified entries. Under the lock, an interrupted append is repaired: a torn last line
+        is cut off and a lagging anchor is brought up to date."""
         self._handle.seek(0)
-        records = _parse(self._handle.read())
-        _check_head(self._path, records)
+        complete, torn = _split(self._handle.read())
+        records = _parse(complete)
+        lagging = _check_head(self._path, records, torn)
+        if torn:
+            os.ftruncate(self._handle.fileno(), len(complete))
+            os.fsync(self._handle.fileno())
+        if lagging:
+            _write_head(self._path, len(records), records[-1]["sha256"])
         return records
 
     def append(self, *, actor: str, action: str, subject: str, detail: Mapping[str, Any]) -> LedgerEntry:
         records = self.entries()  # never extend a damaged chain
+        if not records and not head_path(self._path).exists():
+            _write_head(self._path, 0, GENESIS)  # anchor first: a crash mid-way through is recognisable
         body = {
             "ts": datetime.now(timezone.utc).isoformat(),
             "actor": actor,

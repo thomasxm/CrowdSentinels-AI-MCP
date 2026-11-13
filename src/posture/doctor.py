@@ -14,16 +14,19 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from src.posture.config.loader import load_posture_config, parse_scope, read_limited
-from src.posture.errors import ConfigError, FindingsError, HoldsError, LedgerError, ToolStoreError
+from src.posture.errors import ConfigError, FindingsError, HoldsError, LedgerError, StoreError, ToolStoreError
 from src.posture.executors import collections as executor_collections
 from src.posture.executors.collections import WINDOWS_COLLECTION
 from src.posture.findings.store import FindingsStore
+from src.posture.generations import GenerationError, active_lockfile, list_generations, pins_honoured, read_pin
 from src.posture.holds import load_ir_holds
 from src.posture.inventory.ansible_source import find_ansible_inventory
 from src.posture.ledger import read_entries, recorded_scope_sha, verify_ledger
 from src.posture.scope import ScopeGuard, ScopeStatus
+from src.posture.store.client import EsClient, read_api_key
+from src.posture.store.probe import asset_states, check_cluster, writer_privileges
 from src.posture.toolstore.galaxy import ansible_env, collection_problem
-from src.posture.toolstore.lockfile import load_lockfile
+from src.posture.toolstore.lockfile import Lockfile
 from src.posture.toolstore.store import ToolStore
 
 if TYPE_CHECKING:
@@ -31,6 +34,9 @@ if TYPE_CHECKING:
 
 OK, WARN, FAIL = "ok", "warn", "fail"
 MIN_PYTHON = (3, 11)  # controller floor of the ansible-core range in the posture extra
+SYSTEM_PIN_ADVICE = (
+    "it is ignored (the root-owned package is the trust root); `crowdsentinel-posture-admin setup` removes it"
+)
 EXTRA_HINT = "pip install 'crowdsentinel-mcp-server[posture]'"
 
 
@@ -223,11 +229,49 @@ def _known_hosts(ctx: ServiceContext) -> Check:
     return Check("known_hosts", OK, f"{len(entries) - authorities} host key(s), {authorities} host CA line(s)")
 
 
+def _lock(ctx: ServiceContext) -> Lockfile:
+    """The lockfile in force: injected (tests), a rollback's pinned generation, or the release's."""
+    return ctx.lock or active_lockfile(ctx.home)
+
+
+def _generation(ctx: ServiceContext) -> Check:
+    if not pins_honoured():
+        try:
+            planted = read_pin(ctx.home) is not None
+        except GenerationError:
+            planted = True
+        if planted:
+            return Check("generation", FAIL, f"a rollback pin is in the system-mode home: {SYSTEM_PIN_ADVICE}")
+        return Check("generation", OK, "system mode: tools and collections follow the installed release")
+    try:
+        pin = read_pin(ctx.home)
+        if pin is not None:
+            active_lockfile(ctx.home)  # re-checks the pinned lockfile copy against its digest
+        generations = list_generations(ctx.home)
+    except GenerationError as exc:
+        return Check("generation", FAIL, f"{exc} (`crowdsentinel posture setup --upgrade` clears a pin)")
+    if pin is not None:
+        when = pin.pinned_at.strftime("%Y-%m-%d %H:%M UTC")
+        return Check(
+            "generation",
+            WARN,
+            f"rolled back: tools and collections come from generation {pin.generation} (pinned by {pin.actor} "
+            f"at {when}), not this release; `crowdsentinel posture setup --upgrade` returns to it",
+        )
+    if not generations:
+        return Check("generation", OK, "no generation recorded yet (setup records one)")
+    return Check(
+        "generation",
+        OK,
+        f"this release's lockfile; {len(generations)} generation(s), newest {generations[-1].generation}",
+    )
+
+
 def _ansible_collections(ctx: ServiceContext) -> Check:
     """Pinned collections are verified file by file (the same probe setup uses)."""
     try:
-        pinned = (ctx.lock or load_lockfile()).collections
-    except ConfigError as exc:
+        pinned = _lock(ctx).collections
+    except (ConfigError, GenerationError) as exc:
         return Check("ansible_collections", FAIL, str(exc))
     managed_cfg = ctx.home.ansible_config if ctx.home.ansible_config.is_file() else None
     verified, problems, unpinned = [], [], []
@@ -260,9 +304,9 @@ def _ansible_collections(ctx: ServiceContext) -> Check:
 
 def _tool_store(ctx: ServiceContext) -> Check:
     try:
-        store = ToolStore(ctx.home, load_lockfile(), load_posture_config(ctx.home).config.tool_store)
+        store = ToolStore(ctx.home, _lock(ctx), load_posture_config(ctx.home).config.tool_store)
         statuses = store.status()
-    except (ConfigError, ToolStoreError, OSError) as exc:
+    except (ConfigError, GenerationError, ToolStoreError, OSError) as exc:
         return Check("tool_store", FAIL, str(exc))
     bad = [s for s in statuses if s.state in {"tampered", "untrusted", "error"}]
     if bad:
@@ -279,6 +323,31 @@ def _tool_store(ctx: ServiceContext) -> Check:
     return Check("tool_store", OK, f"{len(statuses)} pinned tool(s) installed and verified")
 
 
+def _elasticsearch(ctx: ServiceContext) -> Check:
+    try:
+        store = load_posture_config(ctx.home).config.stores.elasticsearch
+    except ConfigError as exc:
+        return Check("elasticsearch", FAIL, str(exc))
+    if not store.enabled:
+        return Check("elasticsearch", OK, "disabled: findings stay in the local store")
+    try:
+        client = EsClient.from_config(store, read_api_key(store.api_key_file or ""))
+        cluster = check_cluster(client)
+        stale = [s.asset.name for s in asset_states(store, client, roles=False) if not s.current]
+        missing = writer_privileges(store, client)
+    except StoreError as exc:
+        return Check("elasticsearch", FAIL, str(exc))
+    if stale:
+        return Check(
+            "elasticsearch", FAIL, f"not at posture's version: {', '.join(stale)} (`crowdsentinel posture setup`)"
+        )
+    if missing:
+        return Check(
+            "elasticsearch", FAIL, f"the writer key lacks {', '.join(missing)} on {store.index_prefix}-findings-*"
+        )
+    return Check("elasticsearch", OK, f"Elasticsearch {cluster}: templates and ILM current, writer key can write")
+
+
 CHECKS: tuple[Callable[[ServiceContext], Check], ...] = (
     _python,
     _posture_extra,
@@ -293,7 +362,9 @@ CHECKS: tuple[Callable[[ServiceContext], Check], ...] = (
     _inventory_sources,
     _known_hosts,
     _tool_store,
+    _generation,
     _findings_store,
+    _elasticsearch,
     _ledger,
     _remediation,
 )

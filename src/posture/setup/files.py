@@ -15,6 +15,7 @@ import difflib
 import hashlib
 import json
 import os
+import re
 import stat
 import tempfile
 from dataclasses import dataclass
@@ -59,11 +60,30 @@ def read_regular(path: Path, max_bytes: int = MAX_MANAGED_BYTES, owner: int | No
         return handle.read()
 
 
+TEMP_SUFFIX = ".part"
+_TEMP_NAME = re.compile(r"^\..+\.[a-z0-9_]{8}\.part$")  # what atomic_write's mkstemp names look like
+
+
+_LEDGER_TEMP_NAME = re.compile(r"^\..+\.[a-z0-9_]{8}\.tmp$")  # scope import and the ledger head
+
+
+def is_setup_temp(name: str) -> bool:
+    """Whether `name` is one of atomic_write's temp files. Only setup writes them, under its run
+    lock, so a lock holder that finds one knows a killed run left it behind."""
+    return bool(_TEMP_NAME.match(name))
+
+
+def is_ledger_temp(name: str) -> bool:
+    """Whether `name` is a temp file of the scope import or the ledger head. Both are written only
+    under the ledger lock, so one found while holding that lock was left by a killed process."""
+    return bool(_LEDGER_TEMP_NAME.match(name))
+
+
 def atomic_write(path: Path, content: bytes, mode: int = 0o600) -> None:
     ensure_private_dir(path.parent)
     if path.is_symlink():
         raise UnsafeFileError(f"{path} is a symlink: setup never writes through links")
-    fd, temp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".part")
+    fd, temp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=TEMP_SUFFIX)
     try:
         with os.fdopen(fd, "wb") as handle:
             os.fchmod(handle.fileno(), mode)

@@ -138,7 +138,24 @@ def _register_setup(commands: Any, output_parent: argparse.ArgumentParser) -> No
     )
     setup.add_argument("--diff", action="store_true", help="also print file diffs (table/summary output)")
     setup.add_argument("--json", action="store_true", help="same as -o json")
-    setup.add_argument("--uninstall", action="store_true", help="remove what setup created (keeps the posture home)")
+    operation = setup.add_mutually_exclusive_group()
+    operation.add_argument(
+        "--uninstall", action="store_true", help="remove what setup created (keeps the posture home)"
+    )
+    operation.add_argument(
+        "--rollback",
+        action="store_const",
+        const="rollback",
+        dest="lock_request",
+        help="tools and collections back to the generation before the newest (pinned until --upgrade)",
+    )
+    operation.add_argument(
+        "--upgrade",
+        action="store_const",
+        const="upgrade",
+        dest="lock_request",
+        help="leave a rollback pin and converge to this release's lockfile",
+    )
     setup.add_argument("--purge", action="store_true", help="with --uninstall: also remove the posture home")
     setup.add_argument("--yes", action="store_true", help="confirm destructive actions (required by --purge)")
     setup.add_argument(
@@ -151,10 +168,15 @@ def _register_setup(commands: Any, output_parent: argparse.ArgumentParser) -> No
 def _register_findings(commands: Any, output_parent: argparse.ArgumentParser) -> None:
     findings = commands.add_parser("findings", help="Findings store: import scanner batches, query findings")
     findings.set_defaults(func=_print_help(findings))
-    sub = findings.add_subparsers(dest="findings_command", metavar="{import,list,show}")
+    sub = findings.add_subparsers(dest="findings_command", metavar="{import,sync,list,show}")
     load = sub.add_parser("import", parents=[output_parent], help="Import a scanner findings batch (JSON)")
     load.add_argument("file", type=Path, help="findings batch (batch_version 1)")
     load.set_defaults(func=_cmd_findings_import)
+    sync = sub.add_parser(
+        "sync", parents=[output_parent], help="Send findings Elasticsearch does not have yet (retry after an import)"
+    )
+    sync.add_argument("--full", action="store_true", help="forget what was sent and re-send every finding")
+    sync.set_defaults(func=_cmd_findings_sync)
     listing = sub.add_parser("list", parents=[output_parent], help="Query findings (default: active ones)")
     listing.add_argument("--host", action="append", default=[], help="host id or name (repeatable)")
     listing.add_argument("--layer", action="append", default=[], help="e.g. os_packages, config (repeatable)")
@@ -275,7 +297,20 @@ def _cmd_findings_import(args: argparse.Namespace) -> int:
         args,
         "findings_import",
         lambda svc, ctx: svc.findings_import(ctx, args.file, actor),
-        lambda data: data["warning"] is None,
+        lambda data: data["warning"] is None and data["store"]["status"] in {"disabled", "synced"},
+    )
+
+
+def _cmd_findings_sync(args: argparse.Namespace) -> int:
+    refused = _administrator_only("findings sync")
+    if refused is not None:
+        return refused
+    actor = _actor()
+    return _run(
+        args,
+        "findings_sync",
+        lambda svc, ctx: svc.findings_sync(ctx, actor, full=args.full),
+        lambda d: d["status"] == "synced",
     )
 
 
@@ -326,7 +361,9 @@ def _cmd_setup(args: argparse.Namespace) -> int:
         answers = load_answers(args.answers, content) if args.answers else None
         answers_dir = None if from_stdin or not args.answers else args.answers.resolve().parent
         settings = resolve_settings(answers, answers_dir=answers_dir, mode_flag=args.mode, purge=args.purge)
-        ctx = engine.SetupContext.create(settings, check=args.check, actor=actor)
+        ctx = engine.SetupContext.create(
+            settings, check=args.check, actor=actor, uninstall=args.uninstall, lock_request=args.lock_request
+        )
         steps = catalogue(system=settings.mode == "system", uninstall=args.uninstall)
         report = engine.run_setup(ctx, steps, only=args.steps, skip=args.skip_steps, uninstall=args.uninstall)
     except engine.SetupBusyError as exc:

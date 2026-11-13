@@ -53,6 +53,10 @@ class FindingsError(PostureError, RuntimeError):
     """A findings batch is invalid or stale, or the findings store cannot be used."""
 
 
+class StoreError(PostureError, RuntimeError):
+    """Elasticsearch could not be reached or refused a request. Never carries a key or a body."""
+
+
 _SAFE_KEY = frozenset(string.ascii_letters + string.digits + "_")
 
 

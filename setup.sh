@@ -171,6 +171,8 @@ ${BOLD}POSTURE TOOLSET (scan/patch; separate from IR):${NC}
     --check               Probe only; list pending changes, exit 10 if any (--dry-run too)
     --diff | --json       File diffs / machine-readable report
     --steps A,B | --skip-steps A,B
+    --rollback            Tools and collections back to the previous generation (kept until --upgrade)
+    --upgrade             Leave a rollback and converge to this release's lockfile
     --uninstall [--purge --yes]
                           With --only posture: remove posture's MCP entries (--purge also
                           deletes the posture home: config, ledger, findings, keys)
@@ -262,11 +264,11 @@ parse_args() {
                 POSTURE_ARGS+=("$1" "$2")
                 shift 2
                 ;;
-            --diff|--json|--purge|--yes)
+            --diff|--json|--purge|--yes|--upgrade|--rollback)
                 POSTURE_ARGS+=("$1")
                 shift
                 ;;
-            --source|--bundle|--bundle-pubkey|--upgrade|--rollback|--onboard-targets|--install-system-packages|--secret-stdin)
+            --source|--bundle|--bundle-pubkey|--onboard-targets|--install-system-packages|--secret-stdin)
                 print_error "$1 is not available in this release"
                 exit 2
                 ;;

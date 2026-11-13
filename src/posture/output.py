@@ -217,13 +217,42 @@ def _findings_import_table(data: dict[str, Any]) -> str:
         *data["counts"].items(),
         ("batch_sha256", data["batch_sha256"]),
     ]
-    table = _key_values(rows)
+    table = _key_values([*rows, ("elasticsearch", _store_line(data["store"]))])
     return "\n".join([table, f"WARNING: {data['warning']}"]) if data["warning"] else table
+
+
+def _store_line(store: dict[str, Any]) -> str:
+    """One line for a findings sync result."""
+    status = store["status"]
+    if status == "disabled":
+        return "disabled (findings stay in the local store)"
+    parts = [status]
+    if "sent" in store:
+        parts.append(
+            f"{store['sent']} sent, {store['unchanged']} unchanged, {store['failed']} failed -> {store['stream']}"
+        )
+    if store.get("errors"):
+        parts.append("; ".join(store["errors"]))
+    if store.get("hint"):
+        parts.append(f"({store['hint']})")
+    return ": ".join(parts[:2]) + ("; " + "; ".join(parts[2:]) if parts[2:] else "")
 
 
 def _findings_import_summary(data: dict[str, Any]) -> str:
     head = f"Findings batch {data['run_id']} ({data['scanner']}): {data['status']}; {_counts(data['counts'])}"
-    return "\n".join([head, f"  WARNING: {data['warning']}"]) if data["warning"] else head
+    lines = [head, f"  Elasticsearch: {_store_line(data['store'])}"]
+    return "\n".join([*lines, f"  WARNING: {data['warning']}"]) if data["warning"] else "\n".join(lines)
+
+
+def _findings_sync_table(data: dict[str, Any]) -> str:
+    keys = ("status", "stream", "cluster", "sent", "unchanged", "failed")
+    rows = [(key, str(data[key])) for key in keys if key in data]
+    rows += [("error", error) for error in data.get("errors", [])]
+    return _key_values(rows + ([("hint", data["hint"])] if data.get("hint") else []))
+
+
+def _findings_sync_summary(data: dict[str, Any]) -> str:
+    return f"Findings sync: {_store_line(data)}"
 
 
 def _issue(finding: dict[str, Any]) -> str:
@@ -378,6 +407,7 @@ _RENDERERS: dict[str, dict[str, Renderer]] = {
     "check_access": {"table": _access_table, "summary": _access_summary},
     "holds": {"table": _holds_table, "summary": _holds_summary},
     "findings_import": {"table": _findings_import_table, "summary": _findings_import_summary},
+    "findings_sync": {"table": _findings_sync_table, "summary": _findings_sync_summary},
     "findings": {"table": _findings_table, "summary": _findings_summary},
     "finding": {"table": _finding_table, "summary": _finding_summary},
     "tools": {"table": _tools_table, "summary": _tools_summary},

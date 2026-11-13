@@ -18,7 +18,7 @@ from src.posture.config.loader import load_posture_config
 from src.posture.ledger import append_entry
 from src.posture.setup.engine import Change, SetupContext, Step, StepError
 from src.posture.toolstore import galaxy
-from src.posture.toolstore.lockfile import Lockfile, load_lockfile
+from src.posture.toolstore.lockfile import Lockfile
 
 REQUIREMENTS = Path(__file__).resolve().parent.parent / "requirements-posture.lock.txt"
 PROJECT_NAME = 'name = "crowdsentinel-mcp-server"'
@@ -108,7 +108,7 @@ class CollectionsStep(Step):
     requires = ("dirs", "config", "ansible_config")
 
     def _lock(self, ctx: SetupContext) -> Lockfile:
-        return ctx.lock or load_lockfile()
+        return ctx.active_lock
 
     def skip_reason(self, ctx: SetupContext) -> str | None:
         return None if self._lock(ctx).collections else "no collections in this release's lockfile"

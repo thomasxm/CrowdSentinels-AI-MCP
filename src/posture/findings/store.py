@@ -495,6 +495,12 @@ class FindingsStore:
                 raise FindingsError(f"fingerprint prefix {prefix} is ambiguous; give more characters")
             return to_ecs(rows[0], self._sources(db, rows[0]["fingerprint"]))
 
+    def documents(self, tenant: str) -> list[dict[str, Any]]:
+        """Every finding of `tenant` as its ECS document, in fingerprint order (the store export)."""
+        with self._reader() as db:
+            rows = db.execute("SELECT * FROM findings WHERE tenant = ? ORDER BY fingerprint", (tenant,)).fetchall()
+            return [to_ecs(row, self._sources(db, row["fingerprint"])) for row in rows]
+
     @staticmethod
     def _sources(db: sqlite3.Connection, fp: str) -> list[dict[str, Any]]:
         rows = db.execute("SELECT * FROM sources WHERE fingerprint = ? ORDER BY scanner", (fp,)).fetchall()
@@ -550,7 +556,7 @@ def to_ecs(row: sqlite3.Row, sources: list[dict[str, Any]]) -> dict[str, Any]:
         **({"untrusted": untrusted} if untrusted else {}),
     }
     document: dict[str, Any] = {
-        "@timestamp": row["last_seen"],
+        "@timestamp": row["fixed_at"] or row["last_seen"],  # when the finding entered its current state
         "event": {"kind": "state", "category": [row["kind"]], "type": ["info"]},
         "host": {"id": row["host_id"], "name": row["host_name"]},
         "labels": {"tenant": row["tenant"]},

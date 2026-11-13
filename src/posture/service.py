@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
 import re
 import secrets
@@ -24,6 +25,7 @@ from src.posture.executors.limits import group_names
 from src.posture.executors.runner import PLAYBOOK_DIR, HostResult, RunOutcome, RunRequest, run_playbook
 from src.posture.findings.models import LAYERS, MAX_BATCH_BYTES, SEVERITIES, STATES, parse_batch
 from src.posture.findings.store import Filters, FindingsStore, ts
+from src.posture.generations import active_lockfile
 from src.posture.holds import LoadedHolds, holds_on, load_ir_holds
 from src.posture.home import PostureHome, ensure_private_dir, resolve_home
 from src.posture.inventory.ansible_source import load_inventory
@@ -37,9 +39,12 @@ from src.posture.ledger import (
     recorded_scope_sha,
 )
 from src.posture.scope import ALWAYS_EXCLUDED_ASSET_CLASSES, ScopeGuard, ScopeStatus, utc_now
-from src.posture.toolstore.galaxy import ansible_env
-from src.posture.toolstore.lockfile import Lockfile, load_lockfile
+from src.posture.store.sync import sync_findings
+from src.posture.toolstore.galaxy import ansible_env, collection_problem
+from src.posture.toolstore.lockfile import Lockfile
 from src.posture.toolstore.store import ToolStore, controller_platform
+
+logger = logging.getLogger(__name__)
 
 __all__ = [
     "LedgerError",
@@ -48,6 +53,7 @@ __all__ = [
     "check_access",
     "doctor",
     "findings_import",
+    "findings_sync",
     "findings_query",
     "findings_show",
     "holds_list",
@@ -373,6 +379,22 @@ def _still_releasable(
     return tuple(keep), stopped
 
 
+def _windows_collection_problem(ctx: ServiceContext) -> str | None:
+    """Why Windows hosts cannot run now, or None. The copy in the posture home comes first on the
+    collection path, so it must be the one the lockfile in force pins (after a failed rollback it
+    may not be). An unpinned copy elsewhere is still accepted when the home has none; doctor warns."""
+    pinned = active_lock(ctx).collections.get(WINDOWS_COLLECTION)
+    problem = collection_problem(ctx.home, WINDOWS_COLLECTION, pinned) if pinned else "not installed"
+    if problem is None:
+        return None
+    if problem != "not installed":
+        return f"collection_unverified:{WINDOWS_COLLECTION}"
+    installed = executor_collections.installed_collections(
+        ansible_config=_managed_cfg(ctx), overrides=ansible_env(ctx.home)
+    )
+    return None if WINDOWS_COLLECTION in installed else f"collection_missing:{WINDOWS_COLLECTION}"
+
+
 def check_access(
     ctx: ServiceContext, selector_text: str, actor: str, acknowledged: frozenset[str] = frozenset()
 ) -> dict[str, Any]:
@@ -389,12 +411,11 @@ def check_access(
     posix = tuple(h for h in runnable if not h.is_windows)
     windows = tuple(h for h in runnable if h.is_windows)
     plan = [("check_access_posix.yml", posix)]
-    if windows and WINDOWS_COLLECTION in executor_collections.installed_collections(
-        ansible_config=_managed_cfg(ctx), overrides=ansible_env(ctx.home)
-    ):
+    refusal = _windows_collection_problem(ctx) if windows else None
+    if windows and refusal is None:
         plan.append(("check_access_windows.yml", windows))
     else:
-        results += [HostResult(h.name, "not_run", f"collection_missing:{WINDOWS_COLLECTION}") for h in windows]
+        results += [HostResult(h.name, "not_run", refusal or "") for h in windows]
     runs, warnings = [], []
     for playbook, planned in plan:
         hosts, newly_held = _still_releasable(ctx, selection, planned, acknowledged)
@@ -415,8 +436,13 @@ def check_access(
     }
 
 
+def active_lock(ctx: ServiceContext) -> Lockfile:
+    """The injected lockfile, else the pinned generation's after a rollback, else the release's."""
+    return ctx.lock or active_lockfile(ctx.home)
+
+
 def _tool_store(ctx: ServiceContext) -> tuple[ToolStore, Lockfile]:
-    lock = ctx.lock or load_lockfile()
+    lock = active_lock(ctx)
     return ToolStore(ctx.home, lock, load_posture_config(ctx.home).config.tool_store), lock
 
 
@@ -553,7 +579,47 @@ def findings_import(ctx: ServiceContext, source: Path, actor: str) -> dict[str, 
                 )
             except (PostureError, OSError) as exc:
                 row["warning"] = f"findings stored but the ledger entry could not be written: {exc}"
-    return row
+    return {**row, "store": _store_sync(ctx, actor)}
+
+
+FINDINGS_EXPORTED = "findings_exported"
+SYNC_RETRY_HINT = "stored locally; `crowdsentinel posture findings sync` retries"
+
+
+def _store_sync(ctx: ServiceContext, actor: str, *, full: bool = False) -> dict[str, Any]:
+    """Send changed findings to Elasticsearch when the store is enabled. Never raises: the local
+    store already has the batch, and the next sync sends whatever this one could not."""
+    config = load_posture_config(ctx.home).config
+    store = config.stores.elasticsearch
+    if not store.enabled:
+        return {"status": "disabled"}
+    try:
+        result = sync_findings(ctx.home, store, config.tenant, ctx.now(), full=full)
+    except (PostureError, OSError) as exc:
+        return {"status": "failed", "errors": [str(exc)], "hint": SYNC_RETRY_HINT}
+    except Exception as exc:  # noqa: BLE001 - an odd reply must never undo a completed local import
+        logger.exception("findings sync failed unexpectedly")
+        return {"status": "failed", "errors": [f"unexpected {type(exc).__name__}"], "hint": SYNC_RETRY_HINT}
+    if result["sent"]:
+        try:
+            append_entry(
+                ctx.home.ledger_file,
+                actor=actor,
+                action=FINDINGS_EXPORTED,
+                subject=result["stream"],
+                detail={k: result[k] for k in ("stream", "cluster", "sent", "failed")},
+            )
+        except (PostureError, OSError) as exc:
+            result = {**result, "errors": [*result["errors"], f"ledger entry not written: {exc}"]}
+    return {**result, "hint": SYNC_RETRY_HINT} if result["status"] != "synced" else result
+
+
+def findings_sync(ctx: ServiceContext, actor: str, *, full: bool = False) -> dict[str, Any]:
+    """Send every finding Elasticsearch does not have yet (a retry after a failed import sync);
+    `full` forgets what was sent and re-sends everything (a restored or emptied cluster)."""
+    if not load_posture_config(ctx.home).config.stores.elasticsearch.enabled:
+        raise ConfigError("the Elasticsearch store is disabled (posture.yaml stores.elasticsearch.enabled)")
+    return _store_sync(ctx, actor, full=full)
 
 
 def _bounded(value: str | None, what: str) -> str | None:

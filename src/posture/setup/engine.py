@@ -21,7 +21,6 @@ pending changes.
 from __future__ import annotations
 
 import fcntl
-import hashlib
 import json
 import os
 import shutil
@@ -30,17 +29,18 @@ import time
 import uuid
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from src.posture.errors import ConfigError, PostureError
+from src.posture.generations import LockChoice, choose_lock, lock_digest, pins_honoured
 from src.posture.home import PostureHome, ensure_private_dir
 from src.posture.scope import utc_now
 from src.posture.setup.answers import Settings
 from src.posture.setup.files import SetupState
-from src.posture.toolstore.lockfile import PACKAGED_LOCKFILE, Lockfile
+from src.posture.toolstore.lockfile import Lockfile, load_lockfile
 
 EXIT_OK, EXIT_FAILED, EXIT_USAGE, EXIT_PREFLIGHT, EXIT_MANUAL, EXIT_CHECK_PENDING = 0, 1, 2, 3, 4, 10
 OK, CHANGED, PENDING, SKIPPED, BLOCKED, MANUAL, FAILED = (
@@ -121,11 +121,22 @@ class SetupContext:
     run: Runner = run_command
     which: Callable[[str], str | None] = shutil.which
     now: Callable[[], datetime] = utc_now
-    lock: Lockfile | None = None  # None = the packaged lockfile; tests inject their own
+    lock: Lockfile | None = None  # this release's lockfile; None = the packaged one (tests inject their own)
+    lock_request: str | None = None  # "rollback" | "upgrade" | None (setup/generations: plan §17.8)
+    lock_choice: LockChoice | None = None  # what tools and collections converge to (user mode)
 
     @property
     def home(self) -> PostureHome:
         return self.settings.home
+
+    @property
+    def release_lock(self) -> Lockfile:
+        return self.lock or load_lockfile()
+
+    @property
+    def active_lock(self) -> Lockfile:
+        """The lockfile tools and collections converge to: a pinned generation's, or the release's."""
+        return self.lock_choice.lock if self.lock_choice else self.release_lock
 
     @property
     def system(self) -> bool:
@@ -141,9 +152,25 @@ class SetupContext:
         return self.settings.layout.log_dir if self.system else self.home.logs_dir
 
     @classmethod
-    def create(cls, settings: Settings, *, check: bool, actor: str, **overrides: Any) -> SetupContext:
+    def create(
+        cls, settings: Settings, *, check: bool, actor: str, uninstall: bool = False, **overrides: Any
+    ) -> SetupContext:
+        """A context for one run. In user mode the lockfile choice (release, pinned generation or
+        rollback target) is made here, so every step converges to the same one; an uninstall makes
+        none, so a damaged generation can never stop it. ConfigError if a rollback has no target."""
         state = SetupState(settings.home.state_dir / "setup-state.json", writable=not check)
-        return cls(settings=settings, check=check, actor=actor, run_id=uuid.uuid4().hex, state=state, **overrides)
+        ctx = cls(settings=settings, check=check, actor=actor, run_id=uuid.uuid4().hex, state=state, **overrides)
+        if ctx.system and ctx.lock_request == "rollback":
+            raise ConfigError(
+                "system mode rolls back the package, not a pin: check out the previous release and run its "
+                "setup as root (`--upgrade` is accepted and clears any pin in the service account's home)"
+            )
+        if uninstall or ctx.system or ctx.lock_choice is not None:
+            return ctx
+        choice = choose_lock(
+            ctx.home, ctx.release_lock, ctx.lock_request, now=ctx.now(), actor=actor, honour_pins=pins_honoured()
+        )
+        return replace(ctx, lock_choice=choice)
 
 
 class Step:
@@ -298,8 +325,10 @@ def _run_lock(ctx: SetupContext, *, create: bool) -> Iterator[None]:
         os.close(fd)
 
 
-def _lock_digest() -> str:
-    return hashlib.sha256(PACKAGED_LOCKFILE.read_bytes()).hexdigest()
+def _lock_digest(ctx: SetupContext) -> str:
+    """The digest of the lockfile this run converged to (a pinned generation's, or the release's),
+    computed the way generations record it."""
+    return ctx.lock_choice.sha256 if ctx.lock_choice else lock_digest(ctx.release_lock)
 
 
 def _write_log(ctx: SetupContext, results: Sequence[StepResult], summary: dict[str, Any]) -> Path:
@@ -357,7 +386,7 @@ def run_setup(
         "mode": ctx.settings.mode,
         "check": ctx.check,
         "home": str(ctx.home.root),
-        "lock_sha256": _lock_digest(),
+        "lock_sha256": _lock_digest(ctx),
         "steps": [result.to_dict() for result in ordered],
         **summary,
         "log": log,
