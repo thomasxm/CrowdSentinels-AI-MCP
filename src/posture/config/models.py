@@ -459,6 +459,15 @@ class NetworkConfig(_Strict):
         return values
 
 
+class UpstreamConfig(_Strict):
+    """An upstream MCP server behind posture's gateway (src/posture/upstreams.py): a preset only,
+    and only the tools listed in `allow` are offered (default: none)."""
+
+    name: Annotated[str, Field(pattern=r"^[a-z][a-z0-9]{0,15}$")]
+    preset: Literal["osv"]
+    allow: tuple[Literal["get_vulnerability_details", "scan_vulnerable_dependencies"], ...] = ()
+
+
 class BenchmarkConfig(_Strict):
     """OpenSCAP (src/posture/benchmark.py): profiles in order of preference, by the SCAP Security
     Guide's short id (`xccdf_org.ssgproject.content_profile_<id>`); the first one the host's
@@ -661,3 +670,11 @@ class PostureConfig(_Strict):
     schedule: ScheduleConfig = Field(default_factory=ScheduleConfig)
     benchmarks: BenchmarkConfig = Field(default_factory=BenchmarkConfig)
     network: NetworkConfig = Field(default_factory=NetworkConfig)
+    upstreams: tuple[UpstreamConfig, ...] = ()
+
+    @field_validator("upstreams")
+    @classmethod
+    def _unique_upstreams(cls, value: tuple[UpstreamConfig, ...]) -> tuple[UpstreamConfig, ...]:
+        if len({u.name for u in value}) != len(value):
+            raise ValueError("upstream names must be unique")
+        return value

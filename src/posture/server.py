@@ -58,11 +58,24 @@ def build_server(ctx: ServiceContext | None = None) -> FastMCP:
     service_ctx = ctx or ServiceContext.from_env()
     register_readonly_tools(mcp, service_ctx)
     register_scan_tools(mcp, service_ctx)
+    _register_upstreams(mcp, service_ctx)
     if _remediation_enabled(service_ctx):
         from src.posture.tools.remediation import register_remediation_tools
 
         register_remediation_tools(mcp, service_ctx)
     return mcp
+
+
+def _register_upstreams(mcp: FastMCP, ctx: ServiceContext) -> None:
+    """Allowlisted upstream tools (plan §5.1), read when the server starts."""
+    from src.posture.errors import PostureError
+    from src.posture.tools.upstreams import register_upstream_tools
+
+    try:
+        configured = load_posture_config(ctx.home).config.upstreams
+    except (PostureError, OSError, ValueError):
+        return
+    register_upstream_tools(mcp, ctx, configured)
 
 
 def _remediation_enabled(ctx: ServiceContext) -> bool:

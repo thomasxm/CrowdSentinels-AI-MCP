@@ -193,6 +193,20 @@ def _findings_store(ctx: ServiceContext) -> Check:
     )
 
 
+def _upstreams(ctx: ServiceContext) -> Check:
+    from src.posture.upstreams import status
+
+    try:
+        rows = status(ctx)
+    except (ConfigError, OSError):
+        return Check("upstreams", WARN, "unknown: posture.yaml invalid")
+    if not rows:
+        return Check("upstreams", OK, "none configured (no upstream MCP server is reachable through posture)")
+    parts = [f"{r['name']} ({r['preset']}, {r['mode']}{'' if r['ready'] else ', NOT INSTALLED'}): "
+             f"{', '.join(r['allowed']) or 'nothing allowed'}" for r in rows]  # fmt: skip
+    return Check("upstreams", OK if all(r["ready"] for r in rows) else WARN, "; ".join(parts))
+
+
 def _remediation(ctx: ServiceContext) -> Check:
     try:
         policy = load_posture_config(ctx.home).config.remediation
@@ -494,6 +508,7 @@ CHECKS: tuple[Callable[[ServiceContext], Check], ...] = (
     _service,
     _ledger,
     _remediation,
+    _upstreams,
 )
 
 
