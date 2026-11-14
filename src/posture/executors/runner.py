@@ -30,7 +30,8 @@ from src.posture.toolstore.galaxy import ansible_env
 
 PLAYBOOK_DIR = Path(__file__).resolve().parent.parent / "ansible" / "playbooks"
 PIN_TASKS = "scope_pin.yml"
-BUILTIN_PLAYBOOKS = frozenset(p.name for p in PLAYBOOK_DIR.glob("*.yml")) - {PIN_TASKS}
+TASK_FILES = frozenset({PIN_TASKS, "patch_identity.yml"})  # imported by plays, never run on their own
+BUILTIN_PLAYBOOKS = frozenset(p.name for p in PLAYBOOK_DIR.glob("*.yml")) - TASK_FILES
 RUN_ID = re.compile(r"[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}")
 MAX_DETAIL_CHARS = 300  # enough to explain a failure; full output stays in the run artefacts
 _FAILURE_EVENTS = {"runner_on_unreachable", "runner_on_failed"}
@@ -47,6 +48,7 @@ class RunRequest:
     forks: int | None = None
     pins: Mapping[str, Mapping[str, str]] = field(default_factory=dict)  # name -> {target, connection}
     extravars: Mapping[str, Any] = field(default_factory=dict)  # playbook inputs (fixed by posture, never inventory)
+    identity: str = "scan"  # "patch" only for remediate_* playbooks (plan §12.2), see _identity_extravars
 
 
 @dataclass(frozen=True)
@@ -127,6 +129,8 @@ def _output(res: dict[str, Any]) -> dict[str, Any]:
     found = one(res)
     if isinstance(res.get("results"), list):
         found["results"] = [one(r) for r in res["results"] if isinstance(r, dict)][:10_000]
+        # modules that report plain strings (dnf: "Installed: <nevra>"), capped like stdout
+        found["lines"] = [str(r)[:4096] for r in res["results"] if isinstance(r, str)][:10_000]
     return found
 
 
@@ -187,6 +191,33 @@ def _validate(request: RunRequest) -> None:
         raise ValueError("refusing to run with no hosts: an empty --limit would mean every host")
     if set(request.pins) != set(request.hosts):
         raise ValueError("every host needs exactly one scope pin")
+    if request.identity not in IDENTITIES:
+        raise ValueError(f"unknown identity {request.identity!r}")
+    if (request.identity == "patch") != request.playbook.startswith(PATCH_PLAYBOOK_PREFIX):
+        raise ValueError("the patch identity runs remediate_* playbooks only, and only it runs them")
+
+
+IDENTITIES = ("scan", "patch")
+PATCH_PLAYBOOK_PREFIX = "remediate_"
+INPUT_PREFIXES = ("posture_collect", "posture_remediate")  # playbook inputs a request may pass
+
+
+def _identity_extravars(identity: str) -> dict[str, Any]:
+    """Scan runs never escalate: scan identities use exact `sudo -n` commands instead (plan
+    §12.2). Patch runs connect as the host's own `posture_patch_user` with its key and escalate
+    with sudo (NOPASSWD: posture never handles a become password). Extra vars outrank inventory
+    and play vars, so neither a host's vars nor a playbook can change this."""
+    if identity == "scan":
+        return {"ansible_become": False}
+    return {
+        "ansible_user": "{{ posture_patch_user }}",
+        "ansible_ssh_private_key_file": "{{ posture_patch_private_key_file }}",
+        "ansible_become": True,
+        "ansible_become_method": "sudo",
+        "ansible_become_user": "root",
+        "ansible_become_password": "",
+        "ansible_become_flags": "-n",
+    }
 
 
 def run_playbook(request: RunRequest, home: PostureHome, ee: EeRun | None = None) -> RunOutcome:
@@ -274,8 +305,9 @@ def _invoke(
     In the execution environment the image's own ansible, collections and ssh are used."""
     envvars = run_envvars(home.known_hosts, managed_cfg, ansible_env(home))
     extravars = {
-        **{k: v for k, v in request.extravars.items() if k.startswith("posture_collect")},  # playbook inputs
+        **{k: v for k, v in request.extravars.items() if k.startswith(INPUT_PREFIXES)},  # playbook inputs
         **enforced_extravars(home.known_hosts),  # these always win
+        **_identity_extravars(request.identity),
         "posture_pins": {k: dict(v) for k, v in request.pins.items()},
         "posture_run_dir": "/runner" if ee is not None else str(data_dir),  # where a play may fetch to
     }

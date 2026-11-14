@@ -342,6 +342,7 @@ def _recorded_run(
     hosts: tuple[Host, ...],
     actor: str,
     extravars: dict[str, Any] | None = None,
+    identity: str = "scan",
 ) -> tuple[RunOutcome, str | None]:
     """One playbook run, bracketed by ledger entries; returns (outcome, warning).
 
@@ -360,6 +361,7 @@ def _recorded_run(
         detail={
             "executor": f"ee {ee.image} ({Path(ee.runtime).name})" if ee else "process",
             "playbook": playbook,
+            "identity": identity,
             "selector": selection.result.selector.raw,
             "hosts": list(names),
             "scope_sha256": _sha256(read_limited(ctx.home.scope_file)),
@@ -376,6 +378,7 @@ def _recorded_run(
         forks=settings.forks,
         pins=_pins(hosts),
         extravars=extravars or {},
+        identity=identity,
     )
     try:
         outcome = run_playbook(request, ctx.home, ee)

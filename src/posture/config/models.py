@@ -9,6 +9,7 @@ from __future__ import annotations
 import ipaddress
 import os
 import re
+from datetime import date
 from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit, urlunsplit
 
@@ -206,9 +207,58 @@ class ExecutorConfig(_Strict):
     ansible_runner: AnsibleRunnerConfig = Field(default_factory=AnsibleRunnerConfig)
 
 
+Weekday = Literal["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+_CLOCK = r"^([01][0-9]|2[0-3]):[0-5][0-9]$"
+
+
+class MaintenanceWindow(_Strict):
+    """When approved plans may be applied (UTC). `end` before `start` crosses midnight."""
+
+    days: tuple[Weekday, ...] = Field(default=("mon", "tue", "wed", "thu", "fri", "sat", "sun"), min_length=1)
+    start: Annotated[str, Field(pattern=_CLOCK)]
+    end: Annotated[str, Field(pattern=_CLOCK)]
+
+
+class FreezePeriod(_Strict):
+    """No apply between `start` and `end` (UTC dates, inclusive)."""
+
+    start: date
+    end: date
+    reason: Annotated[str, Field(min_length=1, max_length=200)]
+
+    @model_validator(mode="after")
+    def _ordered(self) -> FreezePeriod:
+        if self.end < self.start:
+            raise ValueError("freeze period ends before it starts")
+        return self
+
+
+class ApproverKey(_Strict):
+    """A person allowed to approve plans, and their SSH public key (one line, as in authorized_keys)."""
+
+    identity: Annotated[str, Field(pattern=r"^[A-Za-z0-9._@+-]{1,128}$")]
+    key: Annotated[
+        str,
+        Field(pattern=r"^(ssh-ed25519|sk-ssh-ed25519@openssh\.com|ecdsa-sha2-nistp(256|384|521)|"
+              r"sk-ecdsa-sha2-nistp256@openssh\.com|ssh-rsa) [A-Za-z0-9+/=]{16,4096}( [^\n\r]{0,200})?$"),
+    ]  # fmt: skip
+
+
 class RemediationConfig(_Strict):
+    """Plan -> human approval -> apply (plan §7.7, §10). Remediation stays off until the org sets
+    `enabled` and `max_fail_percentage`."""
+
     enabled: bool = False
     approval_backend: Literal["local"] = "local"
+    plan_ttl_hours: int = Field(default=72, ge=1, le=720)  # a plan is re-made after this, not applied
+    approval_ttl_hours: int = Field(default=24, ge=1, le=720)  # an approval lapses after this
+    max_fail_percentage: int | None = Field(default=None, ge=0, le=100)  # must be set to plan or apply
+    windows: tuple[MaintenanceWindow, ...] = ()  # empty: any time
+    freeze_periods: tuple[FreezePeriod, ...] = ()
+    reboot: Literal["never"] = "never"  # v1 reports reboot-required, never reboots
+    refresh_metadata: bool = True  # planning refreshes the package metadata (the only host change it makes)
+    # who may approve (src/posture/remediation/approvals.py); empty: an interactive terminal is required
+    approver_keys: tuple[ApproverKey, ...] = ()
 
 
 class ToolStoreConfig(_Strict):

@@ -1,0 +1,98 @@
+---
+# Remediation planning, check mode (plan §10.1, §10.3). Runs as the host's patch identity
+# (posture_patch_user, sudo); the runner sets the identity and escalation, never this playbook.
+#
+# The only change on the host is the package metadata refresh (apt lists / dnf cache), so the
+# simulation sees what the repositories offer today; it is skipped when
+# remediation.refresh_metadata is off. The transaction for exactly the packages tied to the
+# selected findings is simulated with the apt/dnf modules in check mode: nothing is installed.
+# Pre-checks are read-only: reboot already pending, free disk, package manager health.
+- name: Posture remediation plan (check mode)
+  hosts: all
+  gather_facts: false
+  pre_tasks:
+    - name: Posture scope pin
+      ansible.builtin.import_tasks: scope_pin.yml
+    - name: Posture patch identity
+      ansible.builtin.import_tasks: patch_identity.yml
+  vars:
+    posture_packages: "{{ posture_remediate_packages[inventory_hostname] | default([]) }}"
+    posture_apt: "{{ ansible_facts['pkg_mgr'] | default('') == 'apt' }}"
+    posture_dnf: "{{ ansible_facts['pkg_mgr'] | default('') in ['dnf', 'dnf5', 'yum'] }}"
+  tasks:
+    - name: Distribution and package manager facts
+      ansible.builtin.setup:
+        gather_subset: [distribution, pkg_mgr]
+
+    - name: "collect: facts"
+      ansible.builtin.debug:
+        msg: "{{ ansible_facts['pkg_mgr'] | default('-') }} {{ ansible_facts['distribution'] | default('-') | replace(' ', '_') }} {{ ansible_facts['distribution_version'] | default('-') }}"
+
+    - name: "collect: become"
+      ansible.builtin.command:
+        argv: [id, -u]
+      changed_when: false
+      failed_when: false
+
+    - name: "collect: refresh"
+      when: posture_remediate_refresh | bool and (posture_apt | bool or posture_dnf | bool)
+      check_mode: false
+      ansible.builtin.command:
+        argv: "{{ ['apt-get', '-q', 'update'] if posture_apt | bool else ['dnf', '-q', 'makecache'] }}"
+      environment:
+        LC_ALL: C
+      changed_when: false
+      failed_when: false
+      timeout: "{{ posture_remediate_timeout | int }}"
+
+    - name: "collect: simulate_apt"
+      when: posture_apt | bool and posture_packages | length > 0
+      check_mode: true
+      ansible.builtin.apt:
+        name: "{{ posture_packages }}"
+        state: latest
+        only_upgrade: true
+      environment:
+        LC_ALL: C
+      failed_when: false
+      timeout: "{{ posture_remediate_timeout | int }}"
+
+    - name: "collect: simulate_dnf"
+      when: posture_dnf | bool and posture_packages | length > 0
+      check_mode: true
+      ansible.builtin.dnf:
+        name: "{{ posture_packages }}"
+        state: latest
+        update_only: true
+      failed_when: false
+      timeout: "{{ posture_remediate_timeout | int }}"
+
+    - name: Reboot marker (Debian family)
+      ansible.builtin.stat:
+        path: /var/run/reboot-required
+        get_checksum: false
+      register: posture_reboot_file
+
+    - name: "collect: reboot_file"
+      ansible.builtin.debug:
+        msg: "{{ posture_reboot_file.stat.exists | default(false) }}"
+
+    - name: "collect: needs_restarting"
+      when: posture_dnf | bool
+      ansible.builtin.command:
+        argv: [needs-restarting, -r]
+      changed_when: false
+      failed_when: false
+
+    - name: "collect: disk"
+      ansible.builtin.command:
+        argv: [df, -P, -k, /, /var]
+      changed_when: false
+      failed_when: false
+
+    - name: "collect: health"
+      when: posture_apt | bool or posture_dnf | bool
+      ansible.builtin.command:
+        argv: "{{ ['dpkg', '--audit'] if posture_apt | bool else ['rpm', '-q', '--quiet', 'rpm'] }}"
+      changed_when: false
+      failed_when: false

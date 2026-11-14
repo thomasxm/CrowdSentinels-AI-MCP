@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -183,10 +184,23 @@ def _host(name: str, hostvars: Mapping[str, Any], groups: tuple[str, ...]) -> Ho
         target_problem=target_problem,
         publicly_exposed=_flag(hostvars.get("posture_publicly_exposed")),
         mission_impact=_choice(hostvars.get("posture_mission_impact"), MISSION_IMPACTS),
+        patch_user=_patch_user(hostvars.get("posture_patch_user")),
+        patch_key=bool(str(hostvars.get("posture_patch_private_key_file") or "").strip()),
+        criticality=_choice(hostvars.get("posture_criticality"), CRITICALITIES),
     )
 
 
 MISSION_IMPACTS = ("low", "medium", "high")
+CRITICALITIES = ("low", "medium", "high", "critical")
+_USER = re.compile(r"[a-z_][a-z0-9_.-]{0,31}")
+
+
+def _patch_user(value: Any) -> str | None:
+    """A POSIX user name; anything else (a template, a list) is not a usable patch identity."""
+    text = str(value).strip() if value is not None else ""
+    return text if _USER.fullmatch(text) else None
+
+
 _TRUE, _FALSE = {"true", "yes", "1", "on"}, {"false", "no", "0", "off"}
 
 

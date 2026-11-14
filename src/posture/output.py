@@ -683,4 +683,8 @@ _RENDERERS: dict[str, dict[str, Renderer]] = {
 def render(kind: str, data: dict[str, Any], fmt: str) -> str:
     if fmt == "json":
         return json.dumps(data, indent=2, default=str)
+    if kind.startswith("remediate_"):
+        from src.posture.output_remediation import RENDERERS
+
+        return RENDERERS[kind][fmt](data)
     return _RENDERERS[kind][fmt](data)

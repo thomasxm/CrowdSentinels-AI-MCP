@@ -1,0 +1,130 @@
+"""`crowdsentinel posture remediate ...` (plan §10). Approval is CLI-only: a human on the
+controller types the plan's SHA-256; no MCP tool can approve."""
+
+from __future__ import annotations
+
+import argparse
+from typing import Any
+
+SEVERITIES = ["critical", "high", "medium", "low", "unknown"]
+
+
+def _commands() -> Any:
+    from src.posture.remediation import commands  # imported only when used
+
+    return commands
+
+
+def register(commands: Any, output_parent: argparse.ArgumentParser) -> None:
+    remediate = commands.add_parser("remediate", help="Plan, approve and apply remediation (patching)")
+    sub = remediate.add_subparsers(dest="remediate_command", metavar="{plan,list,show,approve,reject}")
+    from src.posture.cli import _print_help
+
+    remediate.set_defaults(func=_print_help(remediate))
+    plan = sub.add_parser(
+        "plan", parents=[output_parent], help="Plan package fixes for findings (check mode: nothing is installed)"
+    )
+    plan.add_argument("selector", help="all | group:<name> | host:<name>")
+    plan.add_argument("--kev", action="store_true", help="only findings in CISA KEV")
+    plan.add_argument("--decision", action="append", default=[], metavar="SSVC", help="act | attend | track* | track")
+    plan.add_argument("--due-within", type=int, metavar="DAYS", help="only findings due within DAYS")
+    plan.add_argument("--severity", action="append", default=[], choices=SEVERITIES, help="(repeatable)")
+    plan.add_argument("--finding", action="append", default=[], metavar="FINGERPRINT", help="(repeatable; >= 12 chars)")
+    plan.add_argument("--ack-hold", action="append", default=[], metavar="INVESTIGATION_ID", help="as for check-access")
+    plan.set_defaults(func=_cmd_plan)
+    listing = sub.add_parser("list", parents=[output_parent], help="Stored plans and their approval state")
+    listing.set_defaults(func=_cmd_list)
+    show = sub.add_parser("show", parents=[output_parent], help="One plan in full, with its SHA-256")
+    show.add_argument("plan_id")
+    show.set_defaults(func=_cmd_show)
+    approve = sub.add_parser("approve", parents=[output_parent], help="Approve exactly this plan (by its SHA-256)")
+    approve.add_argument("plan_id")
+    approve.add_argument("--sha256", required=True, help="the plan's SHA-256, as `remediate show` prints it")
+    approve.add_argument("--key", help="your approver key (private key, or its .pub with ssh-agent / a FIDO key)")
+    approve.set_defaults(func=_cmd_approve)
+    reject = sub.add_parser("reject", parents=[output_parent], help="Reject a plan (it can never be applied)")
+    reject.add_argument("plan_id")
+    reject.add_argument("--reason", required=True)
+    reject.set_defaults(func=_cmd_reject)
+
+
+def _criteria(args: argparse.Namespace) -> Any:
+    from src.posture.errors import PostureError
+    from src.posture.remediation.planner import Criteria
+
+    short = [f for f in args.finding if len(f) < 12 or not all(c in "0123456789abcdef" for c in f)]
+    if short:
+        raise PostureError(f"--finding takes a fingerprint or a prefix of at least 12 hex characters: {short[0]!r}")
+    if args.due_within is not None and args.due_within < 0:
+        raise PostureError("--due-within takes a number of days (0 or more)")
+    return Criteria(
+        kev_only=args.kev,
+        decisions=tuple(d.lower() for d in args.decision),
+        due_within_days=args.due_within,
+        severities=tuple(dict.fromkeys(args.severity)),
+        fingerprints=tuple(dict.fromkeys(args.finding)),
+    )
+
+
+def _cmd_plan(args: argparse.Namespace) -> int:
+    from src.posture.cli import _actor, _run
+
+    actor = _actor()
+
+    def action(_svc: Any, ctx: Any) -> dict[str, Any]:
+        return _commands().plan(ctx, args.selector, actor, _criteria(args), frozenset(args.ack_hold))
+
+    return _run(args, "remediate_plan", action, lambda data: bool(data.get("plan_id")))
+
+
+def _cmd_list(args: argparse.Namespace) -> int:
+    from src.posture.cli import _run
+
+    return _run(args, "remediate_list", lambda _svc, ctx: _commands().list_plans(ctx), lambda data: True)
+
+
+def _cmd_show(args: argparse.Namespace) -> int:
+    from src.posture.cli import _run
+
+    return _run(args, "remediate_show", lambda _svc, ctx: _commands().show(ctx, args.plan_id), lambda data: True)
+
+
+def _confirm_at_terminal(plan_id: str, sha256: str) -> None:
+    """Without approver keys, approval needs a person at an interactive terminal who retypes the
+    start of the hash: a script, a pipe or an MCP server cannot answer this prompt."""
+    import sys
+
+    from src.posture.errors import PostureError
+
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        raise PostureError(
+            "approval needs an interactive terminal (or remediation.approver_keys and --key): nothing approved"
+        )
+    typed = input(f"Approve {plan_id}? Type the first 12 characters of its SHA-256 to confirm: ").strip().lower()
+    if typed != sha256.strip().lower()[:12]:
+        raise PostureError("confirmation did not match: nothing approved")
+
+
+def _cmd_approve(args: argparse.Namespace) -> int:
+    from pathlib import Path
+
+    from src.posture.cli import _actor, _run
+
+    actor = _actor()
+
+    def action(_svc: Any, ctx: Any) -> dict[str, Any]:
+        commands = _commands()
+        if not commands.needs_key(ctx):
+            _confirm_at_terminal(args.plan_id, args.sha256)
+        key = Path(args.key).expanduser() if args.key else None
+        return commands.approve(ctx, args.plan_id, args.sha256, actor, key)
+
+    return _run(args, "remediate_decision", action, lambda data: data["state"] == "approved")
+
+
+def _cmd_reject(args: argparse.Namespace) -> int:
+    from src.posture.cli import _actor, _run
+
+    actor = _actor()
+    action = lambda _svc, ctx: _commands().reject(ctx, args.plan_id, args.reason, actor)  # noqa: E731
+    return _run(args, "remediate_decision", action, lambda data: data["state"] == "rejected")

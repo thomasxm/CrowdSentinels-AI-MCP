@@ -195,12 +195,19 @@ def _findings_store(ctx: ServiceContext) -> Check:
 
 def _remediation(ctx: ServiceContext) -> Check:
     try:
-        enabled = load_posture_config(ctx.home).config.remediation.enabled
+        policy = load_posture_config(ctx.home).config.remediation
     except ConfigError:
         return Check("remediation", WARN, "unknown: posture.yaml invalid")
-    if enabled:
-        return Check("remediation", WARN, "enabled in posture.yaml, but no remediate_* tools exist before phase P8")
-    return Check("remediation", OK, "disabled: no remediate_* tools are registered")
+    if not policy.enabled:
+        return Check("remediation", OK, "disabled: no plan can be made or applied")
+    if policy.max_fail_percentage is None:
+        return Check("remediation", WARN, "enabled, but max_fail_percentage is not set: plans are refused")
+    return Check(
+        "remediation",
+        OK,
+        f"enabled: plans via `posture remediate plan`, approval by a human on the CLI "
+        f"(max_fail_percentage {policy.max_fail_percentage}, plans live {policy.plan_ttl_hours} h)",
+    )
 
 
 def _windows_transport(_ctx: ServiceContext) -> Check:

@@ -29,6 +29,9 @@ class Host:
     target_problem: str | None = None  # e.g. connect_target_ambiguous: the guard refuses the host
     publicly_exposed: bool | None = None  # posture_publicly_exposed (BOD 26-04); None = not stated
     mission_impact: str | None = None  # posture_mission_impact: low | medium | high (SSVC)
+    patch_user: str | None = None  # posture_patch_user: the patch identity (remediation only)
+    patch_key: bool = False  # whether posture_patch_private_key_file is set (the path is not kept)
+    criticality: str | None = None  # posture_criticality: low | medium | high | critical
 
     @property
     def is_windows(self) -> bool:
