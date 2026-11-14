@@ -308,7 +308,23 @@ def scan_plan(
     return posix, rows + [r.to_dict() for r in held]
 
 
-SCAN_LAYERS = ("os_packages", "integrity")  # `integrity` also reports the hardening layer
+SCAN_LAYERS = ("os_packages", "integrity", "config")  # `integrity` also reports the hardening layer
+
+
+def _scan_integrity() -> Any:
+    from src.posture.integrity import scan_integrity
+
+    return scan_integrity
+
+
+def _scan_benchmark() -> Any:
+    from src.posture.benchmark import scan_benchmark
+
+    return scan_benchmark
+
+
+# layers run by their own playbook; each returns (run summary, warning, rows, ingest summary)
+_SIDE_LAYERS = {"integrity": _scan_integrity, "config": _scan_benchmark}
 
 
 def scan(
@@ -320,9 +336,9 @@ def scan(
     only_hosts: frozenset[str] | None = None,
     layers: tuple[str, ...] = ("os_packages",),
 ) -> dict[str, Any]:
-    """Scan the selected in-scope hosts for the `layers` asked for: OS package vulnerabilities
-    and/or integrity and hardening (`only_hosts`: of those, only these names, as a prepared MCP
-    scan does)."""
+    """Scan the selected in-scope hosts for the `layers` asked for: OS package vulnerabilities,
+    integrity and hardening, and/or OpenSCAP benchmark (`config`) (`only_hosts`: of those, only
+    these names, as a prepared MCP scan does)."""
     unknown = [layer for layer in layers if layer not in SCAN_LAYERS]
     if unknown or not layers:
         raise PostureError(f"layers: one or more of {', '.join(SCAN_LAYERS)}")
@@ -343,10 +359,8 @@ def scan(
         ingested = _ingest(ctx, outcome.run_id, analysis, scanners, actor)
         standing = _standing(ctx, analysis) if ingested else {}
         lifecycle = _lifecycle(ctx, posix, actor, outcome.run_id)
-    if posix and "integrity" in layers:
-        from src.posture.integrity import scan_integrity
-
-        summary, warning, rows, more = scan_integrity(ctx, selection, posix, actor)
+    for layer in (name for name in ("integrity", "config") if posix and name in layers):
+        summary, warning, rows, more = _SIDE_LAYERS[layer]()(ctx, selection, posix, actor)
         runs.append(summary)
         warnings += [warning] if warning else []
         results += rows

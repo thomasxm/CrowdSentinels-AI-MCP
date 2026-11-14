@@ -371,6 +371,16 @@ class ScheduleConfig(_Strict):
     sbom_rematch: Annotated[str, AfterValidator(_schedule)] = "daily"
 
 
+class BenchmarkConfig(_Strict):
+    """OpenSCAP (src/posture/benchmark.py): profiles in order of preference, by the SCAP Security
+    Guide's short id (`xccdf_org.ssgproject.content_profile_<id>`); the first one the host's
+    content offers is evaluated."""
+
+    profiles: tuple[Annotated[str, Field(pattern=r"^[a-z0-9_]{1,50}$")], ...] = Field(
+        default=("cis_server_l1", "cis_level1_server", "cis", "standard"), min_length=1
+    )
+
+
 MissionImpact = Literal["low", "medium", "high"]
 
 
@@ -561,3 +571,4 @@ class PostureConfig(_Strict):
     data_sources: DataSourcesConfig = Field(default_factory=DataSourcesConfig)
     risk: RiskConfig = Field(default_factory=RiskConfig)
     schedule: ScheduleConfig = Field(default_factory=ScheduleConfig)
+    benchmarks: BenchmarkConfig = Field(default_factory=BenchmarkConfig)

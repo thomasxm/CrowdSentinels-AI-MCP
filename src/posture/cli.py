@@ -169,15 +169,16 @@ def _register_scan(commands: Any, output_parent: argparse.ArgumentParser) -> Non
     scan = commands.add_parser(
         "scan",
         parents=[output_parent],
-        help="OS package vulnerabilities of in-scope POSIX hosts (read-only collection, matched here)",
+        help="Read-only scan of in-scope POSIX hosts: OS package vulnerabilities, integrity, OpenSCAP benchmark",
     )
     scan.add_argument("selector", help="all | group:<name> | host:<name>")
     scan.add_argument("--scanner", action="append", choices=["trivy", "grype"], help="(repeatable; default both)")
     scan.add_argument(
         "--layer",
         action="append",
-        choices=["os_packages", "integrity"],
-        help="os_packages (CVEs) and/or integrity (integrity and hardening checks); repeatable; default os_packages",
+        choices=["os_packages", "integrity", "config"],
+        help="os_packages (CVEs), integrity (integrity and hardening checks) and/or config (OpenSCAP benchmark"
+        " with the host's own SCAP Security Guide content); repeatable; default os_packages",
     )
     scan.add_argument("--ack-hold", action="append", default=[], metavar="INVESTIGATION_ID", help="as for check-access")
     scan.set_defaults(func=_cmd_scan)

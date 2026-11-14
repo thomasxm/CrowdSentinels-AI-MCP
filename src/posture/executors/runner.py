@@ -115,7 +115,7 @@ def _output(res: dict[str, Any]) -> dict[str, Any]:
         return {
             "stdout": str(item.get("stdout") or "")[:MAX_OUTPUT_CHARS],
             "stderr": str(item.get("stderr") or "")[:MAX_OUTPUT_CHARS],
-            "msg": str(item.get("msg") or "")[:4096],
+            "msg": "" if item.get("msg") is None else str(item["msg"])[:4096],  # ansible-core 2.19+: native 0
             "truncated": len(str(item.get("stdout") or "")) > MAX_OUTPUT_CHARS,
             "rc": item.get("rc"),
             "content": str(item.get("content") or "")[:MAX_OUTPUT_CHARS],  # slurp (base64)
