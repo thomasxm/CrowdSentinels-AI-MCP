@@ -16,7 +16,17 @@ pytestmark = pytest.mark.skipif(
     sys.version_info < (3, 11), reason="posture extra needs Python >= 3.11 (ansible-core controller floor)"
 )
 
-EXPECTED_TOOLS = {"posture_doctor", "posture_scope_summary", "posture_inventory_resolve", "posture_findings_query"}
+READ_ONLY_TOOLS = {
+    "posture_doctor",
+    "posture_scope_summary",
+    "posture_inventory_resolve",
+    "posture_findings_query",
+    "posture_run_status",
+    "posture_runs",
+}
+# posture-local state only (a token, a queued job, the ledger); the scans they start read hosts
+SCAN_TOOLS = {"posture_scan_prepare", "posture_scan_start", "posture_run_cancel"}
+EXPECTED_TOOLS = READ_ONLY_TOOLS | SCAN_TOOLS
 
 
 def _payload(content) -> dict:
@@ -24,11 +34,12 @@ def _payload(content) -> dict:
 
 
 @pytest.mark.asyncio
-async def test_tool_surface_is_read_only(configured_home):
+async def test_tool_surface_reads_or_queues_scans_and_never_changes_hosts(configured_home):
     async with Client(build_server()) as client:
         tools = await client.list_tools()
     assert {tool.name for tool in tools} == EXPECTED_TOOLS
-    assert all(tool.annotations is not None and tool.annotations.readOnlyHint for tool in tools)
+    assert all(tool.annotations is not None and not tool.annotations.destructiveHint for tool in tools)
+    assert {tool.name for tool in tools if tool.annotations.readOnlyHint} == READ_ONLY_TOOLS
     assert not any(tool.name.startswith("remediate_") for tool in tools)
 
 
@@ -72,3 +83,22 @@ def test_server_identity():
     server = build_server()
     assert server.name == SERVER_NAME == "crowdsentinel-posture-mcp-server"
     assert server._mcp_server.version == __version__
+
+
+@pytest.mark.asyncio
+async def test_scan_tools_prepare_list_and_refuse_bad_ids(configured_home):
+    from fastmcp.exceptions import ToolError
+
+    async with Client(build_server()) as client:
+        prepared = _payload(await client.call_tool("posture_scan_prepare", {"selector": "group:linux"}))
+        runs = _payload(await client.call_tool("posture_runs", {}))
+        with pytest.raises(ToolError, match="not a job id"):
+            await client.call_tool("posture_run_status", {"job_id": "../etc"})
+        with pytest.raises(ToolError, match="confirm_all"):
+            await client.call_tool("posture_scan_prepare", {"selector": "all"})
+        with pytest.raises(ToolError, match="not a prepare token"):
+            await client.call_tool("posture_scan_start", {"prepare_token": "x"})
+        with pytest.raises(ToolError, match="not a job id"):
+            await client.call_tool("posture_run_cancel", {"job_id": "nope"})
+    assert prepared["selector"] == "group:linux" and "will_scan" in prepared and "not_run" in prepared
+    assert prepared["note"].startswith("Read-only") and runs == {"jobs": []}

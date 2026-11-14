@@ -417,10 +417,10 @@ def test_cli_system_mode_as_a_normal_user_is_a_preflight_failure(tmp_path):
 
 
 def test_actor_names_the_operator_behind_sudo(monkeypatch):
-    from src.posture import cli
+    from src.posture import actors, cli
 
     monkeypatch.setenv("SUDO_USER", "alice")
-    monkeypatch.setattr(cli.getpass, "getuser", lambda: "crowdsentinel")
+    monkeypatch.setattr(actors.getpass, "getuser", lambda: "crowdsentinel")
     assert cli._actor().startswith("alice as crowdsentinel@")
     monkeypatch.delenv("SUDO_USER")
     assert cli._actor().startswith("crowdsentinel@")

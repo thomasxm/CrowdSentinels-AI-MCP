@@ -37,13 +37,35 @@ class Job:
     command: tuple[str, ...]
     hour: int  # for daily / weekly
     description: str
+    trigger: str = "timer"  # timer | path (the worker: started when a scan is queued)
 
 
 JOBS = (
     Job("feeds", "crowdsentinel-posture-feeds", ("data", "refresh"), 1, "refresh vulnerability data and feeds"),
     Job("sbom_rematch", "crowdsentinel-posture-rematch", ("sbom", "rematch"), 4, "re-match stored inventories"),
 )
-JOB_COMMANDS = tuple(" ".join(job.command) for job in JOBS)
+# The scan worker (plan §17.7): with the HTTP service, scans queued over MCP run here, not in the
+# server's sandbox. A path unit starts it whenever the queue directory has an entry.
+WORKER = Job("worker", "crowdsentinel-posture-worker", ("jobs", "run-queue"), 0, "run queued scans", "path")
+JOB_COMMANDS = (*(" ".join(job.command) for job in JOBS), " ".join(WORKER.command))  # what posture-jobs may run
+
+
+def path_unit(queue: Path, wanted_by: str = "paths.target") -> str:
+    return "\n".join(
+        [
+            f"# {MANAGED_HEADER}.",
+            "[Unit]",
+            "Description=CrowdSentinel posture: start the worker when a scan is queued",
+            "",
+            "[Path]",
+            f"DirectoryNotEmpty={unit_path(queue)}",
+            f"Unit={WORKER.name}.service",
+            "",
+            "[Install]",
+            f"WantedBy={wanted_by}",
+            "",
+        ]
+    )
 
 
 def on_calendar(value: str, hour: int) -> str:
@@ -92,6 +114,13 @@ def user_service_unit(job: Job, home: Path) -> str:
     )
 
 
+# The worker keeps the full sandbox. Execution-environment playbooks under it (rootless podman needs
+# the setuid newuidmap, which NoNewPrivileges and an empty capability set both stop: spike S16) are
+# not yet verified, so nothing is relaxed on a guess; with the HTTP service, set ee.mode off until
+# that check (plan §22.5).
+WORKER_SANDBOX = SANDBOX
+
+
 def system_service_unit(job: Job, layout: SystemLayout) -> str:
     return "\n".join(
         [
@@ -107,7 +136,7 @@ def system_service_unit(job: Job, layout: SystemLayout) -> str:
             f"Group={layout.account}",
             f"ExecStart={unit_path(layout.jobs_entry)} {' '.join(job.command)} -o summary",
             f"ReadWritePaths={unit_path(layout.home)}",
-            *SANDBOX,
+            *(WORKER_SANDBOX if job is WORKER else SANDBOX),
             "Nice=10",
             "IOSchedulingClass=idle",
             "",
@@ -118,10 +147,19 @@ def system_service_unit(job: Job, layout: SystemLayout) -> str:
 Files = dict[Path, str]
 
 
-def _wanted(schedule: object, directory: Path, render: Callable[[Job], str]) -> tuple[Files, list[Job], list[Job]]:
-    """(unit files to have, enabled jobs, disabled jobs)."""
+def _wanted(
+    schedule: object, directory: Path, render: Callable[[Job], str], queue: Path | None = None
+) -> tuple[Files, list[Job], list[Job]]:
+    """(unit files to have, enabled jobs, disabled jobs). `queue`: the worker is wanted (HTTP
+    service) and watches this directory."""
     files: Files = {}
     enabled, disabled = [], []
+    if queue is not None:
+        enabled.append(WORKER)
+        files[directory / f"{WORKER.name}.service"] = render(WORKER)
+        files[directory / f"{WORKER.name}.path"] = path_unit(queue)
+    else:
+        disabled.append(WORKER)
     for job in JOBS:
         value = getattr(schedule, job.key)
         if value == "off":
@@ -167,25 +205,27 @@ def _plan(
             changes.append(Change("write_unit", str(path), "created" if current is None else "updated"))
     rewritten = {Path(c.target).name for c in changes}
     for job in enabled:
-        timer = f"{job.name}.timer"
+        timer = f"{job.name}.{job.trigger}"
         on = systemd.run("is-enabled", timer).returncode == 0 and systemd.run("is-active", timer).returncode == 0
         if timer in rewritten and on:
             changes.append(Change("restart_timer", timer, "schedule changed: restart it"))
         elif not on or changes:
             changes.append(Change("enable_timer", timer, "enable and start"))
     for job in disabled:
-        stale = [directory / f"{job.name}.{kind}" for kind in ("service", "timer")]
+        stale = [directory / f"{job.name}.{kind}" for kind in ("service", job.trigger)]
         if any(path.exists() and _ours(path, owner) for path in stale):
-            changes.append(Change("remove_job", job.name, "schedule is off: stop, disable and delete"))
+            reason = "schedule is off" if job is not WORKER else "not the HTTP service"
+            changes.append(Change("remove_job", f"{job.name}.{job.trigger}", f"{reason}: stop, disable and delete"))
     return changes
 
 
 def _apply(systemd: Systemd, changes: tuple[Change, ...], files: Files, directory: Path, mode: int = 0o644) -> None:
     for change in changes:
         if change.action == "remove_job":
-            systemd.run("disable", "--now", f"{change.target}.timer")
-            for kind in ("service", "timer"):
-                (directory / f"{change.target}.{kind}").unlink(missing_ok=True)
+            systemd.run("disable", "--now", change.target)
+            base = change.target.rsplit(".", 1)[0]
+            for kind in ("service", change.target.rsplit(".", 1)[1]):
+                (directory / f"{base}.{kind}").unlink(missing_ok=True)
     for change in changes:
         if change.action == "write_unit":
             atomic_write(Path(change.target), files[Path(change.target)].encode(), mode)
@@ -199,7 +239,7 @@ def _apply(systemd: Systemd, changes: tuple[Change, ...], files: Files, director
 
 
 def _remove_all(systemd: Systemd, directory: Path, owner: int | None) -> list[Change]:
-    found = [directory / f"{job.name}.{kind}" for job in JOBS for kind in ("service", "timer")]
+    found = [directory / f"{job.name}.{kind}" for job in (*JOBS, WORKER) for kind in ("service", job.trigger)]
     return [
         Change("remove_unit", str(path), "stop, disable and delete")
         for path in found
@@ -211,7 +251,7 @@ def _apply_removal(systemd: Systemd, changes: tuple[Change, ...], manager_owns: 
     """Delete our units; stop them through the manager only if it is the one that reads them."""
     reachable = manager_owns and systemd.reachable()
     for change in changes:
-        if reachable and change.target.endswith(".timer"):
+        if reachable and change.target.endswith((".timer", ".path")):
             systemd.run("disable", "--now", Path(change.target).name)
         Path(change.target).unlink(missing_ok=True)
     if reachable and changes:
@@ -234,14 +274,14 @@ class TimersStep(Step):
             user_manager_problem(ctx, systemd, user_unit_dir(ctx)) if systemd.reachable() else "no systemd user manager"
         )
         if problem:
-            jobs = "; ".join(f"crowdsentinel posture {command}" for command in JOB_COMMANDS)
+            jobs = "; ".join(f"crowdsentinel posture {' '.join(job.command)}" for job in JOBS)
             return f"{problem}; run these daily from cron instead ({ENV_HOME}={ctx.home.root}): {jobs}"
         return None
 
     def _wanted(self, ctx: SetupContext) -> tuple[Files, list[Job], list[Job]]:
-        return _wanted(
-            planned_config(ctx).schedule, user_unit_dir(ctx), lambda job: user_service_unit(job, ctx.home.root)
-        )
+        config = planned_config(ctx)
+        queue = ctx.home.state_dir / "jobs" / "queued" if config.service.transport == "streamable-http" else None
+        return _wanted(config.schedule, user_unit_dir(ctx), lambda job: user_service_unit(job, ctx.home.root), queue)
 
     def plan(self, ctx: SetupContext) -> tuple[Change, ...]:
         check_calendars(ctx, planned_config(ctx).schedule)
@@ -274,10 +314,12 @@ class SystemTimersStep(Step):
     privilege = "root"
 
     def _wanted(self, ctx: SetupContext) -> tuple[Files, list[Job], list[Job]]:
-        from src.posture.setup.steps.system_service import system_schedule
+        from src.posture.setup.steps.system_service import system_schedule, system_transport
 
         layout = ctx.settings.layout
-        return _wanted(system_schedule(ctx), layout.systemd_dir, lambda job: system_service_unit(job, layout))
+        queue = layout.home / "state" / "jobs" / "queued" if system_transport(ctx) == "streamable-http" else None
+        render = lambda job: system_service_unit(job, layout)  # noqa: E731
+        return _wanted(system_schedule(ctx), layout.systemd_dir, render, queue)
 
     def skip_reason(self, ctx: SetupContext) -> str | None:
         return None if Systemd(ctx, user=False).reachable() else "systemd is not running here: no timers"

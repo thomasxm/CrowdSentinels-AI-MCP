@@ -58,9 +58,10 @@ def make_ctx(tmp_path, write_yaml, make_scope):
     user.mkdir()
     scope = write_yaml(tmp_path / "op" / "scope.yaml", make_scope(datetime.now(timezone.utc)))
 
-    def make(units: Units, **schedule) -> SetupContext:
+    def make(units: Units, service: dict | None = None, **schedule) -> SetupContext:
+        posture = {"scope_file": str(scope), "mcp_clients": ["none"], "schedule": schedule}
         answers = Answers.model_validate(
-            {"setup_version": 1, "posture": {"scope_file": str(scope), "mcp_clients": ["none"], "schedule": schedule}}
+            {"setup_version": 1, "posture": {**posture, **({"service": service} if service else {})}}
         )
         env = {"HOME": str(user), "CROWDSENTINEL_POSTURE_HOME": str(tmp_path / "ph")}
         ctx = SetupContext.create(resolve_settings(answers, env=env), check=False, actor="tester")
@@ -94,6 +95,12 @@ class TestUnits:
             "NoNewPrivileges=yes" in text and "ProtectSystem=strict" in text and f"ReadWritePaths={layout.home}" in text
         )
         assert "Type=oneshot" in text
+
+    def test_the_system_worker_keeps_the_full_sandbox(self):
+        layout = SystemLayout()
+        text = timers.system_service_unit(timers.WORKER, layout)
+        assert f"ExecStart={layout.jobs_entry} jobs run-queue -o summary" in text
+        assert "NoNewPrivileges=yes" in text and "ProtectSystem=strict" in text, "nothing relaxed on a guess"
 
     def test_user_jobs_run_the_posture_cli_against_the_home(self, tmp_path):
         text = timers.user_service_unit(timers.JOBS[0], tmp_path / "ph")
@@ -183,6 +190,25 @@ class TestUserStep:
         assert foreign.enabled == {"crowdsentinel-posture-feeds.timer"}, "the session's own timer untouched"
         assert not [c for c in foreign.calls if c[0] in {"disable", "daemon-reload"}]
 
+    def test_the_http_service_gets_the_scan_worker_and_stdio_does_not(self, make_ctx):
+        make, user = make_ctx
+        units = Units(user)
+        unit_dir = user / ".config/systemd/user"
+        run_setup(make(units, service={"transport": "streamable-http"}), STEPS, only=_only("timers"))
+        assert (unit_dir / "crowdsentinel-posture-worker.path").is_file()
+        path_unit = (unit_dir / "crowdsentinel-posture-worker.path").read_text()
+        assert "DirectoryNotEmpty=" in path_unit and path_unit.rstrip().endswith("WantedBy=paths.target")
+        assert "posture jobs run-queue" in (unit_dir / "crowdsentinel-posture-worker.service").read_text()
+        assert "crowdsentinel-posture-worker.path" in units.enabled
+        report = run_setup(make(units, service={"transport": "stdio"}), STEPS, only=_only("timers"))
+        assert ("remove_job", "crowdsentinel-posture-worker.path") in [
+            (c["action"], c["target"]) for c in _timers_step(report)["changes"]
+        ]
+        assert (
+            not (unit_dir / "crowdsentinel-posture-worker.path").exists()
+            and "crowdsentinel-posture-worker.path" not in units.enabled
+        )
+
     def test_uninstall_removes_the_jobs(self, make_ctx):
         make, user = make_ctx
         units = Units(user)
@@ -193,19 +219,29 @@ class TestUserStep:
         assert not list((user / ".config/systemd/user").glob("crowdsentinel-posture-*")) and units.enabled == set()
 
 
-def test_the_jobs_entry_runs_only_the_two_jobs(tmp_path):
+def test_the_jobs_entry_runs_only_the_scheduled_jobs_and_the_worker(tmp_path):
     from src.posture.setup.scripts import _job_allowlist
 
     script = tmp_path / "jobs.sh"
     script.write_text(_job_allowlist() + "echo ALLOWED\n")
     outcomes = {
         args: subprocess.run(["sh", str(script), *args.split()], capture_output=True, text=True).stdout.strip()
-        for args in ("data refresh -o summary", "sbom rematch -o summary", "data status", "scan all", "token create x")
+        for args in (
+            "data refresh -o summary",
+            "sbom rematch -o summary",
+            "jobs run-queue -o summary",
+            "data status",
+            "scan all",
+            "jobs cancel x",
+            "token create x",
+        )
     }
     assert outcomes == {
         "data refresh -o summary": "ALLOWED",
         "sbom rematch -o summary": "ALLOWED",
+        "jobs run-queue -o summary": "ALLOWED",
         "data status": "",
+        "jobs cancel x": "",
         "scan all": "",
         "token create x": "",
     }

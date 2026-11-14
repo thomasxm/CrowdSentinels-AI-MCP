@@ -1,0 +1,73 @@
+"""Scan tools (plan §11, §12.7): an MCP client can prepare and start read-only scans of in-scope
+hosts, follow and cancel them. Nothing here widens the scope, acknowledges an IR hold or changes a
+host: prepare shows exactly which hosts would be contacted, start runs only those (re-checked),
+and every call is in the ledger with the caller (`mcp:<token subject>` over HTTP).
+
+No `from __future__ import annotations` (FastMCP builds schemas from the hints).
+"""
+
+from typing import Any
+
+from fastmcp import FastMCP
+from mcp.types import ToolAnnotations
+
+from src.posture import jobs
+from src.posture.actors import local_actor
+from src.posture.service import ServiceContext
+from src.posture.tools.readonly import LOCAL_READ, _guarded
+
+# Changes posture's own state only (queues a job, writes the ledger); the job reads from hosts.
+LOCAL_STATE = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=True)
+TAGS = {"posture", "scan"}
+
+
+def mcp_actor() -> str:
+    """The caller: the token subject over HTTP, the local user over stdio."""
+    try:
+        from fastmcp.server.dependencies import get_http_request
+
+        user = getattr(get_http_request(), "user", None)
+        subject = getattr(getattr(user, "access_token", None), "client_id", None)
+    except (RuntimeError, LookupError):
+        subject = None
+    return f"mcp:{subject} via {local_actor()}" if subject else f"mcp client via {local_actor()}"
+
+
+def register_scan_tools(mcp: FastMCP, ctx: ServiceContext) -> None:
+    @mcp.tool(name="posture_scan_prepare", annotations=LOCAL_STATE, tags=TAGS)
+    def posture_scan_prepare(
+        selector: str, scanners: list[str] | None = None, confirm_all: bool = False
+    ) -> dict[str, Any]:
+        """Prepare a read-only OS package vulnerability scan (Linux hosts over SSH; Trivy and Grype
+        match on the controller). `selector`: `group:<name>`, `host:<name>`, or `all` (needs
+        `confirm_all=true`). Returns which hosts would be contacted (`will_scan`), which would not
+        and why (`not_run`, `refused`: scope, IR holds), whether the vulnerability data is fresh,
+        and a one-use `prepare_token` valid for 15 minutes. Show the user the host list before
+        starting. Contacts no host."""
+        wanted = tuple(scanners or jobs.SCANNER_TOOLS)
+        return _guarded(lambda: jobs.prepare(ctx, selector, mcp_actor(), wanted, confirm_all))
+
+    @mcp.tool(name="posture_scan_start", annotations=LOCAL_STATE, tags=TAGS)
+    def posture_scan_start(prepare_token: str) -> dict[str, Any]:
+        """Start the scan a `posture_scan_prepare` call described. Refused if the scope changed
+        or a prepared host is no longer runnable (prepare again). Returns a `job_id`; follow it with
+        `posture_run_status`. The scan reads OS identity files and the package database from each
+        host; it changes nothing on them."""
+        return _guarded(lambda: jobs.start(ctx, prepare_token, mcp_actor()))
+
+    @mcp.tool(name="posture_run_status", annotations=LOCAL_READ, tags=TAGS)
+    def posture_run_status(job_id: str) -> dict[str, Any]:
+        """A scan job: queued, running, finished (per-host results and ingested findings counts;
+        query the findings with `posture_findings_query`), failed (why) or cancelled. Read-only."""
+        return _guarded(lambda: jobs.status(ctx, job_id))
+
+    @mcp.tool(name="posture_run_cancel", annotations=LOCAL_STATE, tags=TAGS)
+    def posture_run_cancel(job_id: str) -> dict[str, Any]:
+        """Cancel a queued or running scan job (a collection already under way on a host may still
+        finish; nothing it collects is ingested)."""
+        return _guarded(lambda: jobs.cancel(ctx, job_id, mcp_actor()))
+
+    @mcp.tool(name="posture_runs", annotations=LOCAL_READ, tags=TAGS)
+    def posture_runs(limit: int = 20) -> dict[str, Any]:
+        """Recent scan jobs, newest first. Read-only."""
+        return _guarded(lambda: jobs.list_jobs(ctx, limit))

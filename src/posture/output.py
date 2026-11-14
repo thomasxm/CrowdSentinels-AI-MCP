@@ -345,6 +345,51 @@ def _rematch_summary(data: dict[str, Any]) -> str:
     return "\n".join(lines + [f"  problem: {p}" for p in data["problems"]])
 
 
+def _jobs_table(data: dict[str, Any]) -> str:
+    rows = [(j["job_id"], j["status"], j["selector"], j["actor"], j.get("finished_at") or "") for j in data["jobs"]]
+    return _table(("JOB", "STATUS", "SELECTOR", "ACTOR", "FINISHED"), rows) if rows else "No jobs."
+
+
+def _jobs_summary(data: dict[str, Any]) -> str:
+    counts: dict[str, int] = {}
+    for job in data["jobs"]:
+        counts[job["status"]] = counts.get(job["status"], 0) + 1
+    return f"{len(data['jobs'])} recent job(s): {_counts(counts) or 'none'}"
+
+
+def _job_lines(data: dict[str, Any]) -> list[tuple[str, object]]:
+    rows: list[tuple[str, object]] = [
+        ("job", data["job_id"]),
+        ("status", data["status"]),
+        ("selector", data["selector"]),
+        ("hosts", ", ".join(data.get("hosts") or [])),
+        ("actor", data["actor"]),
+        ("queued_at", data.get("queued_at") or ""),
+        ("finished_at", data.get("finished_at") or ""),
+    ]
+    if data.get("error"):
+        rows.append(("error", data["error"]))
+    result = data.get("result") or {}
+    for row in result.get("results", []):
+        rows.append((f"host {row['host']}", f"{row['status']} {_scan_counts(row)} {row.get('detail') or ''}".strip()))
+    return rows
+
+
+def _job_table(data: dict[str, Any]) -> str:
+    return _key_values(_job_lines(data))
+
+
+def _job_summary(data: dict[str, Any]) -> str:
+    result = data.get("result") or {}
+    scanned = sum(1 for r in result.get("results", []) if r["status"] == "scanned")
+    tail = f"; {scanned} of {len(data.get('hosts') or [])} host(s) scanned" if result else ""
+    return f"job {data['job_id']}: {data['status']}{tail}" + (f" ({data['error']})" if data.get("error") else "")
+
+
+def _jobs_run_summary(data: dict[str, Any]) -> str:
+    return data.get("detail") or f"ran {len(data['ran'])} job(s)"
+
+
 def _data_table(data: dict[str, Any]) -> str:
     rows = [
         (
@@ -599,6 +644,9 @@ _RENDERERS: dict[str, dict[str, Renderer]] = {
     "scan": {"table": _scan_table, "summary": _scan_summary},
     "data": {"table": _data_table, "summary": _data_summary},
     "sbom_list": {"table": _sbom_list_table, "summary": _sbom_list_summary},
+    "jobs": {"table": _jobs_table, "summary": _jobs_summary},
+    "job": {"table": _job_table, "summary": _job_summary},
+    "jobs_run": {"table": _jobs_run_summary, "summary": _jobs_run_summary},
     "rematch": {"table": _rematch_table, "summary": _rematch_summary},
     "holds": {"table": _holds_table, "summary": _holds_summary},
     "findings_import": {"table": _findings_import_table, "summary": _findings_import_summary},

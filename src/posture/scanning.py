@@ -288,29 +288,42 @@ def _collect_and_analyse(
     return outcome, warning, rows + analysis.rows, analysis
 
 
+def scan_plan(
+    ctx: ServiceContext, selection: Any, acknowledged: frozenset[str] = frozenset()
+) -> tuple[tuple[Host, ...], list[dict[str, Any]]]:
+    """(the POSIX hosts a scan would contact now, a row for every in-scope host it would not):
+    eligibility, Windows (later slice), unusable ids, IR holds not acknowledged."""
+    groups = group_names(selection.hosts)
+    problems = [(host, eligibility.run_problem(host, groups)) for host in selection.result.in_scope]
+    rows = [HostResult(h.name, "not_run", p).to_dict() for h, p in problems if p]
+    runnable = tuple(h for h, p in problems if p is None)
+    rows += [
+        HostResult(h.name, "not_run", "windows_collector_not_in_this_release").to_dict()
+        for h in runnable
+        if h.is_windows
+    ]
+    rows += _unsafe_ids(runnable)
+    candidates = tuple(h for h in runnable if not h.is_windows and _usable_id(h))
+    posix, held = _still_releasable(ctx, selection, candidates, acknowledged)
+    return posix, rows + [r.to_dict() for r in held]
+
+
 def scan(
     ctx: ServiceContext,
     selector_text: str,
     actor: str,
     scanners: tuple[str, ...] = SCANNER_TOOLS,
     acknowledged: frozenset[str] = frozenset(),
+    only_hosts: frozenset[str] | None = None,
 ) -> dict[str, Any]:
-    """Collect, match and ingest OS package vulnerabilities for the selected in-scope hosts."""
+    """Collect, match and ingest OS package vulnerabilities for the selected in-scope hosts
+    (`only_hosts`: of those, only these names, as a prepared MCP scan does)."""
     _vulndb(ctx).require_fresh(run_command, ctx.now(), scanners)
     selection = _select(ctx, selector_text, acknowledged)
-    groups = group_names(selection.hosts)
-    problems = [(host, eligibility.run_problem(host, groups)) for host in selection.result.in_scope]
-    results = [HostResult(h.name, "not_run", p).to_dict() for h, p in problems if p]
-    runnable = tuple(h for h, p in problems if p is None)
-    results += [
-        HostResult(h.name, "not_run", "windows_collector_not_in_this_release").to_dict()
-        for h in runnable
-        if h.is_windows
-    ]
-    results += _unsafe_ids(runnable)
-    candidates = tuple(h for h in runnable if not h.is_windows and _usable_id(h))
-    posix, held = _still_releasable(ctx, selection, candidates, acknowledged)
-    results += [r.to_dict() for r in held]
+    posix, results = scan_plan(ctx, selection, acknowledged)
+    if only_hosts is not None:
+        posix = tuple(h for h in posix if h.name in only_hosts)
+        results = [r for r in results if r["host"] in only_hosts]
     runs, warnings, ingested, standing = [], [], {}, {}
     if posix:
         outcome, warning, rows, analysis = _collect_and_analyse(ctx, selection, posix, actor, scanners)
@@ -320,6 +333,9 @@ def scan(
         host_attributes.record(ctx.home, [h for h in posix if h.name in {r["host"] for r in analysis.rows}], ctx.now())
         ingested = _ingest(ctx, outcome.run_id, analysis, scanners, actor)
         standing = _standing(ctx, analysis) if ingested else {}
+    refused = _refused(selection.result)
+    if only_hosts is not None:
+        refused = [r for r in refused if r.get("name") in only_hosts]
     return {
         "selector": selection.result.selector.raw,
         "scope_status": selection.guard.status().value,
@@ -329,7 +345,7 @@ def scan(
         "ingested": ingested,
         "standing": standing,
         "store": _store_sync(ctx, actor) if ingested else {"status": "nothing to send"},
-        "refused": _refused(selection.result),
+        "refused": refused,
         "acknowledged_holds": _acknowledged(selection, selection.result.in_scope),
         "warnings": warnings,
     }

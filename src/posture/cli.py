@@ -11,9 +11,7 @@ Exit codes: 0 ok; 1 not ready (doctor) or no usable scope (scope show); 2 usage/
 from __future__ import annotations
 
 import argparse
-import getpass
 import os
-import socket
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -32,7 +30,7 @@ def register(subparsers: Any, output_parent: argparse.ArgumentParser) -> None:
     posture.set_defaults(func=_print_help(posture))
     commands = posture.add_subparsers(
         dest="posture_command",
-        metavar="{setup,doctor,scope,inventory,check-access,scan,sbom,data,holds,findings,tools,token}",
+        metavar="{setup,doctor,scope,inventory,check-access,scan,sbom,data,jobs,holds,findings,tools,token}",
     )
 
     _register_setup(commands, output_parent)
@@ -71,6 +69,7 @@ def register(subparsers: Any, output_parent: argparse.ArgumentParser) -> None:
     )
     access.set_defaults(func=_cmd_check_access)
     _register_scan(commands, output_parent)
+    _register_jobs(commands, output_parent)
 
     holds = commands.add_parser("holds", help="IR host holds (read-only: IR records and releases them)")
     holds.set_defaults(func=_print_help(holds))
@@ -108,12 +107,9 @@ def _administrator_only(what: str) -> int | None:
 
 
 def _actor() -> str:
-    """Who is acting. Through the system-mode wrapper, sudo names the operator in SUDO_USER (sudo
-    resets the environment, so an operator cannot set it)."""
-    operator = os.environ.get("SUDO_USER")
-    user = getpass.getuser()
-    host = socket.gethostname()
-    return f"{operator} as {user}@{host}" if operator and operator != user else f"{user}@{host}"
+    from src.posture.actors import local_actor
+
+    return local_actor()
 
 
 def _step_names(value: str) -> frozenset[str]:
@@ -201,6 +197,43 @@ def _register_scan(commands: Any, output_parent: argparse.ArgumentParser) -> Non
         "--only", choices=["databases", "feeds"], help="the scanners' databases, or KEV/EPSS/Vulnrichment"
     )
     refresh.set_defaults(func=_cmd_data_refresh)
+
+
+def _register_jobs(commands: Any, output_parent: argparse.ArgumentParser) -> None:
+    jobs = commands.add_parser("jobs", help="Scans started from MCP: list, show, cancel")
+    jobs.set_defaults(func=_print_help(jobs))
+    sub = jobs.add_subparsers(dest="jobs_command", metavar="{list,show,cancel}")
+    listing = sub.add_parser("list", parents=[output_parent], help="Recent jobs, newest first")
+    listing.add_argument("--limit", type=int, default=20)
+    listing.set_defaults(
+        func=lambda a: _run(a, "jobs", lambda _s, ctx: _jobs().list_jobs(ctx, a.limit), lambda _d: True)
+    )
+    show = sub.add_parser("show", parents=[output_parent], help="One job and its outcome")
+    show.add_argument("job_id")
+    show.set_defaults(func=lambda a: _run(a, "job", lambda _s, ctx: _jobs().status(ctx, a.job_id), lambda _d: True))
+    cancel = sub.add_parser("cancel", parents=[output_parent], help="Cancel a queued or running job")
+    cancel.add_argument("job_id")
+    cancel.set_defaults(func=_cmd_jobs_cancel)
+    queue = sub.add_parser("run-queue", parents=[output_parent], help=argparse.SUPPRESS)  # the worker
+    queue.set_defaults(func=lambda a: _run(a, "jobs_run", lambda _s, ctx: _jobs().run_queue(ctx), lambda _d: True))
+    one = sub.add_parser("run-one", parents=[output_parent], help=argparse.SUPPRESS)  # one job, own process group
+    one.add_argument("job_id")
+    one.set_defaults(
+        func=lambda a: _run(
+            a, "job", lambda _s, ctx: _jobs().run_one(ctx, a.job_id), lambda d: d["status"] == "finished"
+        )
+    )
+
+
+def _jobs() -> Any:
+    from src.posture import jobs  # imported only when used
+
+    return jobs
+
+
+def _cmd_jobs_cancel(args: argparse.Namespace) -> int:
+    actor = _actor()
+    return _run(args, "job", lambda _svc, ctx: _jobs().cancel(ctx, args.job_id, actor), lambda _d: True)
 
 
 def _scanning() -> Any:

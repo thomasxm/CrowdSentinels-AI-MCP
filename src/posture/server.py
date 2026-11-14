@@ -28,6 +28,7 @@ from src.posture.errors import ConfigError, validation_problems
 from src.posture.home import PostureHome, ensure_private_dir
 from src.posture.service import ServiceContext
 from src.posture.tools.readonly import register_readonly_tools
+from src.posture.tools.scan import register_scan_tools
 from src.transport_audit import RequestAuditMiddleware
 from src.transport_security import (
     OriginValidationMiddleware,
@@ -54,7 +55,9 @@ def build_server(ctx: ServiceContext | None = None) -> FastMCP:
     lowlevel = getattr(mcp, "_mcp_server", None)  # FastMCP 2.8 takes no version argument
     if lowlevel is not None:
         lowlevel.version = __version__
-    register_readonly_tools(mcp, ctx or ServiceContext.from_env())
+    service_ctx = ctx or ServiceContext.from_env()
+    register_readonly_tools(mcp, service_ctx)
+    register_scan_tools(mcp, service_ctx)
     return mcp
 
 

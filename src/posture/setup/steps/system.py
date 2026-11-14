@@ -23,6 +23,7 @@ MODULES = {"ansible": "ansible-core", "ansible_runner": "ansible-runner", "yaml"
 BINARIES = {"ssh": "openssh-client (Debian/Ubuntu) or openssh-clients (EL)"}
 BINARIES["ssh-keygen"] = BINARIES["ssh"]
 HOME_DIRS = ("config", "state", "runs", "tool-store", "cache", "logs", "secrets", "ansible", "ssh")
+JOB_DIRS = ("state/jobs", "state/jobs/queued")  # the scan queue (src/posture/jobs.py); the worker unit watches it
 HOME_MARKER = ".posture-home"  # identifies a posture home; uninstall --purge removes nothing without it
 HOME_MARKER_TEXT = b"CrowdSentinel posture home (written by setup; `setup --uninstall --purge` checks for it)\n"
 NOT_SCANNED = frozenset({"tool-store", "runs", "collections"})  # managed by their own locks, or not ours
@@ -81,7 +82,7 @@ class Dirs(Step):
     requires = ("preflight",)
 
     def _paths(self, ctx: SetupContext) -> tuple[Path, ...]:
-        return (ctx.home.root, *(ctx.home.root / name for name in HOME_DIRS))
+        return (ctx.home.root, *(ctx.home.root / name for name in (*HOME_DIRS, *JOB_DIRS)))
 
     def plan(self, ctx: SetupContext) -> tuple[Change, ...]:
         changes = []
