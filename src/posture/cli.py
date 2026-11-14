@@ -80,6 +80,13 @@ def register(subparsers: Any, output_parent: argparse.ArgumentParser) -> None:
 
     _register_findings(commands, output_parent)
     _register_token(commands, output_parent)
+    net = commands.add_parser("network", help="Network view beyond the inventory")
+    net.set_defaults(func=_print_help(net))
+    net_commands = net.add_subparsers(dest="network_command", metavar="{discover}")
+    discover = net_commands.add_parser(
+        "discover", parents=[output_parent], help="Sweep network.discovery_cidrs for hosts in no inventory"
+    )
+    discover.set_defaults(func=_cmd_network_discover)
     from src.posture import cli_remediate
 
     cli_remediate.register(commands, output_parent)
@@ -458,6 +465,13 @@ def _run(
         return EXIT_USAGE
     print(render(kind, data, args.output))
     return EXIT_OK if ok(data) else EXIT_NOT_READY
+
+
+def _cmd_network_discover(args: argparse.Namespace) -> int:
+    from src.posture.discovery import discover
+
+    actor = _actor()
+    return _run(args, "discover", lambda _svc, ctx: discover(ctx, actor), lambda data: not data["gaps"])
 
 
 def _cmd_doctor(args: argparse.Namespace) -> int:

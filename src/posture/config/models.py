@@ -448,6 +448,15 @@ class NetworkConfig(_Strict):
     max_rate: int = Field(default=100, ge=1, le=10_000)  # packets per second
     top_ports: int = Field(default=1000, ge=1, le=65_535)
     host_timeout_seconds: int = Field(default=300, ge=30, le=3600)
+    # `posture network discover`: networks swept for hosts in no inventory (inside the scope's include CIDRs)
+    discovery_cidrs: tuple[str, ...] = ()
+
+    @field_validator("discovery_cidrs")
+    @classmethod
+    def _cidrs(cls, values: tuple[str, ...]) -> tuple[str, ...]:
+        for value in values:
+            ipaddress.ip_network(value, strict=False)
+        return values
 
 
 class BenchmarkConfig(_Strict):

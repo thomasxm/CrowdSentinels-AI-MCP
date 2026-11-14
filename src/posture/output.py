@@ -683,6 +683,11 @@ _RENDERERS: dict[str, dict[str, Renderer]] = {
 def render(kind: str, data: dict[str, Any], fmt: str) -> str:
     if fmt == "json":
         return json.dumps(data, indent=2, default=str)
+    if kind == "discover":
+        lines = [f"swept {', '.join(data['networks'])}: {data['answered']} answered, {data['known']} in an inventory"]
+        lines += [f"  inventory gap: {address}" for address in data["gaps"]]
+        lines += [f"ingested: {k}: {v['status']} ({_counts(v['counts'])})" for k, v in data["ingested"].items()]
+        return "\n".join(lines)
     if kind.startswith("remediate_"):
         from src.posture.output_remediation import RENDERERS
 

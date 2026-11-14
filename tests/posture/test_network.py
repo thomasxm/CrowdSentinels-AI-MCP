@@ -145,3 +145,64 @@ def test_scan_dispatches_the_network_layer(configured_home, monkeypatch):
     monkeypatch.setattr(scanning, "_vulndb", lambda c: pytest.fail("the network layer needs no vulnerability data"))
     result = scanning.scan(ServiceContext.from_env(), "group:linux", "t", layers=("network",))
     assert result["layers"] == ["network"] and called["hosts"] == ["web01.corp.example"]
+
+
+SWEEP = b"""<?xml version="1.0"?><!DOCTYPE nmaprun><nmaprun scanner="nmap">
+<host><status state="up"/><address addr="192.0.2.10" addrtype="ipv4"/></host>
+<host><status state="up"/><address addr="192.0.2.77" addrtype="ipv4"/></host>
+<host><status state="up"/><address addr="192.0.2.78" addrtype="ipv4"/></host>
+</nmaprun>"""
+
+
+class TestDiscovery:
+    def _setup(self, ctx, monkeypatch, cidrs=("192.0.2.0/24",), allowed=True, include=("192.0.2.0/24",)):
+        import yaml
+
+        from src.posture import discovery
+
+        config_file = ctx.home.config_dir / "posture.yaml"
+        document = yaml.safe_load(config_file.read_text())
+        document["network"] = {"discovery_cidrs": list(cidrs)}
+        config_file.write_text(yaml.safe_dump(document))
+        scope = type("Scope", (), {
+            "network_scanning": type("N", (), {"allowed": allowed})(),
+            "include": type("I", (), {"cidrs": include})(),
+            "exclude": type("E", (), {"cidrs": ("192.0.2.200/32",)})(),
+        })()  # fmt: skip
+        monkeypatch.setattr(discovery, "_installed_scope", lambda c: scope)
+        monkeypatch.setattr(discovery, "_known", lambda c: {"192.0.2.10"})
+        return discovery
+
+    def test_gaps_are_reported_and_retired_when_gone(self, ctx, monkeypatch):
+        discovery = self._setup(ctx, monkeypatch)
+        sweeps = []
+
+        def sweep(nets, excluded, rate):
+            sweeps.append((list(map(str, nets)), excluded, rate))
+            return (
+                SWEEP
+                if len(sweeps) == 1
+                else SWEEP.replace(b'<address addr="192.0.2.78"', b'<address addr="192.0.2.10"')
+            )
+
+        monkeypatch.setattr(discovery, "_sweep", sweep)
+        first = discovery.discover(ctx, "t")
+        assert first["gaps"] == ["192.0.2.77", "192.0.2.78"] and first["known"] == 1
+        assert sweeps[0] == (["192.0.2.0/24"], ("192.0.2.200/32",), 100), "excluded CIDRs go to nmap --exclude"
+        second = discovery.discover(ctx, "t")
+        assert second["gaps"] == ["192.0.2.77"] and second["ingested"]["nmap-discovery"]["counts"]["fixed"] == 1
+
+    @pytest.mark.parametrize(
+        ("kwargs", "message"),
+        [
+            ({"allowed": False}, "does not allow network scanning"),
+            ({"cidrs": ()}, "no network.discovery_cidrs"),
+            ({"cidrs": ("2001:db8::/100",), "include": ("2001:db8::/32",)}, "larger than a /116"),
+            ({"cidrs": ("198.51.100.0/24",)}, "not inside the scope"),
+        ],
+    )
+    def test_refusals_sweep_nothing(self, ctx, monkeypatch, kwargs, message):
+        discovery = self._setup(ctx, monkeypatch, **kwargs)
+        monkeypatch.setattr(discovery, "_sweep", lambda *a: pytest.fail("nothing is swept"))
+        with pytest.raises(layer.PostureError, match=message):
+            discovery.discover(ctx, "t")
