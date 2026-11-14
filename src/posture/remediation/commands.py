@@ -66,3 +66,15 @@ def needs_key(ctx: ServiceContext) -> bool:
 def reject(ctx: ServiceContext, plan_id: str, reason: str, actor: str) -> dict[str, Any]:
     record = plans.reject(ctx.home, plan_id, reason, actor, ctx.now(), _policy(ctx))
     return {**_row(ctx, plan_id), "rejection": record}
+
+
+def apply(ctx: ServiceContext, plan_id: str, actor: str) -> dict[str, Any]:
+    from src.posture.remediation.apply import apply_plan
+
+    return apply_plan(ctx, plan_id, actor)
+
+
+def verify(ctx: ServiceContext, plan_id: str, actor: str) -> dict[str, Any]:
+    from src.posture.remediation.verify import verify_plan
+
+    return verify_plan(ctx, plan_id, actor)

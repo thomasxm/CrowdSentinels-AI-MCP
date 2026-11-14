@@ -260,8 +260,9 @@ def planning(configured_home, monkeypatch):
     monkeypatch.setattr(scanning, "_select", lambda c, s, a: selection)
     monkeypatch.setattr(scanning, "scan_plan", lambda c, sel, a: (tuple(hosts), []))
     monkeypatch.setattr(scanning, "_refused", lambda result: [])
-    fixable = {"h1": {"packages": ["libc6", "perl-base"], "findings": ["aa" * 32]},
-               "h2": {"packages": ["libc6"], "findings": ["bb" * 32]}}  # fmt: skip
+    fixable = {"h1": {"packages": ["libc6", "perl-base"], "findings": ["aa" * 32],
+                      "by_package": {"libc6": ["aa" * 32], "perl-base": []}},
+               "h2": {"packages": ["libc6"], "findings": ["bb" * 32], "by_package": {"libc6": ["bb" * 32]}}}  # fmt: skip
     monkeypatch.setattr(
         planner, "_fixable", lambda c, hs, crit: {h.host_id: fixable[h.host_id] for h in hs if h.host_id in fixable}
     )
@@ -361,6 +362,7 @@ class TestPlanner:
         )
         h2 = make_plan(ctx, "all", "alice", Criteria())["plan"]["hosts"][1]
         assert h2["status"] == "nothing_to_do" and "no newer version offered" in h2["notes"][0]
+        assert h2["findings"] == [] and h2["not_offered"] == ["bb" * 32], "verify only expects what the plan upgrades"
 
     def test_duplicate_host_ids_are_never_planned(self, planning):
         from src.posture.remediation.planner import make_plan

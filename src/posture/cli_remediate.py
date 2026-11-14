@@ -17,7 +17,7 @@ def _commands() -> Any:
 
 def register(commands: Any, output_parent: argparse.ArgumentParser) -> None:
     remediate = commands.add_parser("remediate", help="Plan, approve and apply remediation (patching)")
-    sub = remediate.add_subparsers(dest="remediate_command", metavar="{plan,list,show,approve,reject}")
+    sub = remediate.add_subparsers(dest="remediate_command", metavar="{plan,list,show,approve,reject,apply,verify}")
     from src.posture.cli import _print_help
 
     remediate.set_defaults(func=_print_help(remediate))
@@ -46,6 +46,12 @@ def register(commands: Any, output_parent: argparse.ArgumentParser) -> None:
     reject.add_argument("plan_id")
     reject.add_argument("--reason", required=True)
     reject.set_defaults(func=_cmd_reject)
+    apply = sub.add_parser("apply", parents=[output_parent], help="Apply an approved plan (changes the hosts)")
+    apply.add_argument("plan_id")
+    apply.set_defaults(func=_cmd_apply)
+    verify = sub.add_parser("verify", parents=[output_parent], help="Rescan an applied plan's hosts; what it fixed")
+    verify.add_argument("plan_id")
+    verify.set_defaults(func=_cmd_verify)
 
 
 def _criteria(args: argparse.Namespace) -> Any:
@@ -74,7 +80,11 @@ def _cmd_plan(args: argparse.Namespace) -> int:
     def action(_svc: Any, ctx: Any) -> dict[str, Any]:
         return _commands().plan(ctx, args.selector, actor, _criteria(args), frozenset(args.ack_hold))
 
-    return _run(args, "remediate_plan", action, lambda data: bool(data.get("plan_id")))
+    return _run(args, "remediate_plan", action, _has_ready_host)
+
+
+def _has_ready_host(data: dict[str, Any]) -> bool:
+    return any(h["status"] == "ready" for h in (data.get("plan") or {}).get("hosts", []))
 
 
 def _cmd_list(args: argparse.Namespace) -> int:
@@ -128,3 +138,19 @@ def _cmd_reject(args: argparse.Namespace) -> int:
     actor = _actor()
     action = lambda _svc, ctx: _commands().reject(ctx, args.plan_id, args.reason, actor)  # noqa: E731
     return _run(args, "remediate_decision", action, lambda data: data["state"] == "rejected")
+
+
+def _cmd_apply(args: argparse.Namespace) -> int:
+    from src.posture.cli import _actor, _run
+
+    actor = _actor()
+    action = lambda _svc, ctx: _commands().apply(ctx, args.plan_id, actor)  # noqa: E731
+    return _run(args, "remediate_apply", action, lambda data: all(h["status"] == "applied" for h in data["hosts"]))
+
+
+def _cmd_verify(args: argparse.Namespace) -> int:
+    from src.posture.cli import _actor, _run
+
+    actor = _actor()
+    action = lambda _svc, ctx: _commands().verify(ctx, args.plan_id, actor)  # noqa: E731
+    return _run(args, "remediate_verify", action, lambda data: data["status"] == "verified")

@@ -253,6 +253,7 @@ class RemediationConfig(_Strict):
     plan_ttl_hours: int = Field(default=72, ge=1, le=720)  # a plan is re-made after this, not applied
     approval_ttl_hours: int = Field(default=24, ge=1, le=720)  # an approval lapses after this
     max_fail_percentage: int | None = Field(default=None, ge=0, le=100)  # must be set to plan or apply
+    batch_size: int = Field(default=1, ge=1, le=1000)  # hosts changed together before the halt check
     windows: tuple[MaintenanceWindow, ...] = ()  # empty: any time
     freeze_periods: tuple[FreezePeriod, ...] = ()
     reboot: Literal["never"] = "never"  # v1 reports reboot-required, never reboots

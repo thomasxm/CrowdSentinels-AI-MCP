@@ -98,13 +98,18 @@ def _fixable(ctx: ServiceContext, hosts: tuple[Host, ...], criteria: Criteria) -
             host_id = str((finding.get("host") or {}).get("id") or "").lower()
             usable = fix.get("available") and fix.get("state") == "fixed" and transactions.NAME.fullmatch(name)
             if usable and host_id in by_id and _wanted_fingerprint(fingerprint, criteria):
-                entry = found.setdefault(host_id, {"packages": set(), "findings": []})
+                entry = found.setdefault(host_id, {"packages": set(), "findings": [], "by_package": {}})
                 entry["packages"].add(name)
                 entry["findings"].append(fingerprint)
+                entry["by_package"].setdefault(name, []).append(fingerprint)
         offset += page["returned"]
         if not page["returned"] or offset >= page["total"]:
             break
-    return {k: {"packages": sorted(v["packages"]), "findings": sorted(v["findings"])} for k, v in found.items()}
+    return {
+        k: {"packages": sorted(v["packages"]), "findings": sorted(v["findings"]),
+            "by_package": {p: sorted(f) for p, f in sorted(v["by_package"].items())}}
+        for k, v in found.items()
+    }  # fmt: skip
 
 
 def _free_mb(df_stdout: str) -> list[tuple[str, int]]:
@@ -189,6 +194,10 @@ def _host_entry(host: Host, outputs: dict[str, Any], wanted: dict[str, Any]) -> 
         entry["transaction"] = transaction.to_dict()
         upgraded = {c.name for c in transaction.upgrades}
         missing = [p for p in wanted["packages"] if p not in upgraded]
+        by_package = wanted.get("by_package") or {p: [] for p in wanted["packages"]}
+        # what the transaction should fix (verify checks it); the rest stays open until repositories offer a fix
+        entry["findings"] = sorted(f for p in wanted["packages"] if p in upgraded for f in by_package.get(p, []))
+        entry["not_offered"] = sorted(f for p in missing for f in by_package.get(p, []))
         notes += [f"no newer version offered by the host's repositories for: {', '.join(missing)}"] if missing else []
         if transaction.removals:
             refused.append(f"the transaction would remove packages: {', '.join(c.name for c in transaction.removals)}")

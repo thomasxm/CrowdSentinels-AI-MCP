@@ -187,12 +187,42 @@ def _host(name: str, hostvars: Mapping[str, Any], groups: tuple[str, ...]) -> Ho
         patch_user=_patch_user(hostvars.get("posture_patch_user")),
         patch_key=bool(str(hostvars.get("posture_patch_private_key_file") or "").strip()),
         criticality=_choice(hostvars.get("posture_criticality"), CRITICALITIES),
+        **_health_checks(hostvars.get("posture_health_checks")),
     )
 
 
 MISSION_IMPACTS = ("low", "medium", "high")
 CRITICALITIES = ("low", "medium", "high", "critical")
 _USER = re.compile(r"[a-z_][a-z0-9_.-]{0,31}")
+
+
+MAX_HEALTH_CHECKS = 20
+_HEALTH = {
+    "tcp": re.compile(r"[1-9][0-9]{0,4}"),
+    "systemd": re.compile(r"[A-Za-z0-9][A-Za-z0-9@._:-]{0,127}"),  # never an option such as --help
+    "http": re.compile(r"https?://(127\.0\.0\.1|localhost|\[::1\])(:[0-9]{1,5})?(/[A-Za-z0-9._~/?=&%-]{0,200})?"),
+}
+
+
+def _health_checks(value: Any) -> dict[str, Any]:
+    """posture_health_checks: a list of {tcp: <port>} / {systemd: <unit>} / {http: <local URL>}
+    (plan §10.8), checked on the host before and after a change. Anything else is a problem the
+    apply step refuses on, never a check silently dropped."""
+    if value is None:
+        return {}
+    if not isinstance(value, list) or len(value) > MAX_HEALTH_CHECKS:
+        return {"health_problem": f"posture_health_checks must be a list of at most {MAX_HEALTH_CHECKS} checks"}
+    checks = []
+    for item in value:
+        kind, target = next(iter(item.items())) if isinstance(item, Mapping) and len(item) == 1 else ("", "")
+        target = str(target).strip()
+        pattern = _HEALTH.get(str(kind))
+        if pattern is None or not pattern.fullmatch(target) or (kind == "tcp" and int(target) > 65535):
+            return {
+                "health_problem": f"unusable health check {str(item)[:80]!r} (tcp: port, systemd: unit, http: local URL)"
+            }
+        checks.append((str(kind), target))
+    return {"health_checks": tuple(checks)}
 
 
 def _patch_user(value: Any) -> str | None:
