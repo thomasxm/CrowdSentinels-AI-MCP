@@ -395,7 +395,12 @@ class TestSecondReviewFixes:
     def test_run_ids_and_timeouts(self):
         from src.posture.executors.runner import BUILTIN_PLAYBOOKS, RUN_ID, _host_results
 
-        assert {"check_access_posix.yml", "check_access_windows.yml", "collect_os_packages.yml"} == BUILTIN_PLAYBOOKS
+        assert {
+            "check_access_posix.yml",
+            "check_access_windows.yml",
+            "collect_os_packages.yml",
+            "collect_integrity.yml",
+        } == BUILTIN_PLAYBOOKS
         assert RUN_ID.fullmatch("20261112T224207Z-10044f5a")
         assert not RUN_ID.fullmatch("../../etc")
         (row,) = _host_results({}, {}, ("h1",), "timeout")

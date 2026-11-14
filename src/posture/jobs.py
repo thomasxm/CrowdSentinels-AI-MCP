@@ -101,19 +101,29 @@ def _data_ready(ctx: ServiceContext, scanners: tuple[str, ...]) -> dict[str, Any
 
 
 def prepare(
-    ctx: ServiceContext, selector: str, actor: str, scanners: tuple[str, ...] = SCANNER_TOOLS, confirm_all: bool = False
+    ctx: ServiceContext,
+    selector: str,
+    actor: str,
+    scanners: tuple[str, ...] = SCANNER_TOOLS,
+    confirm_all: bool = False,
+    layers: tuple[str, ...] = ("os_packages",),
 ) -> dict[str, Any]:
     """Which hosts a scan would contact now, and a one-use token to start exactly that scan."""
     _check_selector(selector, confirm_all)
     unknown = [s for s in scanners if s not in SCANNER_TOOLS]
     if unknown or not scanners:
         raise JobError(f"scanners: one or more of {', '.join(SCANNER_TOOLS)}")
+    from src.posture.scanning import SCAN_LAYERS
+
+    if not layers or any(layer not in SCAN_LAYERS for layer in layers):
+        raise JobError(f"layers: one or more of {', '.join(SCAN_LAYERS)}")
     selection, posix, rows = _plan(ctx, selector)
     token = secrets.token_urlsafe(24)
     now = ctx.now()
     prepared = {
         "selector": selection.result.selector.raw,
         "scanners": list(scanners),
+        "layers": list(layers),
         "hosts": sorted(h.name for h in posix),
         "scope_sha256": _scope_digest(ctx),
         "prepared_at": now.isoformat(),
@@ -138,7 +148,8 @@ def prepare(
         "will_scan": [{"host": h.name, "addresses": list(h.addresses), "groups": list(h.groups)} for h in posix],
         "not_run": rows,
         "refused": _refused(selection.result),
-        "data": _data_ready(ctx, scanners),
+        "layers": list(layers),
+        "data": _data_ready(ctx, scanners) if "os_packages" in layers else {"ready": True, "stale": []},
         "note": "Read-only: fetches OS identity files and the package database from each host over SSH.",
     }
 
@@ -202,6 +213,7 @@ def start(ctx: ServiceContext, token: str, actor: str) -> dict[str, Any]:
         "status": QUEUED,
         "selector": prepared["selector"],
         "scanners": prepared["scanners"],
+        "layers": prepared.get("layers", ["os_packages"]),
         "hosts": prepared["hosts"],
         "actor": actor,
         "queued_at": ctx.now().isoformat(),
@@ -453,7 +465,10 @@ def run_one(ctx: ServiceContext, job_id: str) -> dict[str, Any]:
         return _public(job)
     actor = f"{job['actor']} (job {job_id})"
     try:
-        result = scan(ctx, job["selector"], actor, tuple(job["scanners"]), only_hosts=frozenset(job["hosts"]))
+        layers = tuple(job.get("layers") or ("os_packages",))
+        result = scan(
+            ctx, job["selector"], actor, tuple(job["scanners"]), only_hosts=frozenset(job["hosts"]), layers=layers
+        )
         outcome = {"status": FINISHED, "result": _summary(result)}
     except PostureError as exc:
         outcome = {"status": FAILED, "error": str(exc)}

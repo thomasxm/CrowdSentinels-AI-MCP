@@ -268,30 +268,28 @@ def _standing_line(data: dict[str, Any]) -> str:
 
 
 def _scan_table(data: dict[str, Any]) -> str:
-    rows = [(r["status"].upper(), r["host"], _scan_counts(r), r.get("detail") or "") for r in data["results"]]
-    rows += [("REFUSED", r.get("name", "?"), "-", ", ".join(r["reasons"])) for r in data.get("refused", [])]
-    table = _table(("RESULT", "HOST", "FINDINGS", "DETAIL"), rows)
+    rows = [
+        (r["status"].upper(), r["host"], r.get("layer", "-"), _scan_counts(r), r.get("detail") or "")
+        for r in data["results"]
+    ]
+    rows += [("REFUSED", r.get("name", "?"), "-", "-", ", ".join(r["reasons"])) for r in data.get("refused", [])]
+    table = _table(("RESULT", "HOST", "LAYER", "FINDINGS", "DETAIL"), rows)
     ingested = "; ".join(f"{t}: {i['status']} ({_counts(i['counts'])})" for t, i in data["ingested"].items())
-    return "\n".join(
-        [
-            table,
-            f"ingested: {ingested or 'nothing'}",
-            _standing_line(data),
-            f"elasticsearch: {_store_line(data['store'])}",
-        ]
-    )
+    lines = [table, f"ingested: {ingested or 'nothing'}"]
+    lines += [_standing_line(data)] if data.get("standing") else []  # the OS package layer's settled state
+    return "\n".join([*lines, f"elasticsearch: {_store_line(data['store'])}"])
 
 
 def _scan_summary(data: dict[str, Any]) -> str:
     scanned = sum(1 for r in data["results"] if r["status"] == "scanned")
     head = (
         f"{data['selector']}: {scanned} scanned, {len(data['results']) - scanned} not, "
-        f"{len(data.get('refused', []))} refused (scope or IR hold); scanners {', '.join(data['scanners'])}"
+        f"{len(data.get('refused', []))} refused (scope or IR hold); layers {', '.join(data.get('layers', ['os_packages']))}"
     )
     lines = [head]
     for tool, row in data["ingested"].items():
         lines.append(f"  {tool}: {row['status']}; {_counts(row['counts'])}")
-    lines.append(f"  {_standing_line(data)}")
+    lines += [f"  {_standing_line(data)}"] if data.get("standing") else []
     lines += [f"  [{r['status']}] {r['host']}: {r.get('detail')}" for r in data["results"] if r["status"] != "scanned"]
     return "\n".join(lines)
 
@@ -390,6 +388,11 @@ def _jobs_run_summary(data: dict[str, Any]) -> str:
     return data.get("detail") or f"ran {len(data['ran'])} job(s)"
 
 
+def _leads_summary(data: dict[str, Any]) -> str:
+    checks = ", ".join(f"{n} {check}" for check, n in sorted(data["by_check"].items())) or "none"
+    return f"{data['leads']} lead(s) on {len(data['hosts'])} host(s) ({checks}) -> {data['file']}"
+
+
 def _data_table(data: dict[str, Any]) -> str:
     rows = [
         (
@@ -442,7 +445,10 @@ def _severity(finding: dict[str, Any]) -> str:
 
 
 def _package(finding: dict[str, Any]) -> str:
+    """`name version`; for checks about a file (`(not packaged)`, `(repository)`...), its path."""
     package = finding.get("package") or {}
+    if str(package.get("name", "")).startswith("(") and package.get("path"):
+        return str(package["path"])
     return " ".join(part for part in (package.get("name"), package.get("version")) if part)
 
 
@@ -645,6 +651,7 @@ _RENDERERS: dict[str, dict[str, Renderer]] = {
     "data": {"table": _data_table, "summary": _data_summary},
     "sbom_list": {"table": _sbom_list_table, "summary": _sbom_list_summary},
     "jobs": {"table": _jobs_table, "summary": _jobs_summary},
+    "leads": {"table": _leads_summary, "summary": _leads_summary},
     "job": {"table": _job_table, "summary": _job_summary},
     "jobs_run": {"table": _jobs_run_summary, "summary": _jobs_run_summary},
     "rematch": {"table": _rematch_table, "summary": _rematch_summary},

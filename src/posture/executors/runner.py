@@ -77,6 +77,9 @@ class RunOutcome:
     rc: int | None
     hosts: tuple[HostResult, ...]
     unexpected_hosts: tuple[str, ...] = ()
+    # host -> collector -> what a `collect: <name>` task returned (stdout, rc; slurp content; a
+    # loop's items): host-controlled data, for posture's parsers only, never shown to an LLM as is
+    outputs: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def summary(self) -> dict[str, Any]:
         counts: dict[str, int] = {}
@@ -100,6 +103,44 @@ def _message(res: Any) -> Any:
         return None
     items = [item.get("msg") for item in res.get("results") or [] if isinstance(item, dict)]
     return next((m for m in items if m), None) or res.get("msg")
+
+
+OUTPUT_PREFIX = "collect: "
+MAX_OUTPUT_CHARS = 8 << 20  # per collector and host
+_OUTPUT_EVENTS = {"runner_on_ok", "runner_on_failed"}
+
+
+def _output(res: dict[str, Any]) -> dict[str, Any]:
+    def one(item: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "stdout": str(item.get("stdout") or "")[:MAX_OUTPUT_CHARS],
+            "stderr": str(item.get("stderr") or "")[:MAX_OUTPUT_CHARS],
+            "msg": str(item.get("msg") or "")[:4096],
+            "truncated": len(str(item.get("stdout") or "")) > MAX_OUTPUT_CHARS,
+            "rc": item.get("rc"),
+            "content": str(item.get("content") or "")[:MAX_OUTPUT_CHARS],  # slurp (base64)
+            "item": str(item.get("item") or "")[:4096] if not isinstance(item.get("item"), dict) else "",
+            "skipped": bool(item.get("skipped")),
+            "failed": bool(item.get("failed")),
+        }
+
+    found = one(res)
+    if isinstance(res.get("results"), list):
+        found["results"] = [one(r) for r in res["results"] if isinstance(r, dict)][:10_000]
+    return found
+
+
+def _collected_outputs(runner: Any, hosts: tuple[str, ...]) -> dict[str, dict[str, Any]]:
+    """What the `collect: <name>` tasks returned, per host (only the run's own hosts)."""
+    outputs: dict[str, dict[str, Any]] = {}
+    for event in runner.events:
+        if event.get("event") not in _OUTPUT_EVENTS:
+            continue
+        data = event.get("event_data") or {}
+        task, host = str(data.get("task") or ""), str(data.get("host") or "")
+        if task.startswith(OUTPUT_PREFIX) and host in hosts and isinstance(data.get("res"), dict):
+            outputs.setdefault(host, {})[task[len(OUTPUT_PREFIX) :]] = _output(data["res"])
+    return outputs
 
 
 def _failure_details(runner: Any) -> dict[str, str]:
@@ -178,6 +219,7 @@ def run_playbook(request: RunRequest, home: PostureHome, ee: EeRun | None = None
         rc=runner.rc,
         hosts=_host_results(stats, _failure_details(runner), request.hosts, status),
         unexpected_hosts=unexpected,
+        outputs=_collected_outputs(runner, request.hosts),
     )
 
 

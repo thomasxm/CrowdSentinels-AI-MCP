@@ -34,6 +34,7 @@ OPERATOR_COMMANDS = (
     "jobs list",
     "jobs show",
     "jobs cancel",
+    "leads export",
     "data status",
     "holds list",
     "findings list",

@@ -201,8 +201,8 @@ class TestRunning:
         job = jobs.start(ctx, jobs.prepare(ctx, "group:linux", "tester")["prepare_token"], "tester")
         seen = {}
 
-        def scan(context, selector, actor, scanners, only_hosts=None):
-            seen.update(selector=selector, actor=actor, only=only_hosts)
+        def scan(context, selector, actor, scanners, only_hosts=None, layers=("os_packages",)):
+            seen.update(selector=selector, actor=actor, only=only_hosts, layers=layers)
             return {
                 "results": [{"host": "web01", "status": "scanned"}],
                 "refused": [],
@@ -220,6 +220,7 @@ class TestRunning:
             "selector": "group:linux",
             "actor": f"tester (job {job['job_id']})",
             "only": frozenset({"web01", "db01"}),
+            "layers": ("os_packages",),
         }
 
     def test_a_failed_job_says_why(self, ctx, monkeypatch):

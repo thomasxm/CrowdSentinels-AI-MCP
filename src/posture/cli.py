@@ -30,7 +30,7 @@ def register(subparsers: Any, output_parent: argparse.ArgumentParser) -> None:
     posture.set_defaults(func=_print_help(posture))
     commands = posture.add_subparsers(
         dest="posture_command",
-        metavar="{setup,doctor,scope,inventory,check-access,scan,sbom,data,jobs,holds,findings,tools,token}",
+        metavar="{setup,doctor,scope,inventory,check-access,scan,sbom,data,jobs,leads,holds,findings,tools,token}",
     )
 
     _register_setup(commands, output_parent)
@@ -70,6 +70,7 @@ def register(subparsers: Any, output_parent: argparse.ArgumentParser) -> None:
     access.set_defaults(func=_cmd_check_access)
     _register_scan(commands, output_parent)
     _register_jobs(commands, output_parent)
+    _register_leads(commands, output_parent)
 
     holds = commands.add_parser("holds", help="IR host holds (read-only: IR records and releases them)")
     holds.set_defaults(func=_print_help(holds))
@@ -172,6 +173,12 @@ def _register_scan(commands: Any, output_parent: argparse.ArgumentParser) -> Non
     )
     scan.add_argument("selector", help="all | group:<name> | host:<name>")
     scan.add_argument("--scanner", action="append", choices=["trivy", "grype"], help="(repeatable; default both)")
+    scan.add_argument(
+        "--layer",
+        action="append",
+        choices=["os_packages", "integrity"],
+        help="os_packages (CVEs) and/or integrity (integrity and hardening checks); repeatable; default os_packages",
+    )
     scan.add_argument("--ack-hold", action="append", default=[], metavar="INVESTIGATION_ID", help="as for check-access")
     scan.set_defaults(func=_cmd_scan)
     sbom = commands.add_parser("sbom", help="Stored host inventories (SBOMs) and re-matching them")
@@ -225,6 +232,28 @@ def _register_jobs(commands: Any, output_parent: argparse.ArgumentParser) -> Non
     )
 
 
+def _register_leads(commands: Any, output_parent: argparse.ArgumentParser) -> None:
+    leads = commands.add_parser("leads", help="Integrity leads for IR (posture leads, not evidence)")
+    leads.set_defaults(func=_print_help(leads))
+    sub = leads.add_subparsers(dest="leads_command", metavar="{export}")
+    export = sub.add_parser(
+        "export", parents=[output_parent], help="Write the integrity findings as an IR handoff file"
+    )
+    export.add_argument("--file", type=Path, help="where to write it (default: <home>/exports/leads-<time>.json)")
+    export.set_defaults(func=_cmd_leads_export)
+
+
+def _cmd_leads_export(args: argparse.Namespace) -> int:
+    actor = _actor()
+
+    def export(_svc: Any, ctx: Any) -> dict[str, Any]:
+        from src.posture.leads import export as write_leads
+
+        return write_leads(ctx, actor, args.file)
+
+    return _run(args, "leads", export, lambda _d: True)
+
+
 def _jobs() -> Any:
     from src.posture import jobs  # imported only when used
 
@@ -245,11 +274,12 @@ def _scanning() -> Any:
 def _cmd_scan(args: argparse.Namespace) -> int:
     actor = _actor()
     scanners = tuple(dict.fromkeys(args.scanner or ["trivy", "grype"]))
+    layers = tuple(dict.fromkeys(args.layer or ["os_packages"]))
     acknowledged = frozenset(args.ack_hold)
     return _run(
         args,
         "scan",
-        lambda _svc, ctx: _scanning().scan(ctx, args.selector, actor, scanners, acknowledged),
+        lambda _svc, ctx: _scanning().scan(ctx, args.selector, actor, scanners, acknowledged, layers=layers),
         _all_scanned,
     )
 

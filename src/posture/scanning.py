@@ -308,6 +308,9 @@ def scan_plan(
     return posix, rows + [r.to_dict() for r in held]
 
 
+SCAN_LAYERS = ("os_packages", "integrity")  # `integrity` also reports the hardening layer
+
+
 def scan(
     ctx: ServiceContext,
     selector_text: str,
@@ -315,33 +318,48 @@ def scan(
     scanners: tuple[str, ...] = SCANNER_TOOLS,
     acknowledged: frozenset[str] = frozenset(),
     only_hosts: frozenset[str] | None = None,
+    layers: tuple[str, ...] = ("os_packages",),
 ) -> dict[str, Any]:
-    """Collect, match and ingest OS package vulnerabilities for the selected in-scope hosts
-    (`only_hosts`: of those, only these names, as a prepared MCP scan does)."""
-    _vulndb(ctx).require_fresh(run_command, ctx.now(), scanners)
+    """Scan the selected in-scope hosts for the `layers` asked for: OS package vulnerabilities
+    and/or integrity and hardening (`only_hosts`: of those, only these names, as a prepared MCP
+    scan does)."""
+    unknown = [layer for layer in layers if layer not in SCAN_LAYERS]
+    if unknown or not layers:
+        raise PostureError(f"layers: one or more of {', '.join(SCAN_LAYERS)}")
+    if "os_packages" in layers:
+        _vulndb(ctx).require_fresh(run_command, ctx.now(), scanners)
     selection = _select(ctx, selector_text, acknowledged)
     posix, results = scan_plan(ctx, selection, acknowledged)
     if only_hosts is not None:
         posix = tuple(h for h in posix if h.name in only_hosts)
         results = [r for r in results if r["host"] in only_hosts]
     runs, warnings, ingested, standing = [], [], {}, {}
-    if posix:
+    if posix and "os_packages" in layers:
         outcome, warning, rows, analysis = _collect_and_analyse(ctx, selection, posix, actor, scanners)
         runs.append(outcome.summary())
         warnings += [warning] if warning else []
-        results += rows
+        results += [{**r, "layer": "os_packages"} for r in rows]
         host_attributes.record(ctx.home, [h for h in posix if h.name in {r["host"] for r in analysis.rows}], ctx.now())
         ingested = _ingest(ctx, outcome.run_id, analysis, scanners, actor)
         standing = _standing(ctx, analysis) if ingested else {}
+    if posix and "integrity" in layers:
+        from src.posture.integrity import scan_integrity
+
+        summary, warning, rows, more = scan_integrity(ctx, selection, posix, actor)
+        runs.append(summary)
+        warnings += [warning] if warning else []
+        results += rows
+        ingested = {**ingested, **more}
     refused = _refused(selection.result)
     if only_hosts is not None:
         refused = [r for r in refused if r.get("name") in only_hosts]
     return {
         "selector": selection.result.selector.raw,
         "scope_status": selection.guard.status().value,
-        "scanners": list(scanners),
+        "layers": list(layers),
+        "scanners": list(scanners) if "os_packages" in layers else [],
         "runs": runs,
-        "results": sorted(results, key=lambda r: r["host"]),
+        "results": sorted(results, key=lambda r: (r["host"], r.get("layer", ""))),
         "ingested": ingested,
         "standing": standing,
         "store": _store_sync(ctx, actor) if ingested else {"status": "nothing to send"},

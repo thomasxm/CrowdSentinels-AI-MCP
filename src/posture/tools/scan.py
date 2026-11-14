@@ -36,16 +36,19 @@ def mcp_actor() -> str:
 def register_scan_tools(mcp: FastMCP, ctx: ServiceContext) -> None:
     @mcp.tool(name="posture_scan_prepare", annotations=LOCAL_STATE, tags=TAGS)
     def posture_scan_prepare(
-        selector: str, scanners: list[str] | None = None, confirm_all: bool = False
+        selector: str, scanners: list[str] | None = None, confirm_all: bool = False, layers: list[str] | None = None
     ) -> dict[str, Any]:
-        """Prepare a read-only OS package vulnerability scan (Linux hosts over SSH; Trivy and Grype
-        match on the controller). `selector`: `group:<name>`, `host:<name>`, or `all` (needs
-        `confirm_all=true`). Returns which hosts would be contacted (`will_scan`), which would not
+        """Prepare a read-only scan of Linux hosts over SSH. `layers`: `os_packages` (default: OS
+        package vulnerabilities, Trivy and Grype matching on the controller) and/or `integrity`
+        (unowned SUID files, package files that differ from the package database, unsigned
+        package sources, world-writable directories, MAC status). `selector`: `group:<name>`,
+        `host:<name>`, or `all` (needs `confirm_all=true`). Returns which hosts would be contacted (`will_scan`), which would not
         and why (`not_run`, `refused`: scope, IR holds), whether the vulnerability data is fresh,
         and a one-use `prepare_token` valid for 15 minutes. Show the user the host list before
         starting. Contacts no host."""
         wanted = tuple(scanners or jobs.SCANNER_TOOLS)
-        return _guarded(lambda: jobs.prepare(ctx, selector, mcp_actor(), wanted, confirm_all))
+        chosen = tuple(layers or ("os_packages",))
+        return _guarded(lambda: jobs.prepare(ctx, selector, mcp_actor(), wanted, confirm_all, chosen))
 
     @mcp.tool(name="posture_scan_start", annotations=LOCAL_STATE, tags=TAGS)
     def posture_scan_start(prepare_token: str) -> dict[str, Any]:
@@ -71,3 +74,13 @@ def register_scan_tools(mcp: FastMCP, ctx: ServiceContext) -> None:
     def posture_runs(limit: int = 20) -> dict[str, Any]:
         """Recent scan jobs, newest first. Read-only."""
         return _guarded(lambda: jobs.list_jobs(ctx, limit))
+
+    @mcp.tool(name="posture_leads_export", annotations=LOCAL_STATE, tags=TAGS)
+    def posture_leads_export() -> dict[str, Any]:
+        """Write the integrity findings (unowned SUID files, package files that differ from the
+        package database) as a handoff file for incident response, under the posture home, and
+        return its path and counts. Leads, not evidence: a compromised host can show or hide
+        anything to a scanner."""
+        from src.posture.leads import export
+
+        return _guarded(lambda: export(ctx, mcp_actor()))

@@ -25,7 +25,7 @@ READ_ONLY_TOOLS = {
     "posture_runs",
 }
 # posture-local state only (a token, a queued job, the ledger); the scans they start read hosts
-SCAN_TOOLS = {"posture_scan_prepare", "posture_scan_start", "posture_run_cancel"}
+SCAN_TOOLS = {"posture_scan_prepare", "posture_scan_start", "posture_run_cancel", "posture_leads_export"}
 EXPECTED_TOOLS = READ_ONLY_TOOLS | SCAN_TOOLS
 
 
