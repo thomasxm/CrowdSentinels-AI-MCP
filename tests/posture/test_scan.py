@@ -530,7 +530,7 @@ class TestDoctorAndStep:
         check = _vulnerability_data(ctx)
         assert check.status == "fail" and "trivy" in check.detail
 
-    def test_the_data_step_skips_until_the_scanners_are_installed(self, tmp_path):
+    def test_the_data_step_waits_for_the_scanners(self, tmp_path):
         from src.posture.setup.answers import resolve_settings
         from src.posture.setup.engine import SetupContext
         from src.posture.setup.steps.data import DataStep
@@ -539,7 +539,7 @@ class TestDoctorAndStep:
             None, env={"HOME": str(tmp_path), "CROWDSENTINEL_POSTURE_HOME": str(tmp_path / "ph")}
         )
         ctx = SetupContext.create(settings, check=True, actor="t")
-        assert "not installed" in (DataStep().skip_reason(ctx) or "")
+        assert "not installed" in (DataStep().skip_reason(ctx) or ""), "no downloads before the scanners exist"
 
     def test_a_partial_refresh_is_still_ledgered(self, tmp_path):
         from src.posture.ledger import read_entries
@@ -664,45 +664,76 @@ class TestDataCommands:
         def __init__(self, statuses, fail=None):
             self.statuses, self.fail = statuses, fail
 
-        def status(self, run):
+        def status(self, *_args):
             return self.statuses
 
-        def refresh(self, run, tools=("trivy", "grype")):
+        def refresh(self, _run, tools=("trivy", "grype")):
             if self.fail:
                 raise self.fail
             return list(tools)
 
+    class _Feeds(_Db):
+        def refresh(self, _now, feeds=("kev", "epss", "vulnrichment")):
+            if self.fail:
+                raise self.fail
+            return [{"feed": f, "sha256": "0" * 64, "records": 1} for f in feeds]
+
     def _statuses(self, built):
         return [vulndb.DbStatus(t, built, timedelta(hours=24)) for t in ("trivy", "grype")]
 
-    def test_status_and_refresh(self, posture_home, monkeypatch):
-        from src.posture import scanning
+    def _feeds(self, built):
+        from src.posture.enrich.feeds import FeedStatus
+
+        return [FeedStatus(f, built, timedelta(hours=48)) for f in ("kev", "epss", "vulnrichment")]
+
+    def _stub(self, monkeypatch, databases, feeds):
+        from src.posture.data import commands
+
+        monkeypatch.setattr(commands, "vulndb", lambda ctx: databases)
+        monkeypatch.setattr(commands, "feeds", lambda ctx: feeds)
+        return commands
+
+    def test_status_and_refresh_cover_databases_and_feeds(self, posture_home, monkeypatch):
         from src.posture.ledger import read_entries
         from src.posture.output import render
         from src.posture.service import ServiceContext
 
-        monkeypatch.setattr(scanning, "_vulndb", lambda ctx: self._Db(self._statuses(NOW - timedelta(hours=2))))
+        recent = NOW - timedelta(hours=2)
+        commands = self._stub(monkeypatch, self._Db(self._statuses(recent)), self._Feeds(self._feeds(recent)))
         ctx = ServiceContext.from_env()
-        status = scanning.data_status(ctx)
-        assert status["fresh"] and [d["db"] for d in status["databases"]] == ["trivy", "grype"]
+        status = commands.data_status(ctx)
+        assert status["fresh"] and status["scan_ready"]
+        assert [(d["db"], d["kind"]) for d in status["databases"]][::2] == [
+            ("trivy", "database"),
+            ("kev", "feed"),
+            ("vulnrichment", "feed"),
+        ]
         assert "fresh" in render("data", status, "summary") and "FRESH" in render("data", status, "table")
-        assert scanning.data_refresh(ctx, "admin")["refreshed"] == ["trivy", "grype"]
-        assert [e["subject"] for e in read_entries(ctx.home.ledger_file)] == ["trivy,grype"]
+        assert commands.data_refresh(ctx, "admin")["refreshed"] == ["trivy", "grype", "kev", "epss", "vulnrichment"]
+        assert [e["subject"] for e in read_entries(ctx.home.ledger_file)] == ["trivy,grype", "kev,epss,vulnrichment"]
+        assert commands.data_refresh(ctx, "admin", ("feeds",))["refreshed"] == ["kev", "epss", "vulnrichment"]
+
+    def test_stale_feeds_do_not_stop_scans(self, posture_home, monkeypatch):
+        from src.posture.service import ServiceContext
+
+        commands = self._stub(monkeypatch, self._Db(self._statuses(NOW)), self._Feeds(self._feeds(None)))
+        status = commands.data_status(ServiceContext.from_env())
+        assert status["scan_ready"] and not status["fresh"]
 
     def test_a_partial_refresh_is_ledgered_and_raised(self, posture_home, monkeypatch):
-        from src.posture import scanning
+        from src.posture.enrich.feeds import FeedError
         from src.posture.ledger import read_entries
         from src.posture.service import ServiceContext
 
-        failure = vulndb.DataError("grype database refresh failed: offline", ("trivy",))
-        monkeypatch.setattr(scanning, "_vulndb", lambda ctx: self._Db(self._statuses(None), failure))
+        failure = FeedError("vulnrichment feed refresh failed: offline", ("kev", "epss"))
+        commands = self._stub(monkeypatch, self._Db(self._statuses(NOW)), self._Feeds(self._feeds(None), failure))
         ctx = ServiceContext.from_env()
-        with pytest.raises(vulndb.DataError):
-            scanning.data_refresh(ctx, "admin")
-        assert [e["subject"] for e in read_entries(ctx.home.ledger_file)] == ["trivy"]
-        assert "missing" in render_summary(scanning.data_status(ctx))
+        with pytest.raises(FeedError):
+            commands.data_refresh(ctx, "admin")
+        assert [e["subject"] for e in read_entries(ctx.home.ledger_file)] == ["trivy,grype", "kev,epss"]
+        assert "missing" in render_summary(commands.data_status(ctx))
 
-    def test_the_data_step_plans_refreshes_and_records_them(self, tmp_path, monkeypatch):
+    def test_the_data_step_refreshes_what_is_stale_and_records_it(self, tmp_path, monkeypatch):
         from src.posture.ledger import read_entries
         from src.posture.setup.answers import resolve_settings
         from src.posture.setup.engine import SetupContext, StepError
@@ -714,20 +745,23 @@ class TestDataCommands:
         ctx = SetupContext.create(settings, check=False, actor="admin")
         os.makedirs(ctx.home.ledger_file.parent, exist_ok=True)
         step = DataStep()
-        stale = self._statuses(ctx.now() - timedelta(hours=30))
-        monkeypatch.setattr(step, "_db", lambda ctx: self._Db(stale))
+        old = ctx.now() - timedelta(hours=60)
+        monkeypatch.setattr(step, "_scanners_ready", lambda ctx: True)
+        monkeypatch.setattr(step, "_db", lambda ctx: self._Db(self._statuses(old)))
+        monkeypatch.setattr(step, "_feeds", lambda ctx: self._Feeds(self._feeds(old)))
         changes = step.plan(ctx)
-        assert [(c.action, c.target) for c in changes] == [("refresh", "trivy"), ("refresh", "grype")]
+        assert [c.target for c in changes] == ["trivy", "grype", "kev", "epss", "vulnrichment"]
         step.apply(ctx, changes)
-        assert "trivy" in step.describe(ctx)
+        assert "kev" in step.describe(ctx)
         failure = vulndb.DataError("grype database refresh failed", ("trivy",))
-        monkeypatch.setattr(step, "_db", lambda ctx: self._Db(stale, failure))
+        monkeypatch.setattr(step, "_db", lambda ctx: self._Db(self._statuses(old), failure))
         with pytest.raises(StepError, match="grype"):
             step.apply(ctx, changes)
         subjects = [e["subject"] for e in read_entries(ctx.home.ledger_file) if e["action"] == vulndb.DATA_REFRESHED]
-        assert subjects == ["trivy,grype", "trivy"]
-        fresh = self._statuses(ctx.now() - timedelta(hours=1))
-        monkeypatch.setattr(step, "_db", lambda ctx: self._Db(fresh))
+        assert subjects == ["trivy,grype", "kev,epss,vulnrichment", "trivy"]
+        fresh = ctx.now() - timedelta(hours=1)
+        monkeypatch.setattr(step, "_db", lambda ctx: self._Db(self._statuses(fresh)))
+        monkeypatch.setattr(step, "_feeds", lambda ctx: self._Feeds(self._feeds(fresh)))
         assert step.plan(ctx) == ()
 
 

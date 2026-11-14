@@ -46,6 +46,8 @@ class FakeElasticsearch:
         self.garbage = False  # answer with bytes that are not HTTP
         self.bulk_items: list | None = None  # override the items of a _bulk reply
         self.requests: list[tuple[str, str, str]] = []
+        self.stream_mappings: dict[str, dict] = {}  # a stream's mapping is fixed when it is created
+        self.reindexed: list[str] = []
 
     def role_of(self, header: str | None) -> str | None:
         return {f"ApiKey {ADMIN}": "admin", f"ApiKey {WRITER}": "writer", f"ApiKey {WEAK}": "weak"}.get(header or "")
@@ -63,7 +65,38 @@ class FakeElasticsearch:
             return 200, {"index": {wanted["names"][0]: dict.fromkeys(wanted["privileges"], granted)}}
         if path == "/_bulk":
             return self._bulk(role, body)
+        bare = path.split("?")[0]
+        if bare.startswith("/_data_stream/"):
+            streams = [
+                {"name": n, "indices": [{"index_name": f".ds-{n}-000001"}]} for n in sorted(self.stream_mappings)
+            ]
+            return 200, {"data_streams": streams}
+        if bare.endswith("/_mapping"):
+            return self._mapping(method, bare, role, body)
+        if bare.endswith("/_update_by_query"):
+            if role != "admin":
+                return 403, {"error": {"type": "security_exception", "reason": "update by query unauthorized"}}
+            self.reindexed.append(bare)
+            return 200, {"task": "fake-node:42"}
         return self._asset(method, path, role, body)
+
+    def _template_properties(self) -> dict:
+        template = next((v for k, v in self.assets.items() if k.startswith("/_component_template/")), {})
+        return json.loads(json.dumps(template.get("template", {}).get("mappings", {}).get("properties", {})))
+
+    def _mapping(self, method: str, bare: str, role: str, body: bytes) -> tuple[int, dict]:
+        if method == "GET":
+            index = bare.split("/")[1]
+            name = index.removeprefix(".ds-").removesuffix("-000001")
+            if name not in self.stream_mappings:
+                return 404, {"error": {"type": "index_not_found_exception", "reason": index}}
+            return 200, {index: {"mappings": {"properties": self.stream_mappings[name]}}}
+        if role != "admin":
+            return 403, {"error": {"type": "security_exception", "reason": "put mapping unauthorized"}}
+        added = json.loads(body).get("properties", {})
+        for props in self.stream_mappings.values():
+            props.update(json.loads(json.dumps(added)))
+        return 200, {"acknowledged": True}
 
     def _asset(self, method: str, path: str, role: str, body: bytes) -> tuple[int, dict]:
         kind = path.split("/")[1] + ("/role" if "/_security/role/" in path else "")
@@ -95,6 +128,8 @@ class FakeElasticsearch:
         items = []
         for action, document in zip(lines[::2], lines[1::2], strict=True):
             meta = json.loads(action)["create"]
+            if meta["_index"] not in self.docs:
+                self.stream_mappings[meta["_index"]] = self._template_properties()
             stream = self.docs.setdefault(meta["_index"], {})
             if role not in {"admin", "writer"}:
                 items.append({"create": {"status": 403, "error": {"type": "security_exception", "reason": "no"}}})
@@ -475,6 +510,40 @@ class TestCli:
         es.down = False
         retry = self._cli(synced_home, "posture", "findings", "sync", "-o", "table")
         assert retry.returncode == 0 and "synced" in retry.stdout
+
+
+class TestMappingPropagation:
+    """A data stream's backing indices keep the mapping they were created with: new fields must be
+    added to them and stored documents re-indexed, and an interrupted propagation is repaired on
+    the next run because setup probes the streams themselves, not only the template version."""
+
+    def test_streams_created_before_a_mapping_change_are_brought_up_to_date(self, synced_home, store_env, es, tmp_path):
+        _import(synced_home, tmp_path, batch("r1", [vuln(SSH_CVE)]), "b1.json")
+        (stream,) = es.stream_mappings
+        del es.stream_mappings[stream]["posture"]["properties"]["fix"]  # an older mapping
+        es.reindexed.clear()
+        report = store_env.run()
+        changes = _store_step(report)["changes"]
+        assert [c["action"] for c in changes] == ["propagate_mapping"] and report["exit_code"] == EXIT_OK
+        assert "fix" in es.stream_mappings[stream]["posture"]["properties"]
+        assert es.reindexed == [f"/.ds-{stream}-000001/_update_by_query"], "the write index only"
+        ledger = [json.loads(line) for line in (synced_home / "state" / "ledger.jsonl").read_text().splitlines()]
+        propagated = [e for e in ledger if e.get("action") == "es_mapping_propagated"][-1]
+        assert propagated["detail"] == {"write_indices": [f".ds-{stream}-000001"], "reindex_task": "fake-node:42"}
+        assert _store_step(store_env.run())["changes"] == [], "converged"
+
+    def test_without_the_admin_key_the_propagation_is_a_manual_request(self, synced_home, store_env, es, tmp_path):
+        _import(synced_home, tmp_path, batch("r1", [vuln(SSH_CVE)]), "b1.json")
+        (stream,) = es.stream_mappings
+        del es.stream_mappings[stream]["posture"]["properties"]["fix"]
+        report = store_env.run(admin=False)
+        assert report["exit_code"] == EXIT_MANUAL
+        manual = json.loads((synced_home / "state/manual/elasticsearch-assets.json").read_text())
+        assert [r["path"].split("?")[0] for r in manual["requests"]] == [
+            "/crowdsentinel-posture-findings-*/_mapping",
+            f"/.ds-{stream}-000001/_update_by_query",
+        ]
+        assert "write_index_only=true" in manual["requests"][0]["path"] and "manage (mappings)" in manual["about"]
 
 
 class TestReviewFindings:

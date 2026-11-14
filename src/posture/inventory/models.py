@@ -27,6 +27,8 @@ class Host:
     shell_type: str | None = None  # ansible_shell_type (Windows over OpenSSH uses powershell)
     connect_target: str | None = None  # exactly what Ansible will connect to (pinned at run time)
     target_problem: str | None = None  # e.g. connect_target_ambiguous: the guard refuses the host
+    publicly_exposed: bool | None = None  # posture_publicly_exposed (BOD 26-04); None = not stated
+    mission_impact: str | None = None  # posture_mission_impact: low | medium | high (SSVC)
 
     @property
     def is_windows(self) -> bool:

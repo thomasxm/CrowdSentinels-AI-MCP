@@ -180,9 +180,13 @@ class VulnDb:
             )
 
 
-def record_refresh(home: PostureHome, actor: str, refreshed: list[str] | tuple[str, ...]) -> None:
-    """Ledger the databases a refresh replaced (also after a later one failed)."""
+def record_refresh(
+    home: PostureHome, actor: str, refreshed: list[str] | tuple[str, ...], detail: dict[str, Any] | None = None
+) -> None:
+    """Ledger the databases or feeds a refresh replaced (also after a later one failed)."""
     if refreshed:
         from src.posture.ledger import append_entry
 
-        append_entry(home.ledger_file, actor=actor, action=DATA_REFRESHED, subject=",".join(refreshed), detail={})
+        append_entry(
+            home.ledger_file, actor=actor, action=DATA_REFRESHED, subject=",".join(refreshed), detail=detail or {}
+        )

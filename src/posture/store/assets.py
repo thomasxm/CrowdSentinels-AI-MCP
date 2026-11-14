@@ -38,6 +38,38 @@ def _keywords(*names: str) -> dict[str, Any]:
     return dict.fromkeys(names, _KEYWORD)
 
 
+_BOOL, _DAY = {"type": "boolean"}, {"type": "date", "format": "strict_date"}
+_RISK: dict[str, Any] = {
+    "properties": {
+        "kev": {
+            "properties": {"listed": _BOOL, "date_added": _DAY, "due_date": _DAY, "ransomware": _BOOL, "as_of": _DAY}
+        },
+        "epss": {"properties": {"percentile_floor": {"type": "double"}}},
+        "ssvc": {
+            "properties": _keywords(
+                "model",
+                "exploitation",
+                "automatable",
+                "technical_impact",
+                "mission_impact",
+                "mission_impact_from",
+                "decision",
+                "missing",
+            )
+        },
+        "sla": {
+            "properties": {
+                **_keywords("policy", "timeline", "assumed"),
+                "publicly_exposed": _BOOL,
+                "exposure_assumed": _BOOL,
+                "forensic_triage": _BOOL,
+                "start": _DAY,
+                "due": _DAY,
+            }
+        },
+    }
+}
+
 # Every field to_ecs (src/posture/findings/store.py) writes is mapped here. `dynamic: false`:
 # anything else is kept in _source but never indexed, so no document can add fields to the mapping.
 _FINDINGS_MAPPINGS: dict[str, Any] = {
@@ -73,6 +105,7 @@ _FINDINGS_MAPPINGS: dict[str, Any] = {
                     }
                 },
                 "untrusted": {"properties": {"title": _TEXT, "description": _TEXT}},
+                "risk": _RISK,  # src/posture/enrich/risk.py (EPSS as a percentile floor only)
             }
         },
     },
@@ -135,6 +168,48 @@ def writer_role(config: ElasticsearchStoreConfig) -> dict[str, Any]:
         "cluster": list(WRITER_CLUSTER),
         "indices": [{"names": [findings_pattern(config)], "privileges": list(WRITER_INDEX)}],
     }
+
+
+def field_paths(properties: dict[str, Any], prefix: str = "") -> set[str]:
+    """Every mapped field as a dotted path (objects included)."""
+    found = set()
+    for name, spec in properties.items():
+        dotted = f"{prefix}{name}"
+        found.add(dotted)
+        if isinstance(spec, dict) and isinstance(spec.get("properties"), dict):
+            found |= field_paths(spec["properties"], f"{dotted}.")
+    return found
+
+
+def desired_fields() -> set[str]:
+    return field_paths(_FINDINGS_MAPPINGS["properties"])
+
+
+REINDEX_RATE = 1000  # documents per second for the re-index after a mapping change
+ADMIN_PRIVILEGES = (
+    "cluster: manage_ilm, manage_index_templates, manage_security (roles); "
+    "indices <prefix>-findings-*: manage (mappings), read and write (re-index)"
+)
+
+
+def mapping_propagation(
+    config: ElasticsearchStoreConfig, write_indices: list[str]
+) -> list[tuple[str, str, dict[str, Any] | None]]:
+    """(method, path, body) that bring the findings streams' write indices up to the current
+    mapping after the component template changed. A backing index keeps the mapping it was
+    created with; only write indices are changed (older ones may be read-only under ILM, and hold
+    history), then their documents are re-indexed in place (update by query, no script) so fields
+    already in `_source` become searchable. Documents that lack a field get it when they are next
+    sent. Additive only: a changed field type is refused by Elasticsearch, never forced."""
+    pattern = findings_pattern(config)
+    body = {"dynamic": _FINDINGS_MAPPINGS["dynamic"], "properties": _FINDINGS_MAPPINGS["properties"]}
+    requests: list[tuple[str, str, dict[str, Any] | None]] = [
+        ("PUT", f"/{pattern}/_mapping?write_index_only=true&allow_no_indices=true", body)
+    ]
+    if write_indices:
+        query = f"conflicts=proceed&wait_for_completion=false&slices=auto&requests_per_second={REINDEX_RATE}"
+        requests.append(("POST", f"/{','.join(write_indices)}/_update_by_query?{query}", None))
+    return requests
 
 
 def desired_assets(config: ElasticsearchStoreConfig) -> tuple[Asset, ...]:

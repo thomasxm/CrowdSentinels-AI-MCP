@@ -9,7 +9,7 @@ from __future__ import annotations
 import ipaddress
 import os
 import re
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit, urlunsplit
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -311,6 +311,32 @@ class GrypeDbConfig(_Strict):
         return None if value is None else _store_url(value)
 
 
+class FeedConfig(_Strict):
+    """A prioritisation feed (plan §9.1): its URL (or a mirror's) and how old it may be before
+    doctor warns. Findings show each feed's age; a missing feed leaves its fields empty."""
+
+    url: str
+    max_age_hours: int = Field(default=48, ge=1, le=24 * 30)
+
+    @field_validator("url")
+    @classmethod
+    def _https(cls, value: str) -> str:
+        return _store_url(value)
+
+
+def _feed(url: str, hours: int) -> Any:
+    return Field(default_factory=lambda: FeedConfig(url=url, max_age_hours=hours))
+
+
+class FeedsConfig(_Strict):
+    ca_bundle: str | None = None  # PEM bundle for TLS-intercepting proxies; null = the system trust store
+    kev: FeedConfig = _feed("https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json", 48)
+    epss: FeedConfig = _feed("https://epss.empiricalsecurity.com/epss_scores-current.csv.gz", 72)
+    vulnrichment: FeedConfig = _feed(
+        "https://codeload.github.com/cisagov/vulnrichment/tar.gz/refs/heads/develop", 24 * 7
+    )
+
+
 class DataSourcesConfig(_Strict):
     """Vulnerability data posture matches against (plan §7.1, §13.5). Scans refuse stale data."""
 
@@ -319,6 +345,22 @@ class DataSourcesConfig(_Strict):
     # `sbom rematch` uses a host's stored inventory only while it is younger than this; older
     # ones say more about the past than the host: scan it again
     sbom_max_age_days: int = Field(default=30, ge=1, le=365)
+    feeds: FeedsConfig = Field(default_factory=FeedsConfig)
+
+
+MissionImpact = Literal["low", "medium", "high"]
+
+
+class RiskConfig(_Strict):
+    """Prioritisation (plan §9.2-9.3): CISA SSVC (coordinator tree 2.0.3) for the decision and
+    BOD 26-04 remediation timelines for due dates. SSVC's Mission and Well-Being Impact comes from
+    the host's `posture_mission_impact`, else its asset class here, else the default. BOD 26-04's
+    "publicly exposed" comes from the host's `posture_publicly_exposed`; when that is not set the
+    stricter timeline (exposed) applies and the finding says it was assumed."""
+
+    mission_impact_default: MissionImpact = "medium"
+    mission_impact_by_asset_class: dict[str, MissionImpact] = Field(default_factory=dict)
+    sla_policy: Literal["bod-26-04", "none"] = "bod-26-04"
 
 
 class StoreRetention(_Strict):
@@ -494,3 +536,4 @@ class PostureConfig(_Strict):
     stores: StoresConfig = Field(default_factory=StoresConfig)
     service: ServiceConfig = Field(default_factory=ServiceConfig)
     data_sources: DataSourcesConfig = Field(default_factory=DataSourcesConfig)
+    risk: RiskConfig = Field(default_factory=RiskConfig)

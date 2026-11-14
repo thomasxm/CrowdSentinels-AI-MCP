@@ -194,7 +194,12 @@ def _register_scan(commands: Any, output_parent: argparse.ArgumentParser) -> Non
     sub = data.add_subparsers(dest="data_command", metavar="{status,refresh}")
     status = sub.add_parser("status", parents=[output_parent], help="Age of each database (exit 1 if any is stale)")
     status.set_defaults(func=_cmd_data_status)
-    refresh = sub.add_parser("refresh", parents=[output_parent], help="Download the latest databases (administrators)")
+    refresh = sub.add_parser(
+        "refresh", parents=[output_parent], help="Download the latest databases and feeds (administrators)"
+    )
+    refresh.add_argument(
+        "--only", choices=["databases", "feeds"], help="the scanners' databases, or KEV/EPSS/Vulnrichment"
+    )
     refresh.set_defaults(func=_cmd_data_refresh)
 
 
@@ -243,8 +248,14 @@ def _cmd_sbom_rematch(args: argparse.Namespace) -> int:
     return _run(args, "rematch", lambda _svc, ctx: _rematch().rematch(ctx, actor, hosts, scanners), _all_rematched)
 
 
+def _data() -> Any:
+    from src.posture.data import commands  # imported only when used
+
+    return commands
+
+
 def _cmd_data_status(args: argparse.Namespace) -> int:
-    return _run(args, "data", lambda _svc, ctx: _scanning().data_status(ctx), lambda data: data["fresh"])
+    return _run(args, "data", lambda _svc, ctx: _data().data_status(ctx), lambda data: data["fresh"])
 
 
 def _cmd_data_refresh(args: argparse.Namespace) -> int:
@@ -252,7 +263,8 @@ def _cmd_data_refresh(args: argparse.Namespace) -> int:
     if refused is not None:
         return refused
     actor = _actor()
-    return _run(args, "data", lambda _svc, ctx: _scanning().data_refresh(ctx, actor), lambda data: data["fresh"])
+    parts = (args.only,) if args.only else ("databases", "feeds")
+    return _run(args, "data", lambda _svc, ctx: _data().data_refresh(ctx, actor, parts), lambda data: data["fresh"])
 
 
 def _register_token(commands: Any, output_parent: argparse.ArgumentParser) -> None:
@@ -327,6 +339,17 @@ def _register_findings(commands: Any, output_parent: argparse.ArgumentParser) ->
     listing.add_argument("--scanner", help="only findings this scanner reported")
     listing.add_argument("--package", help="package name")
     listing.add_argument("--conflict", action="store_true", help="only findings the scanners disagree on")
+    listing.add_argument("--kev", action="store_true", help="only findings in CISA's KEV catalogue")
+    listing.add_argument(
+        "--decision",
+        action="append",
+        default=[],
+        metavar="LEVEL",
+        help="SSVC decision: track, track*, attend, act (repeatable)",
+    )
+    listing.add_argument(
+        "--due-within", type=int, metavar="DAYS", help="BOD 26-04 due date within DAYS (overdue included)"
+    )
     listing.add_argument("--limit", type=int, default=50, help="page size (max 500)")
     listing.add_argument("--offset", type=int, default=0)
     listing.set_defaults(func=_cmd_findings_list)
@@ -468,7 +491,10 @@ def _cmd_findings_list(args: argparse.Namespace) -> int:
             limit=args.limit,
             offset=args.offset,
         )
-        return svc.findings_query(ctx, filters)
+        from src.posture.enrich.views import risk_filters
+
+        wanted = risk_filters(args.kev, tuple(args.decision), args.due_within)
+        return svc.findings_query(ctx, filters, wanted)
 
     return _run(args, "findings", query, lambda _data: True)
 

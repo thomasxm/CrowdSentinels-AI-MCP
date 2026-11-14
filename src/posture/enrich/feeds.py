@@ -1,0 +1,395 @@
+"""Prioritisation feeds (plan §9.1, §13.5): CISA KEV, FIRST EPSS, CISA Vulnrichment (SSVC points).
+
+Each feed is downloaded (from `data_sources.feeds.<feed>.url`, a mirror when set) with the
+hardened downloader (size and time capped), validated, and compiled into its own SQLite file
+`cache/feeds/<feed>.db`, replaced atomically: a failed refresh leaves the previous one, and one
+feed failing never touches another. Vulnrichment is read as a stream from its tarball (never
+extracted): only the CISA ADP container's SSVC decision points are kept.
+
+The data is external and untrusted: identifiers must look like CVE ids, numbers must be in range,
+text is truncated, and a feed that parses to nothing is refused rather than installed.
+"""
+
+from __future__ import annotations
+
+import csv
+import gzip
+import json
+import os
+import re
+import sqlite3
+import tarfile
+import tempfile
+import zlib
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+from src.posture.config.models import FeedsConfig
+from src.posture.errors import PostureError
+from src.posture.home import PostureHome, ensure_private_dir
+from src.shared.download import DownloadError, download
+
+FEEDS = ("kev", "epss", "vulnrichment")
+MAX_BYTES = {"kev": 64 << 20, "epss": 128 << 20, "vulnrichment": 1 << 30}
+TIMEOUTS = {"kev": 300, "epss": 600, "vulnrichment": 1800}
+MAX_MEMBER_BYTES = 4 << 20  # one Vulnrichment record
+# The downloader caps what is fetched (compressed); these cap what it expands to, so a hostile
+# mirror's decompression bomb fails the refresh instead of exhausting memory. Real sizes
+# (2026-11): KEV 1.8k entries, EPSS 406k rows / 12 MB, Vulnrichment 220k records / ~1.5 GB.
+MAX_ROWS = {"kev": 100_000, "epss": 3_000_000, "vulnrichment": 3_000_000}
+MAX_EXPANDED_BYTES = {"epss": 512 << 20, "vulnrichment": 16 << 30}
+CLOCK_SKEW = timedelta(minutes=10)
+_CVE = re.compile(r"CVE-\d{4}-\d{4,9}")
+_SSVC_VALUES = {
+    "exploitation": {"none", "poc", "active"},
+    "automatable": {"yes", "no"},
+    "technical_impact": {"partial", "total"},
+}
+_SCHEMAS = {
+    "kev": "CREATE TABLE data (cve TEXT PRIMARY KEY, date_added TEXT, due_date TEXT, ransomware INTEGER, "
+    "vendor TEXT, product TEXT)",
+    "epss": "CREATE TABLE data (cve TEXT PRIMARY KEY, score REAL, percentile REAL)",
+    "vulnrichment": "CREATE TABLE data (cve TEXT PRIMARY KEY, exploitation TEXT, automatable TEXT, "
+    "technical_impact TEXT, assessed_at TEXT)",
+}
+
+
+SHRINK_LIMIT = 0.9  # a feed that lost more than a tenth of its records is refused (KEV rarely loses any)
+
+
+class FeedError(PostureError, RuntimeError):
+    """A feed could not be downloaded or is not what it should be (`refreshed`: the ones that were)."""
+
+    def __init__(self, message: str, refreshed: tuple[str, ...] = ()) -> None:
+        super().__init__(message)
+        self.refreshed = refreshed
+
+
+@dataclass(frozen=True)
+class FeedStatus:
+    feed: str
+    built: datetime | None  # when the data itself was published (KEV release, EPSS score date)
+    max_age: timedelta
+    records: int = 0
+    sha256: str = ""
+    detail: str = ""
+
+    def fresh(self, now: datetime) -> bool:
+        return self.built is not None and self.built <= now + CLOCK_SKEW and now - self.built <= self.max_age
+
+    def to_dict(self, now: datetime) -> dict[str, Any]:
+        age = (now - self.built).total_seconds() / 3600 if self.built else None
+        detail = self.detail
+        if self.built is not None and self.built > now + CLOCK_SKEW:
+            detail = "published in the future: the controller clock or the feed is wrong"
+        return {
+            "db": self.feed,
+            "built": self.built.isoformat() if self.built else None,
+            "age_hours": round(age, 1) if age is not None else None,
+            "max_age_hours": self.max_age.total_seconds() / 3600,
+            "fresh": self.fresh(now),
+            "records": self.records,
+            "detail": detail,
+        }
+
+
+def feed_dir(home: PostureHome) -> Path:
+    return home.root / "cache" / "feeds"
+
+
+def db_path(home: PostureHome, feed: str) -> Path:
+    return feed_dir(home) / f"{feed}.db"
+
+
+def _text(value: Any, limit: int = 128) -> str:
+    return " ".join(str(value or "").split())[:limit]
+
+
+def _date(value: Any) -> str | None:
+    text = str(value or "")
+    try:
+        return datetime.strptime(text, "%Y-%m-%d").date().isoformat()
+    except ValueError:
+        return None
+
+
+def _utc(value: Any) -> datetime | None:
+    try:
+        moment = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
+
+
+def _check_rows(rows: list, feed: str) -> None:
+    if len(rows) > MAX_ROWS[feed]:
+        raise FeedError(f"{feed}: more than {MAX_ROWS[feed]} records; not the real feed")
+
+
+MAX_LINE = 1 << 16  # an EPSS row is ~40 characters
+
+
+def _capped_lines(handle: Any, limit: int, feed: str) -> Iterator[str]:
+    """Lines of at most MAX_LINE characters, at most `limit` in all (never one unbounded read)."""
+    seen = 0
+    while line := handle.readline(MAX_LINE + 1):
+        seen += len(line)
+        if seen > limit:
+            raise FeedError(f"{feed}: expands beyond {limit} bytes")
+        if len(line) > MAX_LINE:
+            raise FeedError(f"{feed}: a line longer than {MAX_LINE} characters")
+        yield line
+
+
+def parse_kev(path: Path) -> tuple[datetime | None, list[tuple]]:
+    document = json.loads(path.read_bytes())
+    entries = document.get("vulnerabilities") if isinstance(document, dict) else None
+    if not isinstance(entries, list):
+        raise FeedError("kev: no vulnerabilities list")
+    rows = []
+    for entry in entries:
+        cve = str(entry.get("cveID", "")) if isinstance(entry, dict) else ""
+        if not _CVE.fullmatch(cve):
+            continue
+        ransomware = str(entry.get("knownRansomwareCampaignUse", "")).strip().lower() == "known"
+        product = (_text(entry.get("vendorProject")), _text(entry.get("product")))
+        rows.append((cve, _date(entry.get("dateAdded")), _date(entry.get("dueDate")), int(ransomware), *product))
+        _check_rows(rows, "kev")
+    return _utc(document.get("dateReleased")), rows
+
+
+def parse_epss(path: Path) -> tuple[datetime | None, list[tuple]]:
+    with gzip.open(path, "rt", encoding="utf-8", errors="replace") as handle:
+        header = handle.readline()
+        built = None
+        for part in header.lstrip("#").strip().split(","):
+            key, _, value = part.partition(":")
+            if key.strip() == "score_date":
+                built = _utc(value.strip())
+        rows = []
+        for record in csv.DictReader(_capped_lines(handle, MAX_EXPANDED_BYTES["epss"], "epss")):
+            cve = str(record.get("cve", ""))
+            try:
+                score, percentile = float(record["epss"]), float(record["percentile"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if _CVE.fullmatch(cve) and 0 <= score <= 1 and 0 <= percentile <= 1:
+                rows.append((cve, score, percentile))
+                _check_rows(rows, "epss")
+    return built, rows
+
+
+def _ssvc(record: Any) -> tuple | None:
+    containers = record.get("containers") if isinstance(record, dict) else None
+    cve = str((record.get("cveMetadata") or {}).get("cveId", "")) if isinstance(record, dict) else ""
+    if not isinstance(containers, dict) or not _CVE.fullmatch(cve):
+        return None
+    for adp in containers.get("adp") or []:
+        if not isinstance(adp, dict) or (adp.get("providerMetadata") or {}).get("shortName") != "CISA-ADP":
+            continue
+        for metric in adp.get("metrics") or []:
+            other = (metric or {}).get("other") or {} if isinstance(metric, dict) else {}
+            if other.get("type") != "ssvc" or not isinstance(other.get("content"), dict):
+                continue
+            options = {
+                k.lower().replace(" ", "_"): str(v).lower()
+                for o in other["content"].get("options") or []
+                if isinstance(o, dict)
+                for k, v in o.items()
+            }
+            points = tuple(options.get(name) for name in _SSVC_VALUES)
+            if all(value in _SSVC_VALUES[name] for name, value in zip(_SSVC_VALUES, points, strict=True)):
+                return (cve, *points, _text(other["content"].get("timestamp"), 40) or None)
+    return None
+
+
+def parse_vulnrichment(path: Path) -> tuple[datetime | None, list[tuple]]:
+    rows, newest, expanded = [], None, 0
+    with tarfile.open(path, "r|gz") as archive:
+        for member in archive:
+            expanded += max(member.size, 0) + tarfile.BLOCKSIZE
+            if expanded > MAX_EXPANDED_BYTES["vulnrichment"]:
+                raise FeedError(f"vulnrichment: expands beyond {MAX_EXPANDED_BYTES['vulnrichment']} bytes")
+            if not member.isfile() or not member.name.endswith(".json") or member.size > MAX_MEMBER_BYTES:
+                continue
+            handle = archive.extractfile(member)
+            try:
+                row = _ssvc(json.loads(handle.read())) if handle else None
+            except (ValueError, UnicodeDecodeError, RecursionError):
+                continue  # one malformed or absurdly nested record is skipped, not trusted
+            if row:
+                rows.append(row)
+                _check_rows(rows, "vulnrichment")
+                assessed = _utc(row[-1]) if row[-1] else None
+                newest = max(filter(None, (newest, assessed)), default=None)
+    now = datetime.now(timezone.utc)
+    return (min(newest, now) if newest else None), rows  # one future-dated record cannot date the feed
+
+
+PARSERS = {"kev": parse_kev, "epss": parse_epss, "vulnrichment": parse_vulnrichment}
+_REFRESH_ERRORS = (
+    FeedError,
+    DownloadError,
+    OSError,
+    ValueError,
+    RecursionError,
+    csv.Error,
+    zlib.error,
+    sqlite3.Error,
+    tarfile.TarError,
+    EOFError,
+)
+
+
+def _install(
+    home: PostureHome, feed: str, built: datetime | None, rows: list[tuple], sha256: str, now: datetime
+) -> None:
+    directory = ensure_private_dir(feed_dir(home))
+    fd, temp = tempfile.mkstemp(dir=directory, prefix=f".{feed}.", suffix=".part")
+    os.close(fd)
+    try:
+        with closing(sqlite3.connect(temp)) as db:
+            db.execute(_SCHEMAS[feed])
+            db.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+            placeholders = ", ".join("?" * len(rows[0]))
+            db.executemany(f"INSERT OR REPLACE INTO data VALUES ({placeholders})", rows)  # noqa: S608 - fixed tables
+            meta = {
+                "built": (built or now).isoformat(),
+                "fetched_at": now.isoformat(),
+                "sha256": sha256,
+                "records": str(len(rows)),
+            }
+            db.executemany("INSERT INTO meta VALUES (?, ?)", sorted(meta.items()))
+            db.commit()
+        os.chmod(temp, 0o600)
+        os.replace(temp, db_path(home, feed))
+    finally:
+        Path(temp).unlink(missing_ok=True)
+
+
+@contextmanager
+def _reading(path: Path) -> Iterator[sqlite3.Connection]:
+    with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as db:
+        yield db
+
+
+class Feeds:
+    def __init__(self, home: PostureHome, config: FeedsConfig) -> None:
+        self.home, self.config = home, config
+
+    def _settings(self, feed: str) -> Any:
+        return getattr(self.config, feed)
+
+    def status(self) -> list[FeedStatus]:
+        found = []
+        for feed in FEEDS:
+            max_age = timedelta(hours=self._settings(feed).max_age_hours)
+            path = db_path(self.home, feed)
+            if not path.is_file():
+                found.append(FeedStatus(feed, None, max_age, detail="not downloaded"))
+                continue
+            try:
+                with _reading(path) as db:
+                    meta = dict(db.execute("SELECT key, value FROM meta").fetchall())
+                found.append(
+                    FeedStatus(
+                        feed, _utc(meta.get("built")), max_age, int(meta.get("records", 0)), meta.get("sha256", "")
+                    )
+                )
+            except (sqlite3.Error, ValueError) as exc:
+                found.append(FeedStatus(feed, None, max_age, detail=f"unreadable ({type(exc).__name__}): refresh it"))
+        return found
+
+    def refresh(self, now: datetime, feeds: tuple[str, ...] = FEEDS) -> list[dict[str, Any]]:
+        """Download, validate and install each feed; what was installed (raises FeedError after
+        the first failure, naming the ones already installed)."""
+        done: list[dict[str, Any]] = []
+        for feed in feeds:
+            try:
+                done.append(self._refresh_one(feed, now))
+            except _REFRESH_ERRORS as exc:
+                raise FeedError(f"{feed} feed refresh failed: {exc}", tuple(d["feed"] for d in done)) from exc
+        return done
+
+    def _accept(self, feed: str, built: datetime | None, records: int, now: datetime) -> None:
+        """Refuse data dated in the future, older than what is installed, or much smaller."""
+        current = next(s for s in self.status() if s.feed == feed)
+        _refuse_replacement(current, feed, built, records, now)
+
+    def _refresh_one(self, feed: str, now: datetime) -> dict[str, Any]:
+        ensure_private_dir(feed_dir(self.home))
+        with tempfile.TemporaryDirectory(prefix=f"posture-{feed}-", dir=feed_dir(self.home)) as scratch:
+            fetched = download(
+                self._settings(feed).url,
+                Path(scratch) / "download",
+                max_bytes=MAX_BYTES[feed],
+                timeout=TIMEOUTS[feed],
+                ca_bundle=self.config.ca_bundle,
+            )
+            built, rows = PARSERS[feed](fetched.path)
+        if not rows:
+            raise FeedError(f"{feed}: no usable records (refusing to replace the current data)")
+        self._accept(feed, built, len(rows), now)
+        _install(self.home, feed, built, rows, fetched.sha256, now)
+        return {
+            "feed": feed,
+            "sha256": fetched.sha256,
+            "bytes": fetched.size,
+            "records": len(rows),
+            "built": (built or now).isoformat(),
+        }
+
+
+def _refuse_replacement(current: FeedStatus, feed: str, built: datetime | None, records: int, now: datetime) -> None:
+    if built is not None and built > now + CLOCK_SKEW:
+        raise FeedError(f"{feed}: published {built.isoformat()}, in the future: refusing it")
+    if current.built is not None and built is not None and built < current.built:
+        raise FeedError(
+            f"{feed}: older ({built.isoformat()}) than the installed data ({current.built.isoformat()}): refusing a replay"
+        )
+    if current.records and records < current.records * SHRINK_LIMIT:
+        raise FeedError(
+            f"{feed}: {records} records, down from {current.records}: refusing it (a truncated or forged feed?)"
+        )
+
+
+class FeedReader:
+    """Read-only lookups by CVE id in whichever feeds are installed."""
+
+    def __init__(self, home: PostureHome) -> None:
+        self._dbs: dict[str, sqlite3.Connection] = {}
+        for feed in FEEDS:
+            path = db_path(home, feed)
+            if path.is_file():
+                try:
+                    db = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)
+                    db.row_factory = sqlite3.Row
+                    db.execute("SELECT 1 FROM data LIMIT 1")
+                    self._dbs[feed] = db
+                except sqlite3.Error:
+                    continue  # unreadable: as if absent; doctor and data status report it
+
+    def close(self) -> None:
+        for db in self._dbs.values():
+            db.close()
+        self._dbs.clear()
+
+    def __enter__(self) -> FeedReader:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    def available(self) -> frozenset[str]:
+        return frozenset(self._dbs)
+
+    def lookup(self, feed: str, cve: str) -> dict[str, Any] | None:
+        db = self._dbs.get(feed)
+        if db is None or not _CVE.fullmatch(cve):
+            return None
+        row = db.execute("SELECT * FROM data WHERE cve = ?", (cve,)).fetchone()
+        return dict(row) if row else None

@@ -414,6 +414,23 @@ def _vulnerability_data(ctx: ServiceContext) -> Check:
     return Check("vulnerability_data", OK, f"fresh ({ages})")
 
 
+def _prioritisation_feeds(ctx: ServiceContext) -> Check:
+    from src.posture.enrich.feeds import Feeds
+
+    try:
+        config = load_posture_config(ctx.home).config
+    except ConfigError as exc:
+        return Check("prioritisation_feeds", FAIL, str(exc))
+    now = ctx.now()
+    statuses = Feeds(ctx.home, config.data_sources.feeds).status()
+    problems = [f"{s.feed} {s.to_dict(now)['detail'] or 'stale'}" for s in statuses if not s.fresh(now)]
+    if problems:
+        hint = "findings lack KEV/EPSS/SSVC/due dates from them (`crowdsentinel posture data refresh --only feeds`)"
+        return Check("prioritisation_feeds", WARN, f"{'; '.join(problems)}: {hint}")
+    ages = ", ".join(f"{s.feed} {(now - s.built).total_seconds() / 3600:.0f}h" for s in statuses if s.built)
+    return Check("prioritisation_feeds", OK, f"fresh ({ages})")
+
+
 def _execution_environment(ctx: ServiceContext) -> Check:
     from src.posture import ee
     from src.posture.setup.engine import run_command
@@ -463,6 +480,7 @@ CHECKS: tuple[Callable[[ServiceContext], Check], ...] = (
     _known_hosts,
     _tool_store,
     _vulnerability_data,
+    _prioritisation_feeds,
     _generation,
     _findings_store,
     _elasticsearch,

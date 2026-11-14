@@ -633,7 +633,11 @@ def _store_sync(ctx: ServiceContext, actor: str, *, full: bool = False) -> dict[
     if not store.enabled:
         return {"status": "disabled"}
     try:
-        result = sync_findings(ctx.home, store, config.tenant, ctx.now(), full=full)
+        from src.posture.enrich.risk import Enricher
+
+        with Enricher(ctx.home, config, ctx.now()) as enricher:
+            enrich = lambda document: enricher.enrich(document, for_store=True)  # noqa: E731
+            result = sync_findings(ctx.home, store, config.tenant, ctx.now(), full=full, enrich=enrich)
     except (PostureError, OSError) as exc:
         return {"status": "failed", "errors": [str(exc)], "hint": SYNC_RETRY_HINT}
     except Exception as exc:  # noqa: BLE001 - an odd reply must never undo a completed local import
@@ -702,9 +706,14 @@ def make_filters(
     )
 
 
-def findings_query(ctx: ServiceContext, filters: Filters) -> dict[str, Any]:
-    """Findings for this tenant, most severe first, paginated. Read-only (opens the store read-only)."""
-    tenant = load_posture_config(ctx.home).config.tenant
+def findings_query(ctx: ServiceContext, filters: Filters, wanted: Any = None) -> dict[str, Any]:
+    """Findings for this tenant, most severe first, paginated, each with its risk (KEV, EPSS,
+    SSVC, due date); `wanted`: RiskFilters (src/posture/enrich/views.py). Read-only."""
+    from src.posture.enrich import views
+
+    config = load_posture_config(ctx.home).config
+    tenant = config.tenant
+    wanted = wanted or views.RiskFilters()
     store = FindingsStore(ctx.home.findings_db)
     if not store.exists():
         empty = {"by_state": {}, "by_severity": {}}
@@ -717,8 +726,8 @@ def findings_query(ctx: ServiceContext, filters: Filters) -> dict[str, Any]:
             "findings": [],
         }
     else:
-        result = store.query(tenant, filters)
-    return {"tenant": tenant, "filters": _filters_dict(filters), **result}
+        result = views.query(ctx.home, config, filters, wanted, ctx.now())
+    return {"tenant": tenant, "filters": {**_filters_dict(filters), **wanted.to_dict()}, **result}
 
 
 def _filters_dict(filters: Filters) -> dict[str, Any]:
@@ -741,4 +750,7 @@ def findings_show(ctx: ServiceContext, fingerprint_prefix: str) -> dict[str, Any
     store = FindingsStore(ctx.home.findings_db)
     if not store.exists():
         raise FindingsError("no findings imported yet")
-    return store.get(load_posture_config(ctx.home).config.tenant, prefix)
+    from src.posture.enrich import views
+
+    config = load_posture_config(ctx.home).config
+    return views.show(ctx.home, config, store.get(config.tenant, prefix), ctx.now())

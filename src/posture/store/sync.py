@@ -25,7 +25,7 @@ import hashlib
 import json
 import os
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from datetime import datetime, timedelta
 from typing import Any
@@ -141,7 +141,13 @@ def _bulk(client: EsClient, stream: str, batch: list[tuple[str, str, dict[str, A
 
 
 def sync_findings(
-    home: PostureHome, config: ElasticsearchStoreConfig, tenant: str, now: datetime, *, full: bool = False
+    home: PostureHome,
+    config: ElasticsearchStoreConfig,
+    tenant: str,
+    now: datetime,
+    *,
+    full: bool = False,
+    enrich: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Send changed findings; {status: synced|partial|failed, stream, cluster, sent, unchanged, failed, errors}."""
     client = EsClient.from_config(config, read_api_key(config.api_key_file or ""))
@@ -153,6 +159,7 @@ def sync_findings(
             db.execute("DELETE FROM sent WHERE target = ?", (target,))
             db.commit()
         documents = FindingsStore(home.findings_db).documents(tenant) if home.findings_db.exists() else []
+        documents = [enrich(doc) for doc in documents] if enrich else documents  # posture.risk (KEV, SSVC, due)
         rows = db.execute("SELECT fingerprint, doc_id, stable, last_seen FROM sent WHERE target = ?", (target,))
         known = {row[0]: (row[1], row[2], row[3]) for row in rows.fetchall()}
         every = timedelta(days=config.resend_unchanged_days)

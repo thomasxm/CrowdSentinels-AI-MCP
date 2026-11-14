@@ -211,6 +211,46 @@ def _initialise(db: sqlite3.Connection) -> None:
     db.execute("COMMIT")
 
 
+REPORTED_BY = "reported_by"  # which scanner's view the stored observation is (not part of the batch model)
+# Whose view of a finding (severity, fix state, text) is kept when several scanners report it:
+# the first of these still reporting it; any other scanner (imports) ranks after them. Without a
+# rule, the last batch ingested would win and a finding's severity would flip with ingest order.
+SCANNER_PRECEDENCE = ("trivy", "grype")
+
+
+def _parse_ts(value: str) -> datetime:
+    return datetime.strptime(value, "%Y-%m-%dT%H:%M:%S.%fZ").replace(tzinfo=timezone.utc)
+
+
+def _rank(scanner: str | None) -> int:
+    return SCANNER_PRECEDENCE.index(scanner) if scanner in SCANNER_PRECEDENCE else len(SCANNER_PRECEDENCE)
+
+
+PRECEDENCE_WINDOW = timedelta(days=14)  # a scanner not heard from for this long no longer outranks
+
+
+def _outranked(db: sqlite3.Connection, fp: str, stored: str, scanner: str, observed: str) -> bool:
+    """Whether the stored observation comes from a scanner that ranks above `scanner` and still
+    reports the finding, recently (then it stays; `scanner`'s sighting still counts). A scanner
+    that was removed or stopped running stops outranking after PRECEDENCE_WINDOW."""
+    try:
+        reporter = json.loads(stored).get(REPORTED_BY)
+    except ValueError:
+        return False
+    if reporter is None or reporter == scanner or _rank(reporter) >= _rank(scanner):
+        return False
+    row = db.execute(
+        "SELECT present, last_seen FROM sources WHERE fingerprint = ? AND scanner = ?", (fp, reporter)
+    ).fetchone()
+    if not (row and row["present"]):
+        return False
+    try:
+        age = _parse_ts(observed) - _parse_ts(row["last_seen"])
+    except ValueError:
+        return False
+    return age <= PRECEDENCE_WINDOW
+
+
 class FindingsStore:
     def __init__(self, path: Path) -> None:
         self.path = path
@@ -326,8 +366,12 @@ class FindingsStore:
         counts: _Counts,
     ) -> None:
         host_id = observation.host_id.lower()
-        document = observation.model_dump_json(exclude_none=True)
-        row = db.execute("SELECT state, last_seen, fixed_at FROM findings WHERE fingerprint = ?", (fp,)).fetchone()
+        document = json.dumps(
+            {**observation.model_dump(mode="json", exclude_none=True), REPORTED_BY: batch.scanner.name}
+        )
+        row = db.execute(
+            "SELECT state, last_seen, fixed_at, observation FROM findings WHERE fingerprint = ?", (fp,)
+        ).fetchone()
         present = 1
         if row is None:
             db.execute(
@@ -361,7 +405,13 @@ class FindingsStore:
                 counts.reopened += 1
             elif state == "new" and observed > row["last_seen"]:
                 state = "open"
-            if observed >= row["last_seen"]:
+            if observed >= row["last_seen"] and _outranked(db, fp, row["observation"], batch.scanner.name, observed):
+                db.execute(
+                    "UPDATE findings SET state = ?, last_seen = ?, host_name = ?, fixed_at = NULL, "
+                    "reopen_count = reopen_count + ? WHERE fingerprint = ?",
+                    (state, observed, names.get(host_id) or observation.host_id, int(row["state"] == "fixed"), fp),
+                )
+            elif observed >= row["last_seen"]:
                 db.execute(
                     "UPDATE findings SET state = ?, last_seen = ?, host_name = ?, severity = ?, severity_rank = ?, "
                     "observation = ?, fixed_at = NULL, reopen_count = reopen_count + ? WHERE fingerprint = ?",

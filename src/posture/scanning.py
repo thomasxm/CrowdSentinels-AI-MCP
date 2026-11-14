@@ -28,9 +28,9 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from src.posture import sboms
+from src.posture import host_attributes, sboms
 from src.posture.config.loader import load_posture_config
-from src.posture.data.vulndb import SCANNER_TOOLS, VulnDb, record_refresh
+from src.posture.data.vulndb import SCANNER_TOOLS, VulnDb
 from src.posture.executors import eligibility
 from src.posture.executors.limits import group_names
 from src.posture.executors.runner import HostResult, RunOutcome
@@ -317,6 +317,7 @@ def scan(
         runs.append(outcome.summary())
         warnings += [warning] if warning else []
         results += rows
+        host_attributes.record(ctx.home, [h for h in posix if h.name in {r["host"] for r in analysis.rows}], ctx.now())
         ingested = _ingest(ctx, outcome.run_id, analysis, scanners, actor)
         standing = _standing(ctx, analysis) if ingested else {}
     return {
@@ -337,23 +338,3 @@ def scan(
 def _vulndb(ctx: ServiceContext) -> VulnDb:
     config = load_posture_config(ctx.home).config
     return VulnDb(ctx.home, config.data_sources, active_lock(ctx), config.tool_store)
-
-
-def data_status(ctx: ServiceContext) -> dict[str, Any]:
-    now = ctx.now()
-    statuses = [s.to_dict(now) for s in _vulndb(ctx).status(run_command)]
-    return {"fresh": all(s["fresh"] for s in statuses), "databases": statuses}
-
-
-def data_refresh(ctx: ServiceContext, actor: str) -> dict[str, Any]:
-    """Download both databases (from the configured mirrors) and record it in the ledger, also
-    when only the first succeeded."""
-    from src.posture.data.vulndb import DataError
-
-    try:
-        refreshed = _vulndb(ctx).refresh(run_command)
-    except DataError as exc:
-        record_refresh(ctx.home, actor, exc.refreshed)
-        raise
-    record_refresh(ctx.home, actor, refreshed)
-    return {**data_status(ctx), "refreshed": refreshed}

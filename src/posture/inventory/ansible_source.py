@@ -181,4 +181,23 @@ def _host(name: str, hostvars: Mapping[str, Any], groups: tuple[str, ...]) -> Ho
         shell_type=_optional_str(hostvars.get("ansible_shell_type")),
         connect_target=connect_target,
         target_problem=target_problem,
+        publicly_exposed=_flag(hostvars.get("posture_publicly_exposed")),
+        mission_impact=_choice(hostvars.get("posture_mission_impact"), MISSION_IMPACTS),
     )
+
+
+MISSION_IMPACTS = ("low", "medium", "high")
+_TRUE, _FALSE = {"true", "yes", "1", "on"}, {"false", "no", "0", "off"}
+
+
+def _flag(value: Any) -> bool | None:
+    """A boolean inventory variable; anything else is "not stated" (never a guess)."""
+    if isinstance(value, bool):
+        return value
+    text = str(value).strip().lower() if value is not None else ""
+    return True if text in _TRUE else False if text in _FALSE else None
+
+
+def _choice(value: Any, allowed: tuple[str, ...]) -> str | None:
+    text = str(value).strip().lower() if value is not None else ""
+    return text if text in allowed else None

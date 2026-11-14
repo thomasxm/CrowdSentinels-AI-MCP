@@ -412,13 +412,70 @@ def _findings_table(data: dict[str, Any]) -> str:
             f["posture"]["layer"],
             _issue(f),
             _package(f)[:48],
+            _risk_cell(f),
             f["posture"]["fingerprint"][:12],
         )
         for f in data["findings"]
     ]
     start = data["offset"] + 1
-    footer = f"Showing {start}-{data['offset'] + data['returned']} of {data['total']} (! = scanners disagree)"
-    return "\n".join([_table(("SEVERITY", "STATE", "HOST", "LAYER", "ISSUE", "PACKAGE", "FINGERPRINT"), rows), footer])
+    footer = (
+        f"Showing {start}-{data['offset'] + data['returned']} of {data['total']} "
+        "(! = scanners disagree; * = due date assumes the stricter value of something unknown)"
+    )
+    headers = ("SEVERITY", "STATE", "HOST", "LAYER", "ISSUE", "PACKAGE", "RISK", "FINGERPRINT")
+    return "\n".join([_table(headers, rows), footer])
+
+
+def _risk_cell(finding: dict[str, Any]) -> str:
+    """Compact: `KEV act due 2026-11-17` / `attend 60d` / `-` (SSVC decision, BOD 26-04 due)."""
+    risk = finding["posture"].get("risk") or {}
+    parts = ["KEV"] if (risk.get("kev") or {}).get("listed") else []
+    decision = (risk.get("ssvc") or {}).get("decision")
+    parts += [decision] if decision else []
+    sla = risk.get("sla") or {}
+    if sla.get("due"):
+        parts.append(f"due {sla['due']}{'*' if sla.get('assumed') else ''}")
+    elif sla.get("timeline") == "fix on system upgrade":
+        parts.append("at upgrade")
+    return " ".join(parts) or "-"
+
+
+def _risk_lines(risk: dict[str, Any] | None) -> list[tuple[str, object]]:
+    if not risk:
+        return [("risk", "not a CVE: no KEV/EPSS/SSVC")]
+    kev, epss, ssvc_view, sla = risk.get("kev") or {}, risk.get("epss"), risk.get("ssvc") or {}, risk.get("sla") or {}
+    listed_value = kev.get("listed")
+    listed = (
+        f"listed {kev.get('date_added')} (catalogue due {kev.get('due_date')})"
+        if listed_value is True
+        else "not listed"
+        if listed_value is False
+        else "unknown (feed not installed)"
+    )
+    lines: list[tuple[str, object]] = [
+        (
+            "kev",
+            listed + (", ransomware" if kev.get("ransomware") else ""),
+        ),
+        ("epss", f"{epss['score']:.4f} (percentile {epss['percentile']:.3f})" if epss else "unknown"),
+        (
+            "ssvc",
+            f"{ssvc_view.get('decision') or 'undecided'} ({ssvc_view.get('exploitation') or '?'}/{ssvc_view.get('automatable') or '?'}/"
+            f"{ssvc_view.get('technical_impact') or '?'}/{ssvc_view.get('mission_impact') or '?'} from {ssvc_view.get('mission_impact_from')})"
+            + (f"; missing {', '.join(ssvc_view['missing'])}" if ssvc_view.get("missing") else ""),
+        ),
+    ]
+    if sla:
+        exposure = (
+            "exposed (assumed: not stated)"
+            if sla.get("exposure_assumed")
+            else ("exposed" if sla.get("publicly_exposed") else "not exposed")
+        )
+        assumed = f"; assumed (unknown, stricter value): {', '.join(sla['assumed'])}" if sla.get("assumed") else ""
+        lines.append(
+            ("due (bod-26-04)", f"{sla.get('due') or sla.get('timeline')} ({sla.get('timeline')}); {exposure}{assumed}")
+        )
+    return lines
 
 
 def _findings_summary(data: dict[str, Any]) -> str:
@@ -430,7 +487,7 @@ def _findings_summary(data: dict[str, Any]) -> str:
         f"by severity: {_counts(severities)}"
     ]
     lines += [
-        f"  {_severity(f)} {_issue(f)} on {f['host']['name']} ({f['posture']['layer']}, {f['posture']['state']})"
+        f"  {_severity(f)} {_issue(f)} on {f['host']['name']} ({f['posture']['layer']}, {f['posture']['state']}; {_risk_cell(f)})"
         for f in data["findings"][:10]
     ]
     return "\n".join(lines)
@@ -460,6 +517,7 @@ def _finding_table(data: dict[str, Any]) -> str:
             [f"{s['scanner']} {s['version']} ({'present' if s['present'] else 'absent'})" for s in posture["sources"]],
         ),
         ("title (untrusted)", (posture.get("untrusted") or {}).get("title", "")),
+        *_risk_lines(posture.get("risk")),
     ]
     return _key_values(rows)
 
@@ -469,7 +527,7 @@ def _finding_summary(data: dict[str, Any]) -> str:
     sources = ", ".join(s["scanner"] for s in posture["sources"] if s["present"]) or "none present"
     return (
         f"{_severity(data)} {_issue(data)} on {data['host']['name']} ({posture['layer']}): {posture['state']}, "
-        f"first seen {posture['first_seen']}, sources: {sources}"
+        f"first seen {posture['first_seen']}, sources: {sources}; risk: {_risk_cell(data)}"
     )
 
 
