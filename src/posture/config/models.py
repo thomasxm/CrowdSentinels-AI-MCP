@@ -244,6 +244,14 @@ class ApproverKey(_Strict):
     ]  # fmt: skip
 
 
+class RingPolicy(_Strict):
+    """A rollout ring (plan §7.7): hosts whose inventory `posture_ring` names it, in policy order;
+    the next ring starts no sooner than `soak_hours` after this one finished."""
+
+    name: Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,31}$")]
+    soak_hours: int = Field(default=0, ge=0, le=24 * 30)
+
+
 class RemediationConfig(_Strict):
     """Plan -> human approval -> apply (plan §7.7, §10). Remediation stays off until the org sets
     `enabled` and `max_fail_percentage`."""
@@ -254,6 +262,17 @@ class RemediationConfig(_Strict):
     approval_ttl_hours: int = Field(default=24, ge=1, le=720)  # an approval lapses after this
     max_fail_percentage: int | None = Field(default=None, ge=0, le=100)  # must be set to plan or apply
     batch_size: int = Field(default=1, ge=1, le=1000)  # hosts changed together before the halt check
+    # ordered rollout rings; hosts without a listed ring go in the last one; empty: one rollout
+    rings: tuple[RingPolicy, ...] = ()
+
+    @field_validator("rings")
+    @classmethod
+    def _unique_rings(cls, value: tuple[RingPolicy, ...]) -> tuple[RingPolicy, ...]:
+        names = [r.name for r in value]
+        if len(names) != len(set(names)):
+            raise ValueError("ring names must be unique")
+        return value
+
     windows: tuple[MaintenanceWindow, ...] = ()  # empty: any time
     freeze_periods: tuple[FreezePeriod, ...] = ()
     reboot: Literal["never"] = "never"  # v1 reports reboot-required, never reboots

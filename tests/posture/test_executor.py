@@ -403,6 +403,7 @@ class TestSecondReviewFixes:
             "collect_openscap.yml",
             "remediate_check.yml",
             "remediate_apply.yml",
+            "collect_health.yml",
         } == BUILTIN_PLAYBOOKS
         assert RUN_ID.fullmatch("20261112T224207Z-10044f5a")
         assert not RUN_ID.fullmatch("../../etc")

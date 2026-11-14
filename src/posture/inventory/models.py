@@ -34,6 +34,7 @@ class Host:
     criticality: str | None = None  # posture_criticality: low | medium | high | critical
     health_checks: tuple[tuple[str, str], ...] = ()  # posture_health_checks: (type, target), plan §10.8
     health_problem: str | None = None  # why posture_health_checks could not be used (apply refuses the host)
+    ring: str | None = None  # posture_ring: the rollout ring (remediation.rings), recorded in plans
 
     @property
     def is_windows(self) -> bool:

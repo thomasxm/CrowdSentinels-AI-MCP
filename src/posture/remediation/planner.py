@@ -181,7 +181,7 @@ def _host_entry(host: Host, outputs: dict[str, Any], wanted: dict[str, Any]) -> 
     reported = str((outputs.get("facts") or {}).get("msg") or "- - -").split(" ") + ["-"] * 3
     pkg_mgr, distribution, version = (re.sub(r"[^A-Za-z0-9._+-]", "", part)[:32] or "-" for part in reported[:3])
     entry: dict[str, Any] = {
-        "name": host.name, "host_id": host.host_id, "connect_target": host.connect_target,
+        "name": host.name, "host_id": host.host_id, "connect_target": host.connect_target, "ring": host.ring,
         "pkg_mgr": pkg_mgr, "os": f"{distribution} {version}", "requested": wanted["packages"],
         "findings": wanted["findings"],
     }  # fmt: skip

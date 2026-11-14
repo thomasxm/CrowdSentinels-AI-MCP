@@ -118,6 +118,8 @@ def _apply_table(data: dict[str, Any]) -> str:
     ]
     lines = [table(("RESULT", "HOST", "PACKAGES", "REBOOT", "DETAIL"), rows)]
     lines.append(f"{data['plan_id']}: {data['status']}" + (f" ({data['halted']})" if data.get("halted") else ""))
+    if data.get("next_ring"):
+        lines.append(f"ring {data['ring']} done; next ring {data['next_ring']} not before {data['not_before']}")
     lines.append("runs: " + ", ".join(r["run_id"] for r in data["runs"]))
     lines.append(
         f"versions and health as the hosts report them; {'; '.join(data.get('notes') or []) or 'verify rescans'}"
@@ -130,6 +132,8 @@ def _apply_summary(data: dict[str, Any]) -> str:
     for host in data["hosts"]:
         counts[host["status"]] = counts.get(host["status"], 0) + 1
     head = f"{data['plan_id']}: {data['status']}; " + ", ".join(f"{n} {s}" for s, n in sorted(counts.items()))
+    if data.get("next_ring"):
+        head += f"; next ring {data['next_ring']} not before {data['not_before']}"
     reboot = [f"{h['host']} ({h['reboot']})" for h in data["hosts"] if h.get("reboot") in {"required", "likely"}]
     return "\n".join([head] + ([f"  reboot (posture never reboots): {', '.join(reboot)}"] if reboot else []))
 

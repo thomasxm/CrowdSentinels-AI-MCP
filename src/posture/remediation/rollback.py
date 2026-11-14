@@ -108,6 +108,9 @@ def make_rollback(ctx: ServiceContext, plan_id: str, actor: str) -> dict[str, An
         "hosts": host_entries,
     }  # fmt: skip
     sha = plans.store(ctx.home, plan, actor)
+    from src.posture.remediation.rings import stop_for_rollback
+
+    stop_for_rollback(ctx, plan_id, actor, plan["plan_id"])  # a rollout in progress goes no further
     ready = [e["name"] for e in host_entries if e["status"] == "ready"]
     status = (
         f"pending approval: {len(ready)} host(s) ready to roll back" if ready else "stored: no host can be rolled back"

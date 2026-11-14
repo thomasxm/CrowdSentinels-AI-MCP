@@ -188,6 +188,7 @@ def _host(name: str, hostvars: Mapping[str, Any], groups: tuple[str, ...]) -> Ho
         patch_key=bool(str(hostvars.get("posture_patch_private_key_file") or "").strip()),
         criticality=_choice(hostvars.get("posture_criticality"), CRITICALITIES),
         **_health_checks(hostvars.get("posture_health_checks")),
+        ring=_ring(hostvars.get("posture_ring")),
     )
 
 
@@ -223,6 +224,14 @@ def _health_checks(value: Any) -> dict[str, Any]:
             }
         checks.append((str(kind), target))
     return {"health_checks": tuple(checks)}
+
+
+_RING = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
+
+
+def _ring(value: Any) -> str | None:
+    text = str(value).strip().lower() if value is not None else ""
+    return text if _RING.fullmatch(text) else None
 
 
 def _patch_user(value: Any) -> str | None:

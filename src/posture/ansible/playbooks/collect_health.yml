@@ -1,0 +1,34 @@
+---
+# Health re-check between rollout rings (plan §10.1 "health checks -> soak -> next ring"): the
+# hosts of finished rings, read-only, as the scan identity. Same checks as remediate_apply.yml
+# (posture_health_checks: tcp port, systemd unit, local http URL); a failure fails the host.
+- name: Posture health re-check (read-only)
+  hosts: all
+  gather_facts: false
+  pre_tasks:
+    - name: Posture scope pin
+      ansible.builtin.import_tasks: scope_pin.yml
+  vars:
+    posture_checks: "{{ posture_collect_health[inventory_hostname] | default([]) }}"
+  tasks:
+    - name: "collect: health_tcp"
+      ansible.builtin.wait_for:
+        host: 127.0.0.1
+        port: "{{ item[1] | int }}"
+        timeout: 30
+      loop: "{{ posture_checks | selectattr(0, 'equalto', 'tcp') | list }}"
+
+    - name: "collect: health_systemd"
+      ansible.builtin.command:
+        argv: [systemctl, is-active, --quiet, --, "{{ item[1] }}"]
+      changed_when: false
+      loop: "{{ posture_checks | selectattr(0, 'equalto', 'systemd') | list }}"
+
+    - name: "collect: health_http"
+      ansible.builtin.uri:
+        url: "{{ item[1] }}"
+        method: GET
+        timeout: 30
+        validate_certs: true
+        follow_redirects: none
+      loop: "{{ posture_checks | selectattr(0, 'equalto', 'http') | list }}"

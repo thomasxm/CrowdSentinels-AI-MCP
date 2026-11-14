@@ -47,10 +47,15 @@ STARTED, OUTCOME, RUNNING_LOCK = "apply-started.json", "apply.json", "apply.lock
 
 @contextmanager
 def _running(ctx: ServiceContext, plan_id: str) -> Iterator[None]:
-    """Held for as long as the apply runs: others can tell a running apply from a killed one."""
+    """Held for as long as an apply call runs, taken before any check: a second caller is refused
+    at once (never queued behind with stale checks), and others can tell a running apply from a
+    killed one. The plan id is validated (plans.load) before this is used."""
     fd = os.open(plans.plans_dir(ctx.home) / plan_id / RUNNING_LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise PostureError(f"plan {plan_id} is being applied right now: refused") from exc
         yield
     finally:
         os.close(fd)
@@ -234,15 +239,21 @@ def _batches(ctx: ServiceContext, plan: dict[str, Any], hosts: tuple[Host, ...],
 
 def apply_plan(ctx: ServiceContext, plan_id: str, actor: str) -> dict[str, Any]:
     config = load_posture_config(ctx.home).config
-    plan, digest = _gate(ctx, plan_id, config)
-    ready = [e["name"] for e in plan["hosts"] if e["status"] == "ready"]
-    if not ready:
-        raise PostureError(f"plan {plan_id} has no ready host")
-    selection, current, problems = _current(ctx, plan, ready)
-    if problems:
-        raise PostureError(f"apply of {plan_id} refused, nothing contacted: " + "; ".join(problems))
-    hosts = tuple(current[n] for n in ready)
+    require_policy(config)
+    plans.load(ctx.home, plan_id)  # validates the id before any path under it is used
+    if config.remediation.rings:
+        from src.posture.remediation.rings import apply_next_ring
+
+        return apply_next_ring(ctx, plan_id, actor, config)
     with _running(ctx, plan_id):
+        plan, digest = _gate(ctx, plan_id, config)
+        ready = [e["name"] for e in plan["hosts"] if e["status"] == "ready"]
+        if not ready:
+            raise PostureError(f"plan {plan_id} has no ready host")
+        selection, current, problems = _current(ctx, plan, ready)
+        if problems:
+            raise PostureError(f"apply of {plan_id} refused, nothing contacted: " + "; ".join(problems))
+        hosts = tuple(current[n] for n in ready)
         _start(ctx, plan_id, digest, actor, ready)
         state: dict[str, Any] = {"results": [], "runs": [], "halted": None, "selection": selection, "hosts": current}
         try:
@@ -251,19 +262,19 @@ def apply_plan(ctx: ServiceContext, plan_id: str, actor: str) -> dict[str, Any]:
             state["halted"] = f"aborted: {type(exc).__name__}: {' '.join(str(exc).split())[:200]}"
             raise
         finally:
-            record = _finish(ctx, plan_id, digest, actor, hosts, state)
+            record = _finish(ctx, plan_id, digest, actor, ready, state)
     note = []
     if config.remediation.batch_size >= len(hosts) > 1:
         note = ["batch_size covers every host: max_fail_percentage could not stop anything (one batch)"]
     return {**record, "status": "halted" if state["halted"] else "finished", "notes": note}
 
 
-def _finish(ctx: ServiceContext, plan_id: str, digest: str, actor: str, hosts: tuple[Host, ...], state: dict) -> dict:
+def _finish(ctx: ServiceContext, plan_id: str, digest: str, actor: str, names: list[str], state: dict) -> dict:
     tried = {r["host"] for r in state["results"]}
     results = state["results"] + [
-        {"host": h.name, "status": "not_started", "reasons": ["halted"], "reboot": "no"}
-        for h in hosts
-        if h.name not in tried
+        {"host": name, "status": "not_started", "reasons": ["halted"], "reboot": "no"}
+        for name in names
+        if name not in tried
     ]
     record = {"plan_id": plan_id, "sha256": digest, "finished_at": ctx.now().isoformat(), "halted": state["halted"],
               "runs": state["runs"], "hosts": results, "reported_by": "the hosts (versions and health as they report them)"}  # fmt: skip
@@ -290,6 +301,12 @@ def applied(ctx: ServiceContext, plan_id: str) -> dict[str, Any] | None:
     except FileNotFoundError:
         return None
     label = "the hosts (versions and health as they report them)"
+    if not in_progress(ctx, plan_id):
+        from src.posture.remediation.rings import rollout
+
+        between_rings = rollout(ctx, plan_id)
+        if between_rings is not None and not in_progress(ctx, plan_id):  # a ring may have started meanwhile
+            return between_rings
     if in_progress(ctx, plan_id):
         running = [{"host": n, "status": "in_progress", "reasons": []} for n in started["hosts"]]
         return {"plan_id": plan_id, "halted": None, "in_progress": True, "hosts": running, "reported_by": label}
