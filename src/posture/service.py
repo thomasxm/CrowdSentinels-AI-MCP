@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import logging
 import os
 import re
@@ -12,7 +11,7 @@ import shutil
 import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -56,8 +55,6 @@ __all__ = [
     "doctor",
     "findings_import",
     "findings_sync",
-    "token_create",
-    "token_revoke",
     "findings_query",
     "findings_show",
     "holds_list",
@@ -339,7 +336,12 @@ def _ee_run(ctx: ServiceContext, settings: AnsibleRunnerConfig) -> EeRun | None:
 
 
 def _recorded_run(
-    ctx: ServiceContext, selection: Selection, playbook: str, hosts: tuple[Host, ...], actor: str
+    ctx: ServiceContext,
+    selection: Selection,
+    playbook: str,
+    hosts: tuple[Host, ...],
+    actor: str,
+    extravars: dict[str, Any] | None = None,
 ) -> tuple[RunOutcome, str | None]:
     """One playbook run, bracketed by ledger entries; returns (outcome, warning).
 
@@ -373,6 +375,7 @@ def _recorded_run(
         idle_timeout=settings.idle_timeout_seconds,
         forks=settings.forks,
         pins=_pins(hosts),
+        extravars=extravars or {},
     )
     try:
         outcome = run_playbook(request, ctx.home, ee)
@@ -563,13 +566,17 @@ def _read_batch(source: Path) -> bytes:
 
 
 def findings_import(ctx: ServiceContext, source: Path, actor: str) -> dict[str, Any]:
-    """Ingest one scanner batch into the findings store and record it in the ledger.
+    """Ingest one scanner batch file into the findings store and record it in the ledger."""
+    return ingest_batch(ctx, _read_batch(source), str(source), actor)
+
+
+def ingest_batch(ctx: ServiceContext, content: bytes, source: str, actor: str, *, sync: bool = True) -> dict[str, Any]:
+    """Ingest one batch (from a file, or from posture's own scanners) and record it in the ledger.
 
     A damaged ledger stops the import before the store changes. Re-importing the same batch
     changes nothing (and records it only if an earlier record was lost).
     """
-    content = _read_batch(source)
-    batch = parse_batch(content, str(source))
+    batch = parse_batch(content, source)
     tenant = load_posture_config(ctx.home).config.tenant
     digest = _sha256(content)
     hosts = sorted({c.host_id for c in batch.coverage})
@@ -601,7 +608,7 @@ def findings_import(ctx: ServiceContext, source: Path, actor: str) -> dict[str, 
                         "scanner": batch.scanner.name,
                         "scanner_version": batch.scanner.version,
                         "batch_sha256": digest,
-                        "source": str(source),
+                        "source": source,
                         "tenant": tenant,
                         "host_count": len(hosts),
                         "hosts": hosts[:MAX_LEDGER_HOSTS],
@@ -611,7 +618,7 @@ def findings_import(ctx: ServiceContext, source: Path, actor: str) -> dict[str, 
                 )
             except (PostureError, OSError) as exc:
                 row["warning"] = f"findings stored but the ledger entry could not be written: {exc}"
-    return {**row, "store": _store_sync(ctx, actor)}
+    return {**row, "store": _store_sync(ctx, actor) if sync else {"status": "deferred"}}
 
 
 FINDINGS_EXPORTED = "findings_exported"
@@ -735,69 +742,3 @@ def findings_show(ctx: ServiceContext, fingerprint_prefix: str) -> dict[str, Any
     if not store.exists():
         raise FindingsError("no findings imported yet")
     return store.get(load_posture_config(ctx.home).config.tenant, prefix)
-
-
-TOKEN_ISSUED, TOKEN_REVOKED = "token_issued", "token_revoked"
-
-
-def token_create(
-    ctx: ServiceContext, subject: str, lifetime: str, scopes: tuple[str, ...], actor: str
-) -> dict[str, Any]:
-    """Issue a bearer token for the HTTP transport, signed with setup's key. The ledger records
-    who got which token (never the token); the token is returned only once that is recorded."""
-    from src.posture.auth import issue_token, parse_ttl
-
-    auth = load_posture_config(ctx.home).config.service.auth
-    issued = issue_token(ctx.home, auth, subject, parse_ttl(lifetime), scopes or auth.required_scopes, ctx.now())
-    append_entry(
-        ctx.home.ledger_file,
-        actor=actor,
-        action=TOKEN_ISSUED,
-        subject=subject,
-        detail={k: issued[k] for k in ("subject", "jti", "scopes", "expires_at")},
-    )
-    return issued
-
-
-def _token_expiry(entries: tuple[dict[str, Any], ...], jti: str) -> str | None:
-    issued = [e for e in entries if e.get("action") == TOKEN_ISSUED and (e.get("detail") or {}).get("jti") == jti]
-    return str(issued[-1]["detail"].get("expires_at")) if issued else None
-
-
-def token_revoke(ctx: ServiceContext, jti: str, actor: str, expires_at: str | None = None) -> dict[str, Any]:
-    """Refuse a token from now on (the server re-reads the list on change). An entry is dropped
-    only once its token has expired: known from the ledger for tokens posture issued, from
-    `expires_at` for an identity provider's; otherwise it is kept for good."""
-    from src.posture.auth import revocation_path
-
-    if not re.fullmatch(r"[A-Za-z0-9._:-]{8,128}", jti):
-        raise ConfigError("jti: 8-128 characters of letters, digits and ._:- (as the token carries it)")
-    path, now = revocation_path(ctx.home), ctx.now()
-    with locked_ledger(ctx.home.ledger_file) as ledger:
-        expiry = _token_expiry(ledger.entries(), jti) or (_iso(expires_at) if expires_at else None)
-        raw = read_limited(path) if path.exists() else b"{}"
-        try:
-            current = json.loads(raw)
-        except ValueError as exc:
-            raise ConfigError(f"{path} is damaged: fix it (deleting it would un-revoke every token)") from exc
-        if not isinstance(current, dict):
-            raise ConfigError(f"{path} is not a revocation list")
-        kept = {
-            key: value
-            for key, value in current.items()
-            if not (isinstance(value, dict) and value.get("expires_at") and value["expires_at"] < now.isoformat())
-        }
-        entry = {"revoked_at": now.isoformat(), "expires_at": expiry}
-        _write_private(path, json.dumps({**kept, jti: entry}, indent=2, sort_keys=True).encode() + b"\n")
-        ledger.append(actor=actor, action=TOKEN_REVOKED, subject=jti, detail={"jti": jti, "expires_at": expiry})
-    return {"jti": jti, "revoked_at": entry["revoked_at"], "expires_at": expiry, "revoked": len(kept) + 1}
-
-
-def _iso(value: str) -> str:
-    try:
-        moment = datetime.fromisoformat(value)
-    except ValueError as exc:
-        raise ConfigError("--expires-at: an ISO 8601 time with a zone, e.g. 2026-12-01T00:00:00+00:00") from exc
-    if moment.tzinfo is None:
-        raise ConfigError("--expires-at needs a time zone")
-    return moment.astimezone(timezone.utc).isoformat()

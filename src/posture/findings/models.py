@@ -131,9 +131,13 @@ class Package(_Strict):
     type: Text | None = Field(default=None, max_length=32)
 
 
+FixState = Literal["fixed", "not_fixed", "will_not_fix", "deferred", "end_of_life", "unknown"]
+
+
 class Fix(_Strict):
     available: bool
     version: Text | None = Field(default=None, max_length=256)
+    state: FixState | None = None  # the vendor's status: will_not_fix is not "no fix yet"
 
 
 class Observation(_Strict):

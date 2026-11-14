@@ -1,6 +1,6 @@
 """The setup step catalogue (plan §17.6), in run order.
 
-Not here yet, each with the phase that brings it: data (P2) and upstreams (P5). `store` installs
+Not here yet: upstreams (P5). `store` installs
 what the Elasticsearch findings sink needs (src/posture/store), `ee_image` the execution
 environment (src/posture/ee.py), `service` the HTTP unit, and `generation` records what a run
 converged to and holds the rollback pin (plan §17.8). UNINSTALL_STEPS undo what setup created
@@ -14,6 +14,7 @@ from src.posture.setup.engine import Step
 from src.posture.setup.steps.clients import DoctorStep, McpClientsStep
 from src.posture.setup.steps.components import IdentitiesStep, SecretsStep, ToolStoreStep
 from src.posture.setup.steps.config import AnsibleConfigStep, ConfigStep, ScopeStep
+from src.posture.setup.steps.data import DataStep
 from src.posture.setup.steps.ee import EeImageStep
 from src.posture.setup.steps.generation import GenerationStep
 from src.posture.setup.steps.packages import CollectionsStep, PythonEnvStep
@@ -41,6 +42,7 @@ STEPS: tuple[Step, ...] = (
     CollectionsStep(),
     EeImageStep(),
     ToolStoreStep(),
+    DataStep(),
     StoreStep(),
     SecretsStep(),
     IdentitiesStep(),

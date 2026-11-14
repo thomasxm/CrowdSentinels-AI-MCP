@@ -46,6 +46,7 @@ class RunRequest:
     idle_timeout: int
     forks: int | None = None
     pins: Mapping[str, Mapping[str, str]] = field(default_factory=dict)  # name -> {target, connection}
+    extravars: Mapping[str, Any] = field(default_factory=dict)  # playbook inputs (fixed by posture, never inventory)
 
 
 @dataclass(frozen=True)
@@ -92,6 +93,15 @@ class RunOutcome:
         }
 
 
+def _message(res: Any) -> Any:
+    """A failed task's message; for a loop, the first item's (the task's own is only a summary
+    such as "All items completed")."""
+    if not isinstance(res, dict):
+        return None
+    items = [item.get("msg") for item in res.get("results") or [] if isinstance(item, dict)]
+    return next((m for m in items if m), None) or res.get("msg")
+
+
 def _failure_details(runner: Any) -> dict[str, str]:
     details: dict[str, str] = {}
     for event in runner.events:
@@ -100,7 +110,7 @@ def _failure_details(runner: Any) -> dict[str, str]:
         data = event.get("event_data") or {}
         if not data.get("host"):
             continue
-        message = " ".join(str((data.get("res") or {}).get("msg") or event.get("event")).split())
+        message = " ".join(str(_message(data.get("res")) or event.get("event")).split())
         details.setdefault(str(data["host"]), message[:MAX_DETAIL_CHARS])
     return details
 
@@ -221,7 +231,12 @@ def _invoke(
     environment first (tooling.py). Its `binary=` option is not used: it switches to raw mode.
     In the execution environment the image's own ansible, collections and ssh are used."""
     envvars = run_envvars(home.known_hosts, managed_cfg, ansible_env(home))
-    extravars = {**enforced_extravars(home.known_hosts), "posture_pins": {k: dict(v) for k, v in request.pins.items()}}
+    extravars = {
+        **{k: v for k, v in request.extravars.items() if k.startswith("posture_collect")},  # playbook inputs
+        **enforced_extravars(home.known_hosts),  # these always win
+        "posture_pins": {k: dict(v) for k, v in request.pins.items()},
+        "posture_run_dir": "/runner" if ee is not None else str(data_dir),  # where a play may fetch to
+    }
     location = {"project_dir": str(PLAYBOOK_DIR)}
     if ee is not None:
         envvars = {k: v for k, v in envvars.items() if k not in {"PATH", "ANSIBLE_COLLECTIONS_PATHS"}}

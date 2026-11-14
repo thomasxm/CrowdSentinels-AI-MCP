@@ -251,6 +251,75 @@ def _findings_sync_table(data: dict[str, Any]) -> str:
     return _key_values(rows + ([("hint", data["hint"])] if data.get("hint") else []))
 
 
+def _scan_counts(row: dict[str, Any]) -> str:
+    return ", ".join(f"{tool} {n}" for tool, n in (row.get("findings") or {}).items()) or "-"
+
+
+def _standing_line(data: dict[str, Any]) -> str:
+    standing = data.get("standing") or {}
+    if not standing:
+        return "now: nothing ingested"
+    states = ", ".join(f"{n} {state}" for state, n in sorted(standing["by_state"].items())) or "none"
+    severities = ", ".join(f"{n} {sev}" for sev, n in sorted(standing["by_severity"].items()))
+    return (
+        f"now: {standing['active']} active findings on {standing['hosts']} host(s) ({states}; {severities or '-'}), "
+        f"{standing['conflicts']} where the scanners disagree"
+    )
+
+
+def _scan_table(data: dict[str, Any]) -> str:
+    rows = [(r["status"].upper(), r["host"], _scan_counts(r), r.get("detail") or "") for r in data["results"]]
+    rows += [("REFUSED", r.get("name", "?"), "-", ", ".join(r["reasons"])) for r in data.get("refused", [])]
+    table = _table(("RESULT", "HOST", "FINDINGS", "DETAIL"), rows)
+    ingested = "; ".join(f"{t}: {i['status']} ({_counts(i['counts'])})" for t, i in data["ingested"].items())
+    return "\n".join(
+        [
+            table,
+            f"ingested: {ingested or 'nothing'}",
+            _standing_line(data),
+            f"elasticsearch: {_store_line(data['store'])}",
+        ]
+    )
+
+
+def _scan_summary(data: dict[str, Any]) -> str:
+    scanned = sum(1 for r in data["results"] if r["status"] == "scanned")
+    head = (
+        f"{data['selector']}: {scanned} scanned, {len(data['results']) - scanned} not, "
+        f"{len(data.get('refused', []))} refused (scope or IR hold); scanners {', '.join(data['scanners'])}"
+    )
+    lines = [head]
+    for tool, row in data["ingested"].items():
+        lines.append(f"  {tool}: {row['status']}; {_counts(row['counts'])}")
+    lines.append(f"  {_standing_line(data)}")
+    lines += [f"  [{r['status']}] {r['host']}: {r.get('detail')}" for r in data["results"] if r["status"] != "scanned"]
+    return "\n".join(lines)
+
+
+def _data_table(data: dict[str, Any]) -> str:
+    rows = [
+        (
+            "FRESH" if d["fresh"] else "STALE",
+            d["db"],
+            d["built"] or "-",
+            d["age_hours"] if d["age_hours"] is not None else "-",
+            d["max_age_hours"],
+            d["detail"],
+        )
+        for d in data["databases"]
+    ]
+    return _table(("STATE", "DATABASE", "BUILT", "AGE_H", "MAX_H", "DETAIL"), rows)
+
+
+def _data_summary(data: dict[str, Any]) -> str:
+    state = "fresh" if data["fresh"] else "STALE: scans refuse until `crowdsentinel posture data refresh`"
+    parts = [
+        f"{d['db']} {d['age_hours']}h old" if d["age_hours"] is not None else f"{d['db']} missing"
+        for d in data["databases"]
+    ]
+    return f"Vulnerability data {state} ({', '.join(parts)})"
+
+
 def _token_table(data: dict[str, Any]) -> str:
     rows = [(k, data[k]) for k in ("subject", "scopes", "expires_at", "jti")] + [("token", data["token"])]
     return _key_values(rows)
@@ -420,6 +489,8 @@ _RENDERERS: dict[str, dict[str, Renderer]] = {
     "scope_import": {"table": _import_table, "summary": _import_summary},
     "resolve": {"table": _resolve_table, "summary": _resolve_summary},
     "check_access": {"table": _access_table, "summary": _access_summary},
+    "scan": {"table": _scan_table, "summary": _scan_summary},
+    "data": {"table": _data_table, "summary": _data_summary},
     "holds": {"table": _holds_table, "summary": _holds_summary},
     "findings_import": {"table": _findings_import_table, "summary": _findings_import_summary},
     "findings_sync": {"table": _findings_sync_table, "summary": _findings_sync_summary},

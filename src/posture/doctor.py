@@ -383,6 +383,37 @@ def _service(ctx: ServiceContext) -> Check:
     )
 
 
+def _vulnerability_data(ctx: ServiceContext) -> Check:
+    from src.posture.data.vulndb import VulnDb
+    from src.posture.setup.engine import run_command
+
+    try:
+        config = load_posture_config(ctx.home).config
+        lock = _lock(ctx)
+        if not {"trivy", "grype"} <= set(lock.tools):
+            return Check("vulnerability_data", OK, "no CVE scanners in the lockfile")
+        statuses = VulnDb(ctx.home, config.data_sources, lock, config.tool_store).status(run_command)
+    except (ConfigError, GenerationError) as exc:
+        return Check("vulnerability_data", FAIL, str(exc))
+    now = ctx.now()
+    missing = [s.tool for s in statuses if s.built is None]
+    stale = [s.tool for s in statuses if s.built is not None and not s.fresh(now)]
+    if stale:
+        return Check(
+            "vulnerability_data",
+            FAIL,
+            f"stale: {', '.join(stale)}; scans refuse it (`crowdsentinel posture data refresh`)",
+        )
+    if missing:
+        return Check(
+            "vulnerability_data",
+            WARN,
+            f"not downloaded: {', '.join(missing)}; scans refuse until `crowdsentinel posture data refresh`",
+        )
+    ages = ", ".join(f"{s.tool} {(now - s.built).total_seconds() / 3600:.1f}h" for s in statuses if s.built)
+    return Check("vulnerability_data", OK, f"fresh ({ages})")
+
+
 def _execution_environment(ctx: ServiceContext) -> Check:
     from src.posture import ee
     from src.posture.setup.engine import run_command
@@ -431,6 +462,7 @@ CHECKS: tuple[Callable[[ServiceContext], Check], ...] = (
     _inventory_sources,
     _known_hosts,
     _tool_store,
+    _vulnerability_data,
     _generation,
     _findings_store,
     _elasticsearch,

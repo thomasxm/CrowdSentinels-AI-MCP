@@ -63,7 +63,7 @@ _FINDINGS_MAPPINGS: dict[str, Any] = {
                 "fixed_at": _DATE,
                 "reopen_count": {"type": "integer"},
                 "conflict": {"type": "boolean"},
-                "fix": {"properties": {"available": {"type": "boolean"}, "version": _KEYWORD}},
+                "fix": {"properties": {"available": {"type": "boolean"}, "version": _KEYWORD, "state": _KEYWORD}},
                 "sources": {
                     "properties": {
                         **_keywords("scanner", "version", "run_id", "confidence"),

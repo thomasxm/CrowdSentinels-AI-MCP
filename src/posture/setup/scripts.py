@@ -28,6 +28,8 @@ OPERATOR_COMMANDS = (
     "scope show",
     "inventory resolve",
     "check-access",
+    "scan",
+    "data status",
     "holds list",
     "findings list",
     "findings show",

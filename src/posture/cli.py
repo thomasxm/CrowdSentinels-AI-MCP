@@ -31,7 +31,8 @@ def register(subparsers: Any, output_parent: argparse.ArgumentParser) -> None:
     )
     posture.set_defaults(func=_print_help(posture))
     commands = posture.add_subparsers(
-        dest="posture_command", metavar="{setup,doctor,scope,inventory,check-access,holds,findings,tools,token}"
+        dest="posture_command",
+        metavar="{setup,doctor,scope,inventory,check-access,scan,data,holds,findings,tools,token}",
     )
 
     _register_setup(commands, output_parent)
@@ -69,6 +70,7 @@ def register(subparsers: Any, output_parent: argparse.ArgumentParser) -> None:
         help="acknowledge IR holds of this investigation for this run (repeatable; recorded in the ledger)",
     )
     access.set_defaults(func=_cmd_check_access)
+    _register_scan(commands, output_parent)
 
     holds = commands.add_parser("holds", help="IR host holds (read-only: IR records and releases them)")
     holds.set_defaults(func=_print_help(holds))
@@ -166,6 +168,61 @@ def _register_setup(commands: Any, output_parent: argparse.ArgumentParser) -> No
     setup.set_defaults(func=_cmd_setup)
 
 
+def _register_scan(commands: Any, output_parent: argparse.ArgumentParser) -> None:
+    scan = commands.add_parser(
+        "scan",
+        parents=[output_parent],
+        help="OS package vulnerabilities of in-scope POSIX hosts (read-only collection, matched here)",
+    )
+    scan.add_argument("selector", help="all | group:<name> | host:<name>")
+    scan.add_argument("--scanner", action="append", choices=["trivy", "grype"], help="(repeatable; default both)")
+    scan.add_argument("--ack-hold", action="append", default=[], metavar="INVESTIGATION_ID", help="as for check-access")
+    scan.set_defaults(func=_cmd_scan)
+    data = commands.add_parser("data", help="Vulnerability databases scans match against")
+    data.set_defaults(func=_print_help(data))
+    sub = data.add_subparsers(dest="data_command", metavar="{status,refresh}")
+    status = sub.add_parser("status", parents=[output_parent], help="Age of each database (exit 1 if any is stale)")
+    status.set_defaults(func=_cmd_data_status)
+    refresh = sub.add_parser("refresh", parents=[output_parent], help="Download the latest databases (administrators)")
+    refresh.set_defaults(func=_cmd_data_refresh)
+
+
+def _scanning() -> Any:
+    from src.posture import scanning  # imported only when a scan runs
+
+    return scanning
+
+
+def _cmd_scan(args: argparse.Namespace) -> int:
+    actor = _actor()
+    scanners = tuple(dict.fromkeys(args.scanner or ["trivy", "grype"]))
+    acknowledged = frozenset(args.ack_hold)
+    return _run(
+        args,
+        "scan",
+        lambda _svc, ctx: _scanning().scan(ctx, args.selector, actor, scanners, acknowledged),
+        _all_scanned,
+    )
+
+
+def _all_scanned(data: dict[str, Any]) -> bool:
+    """Exit 0 only when hosts were selected and every one was fully scanned (nothing refused)."""
+    results = data["results"]
+    return bool(results) and not data.get("refused") and all(r["status"] == "scanned" for r in results)
+
+
+def _cmd_data_status(args: argparse.Namespace) -> int:
+    return _run(args, "data", lambda _svc, ctx: _scanning().data_status(ctx), lambda data: data["fresh"])
+
+
+def _cmd_data_refresh(args: argparse.Namespace) -> int:
+    refused = _administrator_only("data refresh")
+    if refused is not None:
+        return refused
+    actor = _actor()
+    return _run(args, "data", lambda _svc, ctx: _scanning().data_refresh(ctx, actor), lambda data: data["fresh"])
+
+
 def _register_token(commands: Any, output_parent: argparse.ArgumentParser) -> None:
     token = commands.add_parser("token", help="Bearer tokens for the HTTP transport (administrators)")
     token.set_defaults(func=_print_help(token))
@@ -183,6 +240,12 @@ def _register_token(commands: Any, output_parent: argparse.ArgumentParser) -> No
     revoke.set_defaults(func=_cmd_token_revoke)
 
 
+def _tokens() -> Any:
+    from src.posture import tokens  # imported only when a token command runs
+
+    return tokens
+
+
 def _cmd_token_create(args: argparse.Namespace) -> int:
     refused = _administrator_only("token create")
     if refused is not None:
@@ -191,7 +254,7 @@ def _cmd_token_create(args: argparse.Namespace) -> int:
     return _run(
         args,
         "token",
-        lambda svc, ctx: svc.token_create(ctx, args.subject, args.lifetime, tuple(args.scope), actor),
+        lambda _svc, ctx: _tokens().token_create(ctx, args.subject, args.lifetime, tuple(args.scope), actor),
         lambda _data: True,
     )
 
@@ -204,7 +267,7 @@ def _cmd_token_revoke(args: argparse.Namespace) -> int:
     return _run(
         args,
         "token_revoke",
-        lambda svc, ctx: svc.token_revoke(ctx, args.jti, actor, args.expires_at),
+        lambda _svc, ctx: _tokens().token_revoke(ctx, args.jti, actor, args.expires_at),
         lambda _data: True,
     )
 

@@ -1,0 +1,699 @@
+"""P2 slice 1: OS package vulnerabilities (plan §6.3): parsers on real scanner output, the
+vulnerability databases, the analysis with stand-in scanner binaries (including the inventory
+gate that keeps an empty or shrunken package list from retiring findings), the scan's refusals,
+the `data` setup step, doctor and the CLI.
+
+The real end to end (live distros over SSH, real Trivy and Grype with real databases) is too
+heavy for the suite; it is recorded in the slice's commit.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+
+from src.posture.config.models import DataSourcesConfig, GrypeDbConfig, ToolStoreConfig, TrivyDbConfig
+from src.posture.data import vulndb
+from src.posture.findings.models import parse_batch
+from src.posture.home import PostureHome
+from src.posture.inventory.models import Host
+from src.posture.scanners import os_packages
+from src.posture.toolstore.lockfile import load_lockfile
+
+FIXTURES = Path(__file__).parent / "fixtures"
+NOW = datetime.now(timezone.utc)
+RUN_ID = "20261114T000000Z-0000abcd"
+
+
+def _fixture(name: str) -> dict:
+    return json.loads((FIXTURES / name).read_text())
+
+
+def _sbom(packages: int, os_name: str | None = "rocky") -> str:
+    """A CycloneDX document as `trivy rootfs --format cyclonedx --pkg-types os` writes it."""
+    components = [{"type": "operating-system", "name": os_name, "version": "9.8"}] if os_name else []
+    components += [
+        {"type": "library", "name": f"p{i}", "purl": f"pkg:rpm/rocky/p{i}@1.0-1.el9"} for i in range(packages)
+    ]
+    return json.dumps({"bomFormat": "CycloneDX", "components": components})
+
+
+def _host(name: str = "rocky9", host_id: str | None = None) -> Host:
+    return Host(
+        name=name,
+        host_id=host_id or name,
+        fqdn=None,
+        addresses=("192.0.2.9",),
+        groups=(),
+        asset_class="unknown",
+        connection=None,
+    )
+
+
+class TestParsers:
+    def test_trivy_findings_from_a_real_report(self):
+        observations = os_packages.trivy_observations(_fixture("trivy-rocky9.json"), "rocky9")
+        assert len(observations) == 3, "four entries, one a duplicate: reported once"
+        first = observations[0]
+        assert first["layer"] == "os_packages" and first["package"]["type"] == "rpm"
+        assert first["fix"] == {"available": True, "version": first["fix"]["version"], "state": "fixed"}
+        assert first["vulnerability"]["severity"] in {"critical", "high", "medium", "low", "unknown"}
+        assert all(o["vulnerability"]["id"].startswith(("CVE-", "GHSA-", "RHSA-", "RLSA-")) for o in observations)
+
+    def test_grype_findings_from_a_real_report(self):
+        observations = os_packages.grype_observations(_fixture("grype-rocky9.json"), "rocky9")
+        assert len(observations) == 5
+        fixed = [o for o in observations if o["fix"]["available"]]
+        assert len(fixed) == 3 and all(o["fix"]["version"] and o["fix"]["state"] == "fixed" for o in fixed)
+        assert {o["package"]["type"] for o in observations} == {"rpm"}
+
+    @pytest.mark.parametrize(
+        ("status", "state"),
+        [
+            ("will_not_fix", "will_not_fix"),
+            ("fix_deferred", "deferred"),
+            ("end_of_life", "end_of_life"),
+            ("affected", "not_fixed"),
+        ],
+    )
+    def test_a_vendor_that_will_not_fix_is_not_no_fix_yet(self, status, state):
+        report = _fixture("trivy-rocky9.json")
+        vuln = report["Results"][0]["Vulnerabilities"][0]
+        vuln.pop("FixedVersion")
+        vuln["Status"] = status
+        assert os_packages.trivy_observations(report, "h")[0]["fix"] == {
+            "available": False,
+            "version": None,
+            "state": state,
+        }
+
+    def test_not_affected_entries_are_not_findings(self):
+        report = _fixture("trivy-rocky9.json")
+        report["Results"][0]["Vulnerabilities"][1]["Status"] = "not_affected"
+        assert len(os_packages.trivy_observations(report, "h")) == 2
+
+    def test_grype_wont_fix(self):
+        report = _fixture("grype-rocky9.json")
+        report["matches"][0]["vulnerability"]["fix"] = {"state": "wont-fix", "versions": []}
+        assert os_packages.grype_observations(report, "h")[0]["fix"]["state"] == "will_not_fix"
+
+    def test_batches_carry_each_hosts_coverage(self):
+        observations = os_packages.trivy_observations(_fixture("trivy-rocky9.json"), "rocky9")
+        content = os_packages.batch(
+            RUN_ID, "trivy", "0.76.2", NOW, [("rocky9", "rocky9", True), ("deb12", "d", False)], observations
+        )
+        parsed = parse_batch(content, "test")
+        assert parsed.run_id == f"{RUN_ID}-trivy" and parsed.scanner.name == "trivy"
+        assert [(c.host_id, c.complete) for c in parsed.coverage] == [("rocky9", True), ("deb12", False)]
+        assert len(parsed.findings) == 3 and parsed.findings[0].fix.state == "fixed"
+
+    def test_long_or_hostile_text_is_truncated_not_rejected(self):
+        report = _fixture("trivy-rocky9.json")
+        vuln = report["Results"][0]["Vulnerabilities"][0]
+        vuln.update({"Title": "x" * 1000, "Description": "\x1b[31m" + "y" * 9000})
+        observations = os_packages.trivy_observations(report, "rocky9")
+        parsed = parse_batch(os_packages.batch(RUN_ID, "trivy", "1", NOW, [("rocky9", "r", True)], observations), "t")
+        finding = parsed.findings[0]
+        assert len(finding.title or "") <= 300 and "\x1b" not in (finding.vulnerability.description or "")
+
+    def test_collected_detects_identity_and_package_database(self, tmp_path):
+        assert os_packages.collected(tmp_path) == (False, False)
+        (tmp_path / "etc").mkdir()
+        (tmp_path / "etc" / "os-release").write_text("ID=debian\n")
+        (tmp_path / "var" / "lib" / "dpkg").mkdir(parents=True)
+        (tmp_path / "var" / "lib" / "dpkg" / "status").write_text("Package: x\n")
+        assert os_packages.collected(tmp_path) == (True, True)
+        assert "/var/lib/rpm/rpmdb.sqlite" in os_packages.COLLECT_PATHS
+        assert all(p.startswith("/") for p in os_packages.COLLECT_PATHS)
+
+    def test_inventory_reads_os_and_counts_only_os_packages(self):
+        found = os_packages.inventory(_sbom(3).encode())
+        assert found == os_packages.Inventory("rocky 9.8", 3) and found.usable
+        assert not os_packages.inventory(_sbom(0).encode()).usable
+        assert not os_packages.inventory(_sbom(4, os_name=None).encode()).usable
+        with pytest.raises(os_packages.ScanError):
+            os_packages.inventory(b"not json")
+
+    def test_reports_without_a_recognised_os_are_errors_not_empty_results(self, tmp_path):
+        home = PostureHome(tmp_path)
+
+        def run(stdout):
+            return lambda argv, **_: subprocess.CompletedProcess(argv, 0, stdout, "")
+
+        with pytest.raises(os_packages.ScanError, match="grype did not recognise"):
+            os_packages.grype_report(run('{"matches": [], "distro": {"name": ""}}'), Path("/g"), "dir:/x", home)
+        with pytest.raises(os_packages.ScanError, match="trivy did not recognise"):
+            os_packages.trivy_sbom_report(run('{"Results": []}'), Path("/t"), Path("/s.json"), home)
+
+    def test_scanners_run_with_a_minimal_environment(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HTTPS_PROXY", "http://proxy.example:3128")
+        monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "do-not-pass")
+        monkeypatch.setenv("GRYPE_DB_AUTO_UPDATE", "true")
+        seen = {}
+
+        def run(argv, env=None, **_):
+            seen.update(env)
+            return subprocess.CompletedProcess(argv, 0, '{"matches": [], "distro": {"name": "debian"}}', "")
+
+        os_packages.grype_report(run, Path("/g"), "dir:/x", PostureHome(tmp_path))
+        assert "HTTPS_PROXY" not in seen and "AWS_SECRET_ACCESS_KEY" not in seen
+        assert seen["GRYPE_DB_AUTO_UPDATE"] == "false" and seen["PATH"] == vulndb.SCANNER_PATH
+
+
+def _fake_tool(directory: Path, name: str, outputs: dict[str, str], exit_code: int = 0) -> Path:
+    """A stand-in scanner binary: records argv and environment, prints outputs[$1] (or [""])."""
+    cases = "".join(
+        f"  {mode})\n    cat <<'POSTURE_EOF'\n{text}\nPOSTURE_EOF\n    ;;\n" for mode, text in outputs.items() if mode
+    )
+    default = outputs.get("", "")
+    path = directory / name
+    path.write_text(
+        "#!/bin/sh\n"
+        f'printf "%s\\n" "$*" >> "{directory}/{name}.argv"\n'
+        f'env >> "{directory}/{name}.env"\n'
+        f"case \"$1\" in\n{cases}  *)\n    cat <<'POSTURE_EOF'\n{default}\nPOSTURE_EOF\n    ;;\nesac\n"
+        f"exit {exit_code}\n"
+    )
+    path.chmod(0o755)
+    return path
+
+
+class TestVulnDb:
+    def _db(self, tmp_path, **sources) -> vulndb.VulnDb:
+        return vulndb.VulnDb(
+            PostureHome(tmp_path / "ph"), DataSourcesConfig(**sources), load_lockfile(), ToolStoreConfig()
+        )
+
+    def _trivy_built(self, db: vulndb.VulnDb, built: datetime) -> vulndb.DbStatus:
+        meta = vulndb.cache_dir(db.home, "trivy") / "db" / "metadata.json"
+        meta.parent.mkdir(parents=True, exist_ok=True)
+        meta.write_text(json.dumps({"UpdatedAt": built.isoformat()}))
+        return next(s for s in db.status(lambda *a, **k: None) if s.tool == "trivy")
+
+    def test_trivy_age_comes_from_its_metadata_and_missing_is_not_fresh(self, tmp_path):
+        db = self._db(tmp_path)
+        trivy = next(s for s in db.status(lambda *a, **k: None) if s.tool == "trivy")
+        assert trivy.built is None and not trivy.fresh(NOW) and trivy.detail == "not downloaded"
+        trivy = self._trivy_built(db, NOW - timedelta(hours=30))
+        assert trivy.built is not None and not trivy.fresh(NOW), "30h old against a 24h limit"
+        assert self._db(tmp_path, trivy_db=TrivyDbConfig(max_age_hours=48)).status(lambda *a, **k: None)[0].fresh(NOW)
+
+    def test_a_database_from_the_future_is_not_fresh(self, tmp_path):
+        trivy = self._trivy_built(self._db(tmp_path), NOW + timedelta(days=365))
+        assert not trivy.fresh(NOW) and "future" in trivy.to_dict(NOW)["detail"]
+        assert self._trivy_built(self._db(tmp_path), NOW + timedelta(minutes=5)).fresh(NOW), "small clock skew is fine"
+
+    def test_require_fresh_refuses_with_the_command_to_run(self, tmp_path):
+        with pytest.raises(vulndb.DataError, match="posture data refresh"):
+            self._db(tmp_path).require_fresh(lambda *a, **k: None, NOW, ("trivy",))
+
+    def test_refresh_uses_the_mirrors(self, tmp_path, monkeypatch):
+        calls = []
+        db = self._db(
+            tmp_path,
+            trivy_db=TrivyDbConfig(repository="registry.corp.example/trivy-db:2"),
+            grype_db=GrypeDbConfig(url="https://mirror.corp.example/grype/listing.json"),
+        )
+        monkeypatch.setattr(db, "_materialized", lambda tool, scratch: Path(f"/opt/{tool}"))
+
+        def run(argv, timeout=120, env=None, **_):
+            calls.append((argv, env))
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        assert db.refresh(run) == ["trivy", "grype"]
+        assert calls[0][0][-2:] == ["--db-repository", "registry.corp.example/trivy-db:2"]
+        assert calls[1][1]["GRYPE_DB_UPDATE_URL"] == "https://mirror.corp.example/grype/listing.json"
+        assert calls[1][1]["GRYPE_DB_CACHE_DIR"].endswith("cache/grype")
+
+    def test_a_failed_refresh_says_what_was_refreshed_first(self, tmp_path, monkeypatch):
+        db = self._db(tmp_path)
+        monkeypatch.setattr(db, "_materialized", lambda tool, scratch: Path(f"/opt/{tool}"))
+
+        def run(argv, **_):
+            return subprocess.CompletedProcess(argv, int(argv[0] == "/opt/grype"), "", "mirror unreachable")
+
+        with pytest.raises(vulndb.DataError, match="grype database refresh failed") as raised:
+            db.refresh(run)
+        assert raised.value.refreshed == ("trivy",)
+
+    def test_scans_never_update_the_data_on_their_own(self, tmp_path):
+        env = vulndb.scanner_env(PostureHome(tmp_path), "grype")
+        assert env["GRYPE_DB_AUTO_UPDATE"] == "false" and env["GRYPE_CHECK_FOR_APP_UPDATE"] == "false"
+
+
+@pytest.fixture
+def analysis_setup(tmp_path):
+    """A collected rootfs, a posture home and stand-in scanners (trivy: SBOM + report; grype)."""
+    from src.posture.service import ServiceContext
+
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    rootfs = tmp_path / "collected" / "rocky9"
+    (rootfs / "etc").mkdir(parents=True)
+    (rootfs / "etc" / "os-release").write_text("ID=rocky\n")
+    (rootfs / "var" / "lib" / "rpm").mkdir(parents=True)
+    (rootfs / "var" / "lib" / "rpm" / "rpmdb.sqlite").write_bytes(b"db")
+    home = PostureHome(tmp_path / "ph")
+    home.state_dir.mkdir(parents=True)
+
+    def scanners(sbom: str = _sbom(88), trivy_exit: int = 0) -> dict[str, Path]:
+        report = json.dumps(_fixture("trivy-rocky9.json"))
+        return {
+            "trivy": _fake_tool(tools, "trivy", {"rootfs": sbom, "sbom": report}, trivy_exit),
+            "grype": _fake_tool(tools, "grype", {"": json.dumps(_fixture("grype-rocky9.json"))}),
+        }
+
+    return ServiceContext(home=home), rootfs, tools, scanners
+
+
+def _analyse(ctx, rootfs, binaries, scanners=("trivy", "grype")):
+    from src.posture.scanning import _analyse_host, _Analysis
+
+    analysis = _Analysis()
+    _analyse_host(ctx, _host(), rootfs, binaries, scanners, analysis)
+    return analysis
+
+
+class TestAnalysis:
+    def test_a_host_is_matched_by_both_scanners_and_its_sbom_kept(self, analysis_setup):
+        from src.posture.scanning import sbom_path
+
+        ctx, rootfs, tools, scanners = analysis_setup
+        analysis = _analyse(ctx, rootfs, scanners())
+        assert analysis.rows == [
+            {"host": "rocky9", "status": "scanned", "detail": None, "findings": {"trivy": 3, "grype": 5}}
+        ]
+        assert analysis.covered == {"trivy": [("rocky9", "rocky9", True)], "grype": [("rocky9", "rocky9", True)]}
+        trivy_calls = (tools / "trivy.argv").read_text().splitlines()
+        assert (
+            trivy_calls[0].startswith("rootfs --skip-db-update --offline-scan --format cyclonedx")
+            and str(rootfs) in trivy_calls[0]
+        )
+        assert trivy_calls[1].startswith("sbom ") and trivy_calls[1].endswith("rocky9.cdx.json"), "report from the SBOM"
+        assert "dir:" + str(rootfs) in (tools / "grype.argv").read_text()
+        assert "GRYPE_DB_AUTO_UPDATE=false" in (tools / "grype.env").read_text()
+        saved = sbom_path(ctx, "rocky9")
+        assert json.loads(saved.read_text())["bomFormat"] == "CycloneDX" and (saved.stat().st_mode & 0o777) == 0o600
+
+    def test_an_empty_package_list_fails_the_host_and_claims_no_coverage(self, analysis_setup):
+        ctx, rootfs, _, scanners = analysis_setup
+        analysis = _analyse(ctx, rootfs, scanners(sbom=_sbom(0)))
+        assert analysis.rows[0]["status"] == "failed" and "no packages" in analysis.rows[0]["detail"]
+        assert analysis.covered == {"trivy": [], "grype": []}, "nothing may be retired"
+
+    def test_an_unrecognised_os_fails_the_host(self, analysis_setup):
+        ctx, rootfs, _, scanners = analysis_setup
+        analysis = _analyse(ctx, rootfs, scanners(sbom=_sbom(50, os_name=None)))
+        assert analysis.rows[0]["status"] == "failed" and "no recognised OS" in analysis.rows[0]["detail"]
+
+    def test_a_shrunken_package_list_is_partial_until_a_second_scan_confirms_it(self, analysis_setup):
+        ctx, rootfs, _, scanners = analysis_setup
+        _analyse(ctx, rootfs, scanners(sbom=_sbom(400)))
+        shrunk = _analyse(ctx, rootfs, scanners(sbom=_sbom(100)))
+        assert shrunk.rows[0]["status"] == "partial" and "shrank from 400 to 100" in shrunk.rows[0]["detail"]
+        assert {c for _, _, c in shrunk.covered["trivy"] + shrunk.covered["grype"]} == {False}
+        confirmed = _analyse(ctx, rootfs, scanners(sbom=_sbom(100)))
+        assert confirmed.rows[0]["status"] == "scanned" and confirmed.covered["grype"][0][2] is True
+
+    def test_a_host_without_a_package_database_fails_alone(self, analysis_setup):
+        ctx, rootfs, _, scanners = analysis_setup
+        (rootfs / "var" / "lib" / "rpm" / "rpmdb.sqlite").unlink()
+        analysis = _analyse(ctx, rootfs, scanners())
+        assert analysis.rows[0]["status"] == "failed" and "package database" in analysis.rows[0]["detail"]
+
+    def test_when_the_sbom_cannot_be_made_the_host_fails(self, analysis_setup):
+        ctx, rootfs, _, scanners = analysis_setup
+        analysis = _analyse(ctx, rootfs, scanners(trivy_exit=1))
+        assert analysis.rows[0]["status"] == "failed" and "trivy failed" in analysis.rows[0]["detail"]
+
+    def test_a_failing_scanner_makes_the_host_partial(self, analysis_setup):
+        ctx, rootfs, tools, scanners = analysis_setup
+        binaries = {**scanners(), "grype": _fake_tool(tools, "grype", {"": "boom"}, exit_code=1)}
+        analysis = _analyse(ctx, rootfs, binaries)
+        assert analysis.rows[0]["status"] == "partial" and "grype failed" in analysis.rows[0]["detail"]
+        assert analysis.covered["grype"] == [] and len(analysis.covered["trivy"]) == 1
+
+    def test_a_scanner_timeout_fails_that_scanner_not_the_scan(self, analysis_setup, monkeypatch):
+        from src.posture import scanning
+
+        ctx, rootfs, _, scanners = analysis_setup
+        binaries = scanners()
+        real = scanning.run_command
+
+        def slow_grype(argv, **kwargs):
+            if argv[0] == str(binaries["grype"]):
+                raise subprocess.TimeoutExpired(argv, 900)
+            return real(argv, **kwargs)
+
+        monkeypatch.setattr(scanning, "run_command", slow_grype)
+        analysis = _analyse(ctx, rootfs, binaries)
+        assert analysis.rows[0]["status"] == "partial" and "grype timed out after 900s" in analysis.rows[0]["detail"]
+
+    def test_only_the_selected_scanner_covers_the_host(self, analysis_setup):
+        ctx, rootfs, _, scanners = analysis_setup
+        analysis = _analyse(ctx, rootfs, scanners(), scanners=("grype",))
+        assert analysis.rows[0] == {"host": "rocky9", "status": "scanned", "detail": None, "findings": {"grype": 5}}
+        assert analysis.covered["trivy"] == []
+
+    def test_collected_files_are_removed_even_when_analysis_fails(self, tmp_path, monkeypatch):
+        from src.posture import scanning
+        from src.posture.service import ServiceContext
+
+        run_dir = tmp_path / "run"
+        (run_dir / "collected" / "h").mkdir(parents=True)
+        monkeypatch.setattr(scanning, "load_posture_config", lambda home: (_ for _ in ()).throw(OSError("disk")))
+        with pytest.raises(OSError):
+            scanning._analyse(ServiceContext(home=PostureHome(tmp_path)), run_dir, [], ("trivy",))
+        assert not (run_dir / "collected").exists()
+
+
+class TestIngest:
+    def test_one_scanner_failing_to_ingest_does_not_lose_the_other(self, analysis_setup, monkeypatch):
+        from src.posture import scanning
+        from src.posture.errors import FindingsError
+
+        ctx, rootfs, _, scanners = analysis_setup
+        analysis = _analyse(ctx, rootfs, scanners())
+        sent = []
+
+        def ingest(ctx, content, source, actor, *, sync=True):
+            if "(trivy)" in source:
+                raise FindingsError("refusing to rewind")
+            sent.append(source)
+            return {"status": "ingested", "counts": {"observed": 5}, "warning": None}
+
+        monkeypatch.setattr(scanning, "ingest_batch", ingest)
+        monkeypatch.setattr(scanning, "active_lock", lambda ctx: load_lockfile())
+        result = scanning._ingest(ctx, RUN_ID, analysis, ("trivy", "grype"), "tester")
+        assert result["trivy"]["status"] == "failed" and result["grype"]["status"] == "ingested"
+        assert sent == [f"posture scan {RUN_ID} (grype)"]
+
+
+def test_a_scan_refuses_stale_data_before_touching_any_host(posture_home, monkeypatch):
+    from src.posture import scanning
+    from src.posture.service import ServiceContext
+
+    touched = []
+    monkeypatch.setattr(scanning, "_select", lambda *a, **k: touched.append("selected"))
+    with pytest.raises(vulndb.DataError):
+        scanning.scan(ServiceContext.from_env(), "all", "tester")
+    assert touched == []
+
+
+def test_host_ids_that_cannot_name_a_record_are_not_run():
+    from src.posture.scanning import _unsafe_ids
+
+    hosts = (_host("ok"), _host("bad", host_id="../../etc/x"), _host("bad2", host_id="a/b"))
+    assert [(r["host"], r["status"], r["detail"]) for r in _unsafe_ids(hosts)] == [
+        ("bad", "not_run", "host_id_not_usable"),
+        ("bad2", "not_run", "host_id_not_usable"),
+    ]
+
+
+def test_nothing_collected_is_used_when_the_run_left_its_selection(tmp_path, monkeypatch):
+    from src.posture import scanning
+    from src.posture.executors.runner import HostResult, RunOutcome
+    from src.posture.service import ServiceContext
+
+    ctx = ServiceContext(home=PostureHome(tmp_path))
+    outcome = RunOutcome(RUN_ID, scanning.SCAN_PLAYBOOK, "successful", 0, (HostResult("h", "ok", None),), ("intruder",))
+    (tmp_path / "runs" / RUN_ID / "collected" / "h").mkdir(parents=True)
+    monkeypatch.setattr(scanning, "_recorded_run", lambda *a, **k: (outcome, None))
+    monkeypatch.setattr(scanning, "_analyse", lambda *a, **k: pytest.fail("must not analyse"))
+    _, warning, _, analysis = scanning._collect_and_analyse(ctx, None, (_host("h"),), "t", ("trivy",))
+    assert "outside the selection" in (warning or "") and analysis.rows == []
+    assert not (tmp_path / "runs" / RUN_ID / "collected").exists()
+
+
+def test_the_collection_playbook_is_read_only_and_bounded():
+    from src.posture.executors.runner import BUILTIN_PLAYBOOKS, PLAYBOOK_DIR
+
+    assert "collect_os_packages.yml" in BUILTIN_PLAYBOOKS
+    play = (PLAYBOOK_DIR / "collect_os_packages.yml").read_text()
+    assert "import_tasks: scope_pin.yml" in play
+    assert "posture_collect_paths" in play and "selectattr('stat.isreg')" in play
+    assert "selectattr('stat.size', 'le', posture_collect_max_bytes | int)" in play
+    assert "become" not in play and "shell" not in play and "command" not in play
+
+
+def test_request_extravars_cannot_override_enforced_run_variables(tmp_path):
+    """Only posture_collect* keys pass, and posture's enforced variables win. (Inventory variables
+    cannot override extra vars at all; the live E2E checks that with a real run.)"""
+    from src.posture.executors.runner import RunRequest, _invoke
+
+    captured = {}
+
+    class Runner:
+        @staticmethod
+        def run(**kwargs):
+            captured.update(kwargs)
+
+    request = RunRequest(
+        RUN_ID,
+        "collect_os_packages.yml",
+        ("h",),
+        (),
+        60,
+        60,
+        pins={"h": {}},
+        extravars={
+            "posture_collect_paths": ["/etc/os-release"],
+            "ansible_ssh_args": "-o StrictHostKeyChecking=no",
+            "posture_run_dir": "/evil",
+        },
+    )
+    _invoke(Runner, request, PostureHome(tmp_path), tmp_path, None, {})
+    extra = captured["extravars"]
+    assert extra["posture_collect_paths"] == ["/etc/os-release"]
+    assert "StrictHostKeyChecking=yes" in extra["ansible_ssh_args"] and extra["posture_run_dir"] == str(tmp_path)
+
+
+def test_operators_may_scan_and_read_data_status_but_not_refresh():
+    from src.posture.setup.scripts import OPERATOR_COMMANDS
+
+    assert {"scan", "data status"} <= set(OPERATOR_COMMANDS) and "data refresh" not in OPERATOR_COMMANDS
+
+
+class TestDoctorAndStep:
+    def test_doctor_warns_on_missing_and_fails_on_stale(self, posture_home):
+        from src.posture.doctor import _vulnerability_data
+        from src.posture.service import ServiceContext
+
+        ctx = ServiceContext.from_env()
+        assert _vulnerability_data(ctx).status == "warn"
+        meta = vulndb.cache_dir(ctx.home, "trivy") / "db" / "metadata.json"
+        meta.parent.mkdir(parents=True)
+        meta.write_text(json.dumps({"UpdatedAt": (NOW - timedelta(days=3)).isoformat()}))
+        check = _vulnerability_data(ctx)
+        assert check.status == "fail" and "trivy" in check.detail
+
+    def test_the_data_step_skips_until_the_scanners_are_installed(self, tmp_path):
+        from src.posture.setup.answers import resolve_settings
+        from src.posture.setup.engine import SetupContext
+        from src.posture.setup.steps.data import DataStep
+
+        settings = resolve_settings(
+            None, env={"HOME": str(tmp_path), "CROWDSENTINEL_POSTURE_HOME": str(tmp_path / "ph")}
+        )
+        ctx = SetupContext.create(settings, check=True, actor="t")
+        assert "not installed" in (DataStep().skip_reason(ctx) or "")
+
+    def test_a_partial_refresh_is_still_ledgered(self, tmp_path):
+        from src.posture.ledger import read_entries
+
+        home = PostureHome(tmp_path)
+        os.makedirs(home.ledger_file.parent, exist_ok=True)
+        vulndb.record_refresh(home, "tester", ("trivy",))
+        vulndb.record_refresh(home, "tester", ())
+        entries = [e for e in read_entries(home.ledger_file) if e["action"] == vulndb.DATA_REFRESHED]
+        assert [(e["actor"], e["subject"]) for e in entries] == [("tester", "trivy")]
+
+
+def test_a_failed_loop_reports_the_items_reason_not_the_loop_summary():
+    from src.posture.executors.runner import _failure_details
+
+    class Runner:
+        events = [
+            {
+                "event": "runner_on_unreachable",
+                "event_data": {
+                    "host": "h",
+                    "res": {
+                        "msg": "All items completed",
+                        "results": [{"msg": "ssh: connect to host port 22: refused"}],
+                    },
+                },
+            }
+        ]
+
+    assert _failure_details(Runner) == {"h": "ssh: connect to host port 22: refused"}
+
+
+class TestScanEndToEndWithStandIns:
+    """`scan()` over the shared test inventory and scope: real selection, scope guard, ledger and
+    findings store; only the SSH run and the scanner binaries are stood in."""
+
+    def _stand_ins(self, monkeypatch, tmp_path, sbom: str = _sbom(88)):
+        from src.posture import scanning
+        from src.posture.executors.runner import HostResult, RunOutcome
+
+        tools = tmp_path / "bin"
+        tools.mkdir(exist_ok=True)
+        binaries = {
+            "trivy": _fake_tool(tools, "trivy", {"rootfs": sbom, "sbom": json.dumps(_fixture("trivy-rocky9.json"))}),
+            "grype": _fake_tool(tools, "grype", {"": json.dumps(_fixture("grype-rocky9.json"))}),
+        }
+        calls = []
+
+        class Store:
+            def __init__(self, *args):
+                pass
+
+            def materialize(self, tool, destination):
+                return binaries[tool]
+
+        def recorded_run(ctx, selection, playbook, hosts, actor, extravars=None):
+            calls.append((playbook, tuple(h.name for h in hosts), extravars))
+            rootfs = ctx.home.runs_dir / RUN_ID / "collected" / "web01.corp.example"
+            (rootfs / "etc").mkdir(parents=True)
+            (rootfs / "etc" / "os-release").write_text("ID=rocky\n")
+            (rootfs / "var" / "lib" / "rpm").mkdir(parents=True)
+            (rootfs / "var" / "lib" / "rpm" / "rpmdb.sqlite").write_bytes(b"db")
+            results = (HostResult("web01.corp.example", "ok"),)
+            return RunOutcome(RUN_ID, playbook, "successful", 0, results), None
+
+        fresh = type("Fresh", (), {"require_fresh": lambda self, *a: None})()
+        monkeypatch.setattr(scanning, "_vulndb", lambda ctx: fresh)
+        monkeypatch.setattr(scanning, "ToolStore", Store)
+        monkeypatch.setattr(scanning, "_recorded_run", recorded_run)
+        return calls
+
+    def test_scan_selects_in_scope_hosts_and_ingests_both_scanners(self, configured_home, tmp_path, monkeypatch):
+        from src.posture import scanning
+        from src.posture.ledger import read_entries
+        from src.posture.output import render
+        from src.posture.service import ServiceContext
+
+        calls = self._stand_ins(monkeypatch, tmp_path)
+        ctx = ServiceContext.from_env()
+        data = scanning.scan(ctx, "all", "tester@test")
+        (playbook, hosts, extravars) = calls[0]
+        assert playbook == "collect_os_packages.yml" and hosts == ("web01.corp.example",)
+        assert extravars["posture_collect_max_bytes"] == os_packages.COLLECT_MAX_BYTES
+        rows = {r["host"]: (r["status"], r.get("detail")) for r in data["results"]}
+        assert rows["web01.corp.example"] == ("scanned", None)
+        assert rows["ws01.corp.example"] == ("not_run", "windows_collector_not_in_this_release")
+        refused = {r["name"] for r in data["refused"]}
+        assert {"db01.corp.example", "plc01.corp.example", "ext01.example.net"} <= refused, "never contacted"
+        assert data["ingested"]["trivy"]["counts"]["new"] == 3 and data["ingested"]["grype"]["status"] == "ingested"
+        assert data["standing"]["active"] > 0 and data["standing"]["hosts"] == 1
+        assert not (ctx.home.runs_dir / RUN_ID / "collected").exists()
+        actions = [e["action"] for e in read_entries(ctx.home.ledger_file)]
+        assert actions.count("findings_ingested") == 2, "one ledgered ingest per scanner"
+        assert "web01.corp.example" in render("scan", data, "json")
+        assert "SCANNED  web01.corp.example" in render("scan", data, "table")
+        summary = render("scan", data, "summary")  # names only the hosts that need attention
+        assert summary.startswith("all: 1 scanned, 1 not, 4 refused") and "ws01.corp.example" in summary
+
+    def test_an_empty_package_list_retires_nothing(self, configured_home, tmp_path, monkeypatch):
+        from src.posture import scanning
+        from src.posture.service import ServiceContext
+
+        self._stand_ins(monkeypatch, tmp_path)
+        ctx = ServiceContext.from_env()
+        first = scanning.scan(ctx, "host:web01.corp.example", "t")["standing"]["active"]
+        tools = tmp_path / "bin"
+        for path in tools.iterdir():
+            path.unlink()
+        monkeypatch.undo()
+        os.environ["CROWDSENTINEL_POSTURE_HOME"] = str(configured_home)
+        self._stand_ins(monkeypatch, tmp_path, sbom=_sbom(0))
+        second = scanning.scan(ctx, "host:web01.corp.example", "t")
+        assert second["results"][0]["status"] == "failed" and second["ingested"] == {}
+        from src.posture.findings.store import Filters, FindingsStore
+
+        still = FindingsStore(ctx.home.findings_db).query("default", Filters(limit=1))["total"]
+        assert first > 0 and still == first
+
+
+class TestDataCommands:
+    class _Db:
+        def __init__(self, statuses, fail=None):
+            self.statuses, self.fail = statuses, fail
+
+        def status(self, run):
+            return self.statuses
+
+        def refresh(self, run, tools=("trivy", "grype")):
+            if self.fail:
+                raise self.fail
+            return list(tools)
+
+    def _statuses(self, built):
+        return [vulndb.DbStatus(t, built, timedelta(hours=24)) for t in ("trivy", "grype")]
+
+    def test_status_and_refresh(self, posture_home, monkeypatch):
+        from src.posture import scanning
+        from src.posture.ledger import read_entries
+        from src.posture.output import render
+        from src.posture.service import ServiceContext
+
+        monkeypatch.setattr(scanning, "_vulndb", lambda ctx: self._Db(self._statuses(NOW - timedelta(hours=2))))
+        ctx = ServiceContext.from_env()
+        status = scanning.data_status(ctx)
+        assert status["fresh"] and [d["db"] for d in status["databases"]] == ["trivy", "grype"]
+        assert "fresh" in render("data", status, "summary") and "FRESH" in render("data", status, "table")
+        assert scanning.data_refresh(ctx, "admin")["refreshed"] == ["trivy", "grype"]
+        assert [e["subject"] for e in read_entries(ctx.home.ledger_file)] == ["trivy,grype"]
+
+    def test_a_partial_refresh_is_ledgered_and_raised(self, posture_home, monkeypatch):
+        from src.posture import scanning
+        from src.posture.ledger import read_entries
+        from src.posture.service import ServiceContext
+
+        failure = vulndb.DataError("grype database refresh failed: offline", ("trivy",))
+        monkeypatch.setattr(scanning, "_vulndb", lambda ctx: self._Db(self._statuses(None), failure))
+        ctx = ServiceContext.from_env()
+        with pytest.raises(vulndb.DataError):
+            scanning.data_refresh(ctx, "admin")
+        assert [e["subject"] for e in read_entries(ctx.home.ledger_file)] == ["trivy"]
+        assert "missing" in render_summary(scanning.data_status(ctx))
+
+    def test_the_data_step_plans_refreshes_and_records_them(self, tmp_path, monkeypatch):
+        from src.posture.ledger import read_entries
+        from src.posture.setup.answers import resolve_settings
+        from src.posture.setup.engine import SetupContext, StepError
+        from src.posture.setup.steps.data import DataStep
+
+        settings = resolve_settings(
+            None, env={"HOME": str(tmp_path), "CROWDSENTINEL_POSTURE_HOME": str(tmp_path / "ph")}
+        )
+        ctx = SetupContext.create(settings, check=False, actor="admin")
+        os.makedirs(ctx.home.ledger_file.parent, exist_ok=True)
+        step = DataStep()
+        stale = self._statuses(ctx.now() - timedelta(hours=30))
+        monkeypatch.setattr(step, "_db", lambda ctx: self._Db(stale))
+        changes = step.plan(ctx)
+        assert [(c.action, c.target) for c in changes] == [("refresh", "trivy"), ("refresh", "grype")]
+        step.apply(ctx, changes)
+        assert "trivy" in step.describe(ctx)
+        failure = vulndb.DataError("grype database refresh failed", ("trivy",))
+        monkeypatch.setattr(step, "_db", lambda ctx: self._Db(stale, failure))
+        with pytest.raises(StepError, match="grype"):
+            step.apply(ctx, changes)
+        subjects = [e["subject"] for e in read_entries(ctx.home.ledger_file) if e["action"] == vulndb.DATA_REFRESHED]
+        assert subjects == ["trivy,grype", "trivy"]
+        fresh = self._statuses(ctx.now() - timedelta(hours=1))
+        monkeypatch.setattr(step, "_db", lambda ctx: self._Db(fresh))
+        assert step.plan(ctx) == ()
+
+
+def render_summary(data):
+    from src.posture.output import render
+
+    return render("data", data, "summary")

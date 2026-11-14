@@ -157,7 +157,8 @@ class TestVerifier:
         assert accepted == []
 
     def test_a_revoked_token_is_refused_without_a_restart(self, keyed_home):
-        from src.posture.service import ServiceContext, token_create, token_revoke
+        from src.posture.service import ServiceContext
+        from src.posture.tokens import token_create, token_revoke
 
         ctx = ServiceContext(home=keyed_home)
         issued = token_create(ctx, "alice", "1h", (), "admin")
@@ -169,7 +170,8 @@ class TestVerifier:
 
 class TestTokenCommands:
     def test_create_records_who_got_a_token_never_the_token(self, keyed_home):
-        from src.posture.service import ServiceContext, token_create
+        from src.posture.service import ServiceContext
+        from src.posture.tokens import token_create
 
         issued = token_create(ServiceContext(home=keyed_home), "soc-dashboard", "30m", (), "root as admin")
         entry = read_entries(keyed_home.ledger_file)[-1]
@@ -185,7 +187,8 @@ class TestTokenCommands:
         ],
     )
     def test_create_refuses_bad_requests(self, keyed_home, subject, lifetime, message):
-        from src.posture.service import ServiceContext, token_create
+        from src.posture.service import ServiceContext
+        from src.posture.tokens import token_create
 
         with pytest.raises(ConfigError, match=message):
             token_create(ServiceContext(home=keyed_home), subject, lifetime, (), "admin")
@@ -514,7 +517,8 @@ class TestReviewFindings:
 
     def test_revocations_keep_until_expiry_and_accept_identity_provider_ids(self, keyed_home):
         from src.posture.auth import revocation_path
-        from src.posture.service import ServiceContext, token_create, token_revoke
+        from src.posture.service import ServiceContext
+        from src.posture.tokens import token_create, token_revoke
 
         ctx = ServiceContext(home=keyed_home)
         issued = token_create(ctx, "alice", "1h", (), "admin")

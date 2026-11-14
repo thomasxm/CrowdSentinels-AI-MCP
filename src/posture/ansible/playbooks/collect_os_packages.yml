@@ -1,0 +1,34 @@
+---
+# Read-only. Fetches the OS identity files and the package database (dpkg, rpm or apk) of each
+# in-scope POSIX host, so vulnerabilities are matched on the controller (plan §4.3 pattern 3).
+# Nothing is installed or run on the host; the paths come only from posture (extra vars).
+- name: Posture OS package collection (POSIX)
+  hosts: all
+  gather_facts: false
+  pre_tasks:
+    - name: Posture scope pin
+      ansible.builtin.import_tasks: scope_pin.yml
+  tasks:
+    - name: Find the identity and package database files present
+      ansible.builtin.stat:
+        path: "{{ item }}"
+        follow: true
+        get_checksum: false
+        get_mime: false
+        get_attributes: false
+      loop: "{{ posture_collect_paths }}"
+      register: posture_found
+
+    - name: Fetch them to the controller
+      ansible.builtin.fetch:
+        src: "{{ item.item }}"
+        dest: "{{ posture_run_dir }}/collected/{{ inventory_hostname }}{{ item.item }}"
+        flat: true
+        validate_checksum: true
+      # regular files only (after following links), and no bigger than posture allows: a host
+      # cannot make the controller fetch a device, a FIFO or an endless file
+      loop: >-
+        {{ posture_found.results | selectattr('stat.exists') | selectattr('stat.isreg')
+           | selectattr('stat.size', 'le', posture_collect_max_bytes | int) | list }}
+      loop_control:
+        label: "{{ item.item }}"

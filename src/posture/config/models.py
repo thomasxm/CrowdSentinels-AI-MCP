@@ -294,6 +294,30 @@ def _loopback(host: str) -> bool:
         return False
 
 
+class TrivyDbConfig(_Strict):
+    repository: str | None = Field(
+        default=None, pattern=r"^[a-z0-9.-]+(?::[0-9]+)?(?:/[a-z0-9._-]+)+(?::[A-Za-z0-9._-]+)?$"
+    )  # OCI mirror
+    max_age_hours: int = Field(default=24, ge=1, le=24 * 30)
+
+
+class GrypeDbConfig(_Strict):
+    url: str | None = None  # listing URL of a mirror (GRYPE_DB_UPDATE_URL); null = Anchore's
+    max_age_hours: int = Field(default=24, ge=1, le=24 * 30)
+
+    @field_validator("url")
+    @classmethod
+    def _https(cls, value: str | None) -> str | None:
+        return None if value is None else _store_url(value)
+
+
+class DataSourcesConfig(_Strict):
+    """Vulnerability data posture matches against (plan §7.1, §13.5). Scans refuse stale data."""
+
+    trivy_db: TrivyDbConfig = Field(default_factory=TrivyDbConfig)
+    grype_db: GrypeDbConfig = Field(default_factory=GrypeDbConfig)
+
+
 class StoreRetention(_Strict):
     findings_days: int = Field(default=365, ge=1, le=3650)
 
@@ -463,3 +487,4 @@ class PostureConfig(_Strict):
     ir_bridge: IrBridgeConfig = Field(default_factory=IrBridgeConfig)
     stores: StoresConfig = Field(default_factory=StoresConfig)
     service: ServiceConfig = Field(default_factory=ServiceConfig)
+    data_sources: DataSourcesConfig = Field(default_factory=DataSourcesConfig)
