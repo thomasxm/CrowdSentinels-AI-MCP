@@ -281,7 +281,12 @@ class TestUninstall:
     def test_uninstall_removes_only_our_entry_and_keeps_the_home(self, env):  # noqa: F811
         config, ir_entry = self._installed(env)
         report = run_setup(env.ctx(claude=True), UNINSTALL_STEPS, uninstall=True)
-        assert _statuses(report) == {"unregister_clients": "changed", "remove_service": "ok", "purge_home": "skipped"}
+        assert _statuses(report) == {
+            "unregister_clients": "changed",
+            "remove_service": "ok",
+            "remove_timers": "ok",
+            "purge_home": "skipped",
+        }
         assert json.loads(config.read_text())["mcpServers"] == {"crowdsentinel": ir_entry}
         assert (env.home / "config" / "posture.yaml").is_file() and report["operation"] == "uninstall"
         again = run_setup(env.ctx(claude=True), UNINSTALL_STEPS, uninstall=True)
@@ -300,7 +305,12 @@ class TestUninstall:
             **{**ctx.__dict__, "settings": type(ctx.settings)(**{**ctx.settings.__dict__, "purge": True})}
         )
         report = run_setup(purge, UNINSTALL_STEPS, uninstall=True)
-        assert _statuses(report) == {"unregister_clients": "changed", "remove_service": "ok", "purge_home": "changed"}
+        assert _statuses(report) == {
+            "unregister_clients": "changed",
+            "remove_service": "ok",
+            "remove_timers": "ok",
+            "purge_home": "changed",
+        }
         assert "posture.yaml" not in _step(report, "purge_home")["changes"][0]["detail"]  # top-level names only
         assert not env.home.exists() and report["log"] is None
         again = run_setup(purge, UNINSTALL_STEPS, uninstall=True)

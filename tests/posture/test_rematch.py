@@ -383,6 +383,7 @@ def test_rematch_exit_status():
 
     ok = {"results": [{"status": "rematched"}], "problems": []}
     assert _all_rematched(ok)
-    assert not _all_rematched({**ok, "results": []}), "nothing stored is not success"
+    assert _all_rematched({**ok, "results": []}), "nothing stored yet is not a failure"
+    assert not _all_rematched({**ok, "results": [{"status": "not_found"}]}), "a named host without an inventory is"
     assert not _all_rematched({**ok, "problems": ["damaged"]})
     assert not _all_rematched({**ok, "results": [{"status": "stale_inventory"}]})

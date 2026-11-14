@@ -211,6 +211,8 @@ def all_records(home: PostureHome) -> tuple[list[HostInventory], list[str]]:
     """Every stored inventory, and the problems of those that could not be used."""
     root = _root(home)
     records, problems = [], []
+    if root.exists() and not os.access(root, os.R_OK | os.X_OK):
+        return [], [f"{root}: not readable by this user: no inventory can be re-matched"]
     for path in sorted(root.glob(f"*/{RECORD}")) if root.is_dir() else []:
         try:
             record = _record(path)

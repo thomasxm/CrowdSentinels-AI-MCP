@@ -338,6 +338,7 @@ class FakeSystemctl:
 
     def __init__(self, reachable: bool = True, linger: str = "yes") -> None:
         self.reachable, self.linger = reachable, linger
+        self.home: Path | None = None  # the user manager's HOME (set to the test user's home)
         self.enabled = self.active = False
         self.calls: list[list[str]] = []
 
@@ -350,6 +351,8 @@ class FakeSystemctl:
         if not self.reachable:
             return subprocess.CompletedProcess(argv, 1, "", "Failed to connect to bus")
         verb = args[0]
+        if verb == "show-environment":
+            return subprocess.CompletedProcess(argv, 0, f"HOME={self.home}\n" if self.home else "", "")
         if verb == "is-enabled":
             return ok if self.enabled else subprocess.CompletedProcess(argv, 1, "disabled", "")
         if verb == "is-active":
@@ -371,6 +374,7 @@ def setup_ctx(tmp_path, write_yaml, make_scope):
     (tmp_path / "user").mkdir()
 
     def make(fake: FakeSystemctl, check: bool = False, **service) -> SetupContext:
+        fake.home = fake.home or tmp_path / "user"
         data = {
             "setup_version": 1,
             "posture": {"mcp_clients": ["none"], "service": {"transport": "streamable-http", **service}},

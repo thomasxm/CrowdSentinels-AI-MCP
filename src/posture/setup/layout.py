@@ -69,6 +69,10 @@ class SystemLayout:
         return self.libexec / "posture-http"
 
     @property
+    def jobs_entry(self) -> Path:
+        return self.libexec / "posture-jobs"
+
+    @property
     def system_unit(self) -> Path:
         return self.systemd_dir / "crowdsentinel-posture.service"
 

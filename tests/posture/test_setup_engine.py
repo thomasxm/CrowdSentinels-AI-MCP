@@ -151,6 +151,7 @@ class TestAnswers:
             ("remediation", "enabled"): False,
             ("tool_store", "mirror"): "https://mirror.corp.example/tools",
             ("tool_store", "ca_bundle"): "/etc/pki/corp-ca.pem",
+            ("data_sources", "feeds", "ca_bundle"): "/etc/pki/corp-ca.pem",
         }
 
     @pytest.mark.parametrize(

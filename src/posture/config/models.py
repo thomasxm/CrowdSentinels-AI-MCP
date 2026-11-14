@@ -12,7 +12,7 @@ import re
 from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit, urlunsplit
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import AfterValidator, AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from src.posture.net import canonical_ip, canonical_name, parse_dn
 
@@ -348,6 +348,27 @@ class DataSourcesConfig(_Strict):
     feeds: FeedsConfig = Field(default_factory=FeedsConfig)
 
 
+_SCHEDULE = re.compile(r"off|daily|weekly|[A-Za-z0-9*:,./~ -]{1,64}")
+
+
+def _schedule(value: str) -> str:
+    """off | daily | weekly | a systemd OnCalendar expression (letters, digits and *:,./~ - only)."""
+    text = " ".join(str(value).split())
+    text = text.lower() if text.lower() in {"off", "daily", "weekly"} else text
+    if not _SCHEDULE.fullmatch(text):
+        raise ValueError(f"{value!r}: use off, daily, weekly or an OnCalendar expression")
+    return text
+
+
+class ScheduleConfig(_Strict):
+    """Scheduled jobs (plan §17.7; setup/steps/timers.py): refresh the vulnerability data and
+    feeds, then re-match stored inventories. Separate from `service`, so changing a schedule never
+    restarts the HTTP server."""
+
+    feeds: Annotated[str, AfterValidator(_schedule)] = "daily"
+    sbom_rematch: Annotated[str, AfterValidator(_schedule)] = "daily"
+
+
 MissionImpact = Literal["low", "medium", "high"]
 
 
@@ -537,3 +558,4 @@ class PostureConfig(_Strict):
     service: ServiceConfig = Field(default_factory=ServiceConfig)
     data_sources: DataSourcesConfig = Field(default_factory=DataSourcesConfig)
     risk: RiskConfig = Field(default_factory=RiskConfig)
+    schedule: ScheduleConfig = Field(default_factory=ScheduleConfig)

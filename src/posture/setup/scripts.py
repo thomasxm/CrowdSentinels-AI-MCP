@@ -69,6 +69,19 @@ def _allowlist() -> str:
     )
 
 
+def _job_allowlist() -> str:
+    from src.posture.setup.steps.timers import JOB_COMMANDS
+
+    patterns = "|".join(f'"{command}"|"{command} "*' for command in JOB_COMMANDS)
+    return (
+        'case "$1 ${2:-}" in\n'
+        f"  {patterns}) ;;\n"
+        '  *) echo "posture-jobs: only the scheduled jobs run here" >&2\n'
+        "     exit 2 ;;\n"
+        "esac\n"
+    )
+
+
 def _entry(layout: SystemLayout, purpose: str, body: str) -> str:
     return f"#!/bin/sh\n# {MANAGED_HEADER}. {purpose}\numask 077\ncd / || exit 1\n{body}"
 
@@ -99,6 +112,14 @@ def _entries(layout: SystemLayout) -> dict[Path, tuple[str, int]]:
                 layout,
                 f"Posture MCP server over HTTP as {layout.account}, started by systemd ({layout.system_unit}).",
                 f"exec env -i {admin_env} {venv}/crowdsentinel-posture-mcp-server --transport streamable-http\n",
+            ),
+            SCRIPT_MODE,
+        ),
+        layout.jobs_entry: (
+            _entry(
+                layout,
+                f"Scheduled jobs as {layout.account}, started by systemd timers (data refresh, sbom rematch).",
+                _job_allowlist() + f'exec env -i {admin_env} {venv}/crowdsentinel posture "$@"\n',
             ),
             SCRIPT_MODE,
         ),

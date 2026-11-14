@@ -31,6 +31,7 @@ from src.posture.setup.steps.system_access import (
 )
 from src.posture.setup.steps.system_mode import ServiceAccountStep, SystemPreflight, SystemVenvStep
 from src.posture.setup.steps.system_service import RemoveSystemUnitStep, SystemServiceStep
+from src.posture.setup.steps.timers import RemoveSystemTimersStep, RemoveTimersStep, SystemTimersStep, TimersStep
 
 STEPS: tuple[Step, ...] = (
     Preflight(),
@@ -47,12 +48,13 @@ STEPS: tuple[Step, ...] = (
     SecretsStep(),
     IdentitiesStep(),
     ServiceStep(),
+    TimersStep(),
     McpClientsStep(),
     DoctorStep(),
     GenerationStep(),
 )
 STEP_IDS = tuple(step.id for step in STEPS)
-UNINSTALL_STEPS: tuple[Step, ...] = (UnregisterClientsStep(), RemoveUserUnitStep(), PurgeHomeStep())
+UNINSTALL_STEPS: tuple[Step, ...] = (UnregisterClientsStep(), RemoveUserUnitStep(), RemoveTimersStep(), PurgeHomeStep())
 SYSTEM_STEPS: tuple[Step, ...] = (
     SystemPreflight(),
     ServiceAccountStep(),
@@ -60,10 +62,12 @@ SYSTEM_STEPS: tuple[Step, ...] = (
     AccessStep(),
     ServiceHomeStep(),
     SystemServiceStep(),
+    SystemTimersStep(),
     SystemClientsStep(),
 )
 SYSTEM_UNINSTALL_STEPS: tuple[Step, ...] = (
     RemoveSystemUnitStep(),
+    RemoveSystemTimersStep(),
     UnregisterClientsStep(),
     RemoveAccessStep(),
     PurgeHomeStep(),

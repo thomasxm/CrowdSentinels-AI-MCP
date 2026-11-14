@@ -13,7 +13,7 @@ from functools import reduce
 from pathlib import Path
 
 from src.posture.config.loader import load_posture_config
-from src.posture.config.models import ServiceConfig
+from src.posture.config.models import ScheduleConfig, ServiceConfig
 from src.posture.errors import ConfigError
 from src.posture.home import PostureHome
 from src.posture.setup.engine import Change, SetupContext, Step, StepError
@@ -35,6 +35,21 @@ def system_service(ctx: SetupContext) -> ServiceConfig:
         return ServiceConfig.model_validate(reduce(_set, wanted, installed))
     except ValueError as exc:
         raise StepError(f"service settings: {exc}") from exc
+
+
+def system_schedule(ctx: SetupContext) -> ScheduleConfig:
+    """The schedule the system timers follow: the home's posture.yaml with the answers' values."""
+    try:
+        installed = load_posture_config(PostureHome(ctx.settings.layout.home)).config.schedule.model_dump()
+    except ConfigError as exc:  # never fall back to the defaults: that would re-enable jobs set to off
+        raise StepError(f"the service home's posture.yaml: {exc}") from exc
+    except OSError:
+        installed = ScheduleConfig().model_dump()  # no home yet (first install)
+    wanted = [(key[1:], value) for key, value in ctx.settings.config_overrides if key[0] == "schedule"]
+    try:
+        return ScheduleConfig.model_validate(reduce(_set, wanted, installed))
+    except ValueError as exc:
+        raise StepError(f"schedule: {exc}") from exc
 
 
 def system_transport(ctx: SetupContext) -> str:

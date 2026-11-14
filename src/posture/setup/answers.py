@@ -118,6 +118,13 @@ class EeAnswers(_Strict):
     network: Literal["bridge", "host"] | None = None
 
 
+class ScheduleAnswers(_Strict):
+    """posture.yaml `schedule` (setup/steps/timers.py): off | daily | weekly | OnCalendar."""
+
+    feeds: str | None = None
+    sbom_rematch: str | None = None
+
+
 class PostureAnswers(_Strict):
     home: str | None = None
     scope_file: str | None = None
@@ -128,6 +135,7 @@ class PostureAnswers(_Strict):
     store: StoreAnswers = Field(default_factory=StoreAnswers)
     service: ServiceAnswers = Field(default_factory=ServiceAnswers)
     ee: EeAnswers = Field(default_factory=EeAnswers)
+    schedule: ScheduleAnswers = Field(default_factory=ScheduleAnswers)
     mcp_clients: tuple[Literal["claude-code", "claude-desktop", "none"], ...] | None = None
 
 
@@ -201,7 +209,10 @@ def _overrides(answers: Answers, base: Path) -> tuple[tuple[tuple[str, ...], Any
     if posture.tools.mirror is not None:
         wanted.append((("tool_store", "mirror"), posture.tools.mirror))
     if answers.network.ca_bundle is not None:
-        wanted.append((("tool_store", "ca_bundle"), str(_path(answers.network.ca_bundle, base))))
+        bundle = str(_path(answers.network.ca_bundle, base))
+        wanted.append((("tool_store", "ca_bundle"), bundle))
+        wanted.append((("data_sources", "feeds", "ca_bundle"), bundle))
+    wanted += [(("schedule", key), value) for key, value in posture.schedule.model_dump().items() if value is not None]
     ee = tuple(
         (("executor", "ansible_runner", "ee", key), value)
         for key, value in posture.ee.model_dump().items()

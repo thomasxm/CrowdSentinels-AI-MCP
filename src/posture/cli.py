@@ -238,7 +238,9 @@ def _cmd_sbom_list(args: argparse.Namespace) -> int:
 
 
 def _all_rematched(data: dict[str, Any]) -> bool:
-    return bool(data["results"]) and not data["problems"] and all(r["status"] == "rematched" for r in data["results"])
+    """Nothing stored yet is not a failure (the daily timer runs before any scan); a named host
+    without an inventory is (`not_found`), as is anything not fully re-matched."""
+    return not data["problems"] and all(r["status"] == "rematched" for r in data["results"])
 
 
 def _cmd_sbom_rematch(args: argparse.Namespace) -> int:

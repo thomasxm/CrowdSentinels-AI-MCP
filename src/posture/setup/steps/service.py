@@ -188,6 +188,18 @@ class Systemd:
         """(enabled, active)."""
         return self.run("is-enabled", UNIT).returncode == 0, self.run("is-active", UNIT).returncode == 0
 
+    def unit_dir(self) -> Path | None:
+        """Where this user manager reads user units (from its own environment), or None."""
+        result = self.run("show-environment")
+        if result.returncode != 0:
+            return None
+        env = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+        xdg = env.get("XDG_CONFIG_HOME", "")
+        config = (
+            xdg if xdg.startswith("/") else (f"{env['HOME']}/.config" if env.get("HOME", "").startswith("/") else None)
+        )
+        return Path(config) / "systemd" / "user" if config else None  # systemd ignores relative values
+
     def must(self, *args: str) -> None:
         result = self.run(*args)
         if result.returncode != 0:
@@ -215,6 +227,15 @@ def apply_unit(systemd: Systemd, changes: tuple[Change, ...], write) -> None:  #
     if "enable_now" in actions:
         systemd.must("enable", UNIT)
         systemd.must("restart" if "write_unit" in actions else "start", UNIT)
+
+
+def user_manager_problem(ctx: SetupContext, systemd: Systemd, directory: Path) -> str | None:
+    """Why user units written to `directory` would not be seen by this user manager (setup run
+    with another HOME than the user's session, as tests do), or None."""
+    reads = systemd.unit_dir()
+    if reads is None or reads.resolve() != directory.resolve():
+        return f"the systemd user manager reads {reads}, not {directory}: not touching it"
+    return None
 
 
 def user_unit_file(ctx: SetupContext) -> Path:
@@ -247,9 +268,11 @@ class ServiceStep(Step):
         if not pins_honoured():  # a system-mode home: root installs the system unit
             return tuple(changes)
         systemd = Systemd(ctx, user=True)
-        if not systemd.reachable():
+        problem = None if not systemd.reachable() else user_manager_problem(ctx, systemd, user_unit_file(ctx).parent)
+        if not systemd.reachable() or problem:
             command = f"{ENV_HOME}={ctx.home.root} {server_command()} --transport streamable-http"
-            return (*changes, Change("start_by_hand", UNIT, f"no systemd user manager: run {command}", manual=True))
+            reason = problem or "no systemd user manager"
+            return (*changes, Change("start_by_hand", UNIT, f"{reason}: run {command}", manual=True))
         content = user_unit(ctx)
         return (*changes, *unit_changes(systemd, user_unit_file(ctx), content), *self._linger(ctx))
 
@@ -280,8 +303,9 @@ class RemoveUserUnitStep(Step):
 
     def apply(self, ctx: SetupContext, changes: tuple[Change, ...]) -> None:
         systemd = Systemd(ctx, user=True)
-        reachable = systemd.reachable()
-        if reachable:
+        path = user_unit_file(ctx)
+        reachable = systemd.reachable() and user_manager_problem(ctx, systemd, path.parent) is None
+        if reachable:  # only the manager that reads this unit: never the session's own one
             systemd.run("disable", "--now", UNIT)  # absent or stopped already: nothing to undo
         for change in changes:
             Path(change.target).unlink(missing_ok=True)
