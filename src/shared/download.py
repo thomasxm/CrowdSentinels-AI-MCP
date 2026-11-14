@@ -88,11 +88,21 @@ def _stream(response, destination: Path, *, max_bytes: int, deadline: float, url
     return digest.hexdigest(), size
 
 
-def download(url: str, destination: Path, *, max_bytes: int, timeout: int, ca_bundle: str | None = None) -> Downloaded:
-    """Stream `url` into `destination` (created 0600; must not exist). Raises DownloadError."""
+def download(
+    url: str,
+    destination: Path,
+    *,
+    max_bytes: int,
+    timeout: int,
+    ca_bundle: str | None = None,
+    accept: str | None = None,
+) -> Downloaded:
+    """Stream `url` into `destination` (created 0600; must not exist). Raises DownloadError.
+    `accept`: an Accept header, for APIs that pick the format from it (the MSRC CVRF API)."""
     _scheme(url)
     deadline = time.monotonic() + timeout
-    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    headers = {"User-Agent": USER_AGENT, **({"Accept": accept} if accept else {})}
+    request = urllib.request.Request(url, headers=headers)
     try:
         with _opener(ca_bundle).open(request, timeout=min(timeout, PER_READ_TIMEOUT)) as response:
             sha256, size = _stream(response, destination, max_bytes=max_bytes, deadline=deadline, url=url)

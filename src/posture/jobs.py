@@ -77,12 +77,14 @@ def _scope_digest(ctx: ServiceContext) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else ""
 
 
-def _plan(ctx: ServiceContext, selector: str) -> tuple[Any, tuple[Any, ...], list[dict[str, Any]]]:
+def _plan(
+    ctx: ServiceContext, selector: str, layers: tuple[str, ...] | list[str] = ("os_packages",)
+) -> tuple[Any, tuple[Any, ...], list[dict[str, Any]]]:
     from src.posture.scanning import scan_plan
 
     selection = _select(ctx, selector, frozenset())  # holds are acknowledged on the CLI only
-    posix, rows = scan_plan(ctx, selection)
-    return selection, posix, rows
+    hosts, rows = scan_plan(ctx, selection, windows="os_packages" in layers)  # Windows: os_packages only
+    return selection, hosts, rows
 
 
 def _check_selector(selector: str, confirm_all: bool) -> None:
@@ -92,11 +94,14 @@ def _check_selector(selector: str, confirm_all: bool) -> None:
         )
 
 
-def _data_ready(ctx: ServiceContext, scanners: tuple[str, ...]) -> dict[str, Any]:
+def _data_ready(ctx: ServiceContext, scanners: tuple[str, ...], windows: bool = False) -> dict[str, Any]:
+    """Whether the data a scan needs is fresh: the scanners' databases, and Microsoft's security
+    update data (feed `msrc`) when Windows hosts would be scanned."""
     from src.posture.data.commands import data_status
 
     status = data_status(ctx)
     stale = [d["db"] for d in status["databases"] if d["kind"] == "database" and d["db"] in scanners and not d["fresh"]]
+    stale += [d["db"] for d in status["databases"] if windows and d["db"] == "msrc" and not d["fresh"]]
     return {"ready": not stale, "stale": stale}
 
 
@@ -117,7 +122,7 @@ def prepare(
 
     if not layers or any(layer not in SCAN_LAYERS for layer in layers):
         raise JobError(f"layers: one or more of {', '.join(SCAN_LAYERS)}")
-    selection, posix, rows = _plan(ctx, selector)
+    selection, posix, rows = _plan(ctx, selector, layers)
     token = secrets.token_urlsafe(24)
     now = ctx.now()
     prepared = {
@@ -149,7 +154,9 @@ def prepare(
         "not_run": rows,
         "refused": _refused(selection.result),
         "layers": list(layers),
-        "data": _data_ready(ctx, scanners) if "os_packages" in layers else {"ready": True, "stale": []},
+        "data": _data_ready(ctx, scanners, any(h.is_windows for h in posix))
+        if "os_packages" in layers
+        else {"ready": True, "stale": []},
         "note": "Read-only: fetches OS identity files and the package database from each host over SSH.",
     }
 
@@ -287,7 +294,7 @@ def _checked(ctx: ServiceContext, token: str, actor: str) -> dict[str, Any]:
         raise JobError("this scan was prepared by another caller: prepare it yourself")
     if _scope_digest(ctx) != prepared["scope_sha256"]:
         raise JobError("the scope changed since the scan was prepared: prepare it again")
-    _, posix, _ = _plan(ctx, prepared["selector"])
+    _, posix, _ = _plan(ctx, prepared["selector"], prepared.get("layers") or ("os_packages",))
     gone = sorted(set(prepared["hosts"]) - {h.name for h in posix})
     if gone:
         raise JobError(f"no longer runnable since prepare: {', '.join(gone[:10])}: prepare the scan again")

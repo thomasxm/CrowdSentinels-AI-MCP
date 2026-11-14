@@ -38,8 +38,9 @@ def register_scan_tools(mcp: FastMCP, ctx: ServiceContext) -> None:
     def posture_scan_prepare(
         selector: str, scanners: list[str] | None = None, confirm_all: bool = False, layers: list[str] | None = None
     ) -> dict[str, Any]:
-        """Prepare a read-only scan of Linux hosts over SSH. `layers`: `os_packages` (default: OS
-        package vulnerabilities, Trivy and Grype matching on the controller) and/or `integrity`
+        """Prepare a read-only scan of in-scope hosts (Linux over SSH; Windows over PSRP or OpenSSH, for
+        os_packages only). `layers`: `os_packages` (default: OS package vulnerabilities, Trivy and Grype
+        matching on the controller; on Windows hosts the missing Microsoft security updates) and/or `integrity`
         (unowned SUID files, package files that differ from the package database, unsigned
         package sources, world-writable directories, MAC status) and/or `config` (OpenSCAP
         benchmark, e.g. CIS level 1, with the host's own SCAP Security Guide content; failed rules

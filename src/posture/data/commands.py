@@ -35,9 +35,11 @@ def data_status(ctx: ServiceContext) -> dict[str, Any]:
     }
 
 
-def data_refresh(ctx: ServiceContext, actor: str, parts: tuple[str, ...] = PARTS) -> dict[str, Any]:
-    """Download the databases and/or feeds (from the configured mirrors); every one replaced is
-    recorded in the ledger, also when a later one failed."""
+def data_refresh(
+    ctx: ServiceContext, actor: str, parts: tuple[str, ...] = PARTS, only_feeds: tuple[str, ...] = ()
+) -> dict[str, Any]:
+    """Download the databases and/or feeds (from the configured mirrors; `only_feeds`: just these
+    feeds); every one replaced is recorded in the ledger, also when a later one failed."""
     refreshed: list[str] = []
     try:
         if "databases" in parts:
@@ -45,7 +47,7 @@ def data_refresh(ctx: ServiceContext, actor: str, parts: tuple[str, ...] = PARTS
             record_refresh(ctx.home, actor, done)
             refreshed += done
         if "feeds" in parts:
-            installed = feeds(ctx).refresh(ctx.now())
+            installed = feeds(ctx).refresh(ctx.now(), *([only_feeds] if only_feeds else []))
             record_refresh(ctx.home, actor, [f["feed"] for f in installed], detail={"feeds": installed})
             refreshed += [f["feed"] for f in installed]
     except (DataError, FeedError) as exc:

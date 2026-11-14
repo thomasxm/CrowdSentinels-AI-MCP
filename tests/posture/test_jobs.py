@@ -43,7 +43,7 @@ def ctx(configured_home, monkeypatch):
 
     runnable = {"hosts": (_host("web01"), _host("db01"))}
 
-    def plan(context, selector):
+    def plan(context, selector, layers=("os_packages",)):
         selection = type(
             "Sel", (), {"result": type("R", (), {"selector": type("S", (), {"raw": selector})(), "refused": ()})()}
         )()
@@ -54,7 +54,7 @@ def ctx(configured_home, monkeypatch):
         )
 
     monkeypatch.setattr(jobs, "_plan", plan)
-    monkeypatch.setattr(jobs, "_data_ready", lambda context, scanners: {"ready": True, "stale": []})
+    monkeypatch.setattr(jobs, "_data_ready", lambda context, scanners, windows=False: {"ready": True, "stale": []})
     spawned: list[list[str]] = []
     monkeypatch.setattr(
         jobs.subprocess, "Popen", lambda argv, **kw: spawned.append(argv) or type("P", (), {"pid": 4242})()

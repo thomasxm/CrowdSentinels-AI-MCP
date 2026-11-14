@@ -611,6 +611,19 @@ class TestScanEndToEndWithStandIns:
         monkeypatch.setattr(scanning, "_recorded_run", recorded_run)
         return calls
 
+    def test_a_mixed_scan_reports_the_windows_ingest_too(self, configured_home, tmp_path, monkeypatch):
+        from src.posture import scanning, windows
+        from src.posture.service import ServiceContext
+
+        self._stand_ins(monkeypatch, tmp_path)
+        msrc_row = {"status": "ingested", "counts": {"observed": 1}, "warning": None}
+        monkeypatch.setattr(windows, "scan_windows", lambda c, sel, hosts, actor: (
+            {"status": "successful"}, None, [{"host": h.name, "layer": "os_packages", "status": "scanned"} for h in hosts],
+            {"msrc": msrc_row}))  # fmt: skip
+        data = scanning.scan(ServiceContext.from_env(), "all", "tester@test")
+        assert data["ingested"]["msrc"] == msrc_row and data["ingested"]["trivy"]["status"] == "ingested"
+        assert {r["host"]: r["status"] for r in data["results"]}["ws01.corp.example"] == "scanned"
+
     def test_scan_selects_in_scope_hosts_and_ingests_both_scanners(self, configured_home, tmp_path, monkeypatch):
         from src.posture import scanning
         from src.posture.ledger import read_entries
@@ -625,7 +638,8 @@ class TestScanEndToEndWithStandIns:
         assert extravars["posture_collect_max_bytes"] == os_packages.COLLECT_MAX_BYTES
         rows = {r["host"]: (r["status"], r.get("detail")) for r in data["results"]}
         assert rows["web01.corp.example"] == ("scanned", None)
-        assert rows["ws01.corp.example"] == ("not_run", "windows_collector_not_in_this_release")
+        status, detail = rows["ws01.corp.example"]  # Windows: the msrc collector, refused without Microsoft data
+        assert status == "not_run" and "no Microsoft security update data" in detail and "--feed msrc" in detail
         refused = {r["name"] for r in data["refused"]}
         assert {"db01.corp.example", "plc01.corp.example", "ext01.example.net"} <= refused, "never contacted"
         assert data["ingested"]["trivy"]["counts"]["new"] == 3 and data["ingested"]["grype"]["status"] == "ingested"
@@ -673,6 +687,9 @@ class TestDataCommands:
             return list(tools)
 
     class _Feeds(_Db):
+        def default_feeds(self):
+            return ("kev", "epss", "vulnrichment")
+
         def refresh(self, _now, feeds=("kev", "epss", "vulnrichment")):
             if self.fail:
                 raise self.fail

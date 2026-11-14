@@ -443,10 +443,13 @@ def _prioritisation_feeds(ctx: ServiceContext) -> Check:
     except ConfigError as exc:
         return Check("prioritisation_feeds", FAIL, str(exc))
     now = ctx.now()
-    statuses = Feeds(ctx.home, config.data_sources.feeds).status()
+    feeds = Feeds(ctx.home, config.data_sources.feeds)
+    wanted = feeds.default_feeds()  # msrc is opt-in (Windows hosts only)
+    statuses = [s for s in feeds.status() if s.feed in wanted]
     problems = [f"{s.feed} {s.to_dict(now)['detail'] or 'stale'}" for s in statuses if not s.fresh(now)]
     if problems:
-        hint = "findings lack KEV/EPSS/SSVC/due dates/EOL status from them (`crowdsentinel posture data refresh --only feeds`)"
+        hint = ("findings lack KEV/EPSS/SSVC/due dates/EOL status, and Windows hosts their OS vulnerabilities, "
+                "from them (`crowdsentinel posture data refresh --only feeds`)")  # fmt: skip
         return Check("prioritisation_feeds", WARN, f"{'; '.join(problems)}: {hint}")
     ages = ", ".join(f"{s.feed} {(now - s.built).total_seconds() / 3600:.0f}h" for s in statuses if s.built)
     return Check("prioritisation_feeds", OK, f"fresh ({ages})")

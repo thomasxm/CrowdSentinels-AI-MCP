@@ -48,10 +48,12 @@ class DataStep(Step):
             for s in self._db(ctx).status(ctx.run)
             if not s.fresh(now)
         ]
+        feeds = self._feeds(ctx)
+        wanted = feeds.default_feeds()  # msrc only once someone fetched it for Windows hosts
         changes += [
             Change("refresh", f.feed, f.to_dict(now)["detail"] or f"older than {f.max_age}")
-            for f in self._feeds(ctx).status()
-            if not f.fresh(now)
+            for f in feeds.status()
+            if f.feed in wanted and not f.fresh(now)
         ]
         return tuple(changes)
 

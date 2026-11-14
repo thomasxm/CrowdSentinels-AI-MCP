@@ -216,8 +216,13 @@ def _register_scan(commands: Any, output_parent: argparse.ArgumentParser) -> Non
         "refresh", parents=[output_parent], help="Download the latest databases and feeds (administrators)"
     )
     refresh.add_argument(
-        "--only", choices=["databases", "feeds"], help="the scanners' databases, or KEV/EPSS/Vulnrichment"
-    )
+        "--only", choices=["databases", "feeds"],
+        help="the scanners' databases, or the feeds (KEV, EPSS, Vulnrichment, endoflife, msrc)",
+    )  # fmt: skip
+    refresh.add_argument(
+        "--feed", action="append", choices=["kev", "epss", "vulnrichment", "endoflife", "msrc"],
+        help="refresh only this feed (repeatable; implies --only feeds), e.g. msrc for Windows hosts",
+    )  # fmt: skip
     refresh.set_defaults(func=_cmd_data_refresh)
 
 
@@ -343,8 +348,11 @@ def _cmd_data_refresh(args: argparse.Namespace) -> int:
     if refused is not None:
         return refused
     actor = _actor()
-    parts = (args.only,) if args.only else ("databases", "feeds")
-    return _run(args, "data", lambda _svc, ctx: _data().data_refresh(ctx, actor, parts), lambda data: data["fresh"])
+    only_feeds = tuple(dict.fromkeys(args.feed or ()))
+    parts = ("feeds",) if only_feeds else (args.only,) if args.only else ("databases", "feeds")
+    return _run(
+        args, "data", lambda _svc, ctx: _data().data_refresh(ctx, actor, parts, only_feeds), lambda data: data["fresh"]
+    )
 
 
 def _register_token(commands: Any, output_parent: argparse.ArgumentParser) -> None:

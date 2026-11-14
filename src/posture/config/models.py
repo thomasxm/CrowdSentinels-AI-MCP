@@ -386,7 +386,7 @@ class FeedConfig(_Strict):
     doctor warns. Findings show each feed's age; a missing feed leaves its fields empty."""
 
     url: str
-    max_age_hours: int = Field(default=48, ge=1, le=24 * 30)
+    max_age_hours: int = Field(default=48, ge=1, le=24 * 60)  # 60 days: msrc data is monthly
 
     @field_validator("url")
     @classmethod
@@ -407,6 +407,10 @@ class FeedsConfig(_Strict):
     )
     # "built" is the newest release date in the data, which lags the fetch: a month is still current
     endoflife: FeedConfig = _feed("https://endoflife.date/api/", 24 * 30)  # one <product>.json per OS
+    # Windows OS vulnerabilities (src/posture/enrich/msrc.py): `updates` + `cvrf/<YYYY-Mon>` under
+    # this base. "built" is the newest release's revision date: monthly, so five weeks is current.
+    msrc: FeedConfig = _feed("https://api.msrc.microsoft.com/cvrf/v3.0/", 24 * 35)
+    msrc_months: int = Field(default=12, ge=3, le=60)  # monthly releases kept (~30 MB each to fetch)
 
 
 class DataSourcesConfig(_Strict):

@@ -1,0 +1,36 @@
+---
+# Windows OS identity and installed software (plan §7.2): read-only, as the scan identity, from
+# the registry only. A non-administrator network logon (WinRM, OpenSSH) is denied WMI
+# (Get-HotFix, Win32_OperatingSystem) but reads these keys. The OS build and update revision
+# (UBR) are what Windows OS vulnerability matching needs (src/posture/scanners/windows_os.py);
+# installed applications are inventory. Nothing is written on the host.
+- name: Posture Windows OS inventory (read-only)
+  hosts: all
+  gather_facts: false
+  pre_tasks:
+    - name: Posture scope pin
+      ansible.builtin.import_tasks: scope_pin.yml
+  tasks:
+    - name: "collect: windows"
+      ansible.windows.win_shell: |
+        $ErrorActionPreference = 'Stop'
+        $cv = Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
+        $environment = Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment'
+        $apps = foreach ($key in 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
+                                 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*') {
+            Get-ItemProperty -Path $key -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName }
+        }
+        [ordered]@{
+            product_name      = [string]$cv.ProductName
+            edition           = [string]$cv.EditionID
+            installation_type = [string]$cv.InstallationType
+            current_build     = [string]$cv.CurrentBuild
+            ubr               = [string]$cv.UBR
+            display_version   = [string]$cv.DisplayVersion
+            release_id        = [string]$cv.ReleaseId
+            architecture      = [string]$environment.PROCESSOR_ARCHITECTURE
+            apps              = @($apps | Select-Object -First 2000 | ForEach-Object {
+                [ordered]@{ name = [string]$_.DisplayName; version = [string]$_.DisplayVersion; publisher = [string]$_.Publisher }
+            })
+        } | ConvertTo-Json -Compress -Depth 3
+      changed_when: false

@@ -410,6 +410,7 @@ class TestSecondReviewFixes:
             "collect_systemd.yml",
             "collect_checksec.yml",
             "collect_lynis.yml",
+            "collect_windows_os.yml",
         } == BUILTIN_PLAYBOOKS
         assert RUN_ID.fullmatch("20261112T224207Z-10044f5a")
         assert not RUN_ID.fullmatch("../../etc")

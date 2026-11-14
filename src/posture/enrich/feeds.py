@@ -30,18 +30,20 @@ from pathlib import Path
 from typing import Any
 
 from src.posture.config.models import FeedsConfig
+from src.posture.enrich import msrc
 from src.posture.errors import PostureError
 from src.posture.home import PostureHome, ensure_private_dir
 from src.shared.download import DownloadError, download
 
-FEEDS = ("kev", "epss", "vulnrichment", "endoflife")
+FEEDS = ("kev", "epss", "vulnrichment", "endoflife", "msrc")
 MAX_BYTES = {
     "kev": 64 << 20,
     "epss": 128 << 20,
     "vulnrichment": 1 << 30,
     "endoflife": 4 << 20,
-}  # endoflife: per product
-TIMEOUTS = {"kev": 300, "epss": 600, "vulnrichment": 1800, "endoflife": 60}
+    "msrc": msrc.DOCUMENT_MAX_BYTES,
+}  # endoflife: per product; msrc: per monthly document
+TIMEOUTS = {"kev": 300, "epss": 600, "vulnrichment": 1800, "endoflife": 60, "msrc": 600}
 # endoflife.date products posture maps host OSes to (src/posture/lifecycle.py)
 EOL_PRODUCTS = (
     "debian",
@@ -63,7 +65,7 @@ MAX_MEMBER_BYTES = 4 << 20  # one Vulnrichment record
 # The downloader caps what is fetched (compressed); these cap what it expands to, so a hostile
 # mirror's decompression bomb fails the refresh instead of exhausting memory. Real sizes
 # (2026-11): KEV 1.8k entries, EPSS 406k rows / 12 MB, Vulnrichment 220k records / ~1.5 GB.
-MAX_ROWS = {"kev": 100_000, "epss": 3_000_000, "vulnrichment": 3_000_000, "endoflife": 20_000}
+MAX_ROWS = {"kev": 100_000, "epss": 3_000_000, "vulnrichment": 3_000_000, "endoflife": 20_000, "msrc": 5_000_000}
 MAX_CYCLES = 1_000  # per endoflife product: Ubuntu, the longest, has fewer than 50
 MAX_EXPANDED_BYTES = {"epss": 512 << 20, "vulnrichment": 16 << 30}
 CLOCK_SKEW = timedelta(minutes=10)
@@ -74,6 +76,7 @@ _SSVC_VALUES = {
     "technical_impact": {"partial", "total"},
 }
 _SCHEMAS = {
+    "msrc": msrc.SCHEMA,
     "endoflife": "CREATE TABLE data (product TEXT, cycle TEXT, support TEXT, eol TEXT, extended TEXT, latest TEXT, "
     "PRIMARY KEY (product, cycle))",
     "kev": "CREATE TABLE data (cve TEXT PRIMARY KEY, date_added TEXT, due_date TEXT, ransomware INTEGER, "
@@ -290,6 +293,7 @@ def parse_endoflife(product: str, path: Path) -> tuple[datetime | None, list[tup
 
 PARSERS = {"kev": parse_kev, "epss": parse_epss, "vulnrichment": parse_vulnrichment}
 _REFRESH_ERRORS = (
+    msrc.MsrcError,
     FeedError,
     DownloadError,
     OSError,
@@ -362,11 +366,17 @@ class Feeds:
                 found.append(FeedStatus(feed, None, max_age, detail=f"unreadable ({type(exc).__name__}): refresh it"))
         return found
 
-    def refresh(self, now: datetime, feeds: tuple[str, ...] = FEEDS) -> list[dict[str, Any]]:
+    def default_feeds(self) -> tuple[str, ...]:
+        """The feeds a plain refresh covers: all but msrc, which only a Windows fleet needs (~360 MB):
+        it is fetched once on purpose (`data refresh --feed msrc`) and kept fresh from then on."""
+        opted_in = db_path(self.home, "msrc").is_file()
+        return tuple(f for f in FEEDS if f != "msrc" or opted_in)
+
+    def refresh(self, now: datetime, feeds: tuple[str, ...] | None = None) -> list[dict[str, Any]]:
         """Download, validate and install each feed; what was installed (raises FeedError after
         the first failure, naming the ones already installed)."""
         done: list[dict[str, Any]] = []
-        for feed in feeds:
+        for feed in feeds if feeds is not None else self.default_feeds():
             try:
                 done.append(self._refresh_one(feed, now))
             except _REFRESH_ERRORS as exc:
@@ -420,10 +430,70 @@ class Feeds:
         stamp = (built or now).isoformat()
         return {"feed": "endoflife", "sha256": digest, "bytes": size, "records": len(rows), "built": stamp}
 
+    def _installed_months(self) -> int | None:
+        """Monthly releases in the installed data; None when there is none in the current format
+        (missing, unreadable, or an older schema: then nothing about it is comparable)."""
+        path = db_path(self.home, "msrc")
+        if not path.is_file():
+            return None
+        try:
+            with _reading(path) as db:
+                columns = {row[1] for row in db.execute("PRAGMA table_info(data)")}
+                if "month_ord" not in columns:
+                    return None
+                return int(db.execute("SELECT count(DISTINCT month) FROM data").fetchone()[0])
+        except sqlite3.Error:
+            return None
+
+    def _msrc_rows(self, base: str, scratch: Path) -> tuple[list[tuple], list[tuple[str, datetime, datetime]], int]:
+        index = download(f"{base}updates", scratch / "updates.json", max_bytes=msrc.INDEX_MAX_BYTES,
+                         timeout=TIMEOUTS["msrc"], ca_bundle=self.config.ca_bundle, accept="application/json")  # fmt: skip
+        cache = ensure_private_dir(feed_dir(self.home) / "msrc-months")
+        months = msrc.releases(index.path, self.config.msrc_months)
+        rows: dict[tuple, tuple] = {}  # by primary key, as the database stores them
+        for month, _initial, current in months:
+
+            def fetch(month: str = month) -> Path:
+                return download(f"{base}cvrf/{month}", scratch / f"{month}.json", max_bytes=MAX_BYTES["msrc"],
+                                timeout=TIMEOUTS["msrc"], ca_bundle=self.config.ca_bundle,
+                                accept="application/json").path  # fmt: skip
+
+            for row in msrc.cached_rows(cache, month, current, fetch, scratch):
+                rows[(row[0], row[2], row[3])] = row
+        msrc.prune_cache(cache, [m for m, _, _ in months])
+        return list(rows.values()), months, index.size
+
+    def _refresh_msrc(self, now: datetime) -> dict[str, Any]:
+        """The update index, then each of the last `msrc_months` monthly documents not already
+        cached at its current revision (src/posture/enrich/msrc.py). "built" is the newest
+        release's first publication, so a missed Patch Tuesday shows as stale data."""
+        base = self._settings("msrc").url.rstrip("/") + "/"
+        with tempfile.TemporaryDirectory(prefix="posture-msrc-", dir=feed_dir(self.home)) as scratch:
+            rows, months, size = self._msrc_rows(base, Path(scratch))
+        if not rows:
+            raise FeedError("msrc: no usable records (refusing to replace the current data)")
+        _check_rows(rows, "msrc")
+        built = max(initial for _, initial, _ in months)
+        digest = hashlib.sha256(json.dumps(sorted(rows, key=lambda r: (r[0], r[2], r[3]))).encode()).hexdigest()
+        installed = self._installed_months()
+        current = next(s for s in self.status() if s.feed == "msrc")
+        if installed is None:  # nothing comparable installed: only the future-date check applies
+            current = FeedStatus("msrc", None, current.max_age)
+        # a changed msrc_months legitimately shrinks or grows the data: then only the replay and
+        # future-date checks apply
+        _refuse_replacement(
+            current, "msrc", built, len(rows) if installed in (None, len(months)) else current.records, now
+        )
+        _install(self.home, "msrc", built, rows, digest, now)
+        return {"feed": "msrc", "sha256": digest, "bytes": size, "records": len(rows), "built": built.isoformat(),
+                "months": [m for m, _, _ in months]}  # fmt: skip
+
     def _refresh_one(self, feed: str, now: datetime) -> dict[str, Any]:
         ensure_private_dir(feed_dir(self.home))
         if feed == "endoflife":
             return self._refresh_endoflife(now)
+        if feed == "msrc":
+            return self._refresh_msrc(now)
         with tempfile.TemporaryDirectory(prefix=f"posture-{feed}-", dir=feed_dir(self.home)) as scratch:
             fetched = download(
                 self._settings(feed).url,
