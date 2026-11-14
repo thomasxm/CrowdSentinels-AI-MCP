@@ -69,7 +69,7 @@
       ansible.builtin.apt:
         name: "{{ posture_specs }}"
         state: present
-        allow_downgrade: false
+        allow_downgrade: "{{ posture_remediate_downgrade | default(false) | bool }}"
         install_recommends: false
       when: posture_apt | bool
       environment:
@@ -82,7 +82,7 @@
       ansible.builtin.dnf:
         name: "{{ posture_specs }}"
         state: present
-        allow_downgrade: false
+        allow_downgrade: "{{ posture_remediate_downgrade | default(false) | bool }}"
         install_weak_deps: false
       when: not posture_apt | bool
       register: posture_preflight_dnf
@@ -110,7 +110,7 @@
       ansible.builtin.apt:
         name: "{{ posture_specs }}"
         state: present
-        allow_downgrade: false
+        allow_downgrade: "{{ posture_remediate_downgrade | default(false) | bool }}"
         install_recommends: false
         autoremove: false
       environment:
@@ -123,7 +123,7 @@
       ansible.builtin.dnf:
         name: "{{ posture_specs }}"
         state: present
-        allow_downgrade: false
+        allow_downgrade: "{{ posture_remediate_downgrade | default(false) | bool }}"
         install_weak_deps: false
       timeout: "{{ posture_remediate_timeout | int }}"
 

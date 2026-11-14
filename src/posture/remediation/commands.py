@@ -78,3 +78,9 @@ def verify(ctx: ServiceContext, plan_id: str, actor: str) -> dict[str, Any]:
     from src.posture.remediation.verify import verify_plan
 
     return verify_plan(ctx, plan_id, actor)
+
+
+def rollback(ctx: ServiceContext, plan_id: str, actor: str) -> dict[str, Any]:
+    from src.posture.remediation.rollback import make_rollback
+
+    return make_rollback(ctx, plan_id, actor)

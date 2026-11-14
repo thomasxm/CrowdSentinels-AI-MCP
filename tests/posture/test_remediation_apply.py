@@ -353,7 +353,8 @@ def test_apply_playbook_installs_exact_versions_only():
         ("collect: install_dnf", "ansible.builtin.dnf"),
     ):
         args = tasks[name][module]
-        assert args["state"] == "present" and args["allow_downgrade"] is False and args["name"] == "{{ posture_specs }}"
+        assert args["state"] == "present" and args["name"] == "{{ posture_specs }}"
+        assert args["allow_downgrade"] == "{{ posture_remediate_downgrade | default(false) | bool }}"
     names = list(tasks)
     assert (
         names.index("collect: health_pre_tcp")

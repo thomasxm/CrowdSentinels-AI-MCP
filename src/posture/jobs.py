@@ -231,6 +231,54 @@ def start(ctx: ServiceContext, token: str, actor: str) -> dict[str, Any]:
     return {**_public(job), "runner": kicked}
 
 
+REMEDIATION_KINDS = ("remediate_plan", "remediate_apply", "remediate_verify", "remediate_rollback")
+
+
+def queue_remediation(ctx: ServiceContext, kind: str, actor: str, **request: Any) -> dict[str, Any]:
+    """Queue a remediation step for the job runner (it contacts hosts and can take minutes):
+    plan (selector + criteria), apply or verify (plan_id). Apply is gated again when it runs; an
+    approval is never made here (CLI only)."""
+    from src.posture.remediation.plans import PLAN_ID
+
+    if kind not in REMEDIATION_KINDS:
+        raise JobError(f"unknown remediation job {kind!r}")
+    if "plan_id" in request and not PLAN_ID.fullmatch(str(request["plan_id"])):
+        raise JobError("plan_id: a plan id as `remediate_list` shows it (plan-<run id>)")
+    if len(str(request.get("selector", ""))) > 256:
+        raise JobError("selector too long")
+    job_id = _new_run_id(ctx)
+    job = {"job_id": job_id, "kind": kind, "status": QUEUED, "actor": actor, "queued_at": ctx.now().isoformat(),
+           "request": request, "hosts": [], "selector": request.get("selector") or request.get("plan_id")}  # fmt: skip
+    _write(_dir(ctx) / f"{job_id}.json", job)
+    (_dir(ctx, "queued") / job_id).touch(mode=0o600)
+    append_entry(ctx.home.ledger_file, actor=actor, action=f"{kind}_queued", subject=job_id, detail=request)
+    return {**_public(job), "runner": kick(ctx)}
+
+
+def _run_remediation(ctx: ServiceContext, job: dict[str, Any], actor: str) -> dict[str, Any]:
+    from src.posture.remediation import commands
+    from src.posture.remediation.planner import Criteria
+
+    request = job["request"]
+    if job["kind"] == "remediate_plan":
+        criteria = Criteria(**request["criteria"])
+        result = commands.plan(ctx, request["selector"], actor, criteria, frozenset())
+        return {"plan_id": result["plan_id"], "sha256": result["sha256"], "status": result["status"],
+                "hosts": {h["name"]: h["status"] for h in (result.get("plan") or {}).get("hosts", [])},
+                "not_planned": result["not_planned"]}  # fmt: skip
+    if job["kind"] == "remediate_rollback":
+        result = commands.rollback(ctx, request["plan_id"], actor)
+        return {"plan_id": result["plan_id"], "sha256": result["sha256"], "status": result["status"],
+                "rollback_of": request["plan_id"]}  # fmt: skip
+    if job["kind"] == "remediate_apply":
+        result = commands.apply(ctx, request["plan_id"], actor)
+        return {"plan_id": result["plan_id"], "status": result["status"], "halted": result["halted"],
+                "hosts": {h["host"]: h["status"] for h in result["hosts"]}}  # fmt: skip
+    result = commands.verify(ctx, request["plan_id"], actor)
+    return {"plan_id": result["plan_id"], "status": result["status"], "fixed": result["fixed"],
+            "addressed": result["addressed"]}  # fmt: skip
+
+
 def _checked(ctx: ServiceContext, token: str, actor: str) -> dict[str, Any]:
     prepared = _take_token(ctx, token)
     if prepared.get("actor") != actor:
@@ -281,9 +329,21 @@ def cancel(ctx: ServiceContext, job_id: str, actor: str) -> dict[str, Any]:
                 _stop_tree(int(job["pid"]))
         else:
             return {**_public(job), "detail": f"already {job['status']}"}
+        was_running = job["status"] == RUNNING
         job = {**job, "status": CANCELLED, "finished_at": ctx.now().isoformat(), "cancelled_by": actor}
+        if was_running and job.get("kind") in REMEDIATION_KINDS:
+            job["detail"] = (
+                "cancelled while running: hosts may have changed (see remediate_status); the plan is used up"
+            )
         _write(path, job)
-    append_entry(ctx.home.ledger_file, actor=actor, action="scan_cancelled", subject=job_id, detail={})
+    kind = job.get("kind") or "scan"
+    append_entry(
+        ctx.home.ledger_file,
+        actor=actor,
+        action=f"{kind}_cancelled",
+        subject=job_id,
+        detail={"detail": job.get("detail")} if job.get("detail") else {},
+    )
     return _public(job)
 
 
@@ -465,17 +525,23 @@ def run_one(ctx: ServiceContext, job_id: str) -> dict[str, Any]:
         return _public(job)
     actor = f"{job['actor']} (job {job_id})"
     try:
-        layers = tuple(job.get("layers") or ("os_packages",))
-        result = scan(
-            ctx, job["selector"], actor, tuple(job["scanners"]), only_hosts=frozenset(job["hosts"]), layers=layers
-        )
-        outcome = {"status": FINISHED, "result": _summary(result)}
+        if job.get("kind") in REMEDIATION_KINDS:
+            try:
+                outcome = {"status": FINISHED, "result": _run_remediation(ctx, job, actor)}
+            except (KeyError, TypeError, ValueError, OSError) as exc:  # a malformed job never dies unrecorded
+                raise PostureError(f"{type(exc).__name__}: {str(exc)[:200]}") from exc
+        else:
+            layers = tuple(job.get("layers") or ("os_packages",))
+            result = scan(
+                ctx, job["selector"], actor, tuple(job["scanners"]), only_hosts=frozenset(job["hosts"]), layers=layers
+            )
+            outcome = {"status": FINISHED, "result": _summary(result)}
     except PostureError as exc:
         outcome = {"status": FAILED, "error": str(exc)}
         append_entry(
             ctx.home.ledger_file,
             actor=actor,
-            action="scan_job_failed",
+            action=f"{job.get('kind', 'scan')}_job_failed",
             subject=job_id,
             detail={"error": str(exc)[:300]},
         )

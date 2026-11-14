@@ -1,0 +1,119 @@
+"""Remediation tools (plan §11): registered only when posture.yaml enables remediation.
+
+An MCP client can plan, read plans, apply an approved plan, follow it and verify it. It cannot
+approve: approval is a person on the controller's CLI (with an approver key when configured,
+src/posture/remediation/approvals.py), so the LLM never decides what changes on a host. Steps
+that contact hosts run as jobs (follow them with `posture_run_status`), each in the ledger with
+the caller.
+
+No `from __future__ import annotations` (FastMCP builds schemas from the hints).
+"""
+
+from typing import Any
+
+from fastmcp import FastMCP
+from mcp.types import ToolAnnotations
+
+from src.posture import jobs
+from src.posture.remediation import commands
+from src.posture.service import ServiceContext
+from src.posture.tools.readonly import LOCAL_READ, _guarded
+from src.posture.tools.scan import LOCAL_STATE, mcp_actor
+
+# Queues a job that changes hosts, and only as an approved plan says.
+HOST_CHANGE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=True)
+TAGS = {"posture", "remediation"}
+
+
+def _apply_gate(ctx: ServiceContext, plan_id: str) -> None:
+    """Refuse at once what the job would refuse (it checks everything again when it runs)."""
+    from src.posture.config.loader import load_posture_config
+    from src.posture.remediation import apply
+
+    plan, _ = apply._gate(ctx, plan_id, load_posture_config(ctx.home).config)
+    ready = [e["name"] for e in plan["hosts"] if e["status"] == "ready"]
+    _, _, problems = apply._current(ctx, plan, ready)
+    if problems:
+        raise apply.PostureError(f"apply of {plan_id} refused: " + "; ".join(problems))
+
+
+def register_remediation_tools(mcp: FastMCP, ctx: ServiceContext) -> None:
+    @mcp.tool(name="remediate_plan", annotations=LOCAL_STATE, tags=TAGS)
+    def remediate_plan(
+        selector: str,
+        confirm_all: bool = False,
+        kev_only: bool = False,
+        decisions: list[str] | None = None,
+        due_within_days: int | None = None,
+        severities: list[str] | None = None,
+        fingerprints: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Plan package fixes for the selected hosts' findings that have a fix (narrow with KEV,
+        SSVC decisions, a due date, severities or finding fingerprints). Runs as a job: a check-mode
+        run per host (only package metadata is refreshed; nothing is installed). The result has a
+        `plan_id` and `sha256`: show the user the plan (`remediate_plan_show`). A person must approve
+        it on the controller (`crowdsentinel posture remediate approve <plan_id> --sha256 <sha256>`);
+        this server cannot. `all` needs `confirm_all=true`."""
+
+        def queue() -> dict[str, Any]:
+            from src.posture.remediation.planner import Criteria
+
+            jobs._check_selector(selector, confirm_all)
+            criteria = Criteria(kev_only, tuple(decisions or ()), due_within_days, tuple(severities or ()),
+                                tuple(fingerprints or ()))  # fmt: skip
+            return jobs.queue_remediation(
+                ctx, "remediate_plan", mcp_actor(), selector=selector, criteria=criteria.to_dict()
+            )
+
+        return _guarded(queue)
+
+    @mcp.tool(name="remediate_list", annotations=LOCAL_READ, tags=TAGS)
+    def remediate_list() -> dict[str, Any]:
+        """Stored plans, newest first: state (pending_approval, approved, rejected, expired,
+        tampered), ready hosts, package count, SHA-256."""
+        return _guarded(lambda: commands.list_plans(ctx))
+
+    @mcp.tool(name="remediate_plan_show", annotations=LOCAL_READ, tags=TAGS)
+    def remediate_plan_show(plan_id: str) -> dict[str, Any]:
+        """One plan in full: per host the exact package versions, dependencies, findings it fixes,
+        refusals and pre-check results; its SHA-256 and approval state."""
+        return _guarded(lambda: commands.show(ctx, plan_id))
+
+    @mcp.tool(name="remediate_status", annotations=LOCAL_READ, tags=TAGS)
+    def remediate_status(plan_id: str) -> dict[str, Any]:
+        """A plan's state and, once applied, the outcome per host (applied, failed, untouched,
+        unknown, not_started), whether the apply halted, and reboot needs (posture never reboots)."""
+
+        def read() -> dict[str, Any]:
+            from src.posture.remediation.apply import applied
+
+            row = commands.show(ctx, plan_id)
+            return {k: row[k] for k in ("plan_id", "state", "sha256", "ready_hosts")} | {"apply": applied(ctx, plan_id)}
+
+        return _guarded(read)
+
+    @mcp.tool(name="remediate_apply", annotations=HOST_CHANGE, tags=TAGS)
+    def remediate_apply(plan_id: str) -> dict[str, Any]:
+        """Apply a plan a person has approved: installs exactly its package versions on its hosts,
+        in batches, with health checks, halting on failures. Refused unless approved, never applied
+        before, inside a maintenance window, outside freezes, and the hosts are unchanged and not on
+        an IR hold. Runs as a job; follow it with `posture_run_status`, then `remediate_verify`."""
+
+        def queue() -> dict[str, Any]:
+            _apply_gate(ctx, plan_id)
+            return jobs.queue_remediation(ctx, "remediate_apply", mcp_actor(), plan_id=plan_id)
+
+        return _guarded(queue)
+
+    @mcp.tool(name="remediate_verify", annotations=LOCAL_STATE, tags=TAGS)
+    def remediate_verify(plan_id: str) -> dict[str, Any]:
+        """Rescan (read-only) the hosts an applied plan changed and report which of its findings
+        are now fixed. Runs as a job; follow it with `posture_run_status`."""
+        return _guarded(lambda: jobs.queue_remediation(ctx, "remediate_verify", mcp_actor(), plan_id=plan_id))
+
+    @mcp.tool(name="remediate_rollback", annotations=LOCAL_STATE, tags=TAGS)
+    def remediate_rollback(plan_id: str) -> dict[str, Any]:
+        """Plan putting back the package versions an applied plan replaced (check mode only). The
+        result is a new plan of kind `rollback`; like any plan, a person must approve it on the
+        controller before `remediate_apply` can run it. Runs as a job."""
+        return _guarded(lambda: jobs.queue_remediation(ctx, "remediate_rollback", mcp_actor(), plan_id=plan_id))

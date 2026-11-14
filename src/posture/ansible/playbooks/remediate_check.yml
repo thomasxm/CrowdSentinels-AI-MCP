@@ -17,6 +17,8 @@
       ansible.builtin.import_tasks: patch_identity.yml
   vars:
     posture_packages: "{{ posture_remediate_packages[inventory_hostname] | default([]) }}"
+    # rollback plans: exact earlier versions (name=version / name-version.arch), downgrades allowed
+    posture_exact: "{{ posture_remediate_exact[inventory_hostname] | default([]) }}"
     posture_apt: "{{ ansible_facts['pkg_mgr'] | default('') == 'apt' }}"
     posture_dnf: "{{ ansible_facts['pkg_mgr'] | default('') in ['dnf', 'dnf5', 'yum'] }}"
   tasks:
@@ -64,6 +66,30 @@
         name: "{{ posture_packages }}"
         state: latest
         update_only: true
+      failed_when: false
+      timeout: "{{ posture_remediate_timeout | int }}"
+
+    - name: "collect: simulate_apt"
+      when: posture_apt | bool and posture_exact | length > 0
+      check_mode: true
+      ansible.builtin.apt:
+        name: "{{ posture_exact }}"
+        state: present
+        allow_downgrade: true
+        install_recommends: false
+      environment:
+        LC_ALL: C
+      failed_when: false
+      timeout: "{{ posture_remediate_timeout | int }}"
+
+    - name: "collect: simulate_dnf"
+      when: posture_dnf | bool and posture_exact | length > 0
+      check_mode: true
+      ansible.builtin.dnf:
+        name: "{{ posture_exact }}"
+        state: present
+        allow_downgrade: true
+        install_weak_deps: false
       failed_when: false
       timeout: "{{ posture_remediate_timeout | int }}"
 

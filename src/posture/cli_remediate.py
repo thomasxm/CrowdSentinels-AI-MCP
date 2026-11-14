@@ -17,7 +17,9 @@ def _commands() -> Any:
 
 def register(commands: Any, output_parent: argparse.ArgumentParser) -> None:
     remediate = commands.add_parser("remediate", help="Plan, approve and apply remediation (patching)")
-    sub = remediate.add_subparsers(dest="remediate_command", metavar="{plan,list,show,approve,reject,apply,verify}")
+    sub = remediate.add_subparsers(
+        dest="remediate_command", metavar="{plan,list,show,approve,reject,apply,verify,rollback}"
+    )
     from src.posture.cli import _print_help
 
     remediate.set_defaults(func=_print_help(remediate))
@@ -52,6 +54,11 @@ def register(commands: Any, output_parent: argparse.ArgumentParser) -> None:
     verify = sub.add_parser("verify", parents=[output_parent], help="Rescan an applied plan's hosts; what it fixed")
     verify.add_argument("plan_id")
     verify.set_defaults(func=_cmd_verify)
+    rollback = sub.add_parser(
+        "rollback", parents=[output_parent], help="Plan putting an applied plan's packages back (needs approval)"
+    )
+    rollback.add_argument("plan_id")
+    rollback.set_defaults(func=_cmd_rollback)
 
 
 def _criteria(args: argparse.Namespace) -> Any:
@@ -154,3 +161,11 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     actor = _actor()
     action = lambda _svc, ctx: _commands().verify(ctx, args.plan_id, actor)  # noqa: E731
     return _run(args, "remediate_verify", action, lambda data: data["status"] == "verified")
+
+
+def _cmd_rollback(args: argparse.Namespace) -> int:
+    from src.posture.cli import _actor, _run
+
+    actor = _actor()
+    action = lambda _svc, ctx: _commands().rollback(ctx, args.plan_id, actor)  # noqa: E731
+    return _run(args, "remediate_plan", action, _has_ready_host)

@@ -21,7 +21,11 @@ a plan is never applied twice (re-plan instead).
 
 from __future__ import annotations
 
+import fcntl
 import json
+import os
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any
 
 from src.posture import scanning
@@ -38,7 +42,32 @@ APPLY_TIMEOUT = 540  # per task (an install), under the run's idle timeout
 STRICT_CRITICALITY = ("high", "critical")  # these need health checks (plan §10.8)
 PRE_CHECKS = ("same_pkg_mgr", "health_pre_tcp", "health_pre_systemd", "health_pre_http", "refresh", "preflight",
               "preflight_dnf", "preflight_matches")  # fmt: skip
-STARTED, OUTCOME = "apply-started.json", "apply.json"
+STARTED, OUTCOME, RUNNING_LOCK = "apply-started.json", "apply.json", "apply.lock"
+
+
+@contextmanager
+def _running(ctx: ServiceContext, plan_id: str) -> Iterator[None]:
+    """Held for as long as the apply runs: others can tell a running apply from a killed one."""
+    fd = os.open(plans.plans_dir(ctx.home) / plan_id / RUNNING_LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def in_progress(ctx: ServiceContext, plan_id: str) -> bool:
+    try:
+        fd = os.open(plans.plans_dir(ctx.home) / plan_id / RUNNING_LOCK, os.O_RDWR | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return False
+    except BlockingIOError:
+        return True
+    finally:
+        os.close(fd)
 
 
 def _reasons(ctx: ServiceContext, plan_id: str, plan: dict[str, Any], policy: Any) -> list[str]:
@@ -153,8 +182,9 @@ def _host_result(entry: dict[str, Any], outputs: dict[str, Any], run_status: str
     return {**base, "status": "applied", "reasons": [], "installed": len(expected)}
 
 
-def _batch_extravars(entries: list[dict[str, Any]], hosts: dict[str, Host]) -> dict[str, Any]:
+def _batch_extravars(entries: list[dict[str, Any]], hosts: dict[str, Host], downgrade: bool = False) -> dict[str, Any]:
     return {
+        "posture_remediate_downgrade": downgrade,  # only a rollback plan (its kind is in the approved hash)
         "posture_remediate_apply": {e["name"]: e["apply"] for e in entries},
         "posture_remediate_names": {e["name"]: sorted({k.split(":")[0] for k in _expected(e)}) for e in entries},
         "posture_remediate_count": {e["name"]: len(_expected(e)) for e in entries},
@@ -188,7 +218,7 @@ def _batches(ctx: ServiceContext, plan: dict[str, Any], hosts: tuple[Host, ...],
         else:
             selection, current = state["selection"], state["hosts"]
         batch = tuple(current[n] for n in batch_names)
-        extravars = _batch_extravars([entries[n] for n in batch_names], current)
+        extravars = _batch_extravars([entries[n] for n in batch_names], current, plan["kind"] == "rollback")
         outcome, warning = _recorded_run(ctx, selection, PLAYBOOK, batch, actor, extravars, identity="patch")
         state["runs"].append({"run_id": outcome.run_id, "hosts": batch_names, "warning": warning})
         statuses = {r.host: r.status for r in outcome.hosts}
@@ -212,15 +242,16 @@ def apply_plan(ctx: ServiceContext, plan_id: str, actor: str) -> dict[str, Any]:
     if problems:
         raise PostureError(f"apply of {plan_id} refused, nothing contacted: " + "; ".join(problems))
     hosts = tuple(current[n] for n in ready)
-    _start(ctx, plan_id, digest, actor, ready)
-    state: dict[str, Any] = {"results": [], "runs": [], "halted": None, "selection": selection, "hosts": current}
-    try:
-        _batches(ctx, plan, hosts, actor, state)
-    except BaseException as exc:  # record what is known, also on Ctrl-C, then let it propagate
-        state["halted"] = f"aborted: {type(exc).__name__}: {' '.join(str(exc).split())[:200]}"
-        raise
-    finally:
-        record = _finish(ctx, plan_id, digest, actor, hosts, state)
+    with _running(ctx, plan_id):
+        _start(ctx, plan_id, digest, actor, ready)
+        state: dict[str, Any] = {"results": [], "runs": [], "halted": None, "selection": selection, "hosts": current}
+        try:
+            _batches(ctx, plan, hosts, actor, state)
+        except BaseException as exc:  # record what is known, also on Ctrl-C, then let it propagate
+            state["halted"] = f"aborted: {type(exc).__name__}: {' '.join(str(exc).split())[:200]}"
+            raise
+        finally:
+            record = _finish(ctx, plan_id, digest, actor, hosts, state)
     note = []
     if config.remediation.batch_size >= len(hosts) > 1:
         note = ["batch_size covers every host: max_fail_percentage could not stop anything (one batch)"]
@@ -258,7 +289,11 @@ def applied(ctx: ServiceContext, plan_id: str) -> dict[str, Any] | None:
         started = json.loads(plans._read(folder / STARTED))
     except FileNotFoundError:
         return None
+    label = "the hosts (versions and health as they report them)"
+    if in_progress(ctx, plan_id):
+        running = [{"host": n, "status": "in_progress", "reasons": []} for n in started["hosts"]]
+        return {"plan_id": plan_id, "halted": None, "in_progress": True, "hosts": running, "reported_by": label}
     hosts = [
         {"host": n, "status": "unknown", "reasons": ["the apply did not record its end"]} for n in started["hosts"]
     ]
-    return {"plan_id": plan_id, "halted": "killed: no outcome recorded", "hosts": hosts}
+    return {"plan_id": plan_id, "halted": "killed: no outcome recorded", "hosts": hosts, "reported_by": label}

@@ -29,6 +29,8 @@ def verify_plan(ctx: ServiceContext, plan_id: str, actor: str) -> dict[str, Any]
     outcome = applied(ctx, plan_id)
     if outcome is None:
         raise PostureError(f"plan {plan_id} has not been applied: nothing to verify")
+    if outcome.get("in_progress"):
+        raise PostureError(f"plan {plan_id} is being applied right now: verify when it has finished")
     changed = [r["host"] for r in outcome["hosts"] if r["status"] in CHANGED]
     scans = {host: _rescan(ctx, host, actor) for host in changed}
     tenant = load_posture_config(ctx.home).config.tenant
@@ -48,6 +50,8 @@ def verify_plan(ctx: ServiceContext, plan_id: str, actor: str) -> dict[str, Any]
     total = sum(h["findings"] for h in hosts)
     if not all(h["scanned"] for h in hosts):
         status = "not verified: a rescan did not complete (states may be from before the apply)"
+    elif plan.get("kind") == "rollback" or not total:
+        status = "rescanned: this plan addressed no findings (a rollback reopens what the original plan fixed)"
     else:
         status = "verified" if hosts and fixed == total else "partly fixed" if fixed else "not fixed"
     return {"plan_id": plan_id, "hosts": hosts, "fixed": fixed, "addressed": total, "status": status}

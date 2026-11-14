@@ -58,7 +58,27 @@ def build_server(ctx: ServiceContext | None = None) -> FastMCP:
     service_ctx = ctx or ServiceContext.from_env()
     register_readonly_tools(mcp, service_ctx)
     register_scan_tools(mcp, service_ctx)
+    if _remediation_enabled(service_ctx):
+        from src.posture.tools.remediation import register_remediation_tools
+
+        register_remediation_tools(mcp, service_ctx)
     return mcp
+
+
+def _remediation_enabled(ctx: ServiceContext) -> bool:
+    """remediate_* tools exist only when posture.yaml enables remediation (plan §11), read when the
+    server starts: enabling it later needs a server restart (disabling it later refuses every
+    plan and apply at once). A config that cannot be read registers none."""
+    from src.posture.config.loader import load_posture_config
+    from src.posture.errors import PostureError
+
+    try:
+        return bool(load_posture_config(ctx.home).config.remediation.enabled)
+    except (PostureError, OSError, ValueError) as exc:
+        logging.getLogger("crowdsentinel-posture.server").warning(
+            "remediation tools not registered: posture.yaml unreadable (%s)", type(exc).__name__
+        )
+        return False
 
 
 def posture_log_file(home: PostureHome, env: Mapping[str, str]) -> Path:

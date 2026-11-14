@@ -178,9 +178,8 @@ def _apply_specs(pkg_mgr: str, transaction: transactions.Transaction) -> list[st
 
 
 def _host_entry(host: Host, outputs: dict[str, Any], wanted: dict[str, Any]) -> dict[str, Any]:
-    pkg_mgr, distribution, version = (str((outputs.get("facts") or {}).get("msg") or "- - -").split(" ") + ["-"] * 3)[
-        :3
-    ]
+    reported = str((outputs.get("facts") or {}).get("msg") or "- - -").split(" ") + ["-"] * 3
+    pkg_mgr, distribution, version = (re.sub(r"[^A-Za-z0-9._+-]", "", part)[:32] or "-" for part in reported[:3])
     entry: dict[str, Any] = {
         "name": host.name, "host_id": host.host_id, "connect_target": host.connect_target,
         "pkg_mgr": pkg_mgr, "os": f"{distribution} {version}", "requested": wanted["packages"],
