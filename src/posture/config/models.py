@@ -316,6 +316,9 @@ class DataSourcesConfig(_Strict):
 
     trivy_db: TrivyDbConfig = Field(default_factory=TrivyDbConfig)
     grype_db: GrypeDbConfig = Field(default_factory=GrypeDbConfig)
+    # `sbom rematch` uses a host's stored inventory only while it is younger than this; older
+    # ones say more about the past than the host: scan it again
+    sbom_max_age_days: int = Field(default=30, ge=1, le=365)
 
 
 class StoreRetention(_Strict):
@@ -334,6 +337,9 @@ class ElasticsearchStoreConfig(_Strict):
     index_prefix: str = Field(default="crowdsentinel-posture", pattern=r"^[a-z][a-z0-9-]{0,40}[a-z0-9]$")
     timeout_seconds: int = Field(default=30, ge=1, le=600)
     retention: StoreRetention = Field(default_factory=StoreRetention)
+    # a finding that is only seen again (same state, sources, fix) is re-sent at most this often,
+    # so daily re-matching does not add a document per finding per day
+    resend_unchanged_days: int = Field(default=7, ge=1, le=90)
 
     @field_validator("hosts")
     @classmethod

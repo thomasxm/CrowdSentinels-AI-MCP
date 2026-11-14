@@ -29,6 +29,8 @@ OPERATOR_COMMANDS = (
     "inventory resolve",
     "check-access",
     "scan",
+    "sbom list",
+    "sbom rematch",
     "data status",
     "holds list",
     "findings list",

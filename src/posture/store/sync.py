@@ -5,8 +5,10 @@ history of finding states. Each sync adds one document for every finding whose s
 changed since it was last sent (state, last_seen, fixed_at, sources, ...); its ID is derived
 from its content, so the same document sent twice is a 409 conflict, which counts as sent. A
 finding's state at time T is its newest document by `@timestamp` (the time it entered that state),
-then `posture.last_seen`. One document per finding per scan that re-observes it: ILM retention
-bounds the growth.
+then `posture.last_seen`. A new document is sent when anything but the "seen again" timestamps
+changed (state, conflict, fix, severity, which scanners still report it, ...); a finding that is
+only seen again is re-sent at most every `resend_unchanged_days`, so its `last_seen` in
+Elasticsearch lags by at most that much and daily re-matching does not grow the stream daily.
 
 What has been sent is recorded per fingerprint, per cluster and stream, in
 `state/store-sync.db`, so a failed or partial send is retried by the next sync. Syncs are
@@ -25,7 +27,7 @@ import os
 import sqlite3
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 from src.posture.config.models import ElasticsearchStoreConfig
@@ -42,10 +44,41 @@ _SCHEMA = (
     "CREATE TABLE IF NOT EXISTS sent (target TEXT NOT NULL, fingerprint TEXT NOT NULL, "
     "doc_id TEXT NOT NULL, PRIMARY KEY (target, fingerprint))"
 )
+_ADDED_COLUMNS = (("stable", "TEXT"), ("last_seen", "TEXT"))  # slice P2.2; NULL in older records
+
+
+def _digest(document: dict[str, Any]) -> str:
+    return hashlib.sha256(json.dumps(document, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:40]
 
 
 def document_id(document: dict[str, Any]) -> str:
-    return hashlib.sha256(json.dumps(document, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:40]
+    return _digest(document)
+
+
+def stable_digest(document: dict[str, Any]) -> str:
+    """The document without what changes when a finding is merely seen again."""
+    posture = {key: value for key, value in document["posture"].items() if key != "last_seen"}
+    posture["sources"] = [
+        {key: value for key, value in source.items() if key not in {"last_seen", "run_id"}}
+        for source in posture.get("sources", [])
+    ]
+    timestamp = document["@timestamp"] if document["posture"].get("fixed_at") else None
+    return _digest({**document, "@timestamp": timestamp, "posture": posture})
+
+
+def _due(record: tuple[str | None, str | None, str | None] | None, document: dict[str, Any], every: timedelta) -> bool:
+    if record is None:
+        return True
+    doc_id, stable, last_seen = record
+    if doc_id == document_id(document):
+        return False
+    if stable != stable_digest(document) or not last_seen:
+        return True
+    try:
+        seen = datetime.fromisoformat(document["posture"]["last_seen"].replace("Z", "+00:00"))
+        return seen - datetime.fromisoformat(last_seen.replace("Z", "+00:00")) >= every
+    except (ValueError, AttributeError, TypeError):  # unparsable or naive: send rather than guess
+        return True
 
 
 @contextmanager
@@ -59,6 +92,10 @@ def _sent_db(home: PostureHome) -> Iterator[sqlite3.Connection]:
         os.close(os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600))
         with closing(sqlite3.connect(path, timeout=30)) as db:
             db.execute(_SCHEMA)
+            present = {row[1] for row in db.execute("PRAGMA table_info(sent)")}
+            for name, kind in _ADDED_COLUMNS:
+                if name not in present:
+                    db.execute(f"ALTER TABLE sent ADD COLUMN {name} {kind}")  # names are constants above
             yield db
     except sqlite3.Error as exc:
         raise StoreError(f"{state / 'store-sync.db'}: {exc}") from exc
@@ -116,17 +153,31 @@ def sync_findings(
             db.execute("DELETE FROM sent WHERE target = ?", (target,))
             db.commit()
         documents = FindingsStore(home.findings_db).documents(tenant) if home.findings_db.exists() else []
-        known = dict(db.execute("SELECT fingerprint, doc_id FROM sent WHERE target = ?", (target,)).fetchall())
-        current = [(doc["posture"]["fingerprint"], document_id(doc), doc) for doc in documents]
-        pending = [entry for entry in current if known.get(entry[0]) != entry[1]]
+        rows = db.execute("SELECT fingerprint, doc_id, stable, last_seen FROM sent WHERE target = ?", (target,))
+        known = {row[0]: (row[1], row[2], row[3]) for row in rows.fetchall()}
+        every = timedelta(days=config.resend_unchanged_days)
+        pending = [
+            (doc["posture"]["fingerprint"], document_id(doc), doc)
+            for doc in documents
+            if _due(known.get(doc["posture"]["fingerprint"]), doc, every)
+        ]
         sent, errors = 0, []
         for start in range(0, len(pending), CHUNK):
             batch = pending[start : start + CHUNK]
             done, failed = _bulk(client, stream, batch)
-            ids = {fingerprint: doc_id for fingerprint, doc_id, _ in batch}
+            by_fingerprint = {fingerprint: (doc_id, doc) for fingerprint, doc_id, doc in batch}
             db.executemany(
-                "INSERT OR REPLACE INTO sent (target, fingerprint, doc_id) VALUES (?, ?, ?)",
-                [(target, fingerprint, ids[fingerprint]) for fingerprint in done],
+                "INSERT OR REPLACE INTO sent (target, fingerprint, doc_id, stable, last_seen) VALUES (?, ?, ?, ?, ?)",
+                [
+                    (
+                        target,
+                        fp,
+                        by_fingerprint[fp][0],
+                        stable_digest(by_fingerprint[fp][1]),
+                        by_fingerprint[fp][1]["posture"]["last_seen"],
+                    )
+                    for fp in done
+                ],
             )
             db.commit()
             sent += len(done)

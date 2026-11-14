@@ -20,14 +20,15 @@ Windows hosts are scanned by their own collectors (P2, Windows slice) and are re
 
 from __future__ import annotations
 
-import re
 import shutil
 import subprocess
 import tempfile
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from src.posture import sboms
 from src.posture.config.loader import load_posture_config
 from src.posture.data.vulndb import SCANNER_TOOLS, VulnDb, record_refresh
 from src.posture.executors import eligibility
@@ -50,12 +51,10 @@ from src.posture.service import (
     ingest_batch,
 )
 from src.posture.setup.engine import run_command
-from src.posture.setup.files import atomic_write
 from src.posture.toolstore.store import ToolStore
 
 SCAN_PLAYBOOK = "collect_os_packages.yml"
 SHRINK_LIMIT = 0.5  # a package list below half of the last one is not trusted to retire findings
-_SAFE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,200}")  # a file name and a findings host id
 
 
 @dataclass
@@ -63,27 +62,34 @@ class _Analysis:
     observations: dict[str, list[dict[str, Any]]] = field(default_factory=lambda: {t: [] for t in SCANNER_TOOLS})
     covered: dict[str, list[tuple[str, str, bool]]] = field(default_factory=lambda: {t: [] for t in SCANNER_TOOLS})
     rows: list[dict[str, Any]] = field(default_factory=list)
+    observed_at: datetime | None = None  # one time for a scan's batches and its stored inventories
 
 
-def sbom_path(ctx: ServiceContext, host_id: str) -> Path:
-    return ctx.home.state_dir / "sboms" / f"{host_id.lower()}.cdx.json"
+@dataclass(frozen=True)
+class _Job:
+    ctx: ServiceContext
+    run_id: str
+    binaries: dict[str, Path]
+    scanners: tuple[str, ...]
+    observed_at: datetime
+    parity: dict[str, bool] = field(default_factory=dict)  # per OS, this run: Grype's SBOM re-matches exactly
 
 
-def _previous_packages(path: Path) -> int | None:
+def _previous_packages(ctx: ServiceContext, host: Host) -> int | None:
     try:
-        return os_packages.inventory(path.read_bytes()).packages if path.is_file() else None
-    except (OSError, os_packages.ScanError):
-        return None
+        record = sboms.load(ctx.home, host.host_id)
+    except sboms.SbomError:
+        return None  # a damaged record cannot vouch for anything; the scan replaces it
+    return record.packages if record else None
 
 
-def _gate(ctx: ServiceContext, host: Host, sbom: bytes) -> tuple[bool, str | None]:
+def _gate(ctx: ServiceContext, host: Host, found: os_packages.Inventory) -> tuple[bool, str | None]:
     """(coverage may be complete, why not). Raises ScanError when the host cannot be scanned."""
-    found = os_packages.inventory(sbom)
     if found.os is None:
         raise os_packages.ScanError("no recognised OS in the collected files")
     if found.packages == 0:
         raise os_packages.ScanError(f"{found.os}: no packages in the collected package database")
-    previous = _previous_packages(sbom_path(ctx, host.host_id))
+    previous = _previous_packages(ctx, host)
     if previous and found.packages < previous * SHRINK_LIMIT:
         return False, (
             f"package list shrank from {previous} to {found.packages}: findings are not retired by this scan "
@@ -92,51 +98,104 @@ def _gate(ctx: ServiceContext, host: Host, sbom: bytes) -> tuple[bool, str | Non
     return True, None
 
 
-def _scan_tool(ctx: ServiceContext, tool: str, binary: Path, rootfs: Path, host: Host) -> list[dict[str, Any]]:
+def _keys(observations: list[dict[str, Any]]) -> set[tuple[str, str, str]]:
+    return {(o["vulnerability"]["id"], o["package"]["name"], o["package"]["version"]) for o in observations}
+
+
+def _grype_exact(job: _Job, os_name: str, host: Host, observed: list[dict[str, Any]], sbom: Path) -> bool:
+    """Whether Grype re-matching its own SBOM finds exactly what the scan of the files found.
+    Checked once per OS per run (one extra Grype pass); re-matches of an OS that fails it never
+    retire findings. Seen exact on Debian 12, Ubuntu 24.04 and Rocky 9."""
+    if os_name not in job.parity:
+        try:
+            report = os_packages.grype_report(run_command, job.binaries["grype"], f"sbom:{sbom}", job.ctx.home)
+            job.parity[os_name] = _keys(os_packages.grype_observations(report, host.host_id)) == _keys(observed)
+        except _HOST_ERRORS:
+            job.parity[os_name] = False
+    return job.parity[os_name]
+
+
+def _scan_tool(
+    job: _Job, tool: str, host: Host, rootfs: Path, scratch: Path, os_name: str
+) -> tuple[list[dict[str, Any]], bytes | None, bool]:
+    """The tool's observations, the SBOM it adds to the host's inventory (Grype's own), and
+    whether that inventory re-matches exactly (Trivy's report is made from it, so it does)."""
+    home = job.ctx.home
     if tool == "trivy":
-        report = os_packages.trivy_sbom_report(run_command, binary, sbom_path(ctx, host.host_id), ctx.home)
-        return os_packages.trivy_observations(report, host.host_id)
-    report = os_packages.grype_report(run_command, binary, f"dir:{rootfs}", ctx.home)
-    return os_packages.grype_observations(report, host.host_id)
+        report = os_packages.trivy_sbom_report(run_command, job.binaries[tool], scratch / "trivy.cdx.json", home)
+        return os_packages.trivy_observations(report, host.host_id), None, True
+    written = scratch / "grype.cdx.json"
+    report = os_packages.grype_report(run_command, job.binaries[tool], f"dir:{rootfs}", home, sbom_out=written)
+    observed, sbom = os_packages.grype_observations(report, host.host_id), sboms.strip_matches(written.read_bytes())
+    stripped = scratch / "grype.stripped.cdx.json"
+    stripped.write_bytes(sbom)
+    return observed, sbom, _grype_exact(job, os_name, host, observed, stripped)
 
 
-_HOST_ERRORS = (os_packages.ScanError, subprocess.TimeoutExpired, OSError)
+_HOST_ERRORS = (os_packages.ScanError, sboms.SbomError, subprocess.TimeoutExpired, OSError)
 
 
-def _analyse_host(
-    ctx: ServiceContext,
-    host: Host,
-    rootfs: Path,
-    binaries: dict[str, Path],
-    scanners: tuple[str, ...],
-    analysis: _Analysis,
-) -> None:
+def _inventory(
+    job: _Job, host: Host, rootfs: Path, scratch: Path
+) -> tuple[bytes, os_packages.Inventory, bool, str | None]:
+    sbom = os_packages.trivy_sbom(run_command, job.binaries["trivy"], rootfs, job.ctx.home)
+    found = os_packages.inventory(sbom)
+    complete, caveat = _gate(job.ctx, host, found)
+    (scratch / "trivy.cdx.json").write_bytes(sbom)
+    return sbom, found, complete, caveat
+
+
+def _analyse_host(job: _Job, host: Host, rootfs: Path, analysis: _Analysis) -> None:
     identity, database = os_packages.collected(rootfs)
     if not (identity and database):
         missing = "OS identity" if not identity else "package database"
         analysis.rows.append({"host": host.name, "status": "failed", "detail": f"no {missing} found on the host"})
         return
+    scratch = ensure_private_dir(rootfs.parent / f".{rootfs.name}.sboms")  # removed with collected/
     try:
-        sbom = os_packages.trivy_sbom(run_command, binaries["trivy"], rootfs, ctx.home)
-        complete, caveat = _gate(ctx, host, sbom)
-        atomic_write(sbom_path(ctx, host.host_id), sbom)
+        trivy_sbom, found, complete, caveat = _inventory(job, host, rootfs, scratch)
     except _HOST_ERRORS as exc:
         analysis.rows.append({"host": host.name, "status": "failed", "detail": _reason(exc)})
         return
-    counts, problems = {}, [caveat] if caveat else []
-    for tool in scanners:
+    stored, exact, counts, problems = {"trivy": trivy_sbom}, {"trivy": True}, {}, [caveat] if caveat else []
+    for tool in job.scanners:
         try:
-            observed = _scan_tool(ctx, tool, binaries[tool], rootfs, host)
+            observed, sbom, exact[tool] = _scan_tool(job, tool, host, rootfs, scratch, found.os or "")
         except _HOST_ERRORS as exc:
             problems.append(_reason(exc))
             continue
+        stored.update({tool: sbom} if sbom else {})
         analysis.observations[tool] += observed
         analysis.covered[tool].append((host.host_id, host.fqdn or host.name, complete))
         counts[tool] = len(observed)
-    status = "scanned" if len(counts) == len(scanners) and complete else ("partial" if counts else "failed")
+    _store_inventory(job, host, found, complete, stored, exact, problems)
+    status = "scanned" if len(counts) == len(job.scanners) and complete else ("partial" if counts else "failed")
     analysis.rows.append(
         {"host": host.name, "status": status, "detail": "; ".join(problems) or None, "findings": counts}
     )
+
+
+def _store_inventory(
+    job: _Job,
+    host: Host,
+    found: os_packages.Inventory,
+    complete: bool,
+    stored: dict[str, bytes],
+    exact: dict[str, bool],
+    problems: list[str],
+) -> None:
+    name = host.fqdn or host.name
+    record = sboms.HostInventory(
+        host.host_id, name, job.observed_at, job.run_id, found.os or "", found.packages, complete, exact=exact
+    )
+    try:
+        sboms.save(job.ctx.home, record, stored)
+    except (OSError, sboms.SbomError) as exc:
+        problems.append(f"inventory not stored: {_reason(exc)}; the previous one is dropped")
+        try:
+            sboms.forget(job.ctx.home, host.host_id)  # never re-match an inventory this scan replaced
+        except (OSError, sboms.SbomError) as again:
+            problems.append(f"previous inventory not dropped either: {_reason(again)}")
 
 
 def _reason(exc: BaseException) -> str:
@@ -147,32 +206,42 @@ def _reason(exc: BaseException) -> str:
     return str(exc)
 
 
-def _analyse(ctx: ServiceContext, run_dir: Path, hosts: list[Host], scanners: tuple[str, ...]) -> _Analysis:
-    collected = run_dir / "collected"
+def _analyse(ctx: ServiceContext, run_id: str, hosts: list[Host], scanners: tuple[str, ...]) -> _Analysis:
+    collected = ctx.home.runs_dir / run_id / "collected"
     try:
         config = load_posture_config(ctx.home).config
         store = ToolStore(ctx.home, active_lock(ctx), config.tool_store)
-        analysis = _Analysis()
+        observed_at = ctx.now()  # the files were collected by now
+        analysis = _Analysis(observed_at=observed_at)
         with tempfile.TemporaryDirectory(prefix="posture-scan-") as scratch:
             needed = tuple(dict.fromkeys(("trivy", *scanners)))  # trivy always: the SBOM is the inventory
             binaries = {tool: store.materialize(tool, ensure_private_dir(Path(scratch) / tool)) for tool in needed}
+            job = _Job(ctx, run_id, binaries, scanners, observed_at)
             for host in hosts:
-                _analyse_host(ctx, host, collected / host.name, binaries, scanners, analysis)
+                _analyse_host(job, host, collected / host.name, analysis)
         return analysis
     finally:
-        shutil.rmtree(collected, ignore_errors=True)  # package databases are large; the SBOMs stay
+        shutil.rmtree(collected, ignore_errors=True)  # package databases are large; the SBOMs are stored
 
 
-def _ingest(ctx: ServiceContext, run_id: str, analysis: _Analysis, scanners: tuple[str, ...], actor: str) -> dict:
+def _ingest(
+    ctx: ServiceContext,
+    run_id: str,
+    analysis: _Analysis,
+    scanners: tuple[str, ...],
+    actor: str,
+    label: str = "posture scan",
+) -> dict:
     lock, ingested = active_lock(ctx), {}
     for tool in scanners:
         if not analysis.covered[tool]:
             continue
+        observed_at = analysis.observed_at or ctx.now()
         content = os_packages.batch(
-            run_id, tool, lock.tools[tool].version, ctx.now(), analysis.covered[tool], analysis.observations[tool]
+            run_id, tool, lock.tools[tool].version, observed_at, analysis.covered[tool], analysis.observations[tool]
         )
         try:
-            row = ingest_batch(ctx, content, f"posture scan {run_id} ({tool})", actor, sync=False)
+            row = ingest_batch(ctx, content, f"{label} {run_id} ({tool})", actor, sync=False)
         except PostureError as exc:  # the other scanner's batch still counts
             ingested[tool] = {"status": "failed", "counts": {}, "warning": str(exc)}
             continue
@@ -193,12 +262,12 @@ def _standing(ctx: ServiceContext, analysis: _Analysis) -> dict[str, Any]:
     return {"hosts": len(hosts), **active["counts"], "active": active["total"], "conflicts": conflicts["total"]}
 
 
+def _usable_id(host: Host) -> bool:
+    return bool(sboms.SAFE_ID.fullmatch(host.host_id)) and ".." not in host.host_id
+
+
 def _unsafe_ids(hosts: tuple[Host, ...]) -> list[dict[str, Any]]:
-    return [
-        HostResult(h.name, "not_run", "host_id_not_usable").to_dict()
-        for h in hosts
-        if not _SAFE_ID.fullmatch(h.host_id)
-    ]
+    return [HostResult(h.name, "not_run", "host_id_not_usable").to_dict() for h in hosts if not _usable_id(h)]
 
 
 def _collect_and_analyse(
@@ -215,7 +284,7 @@ def _collect_and_analyse(
         shutil.rmtree(run_dir / "collected", ignore_errors=True)
         return outcome, "the run touched hosts outside the selection: nothing it collected is used", rows, _Analysis()
     reached = {r.host for r in outcome.hosts if r.status == "ok"}
-    analysis = _analyse(ctx, run_dir, [h for h in posix if h.name in reached], scanners)
+    analysis = _analyse(ctx, outcome.run_id, [h for h in posix if h.name in reached], scanners)
     return outcome, warning, rows + analysis.rows, analysis
 
 
@@ -239,7 +308,7 @@ def scan(
         if h.is_windows
     ]
     results += _unsafe_ids(runnable)
-    candidates = tuple(h for h in runnable if not h.is_windows and _SAFE_ID.fullmatch(h.host_id))
+    candidates = tuple(h for h in runnable if not h.is_windows and _usable_id(h))
     posix, held = _still_releasable(ctx, selection, candidates, acknowledged)
     results += [r.to_dict() for r in held]
     runs, warnings, ingested, standing = [], [], {}, {}

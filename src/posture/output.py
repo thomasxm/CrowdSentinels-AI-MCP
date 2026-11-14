@@ -296,6 +296,55 @@ def _scan_summary(data: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _sbom_list_table(data: dict[str, Any]) -> str:
+    rows = [
+        (
+            "OK" if i["rematchable"] else "STALE",
+            i["host_name"],
+            i["os"],
+            i["packages"],
+            i["collected_at"][:19],
+            i["age_days"],
+            ",".join(sorted(i["files"])),
+            "yes" if i["complete"] else "no (partial)",
+        )
+        for i in data["inventories"]
+    ]
+    table = _table(("STATE", "HOST", "OS", "PACKAGES", "COLLECTED", "AGE_D", "SBOMS", "COMPLETE"), rows)
+    return "\n".join([table, *(f"problem: {p}" for p in data["problems"])])
+
+
+def _sbom_list_summary(data: dict[str, Any]) -> str:
+    stale = sum(1 for i in data["inventories"] if not i["rematchable"])
+    line = (
+        f"{len(data['inventories'])} stored inventories, {stale} older than {data['max_age_days']} days "
+        "(re-matching skips those: scan them)"
+    )
+    return "\n".join([line, *(f"  problem: {p}" for p in data["problems"])])
+
+
+def _rematch_table(data: dict[str, Any]) -> str:
+    rows = [(r["status"].upper(), r["host"], _scan_counts(r), r.get("detail") or "") for r in data["results"]]
+    table = _table(("RESULT", "HOST", "FINDINGS", "DETAIL"), rows)
+    ingested = "; ".join(f"{t}: {i['status']} ({_counts(i['counts'])})" for t, i in data["ingested"].items())
+    lines = [table, f"ingested: {ingested or 'nothing'}", _standing_line(data)]
+    lines += [f"elasticsearch: {_store_line(data['store'])}", *(f"problem: {p}" for p in data["problems"])]
+    return "\n".join(lines)
+
+
+def _rematch_summary(data: dict[str, Any]) -> str:
+    done = sum(1 for r in data["results"] if r["status"] == "rematched")
+    lines = [
+        f"rematch {data['run_id']}: {done} of {len(data['results'])} inventories re-matched ({', '.join(data['scanners'])})"
+    ]
+    lines += [f"  {tool}: {row['status']}; {_counts(row['counts'])}" for tool, row in data["ingested"].items()]
+    lines.append(f"  {_standing_line(data)}")
+    lines += [
+        f"  [{r['status']}] {r['host']}: {r.get('detail')}" for r in data["results"] if r["status"] != "rematched"
+    ]
+    return "\n".join(lines + [f"  problem: {p}" for p in data["problems"]])
+
+
 def _data_table(data: dict[str, Any]) -> str:
     rows = [
         (
@@ -491,6 +540,8 @@ _RENDERERS: dict[str, dict[str, Renderer]] = {
     "check_access": {"table": _access_table, "summary": _access_summary},
     "scan": {"table": _scan_table, "summary": _scan_summary},
     "data": {"table": _data_table, "summary": _data_summary},
+    "sbom_list": {"table": _sbom_list_table, "summary": _sbom_list_summary},
+    "rematch": {"table": _rematch_table, "summary": _rematch_summary},
     "holds": {"table": _holds_table, "summary": _holds_summary},
     "findings_import": {"table": _findings_import_table, "summary": _findings_import_summary},
     "findings_sync": {"table": _findings_sync_table, "summary": _findings_sync_summary},

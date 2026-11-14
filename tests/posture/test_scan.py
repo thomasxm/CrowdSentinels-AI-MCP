@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -165,6 +166,16 @@ class TestParsers:
         assert seen["GRYPE_DB_AUTO_UPDATE"] == "false" and seen["PATH"] == vulndb.SCANNER_PATH
 
 
+# what `grype -o cyclonedx-json=<file>` writes: components plus its matches (which posture strips)
+GRYPE_CDX = json.dumps(
+    {
+        "bomFormat": "CycloneDX",
+        "components": [{"type": "library", "name": "openssl", "purl": "pkg:rpm/rocky/openssl@3.0.7-1.el9"}],
+        "vulnerabilities": [{"id": "CVE-2026-0001"}],
+    }
+)
+
+
 def _fake_tool(directory: Path, name: str, outputs: dict[str, str], exit_code: int = 0) -> Path:
     """A stand-in scanner binary: records argv and environment, prints outputs[$1] (or [""])."""
     cases = "".join(
@@ -176,6 +187,9 @@ def _fake_tool(directory: Path, name: str, outputs: dict[str, str], exit_code: i
         "#!/bin/sh\n"
         f'printf "%s\\n" "$*" >> "{directory}/{name}.argv"\n'
         f'env >> "{directory}/{name}.env"\n'
+        'for arg in "$@"; do case "$arg" in cyclonedx-json=*)\n'
+        f"  cat > \"${{arg#cyclonedx-json=}}\" <<'POSTURE_EOF'\n{GRYPE_CDX}\nPOSTURE_EOF\n"
+        ";; esac; done\n"
         f"case \"$1\" in\n{cases}  *)\n    cat <<'POSTURE_EOF'\n{default}\nPOSTURE_EOF\n    ;;\nesac\n"
         f"exit {exit_code}\n"
     )
@@ -272,16 +286,16 @@ def analysis_setup(tmp_path):
 
 
 def _analyse(ctx, rootfs, binaries, scanners=("trivy", "grype")):
-    from src.posture.scanning import _analyse_host, _Analysis
+    from src.posture.scanning import _analyse_host, _Analysis, _Job
 
     analysis = _Analysis()
-    _analyse_host(ctx, _host(), rootfs, binaries, scanners, analysis)
+    _analyse_host(_Job(ctx, RUN_ID, binaries, scanners, datetime.now(timezone.utc)), _host(), rootfs, analysis)
     return analysis
 
 
 class TestAnalysis:
     def test_a_host_is_matched_by_both_scanners_and_its_sbom_kept(self, analysis_setup):
-        from src.posture.scanning import sbom_path
+        from src.posture import sboms
 
         ctx, rootfs, tools, scanners = analysis_setup
         analysis = _analyse(ctx, rootfs, scanners())
@@ -290,15 +304,38 @@ class TestAnalysis:
         ]
         assert analysis.covered == {"trivy": [("rocky9", "rocky9", True)], "grype": [("rocky9", "rocky9", True)]}
         trivy_calls = (tools / "trivy.argv").read_text().splitlines()
-        assert (
-            trivy_calls[0].startswith("rootfs --skip-db-update --offline-scan --format cyclonedx")
-            and str(rootfs) in trivy_calls[0]
-        )
-        assert trivy_calls[1].startswith("sbom ") and trivy_calls[1].endswith("rocky9.cdx.json"), "report from the SBOM"
-        assert "dir:" + str(rootfs) in (tools / "grype.argv").read_text()
+        assert trivy_calls[0].startswith("rootfs --skip-db-update --offline-scan --format cyclonedx")
+        assert str(rootfs) in trivy_calls[0]
+        assert trivy_calls[1].startswith("sbom ") and trivy_calls[1].endswith("trivy.cdx.json"), "report from the SBOM"
+        grype_calls = (tools / "grype.argv").read_text().splitlines()
+        assert "dir:" + str(rootfs) in grype_calls[0] and "-o json -o cyclonedx-json=" in grype_calls[0], "one pass"
+        assert grype_calls[1].startswith("sbom:") and len(grype_calls) == 2, "the once-per-OS parity check"
         assert "GRYPE_DB_AUTO_UPDATE=false" in (tools / "grype.env").read_text()
-        saved = sbom_path(ctx, "rocky9")
-        assert json.loads(saved.read_text())["bomFormat"] == "CycloneDX" and (saved.stat().st_mode & 0o777) == 0o600
+        record = sboms.load(ctx.home, "rocky9")
+        assert (record.run_id, record.os, record.packages, record.complete) == (RUN_ID, "rocky 9.8", 88, True)
+        assert record.exact == {"grype": True, "trivy": True} and record.retires("grype")
+        with tempfile.TemporaryDirectory() as into:
+            _, copies = sboms.snapshot(ctx.home, "rocky9", ("trivy", "grype"), Path(into))
+            grype_sbom = json.loads(Path(copies["grype"]).read_text())
+            assert "vulnerabilities" not in grype_sbom and grype_sbom["components"], "matches stripped, inventory kept"
+        trivy_file = sboms.sbom_file(ctx.home, "rocky9", "trivy")
+        assert json.loads(trivy_file.read_text())["bomFormat"] == "CycloneDX"
+        assert (trivy_file.stat().st_mode & 0o777) == 0o600
+
+    def test_an_os_whose_grype_sbom_does_not_rematch_exactly_never_retires(self, analysis_setup):
+        from src.posture import sboms
+
+        ctx, rootfs, tools, scanners = analysis_setup
+        binaries = scanners()
+        fewer = _fixture("grype-rocky9.json")
+        fewer["matches"] = fewer["matches"][:2]
+        binaries["grype"] = _fake_tool(
+            tools, "grype", {"": json.dumps(_fixture("grype-rocky9.json")), "sbom:*": json.dumps(fewer)}
+        )
+        analysis = _analyse(ctx, rootfs, binaries)
+        assert analysis.rows[0]["status"] == "scanned", "the live scan itself is complete"
+        record = sboms.load(ctx.home, "rocky9")
+        assert record.exact == {"grype": False, "trivy": True} and not record.retires("grype")
 
     def test_an_empty_package_list_fails_the_host_and_claims_no_coverage(self, analysis_setup):
         ctx, rootfs, _, scanners = analysis_setup
@@ -364,12 +401,13 @@ class TestAnalysis:
         from src.posture import scanning
         from src.posture.service import ServiceContext
 
-        run_dir = tmp_path / "run"
-        (run_dir / "collected" / "h").mkdir(parents=True)
+        home = PostureHome(tmp_path)
+        collected = home.runs_dir / RUN_ID / "collected"
+        (collected / "h").mkdir(parents=True)
         monkeypatch.setattr(scanning, "load_posture_config", lambda home: (_ for _ in ()).throw(OSError("disk")))
         with pytest.raises(OSError):
-            scanning._analyse(ServiceContext(home=PostureHome(tmp_path)), run_dir, [], ("trivy",))
-        assert not (run_dir / "collected").exists()
+            scanning._analyse(ServiceContext(home=home), RUN_ID, [], ("trivy",))
+        assert not collected.exists()
 
 
 class TestIngest:

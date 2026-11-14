@@ -32,7 +32,7 @@ def register(subparsers: Any, output_parent: argparse.ArgumentParser) -> None:
     posture.set_defaults(func=_print_help(posture))
     commands = posture.add_subparsers(
         dest="posture_command",
-        metavar="{setup,doctor,scope,inventory,check-access,scan,data,holds,findings,tools,token}",
+        metavar="{setup,doctor,scope,inventory,check-access,scan,sbom,data,holds,findings,tools,token}",
     )
 
     _register_setup(commands, output_parent)
@@ -178,6 +178,17 @@ def _register_scan(commands: Any, output_parent: argparse.ArgumentParser) -> Non
     scan.add_argument("--scanner", action="append", choices=["trivy", "grype"], help="(repeatable; default both)")
     scan.add_argument("--ack-hold", action="append", default=[], metavar="INVESTIGATION_ID", help="as for check-access")
     scan.set_defaults(func=_cmd_scan)
+    sbom = commands.add_parser("sbom", help="Stored host inventories (SBOMs) and re-matching them")
+    sbom.set_defaults(func=_print_help(sbom))
+    sbom_sub = sbom.add_subparsers(dest="sbom_command", metavar="{list,rematch}")
+    listing = sbom_sub.add_parser("list", parents=[output_parent], help="Stored inventories, their age and OS")
+    listing.set_defaults(func=_cmd_sbom_list)
+    rematch = sbom_sub.add_parser(
+        "rematch", parents=[output_parent], help="Re-match stored inventories against today's data (no host login)"
+    )
+    rematch.add_argument("--host", action="append", default=[], metavar="NAME", help="(repeatable; default all)")
+    rematch.add_argument("--scanner", action="append", choices=["trivy", "grype"], help="(repeatable; default both)")
+    rematch.set_defaults(func=_cmd_sbom_rematch)
     data = commands.add_parser("data", help="Vulnerability databases scans match against")
     data.set_defaults(func=_print_help(data))
     sub = data.add_subparsers(dest="data_command", metavar="{status,refresh}")
@@ -209,6 +220,27 @@ def _all_scanned(data: dict[str, Any]) -> bool:
     """Exit 0 only when hosts were selected and every one was fully scanned (nothing refused)."""
     results = data["results"]
     return bool(results) and not data.get("refused") and all(r["status"] == "scanned" for r in results)
+
+
+def _rematch() -> Any:
+    from src.posture import rematch  # imported only when used
+
+    return rematch
+
+
+def _cmd_sbom_list(args: argparse.Namespace) -> int:
+    return _run(args, "sbom_list", lambda _svc, ctx: _rematch().sbom_list(ctx), lambda data: not data["problems"])
+
+
+def _all_rematched(data: dict[str, Any]) -> bool:
+    return bool(data["results"]) and not data["problems"] and all(r["status"] == "rematched" for r in data["results"])
+
+
+def _cmd_sbom_rematch(args: argparse.Namespace) -> int:
+    actor = _actor()
+    hosts = tuple(args.host)
+    scanners = tuple(dict.fromkeys(args.scanner or ["trivy", "grype"]))
+    return _run(args, "rematch", lambda _svc, ctx: _rematch().rematch(ctx, actor, hosts, scanners), _all_rematched)
 
 
 def _cmd_data_status(args: argparse.Namespace) -> int:

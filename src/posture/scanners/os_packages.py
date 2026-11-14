@@ -154,9 +154,13 @@ def trivy_sbom_report(run: Runner, binary: Path, sbom: Path, home: PostureHome) 
     return report
 
 
-def grype_report(run: Runner, binary: Path, target: str, home: PostureHome) -> dict[str, Any]:
-    """`target`: `dir:<rootfs>` or `sbom:<file>`."""
-    report = _run_json(run, [str(binary), target, "-o", "json", "-q"], home, "grype")
+def grype_report(
+    run: Runner, binary: Path, target: str, home: PostureHome, sbom_out: Path | None = None
+) -> dict[str, Any]:
+    """`target`: `dir:<rootfs>` or `sbom:<file>`. `sbom_out`: also write Grype's own CycloneDX
+    there (same pass), which re-matches as fully as the files did."""
+    outputs = ["-o", "json"] + (["-o", f"cyclonedx-json={sbom_out}"] if sbom_out else [])
+    report = _run_json(run, [str(binary), target, *outputs, "-q"], home, "grype")
     if not (report.get("distro") or {}).get("name"):
         raise ScanError("grype did not recognise the OS")  # it would match nothing, which is not "fixed"
     return report

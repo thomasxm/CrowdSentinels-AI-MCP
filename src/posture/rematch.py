@@ -1,0 +1,178 @@
+"""`posture sbom list|rematch`: findings from stored host inventories against today's
+vulnerability data, without logging in to any host (plan §13.4, §17.7 rematch timer).
+
+Each scanner re-matches its own SBOM (src/posture/sboms.py): Trivy's report is made from its SBOM
+during the scan, and Grype's is checked once per OS per scan (`exact`), so a re-match finds what
+a scan would, plus whatever the data learnt since. A re-match is ingested as an observation made
+when the inventory was collected (`collected_at`, which is also the scan's observed_at), never as
+a new sighting of the host: `last_seen` does not move, a newer scan always wins (an older batch is
+refused, not merged), and new CVEs on old packages appear with the time those packages were seen.
+Findings are retired only for inventories whose scan was complete and whose re-match is exact.
+
+Inventories older than `data_sources.sbom_max_age_days`, or whose files no longer match their
+record, are not used: those hosts need a new scan. Nothing here contacts a host, and nothing is
+claimed about the host's present state, so neither the scope nor IR holds are consulted.
+"""
+
+from __future__ import annotations
+
+import subprocess
+import tempfile
+from dataclasses import dataclass, field
+from datetime import timedelta
+from pathlib import Path
+from typing import Any
+
+from src.posture import sboms
+from src.posture.config.loader import load_posture_config
+from src.posture.data.vulndb import SCANNER_TOOLS
+from src.posture.home import ensure_private_dir
+from src.posture.scanners import os_packages
+from src.posture.scanning import _Analysis, _ingest, _reason, _standing, _vulndb
+from src.posture.service import ServiceContext, _new_run_id, _store_sync, active_lock
+from src.posture.setup.engine import run_command
+from src.posture.toolstore.store import ToolStore
+
+LABEL = "posture sbom rematch"
+_ERRORS = (os_packages.ScanError, sboms.SbomError, subprocess.TimeoutExpired, OSError)
+
+
+@dataclass
+class _Rematch:
+    by_run: dict[str, _Analysis] = field(default_factory=dict)  # the scan run that collected -> its re-match
+    rows: list[dict[str, Any]] = field(default_factory=list)
+
+
+def _max_age(ctx: ServiceContext) -> timedelta:
+    return timedelta(days=load_posture_config(ctx.home).config.data_sources.sbom_max_age_days)
+
+
+def sbom_list(ctx: ServiceContext) -> dict[str, Any]:
+    """Stored inventories: what each host's findings are re-matched from."""
+    records, problems = sboms.all_records(ctx.home)
+    now, limit = ctx.now(), _max_age(ctx)
+    rows = [
+        {
+            **record.to_dict(),
+            "age_days": round((now - record.collected_at).total_seconds() / 86400, 1),
+            "rematchable": now - record.collected_at <= limit,
+        }
+        for record in records
+    ]
+    return {"inventories": rows, "problems": problems, "max_age_days": limit.days}
+
+
+def _select(records: list[sboms.HostInventory], hosts: tuple[str, ...]) -> tuple[list[str], list[str]]:
+    wanted = {h.lower() for h in hosts}
+    chosen = [r for r in records if not wanted or r.host_id.lower() in wanted or r.host_name.lower() in wanted]
+    found = {r.host_id.lower() for r in chosen} | {r.host_name.lower() for r in chosen}
+    return [r.host_id for r in chosen], sorted(wanted - found)
+
+
+def _match(binary: Path, tool: str, sbom: Path, record: sboms.HostInventory, ctx: ServiceContext) -> list[dict]:
+    if tool == "trivy":
+        report = os_packages.trivy_sbom_report(run_command, binary, sbom, ctx.home)
+        return os_packages.trivy_observations(report, record.host_id)
+    report = os_packages.grype_report(run_command, binary, f"sbom:{sbom}", ctx.home)
+    return os_packages.grype_observations(report, record.host_id)
+
+
+def _caveats(record: sboms.HostInventory, tools: list[str]) -> list[str]:
+    if not record.complete:
+        return ["the stored scan was partial: nothing is retired"]
+    return [
+        f"{t}: re-match not proven exact for {record.os}: nothing is retired" for t in tools if not record.exact.get(t)
+    ]
+
+
+def _rematch_host(
+    ctx: ServiceContext, host_id: str, binaries: dict[str, Path], limit: timedelta, scratch: Path, work: _Rematch
+) -> None:
+    try:
+        record, copies = sboms.snapshot(ctx.home, host_id, tuple(binaries), scratch)
+    except _ERRORS as exc:
+        work.rows.append({"host": host_id, "status": "failed", "detail": _reason(exc)})
+        return
+    age = ctx.now() - record.collected_at
+    if age > limit:
+        detail = f"inventory is {age.days} days old (limit {limit.days}): scan the host again"
+        work.rows.append({"host": record.host_name, "status": "stale_inventory", "detail": detail})
+        return
+    analysis = work.by_run.setdefault(record.run_id, _Analysis(observed_at=record.collected_at))
+    counts, problems = {}, _caveats(record, list(binaries))
+    for tool, binary in binaries.items():
+        copy = copies[tool]
+        try:
+            if isinstance(copy, str):
+                raise sboms.SbomError(copy)
+            observed = _match(binary, tool, copy, record, ctx)
+        except _ERRORS as exc:
+            problems.append(_reason(exc))
+            continue
+        analysis.observations[tool] += observed
+        analysis.covered[tool].append((record.host_id, record.host_name, record.retires(tool)))
+        counts[tool] = len(observed)
+    retiring = all(record.retires(tool) for tool in binaries)
+    status = "rematched" if len(counts) == len(binaries) and retiring else ("partial" if counts else "failed")
+    work.rows.append(
+        {"host": record.host_name, "status": status, "detail": "; ".join(problems) or None, "findings": counts}
+    )
+
+
+def _merge(results: list[dict[str, Any]]) -> dict[str, Any]:
+    """One summary per scanner across the per-run batches."""
+    merged: dict[str, Any] = {}
+    for result in results:
+        for tool, row in result.items():
+            entry = merged.setdefault(tool, {"status": "ingested", "counts": {}, "warning": None, "batches": 0})
+            entry["batches"] += 1
+            for key, value in row["counts"].items():
+                entry["counts"][key] = entry["counts"].get(key, 0) + value
+            if row["status"] == "failed":
+                entry["status"] = "partial" if entry["batches"] > 1 or len(results) > 1 else "failed"
+            entry["warning"] = "; ".join(w for w in (entry["warning"], row["warning"]) if w) or None
+    return merged
+
+
+def _ingest_all(ctx: ServiceContext, work: _Rematch, scanners: tuple[str, ...], actor: str) -> tuple[dict, list[str]]:
+    runs, results = [], []
+    for analysis in work.by_run.values():
+        run_id = _new_run_id(ctx)
+        runs.append(run_id)
+        results.append(_ingest(ctx, run_id, analysis, scanners, actor, LABEL))
+    return _merge(results), runs
+
+
+def rematch(
+    ctx: ServiceContext, actor: str, hosts: tuple[str, ...] = (), scanners: tuple[str, ...] = SCANNER_TOOLS
+) -> dict[str, Any]:
+    """Re-match stored inventories (all, or the named hosts) and ingest the findings."""
+    _vulndb(ctx).require_fresh(run_command, ctx.now(), scanners)
+    records, problems = sboms.all_records(ctx.home)
+    chosen, unknown = _select(records, hosts)
+    work = _Rematch()
+    if chosen:
+        store = ToolStore(ctx.home, active_lock(ctx), load_posture_config(ctx.home).config.tool_store)
+        limit = _max_age(ctx)
+        with tempfile.TemporaryDirectory(prefix="posture-rematch-") as scratch:
+            binaries = {tool: store.materialize(tool, ensure_private_dir(Path(scratch) / tool)) for tool in scanners}
+            copies = ensure_private_dir(Path(scratch) / "sboms")
+            for host_id in chosen:
+                _rematch_host(ctx, host_id, binaries, limit, copies, work)
+    work.rows += [
+        {"host": name, "status": "not_found", "detail": "no stored inventory: scan the host"} for name in unknown
+    ]
+    ingested, runs = _ingest_all(ctx, work, scanners, actor)
+    covered = _Analysis()
+    for analysis in work.by_run.values():
+        for tool in scanners:
+            covered.covered[tool] += analysis.covered[tool]
+    return {
+        "run_id": ", ".join(runs) or "-",
+        "scanners": list(scanners),
+        "results": sorted(work.rows, key=lambda r: r["host"]),
+        "ingested": ingested,
+        "standing": _standing(ctx, covered) if ingested else {},
+        "store": _store_sync(ctx, actor) if ingested else {"status": "nothing to send"},
+        "problems": problems,
+    }
