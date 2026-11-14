@@ -44,6 +44,13 @@ COLLECTIONS: dict[str, dict] = {
     "ansible.windows": {"version": "3.9.2", "license": "GPL-3.0-or-later"},
 }
 
+# The execution environment's base image. Its Python must match the one the hash-pinned EE
+# requirements are resolved for (src/posture/setup/requirements-ee.lock.txt).
+EE = {"image": "docker.io/library/python", "tag": "3.13-slim-bookworm", "python": "3.13"}
+DOCKER_TOKEN = "https://auth.docker.io/token?service=registry.docker.io&scope=repository:{repo}:pull"
+DOCKER_MANIFEST = "https://registry-1.docker.io/v2/{repo}/manifests/{tag}"
+INDEX_TYPES = "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json"
+
 TOOLS: dict[str, dict] = {
     "trivy": {
         "repo": "aquasecurity/trivy",
@@ -174,11 +181,28 @@ def _tool_entry(spec: dict) -> dict:
     }
 
 
+def _ee_entry(spec: dict) -> dict:
+    """The multi-platform index digest the registry serves for the tag, read over HTTPS."""
+    repo = spec["image"].removeprefix("docker.io/")
+    token = json.loads(_fetch(DOCKER_TOKEN.format(repo=repo), MAX_METADATA_BYTES))["token"]
+    request = urllib.request.Request(
+        DOCKER_MANIFEST.format(repo=repo, tag=spec["tag"]),
+        method="HEAD",
+        headers={"Authorization": f"Bearer {token}", "Accept": INDEX_TYPES, "User-Agent": USER_AGENT},
+    )
+    with urllib.request.urlopen(request, timeout=60) as response:  # noqa: S310 - https only
+        digest = response.headers["Docker-Content-Digest"]
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest or ""):
+        raise SystemExit(f"no digest for {spec['image']}:{spec['tag']}")
+    return {"base_image": spec["image"], "base_tag": spec["tag"], "base_digest": digest, "python": spec["python"]}
+
+
 def generate() -> str:
     lock = {
         "lock_version": 1,
         "tools": {tool_id: _tool_entry(spec) for tool_id, spec in TOOLS.items()},
         "collections": {name: _collection_entry(name, spec) for name, spec in COLLECTIONS.items()},
+        "ee": _ee_entry(EE),
     }
     Lockfile.model_validate(lock)  # the same schema posture enforces when it loads the file
     return HEADER + yaml.safe_dump(lock, sort_keys=False)

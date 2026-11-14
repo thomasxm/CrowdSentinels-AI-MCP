@@ -106,7 +106,7 @@ def system(tmp_path, monkeypatch):
             check=check,
             actor="root@controller",
             run=accounts.run,
-            which=lambda name: f"/usr/bin/{name}",
+            which=lambda name: None if name == "podman" else f"/usr/bin/{name}",  # podman: TestSubordinateIds
             lock_request=lock_request,
         )
 
@@ -643,3 +643,46 @@ def test_system_service_refuses_files_its_sandbox_cannot_read(system):
     assert (
         step["status"] == "failed" and "/home/alice/c.pem" in step["detail"] and "/etc/crowdsentinel" in step["detail"]
     )
+
+
+class TestSubordinateIds:
+    def test_free_ranges_never_overlap_existing_ones(self, tmp_path):
+        subuid, subgid = tmp_path / "subuid", tmp_path / "subgid"
+        subuid.write_text("kali:100000:65536\nbob:165536:65536\n")
+        subgid.write_text("kali:100000:65536\nweird:900000:10\n")
+        assert system_mode.free_subid_start((subuid, subgid)) == 917504  # past 900010, 65536-aligned
+        assert system_mode.free_subid_start((tmp_path / "none",)) == 131072
+        assert system_mode.free_subid_start((tmp_path / "none",), known_ids=[200000]) == 262144, "never over a real id"
+
+    def test_the_account_gets_ids_when_podman_is_installed(self, system, tmp_path, monkeypatch):
+        monkeypatch.setattr(system_mode, "known_ids", lambda: [1000, 65534])
+        layout = dataclasses.replace(system.layout, subuid_file=tmp_path / "subuid", subgid_file=tmp_path / "subgid")
+        settings = dataclasses.replace(system.ctx().settings, layout=layout)
+
+        def run(argv, **kwargs):
+            if Path(argv[0]).name == "usermod" and "--add-subuids" in argv:
+                system.accounts.calls.append(["usermod", *argv[1:]])
+                start, end = (int(n) for n in argv[2].split("-"))
+                for path in (layout.subuid_file, layout.subgid_file):
+                    path.write_text(f"{argv[-1]}:{start}:{end - start + 1}\n")
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            return system.accounts.run(argv, **kwargs)
+
+        ctx = SetupContext.create(settings, check=False, actor="root", run=run, which=lambda n: f"/usr/bin/{n}")
+        report = run_setup(ctx, SYSTEM_STEPS, only=frozenset({"service_account"}), skip=frozenset({"preflight"}))
+        step = _step(report, "service_account")
+        change = next((c for c in step["changes"] if c["action"] == "add_subids"), None)
+        assert change and change["detail"].startswith("131072-196607 "), step
+        usermod = next(call for call in system.accounts.calls if call[0] == "usermod" and "--add-subuids" in call)
+        assert usermod[1:] == ["--add-subuids", "131072-196607", "--add-subgids", "131072-196607", "crowdsentinel"]
+
+    def test_no_ids_when_the_ee_is_off_or_podman_absent(self, system, tmp_path):
+        layout = dataclasses.replace(system.layout, subuid_file=tmp_path / "subuid", subgid_file=tmp_path / "subgid")
+        for posture, which in (
+            ({"ee": {"mode": "off"}}, lambda n: f"/usr/bin/{n}"),
+            ({}, lambda n: None if n == "podman" else f"/usr/bin/{n}"),
+        ):
+            settings = dataclasses.replace(system.ctx(**posture).settings, layout=layout)
+            ctx = SetupContext.create(settings, check=True, actor="root", run=system.accounts.run, which=which)
+            report = run_setup(ctx, SYSTEM_STEPS, only=frozenset({"service_account"}), skip=frozenset({"preflight"}))
+            assert not any(c["action"] == "add_subids" for c in _step(report, "service_account")["changes"])

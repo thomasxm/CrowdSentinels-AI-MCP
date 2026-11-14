@@ -367,7 +367,7 @@ class TestSecondReviewFixes:
 
         ctx = _home(posture_home, tmp_path, write_yaml, make_scope, {"controller": _local("127.0.0.1")})
 
-        def broken(_request, _home):
+        def broken(_request, _home, _ee=None):
             raise RuntimeError("ansible-runner exploded\nwith detail")
 
         monkeypatch.setattr(service, "run_playbook", broken)

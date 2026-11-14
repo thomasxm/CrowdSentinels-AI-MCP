@@ -184,8 +184,19 @@ class InventoryConfig(_Strict):
     timeout_seconds: int = Field(default=120, ge=5, le=3600)
 
 
+class EeConfig(_Strict):
+    """Run playbooks in the execution environment image (src/posture/ee.py). `auto`: whenever
+    rootless podman is installed; `on`: always (setup and runs fail without a runtime); `off`:
+    in-process, as before. Docker is used only when `runtime: docker` is named."""
+
+    mode: Literal["auto", "on", "off"] = "auto"
+    runtime: Literal["auto", "podman", "docker"] = "auto"
+    network: Literal["bridge", "host"] = "bridge"  # host: targets on the controller's loopback (labs)
+
+
 class AnsibleRunnerConfig(_Strict):
     forks: int | None = Field(default=None, ge=1)  # None = Ansible's own default
+    ee: EeConfig = Field(default_factory=EeConfig)
     job_timeout_seconds: int = Field(default=3600, ge=30, le=86400)  # whole run
     idle_timeout_seconds: int = Field(default=600, ge=30, le=86400)  # no output for this long = hung
 

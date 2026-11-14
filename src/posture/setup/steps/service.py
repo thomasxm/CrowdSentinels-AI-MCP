@@ -42,6 +42,10 @@ from src.version import __version__
 
 UNIT = "crowdsentinel-posture.service"
 _UNIT_SAFE = re.compile(r"[A-Za-z0-9/._+-]+")  # paths written into unit files: no spaces, %, quotes
+# NoNewPrivileges stays on: the HTTP server never runs playbooks. Spike S16 (2026-11-14, Ubuntu
+# 22.04, podman 3.4): a cold rootless podman start needs the setuid newuidmap, which
+# NoNewPrivileges=yes blocks ("cannot setup namespace using newuidmap"); a unit that runs
+# execution-environment playbooks itself must set NoNewPrivileges=no and keep the rest.
 SANDBOX = (
     "UMask=0077",
     "NoNewPrivileges=yes",

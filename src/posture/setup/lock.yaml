@@ -64,3 +64,8 @@ collections:
     sha256: d1452eb1fa6b55ec75a81be32daa08e9ab0d5086dc3ad5ec8687e3a80b366422
     manifest_sha256: 20d18146ecd262cdaf57323e272d6bc8dd0d95fdaa483507082013b141797a82
     requires_ansible: '>=2.16.0'
+ee:
+  base_image: docker.io/library/python
+  base_tag: 3.13-slim-bookworm
+  base_digest: sha256:a5a7017efc5969e00ae2b91c8eb0631049a569652aa4ffc4501769049ae45c72
+  python: '3.13'

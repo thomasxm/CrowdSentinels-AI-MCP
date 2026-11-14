@@ -15,11 +15,14 @@ from __future__ import annotations
 import json
 import os
 import re
-from collections.abc import Mapping
+import shutil
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from src.posture.ee import COLLECTIONS_IN_IMAGE, SSH_IN_IMAGE, inventory_mounts, mount_path, run_mounts
 from src.posture.executors.settings import enforced_extravars, run_envvars
 from src.posture.home import PostureHome, ensure_private_dir
 from src.posture.tooling import ansible_tool
@@ -43,6 +46,16 @@ class RunRequest:
     idle_timeout: int
     forks: int | None = None
     pins: Mapping[str, Mapping[str, str]] = field(default_factory=dict)  # name -> {target, connection}
+
+
+@dataclass(frozen=True)
+class EeRun:
+    """Run inside the execution environment image (src/posture/ee.py) with this runtime."""
+
+    runtime: str  # the absolute path that was vetted; ansible-runner is given its name (see _engine_path)
+    image: str  # the image id (immutable), never a tag
+    network: str = "bridge"
+    env: Mapping[str, str] = field(default_factory=dict)  # for the engine (posture's containers.conf)
 
 
 @dataclass(frozen=True)
@@ -125,10 +138,10 @@ def _validate(request: RunRequest) -> None:
         raise ValueError("every host needs exactly one scope pin")
 
 
-def run_playbook(request: RunRequest, home: PostureHome) -> RunOutcome:
+def run_playbook(request: RunRequest, home: PostureHome, ee: EeRun | None = None) -> RunOutcome:
     """Run one built-in playbook against exactly `request.hosts`. Blocking; returns the outcome."""
     _validate(request)
-    if ansible_tool("ansible-playbook") is None:
+    if ee is None and ansible_tool("ansible-playbook") is None:
         raise RuntimeError("ansible-playbook not found in posture's environment or on PATH")
     import ansible_runner  # heavy import, only when a run actually happens
 
@@ -137,7 +150,10 @@ def run_playbook(request: RunRequest, home: PostureHome) -> RunOutcome:
     managed_cfg = home.ansible_config if home.ansible_config.is_file() else None
     optional = {"forks": request.forks} if request.forks else {}
     try:
-        runner = _invoke(ansible_runner, request, home, data_dir, managed_cfg, optional)
+        if ee is not None:
+            optional = {**optional, **_ee_options(request, home, data_dir, ee)}
+        with _engine_path(ee):
+            runner = _invoke(ansible_runner, request, home, data_dir, managed_cfg, optional, ee)
     finally:
         _scrub_artifacts(data_dir)
     if not isinstance(runner, ansible_runner.Runner):  # streaming modes (Transmitter/Worker/...) are never used
@@ -155,22 +171,74 @@ def run_playbook(request: RunRequest, home: PostureHome) -> RunOutcome:
     )
 
 
-def _invoke(ansible_runner: Any, request: RunRequest, home: PostureHome, data_dir: Path, managed_cfg, optional) -> Any:
+@contextmanager
+def _engine_path(ee: EeRun | None) -> Iterator[None]:
+    """ansible-runner starts the engine by name (that is how it recognises container mode), found
+    on this process's PATH: put the vetted binary's directory first for the run."""
+    if ee is None:
+        yield
+        return
+    previous = os.environ.get("PATH", "")
+    os.environ["PATH"] = os.pathsep.join([str(Path(ee.runtime).parent), previous])
+    try:
+        yield
+    finally:
+        os.environ["PATH"] = previous
+
+
+def _ee_options(request: RunRequest, home: PostureHome, data_dir: Path, ee: EeRun) -> dict[str, Any]:
+    """ansible-runner's container mode: the run directory at /runner, the playbooks and run
+    settings read-only (an inventory script running in the container cannot rewrite what runs),
+    everything else read-only at its own path, no capabilities, never a pull."""
+    project = ensure_private_dir(data_dir / "project")
+    for playbook in PLAYBOOK_DIR.glob("*.yml"):
+        shutil.copyfile(playbook, project / playbook.name)
+        os.chmod(project / playbook.name, 0o444)
+    settings_dir = ensure_private_dir(data_dir / "env")  # ansible-runner writes extravars here before starting
+    read_only = [f"{mount_path(project)}:/runner/project:ro", f"{mount_path(settings_dir)}:/runner/env:ro"]
+    return {
+        "process_isolation": True,
+        "process_isolation_executable": Path(ee.runtime).name,  # ansible-runner recognises containers by name
+        "container_image": ee.image,
+        "container_volume_mounts": [
+            *read_only,
+            *run_mounts(home),
+            *inventory_mounts(request.sources, data_dir / "inventory"),
+        ],
+        "container_options": [
+            f"--network={ee.network}",
+            "--cap-drop=ALL",
+            "--security-opt=no-new-privileges",
+            "--pull=never",
+        ],
+    }
+
+
+def _invoke(
+    ansible_runner: Any, request: RunRequest, home: PostureHome, data_dir: Path, managed_cfg, optional, ee=None
+) -> Any:
     """ansible-runner finds `ansible-playbook` through the run's PATH, which puts posture's own
-    environment first (tooling.py). Its `binary=` option is not used: it switches to raw mode."""
+    environment first (tooling.py). Its `binary=` option is not used: it switches to raw mode.
+    In the execution environment the image's own ansible, collections and ssh are used."""
+    envvars = run_envvars(home.known_hosts, managed_cfg, ansible_env(home))
+    extravars = {**enforced_extravars(home.known_hosts), "posture_pins": {k: dict(v) for k, v in request.pins.items()}}
+    location = {"project_dir": str(PLAYBOOK_DIR)}
+    if ee is not None:
+        envvars = {k: v for k, v in envvars.items() if k not in {"PATH", "ANSIBLE_COLLECTIONS_PATHS"}}
+        envvars |= {"ANSIBLE_COLLECTIONS_PATH": COLLECTIONS_IN_IMAGE, "ANSIBLE_LOCAL_TEMP": "/runner/.ansible-tmp"}
+        envvars |= dict(ee.env)  # read by the engine ansible-runner starts
+        extravars["ansible_ssh_executable"] = SSH_IN_IMAGE
+        location = {}  # <run dir>/project, mounted at /runner/project
     return ansible_runner.run(
         private_data_dir=str(data_dir),
-        project_dir=str(PLAYBOOK_DIR),
         playbook=request.playbook,
         inventory=list(request.sources),
         limit=",".join(request.hosts),
-        extravars={
-            **enforced_extravars(home.known_hosts),
-            "posture_pins": {k: dict(v) for k, v in request.pins.items()},
-        },
-        envvars=run_envvars(home.known_hosts, managed_cfg, ansible_env(home)),
+        extravars=extravars,
+        envvars=envvars,
         settings={"job_timeout": request.job_timeout, "idle_timeout": request.idle_timeout},
         quiet=True,
+        **location,
         **optional,
     )
 

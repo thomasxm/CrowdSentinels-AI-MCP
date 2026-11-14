@@ -6,6 +6,7 @@ import hashlib
 import importlib.metadata
 import importlib.util
 import os
+import shutil
 import sqlite3
 import stat
 import sys
@@ -382,12 +383,46 @@ def _service(ctx: ServiceContext) -> Check:
     )
 
 
+def _execution_environment(ctx: ServiceContext) -> Check:
+    from src.posture import ee
+    from src.posture.setup.engine import run_command
+
+    name = "execution_environment"
+    try:
+        config = load_posture_config(ctx.home).config.executor.ansible_runner.ee
+        choice = ee.resolve(config, shutil.which)
+        recorded = ee.builds(read_entries(ctx.home.ledger_file)) if ctx.home.ledger_file.exists() else []
+        if not choice.enabled:
+            if config.mode == "auto" and recorded:
+                return Check(name, FAIL, "podman is gone but runs used the execution environment here: runs refuse")
+            return Check(name, OK if config.mode == "off" else WARN, choice.reason)
+        if choice.runtime is None:
+            return Check(name, FAIL, "ee.mode is on, but no container runtime is installed")
+        target = ee.expected(_lock(ctx))
+        env = ee.runtime_env(choice.runtime, ctx.home, run_command)
+        check = ee.verify_image(run_command, choice.runtime, target.reference, target.digest, recorded, env)
+    except (ConfigError, GenerationError, LedgerError) as exc:
+        return Check(name, FAIL, str(exc))
+    if check.state == "missing":  # like a tool not installed yet: runs refuse until setup builds it
+        return Check(name, WARN, f"{check.detail} yet (`crowdsentinel posture setup`)")
+    if check.state != "ok":
+        return Check(name, FAIL, f"{check.detail}: rebuild it with `crowdsentinel posture setup`")
+    if Path(choice.runtime).name == "docker":
+        return Check(
+            name,
+            WARN,
+            f"playbooks run in {check.detail} with docker, whose access is root-equivalent; prefer rootless podman",
+        )
+    return Check(name, OK, f"playbooks run in {check.detail} ({choice.reason})")
+
+
 CHECKS: tuple[Callable[[ServiceContext], Check], ...] = (
     _python,
     _posture_extra,
     _ansible_core,
     _ansible_inventory,
     _ansible_collections,
+    _execution_environment,
     _windows_transport,
     _home,
     _posture_config,

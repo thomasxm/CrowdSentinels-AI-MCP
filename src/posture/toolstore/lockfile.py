@@ -167,10 +167,25 @@ class Collection(_Strict):
         return self.url.rsplit("/", 1)[-1]
 
 
+class ExecutionEnvironment(_Strict):
+    """The execution environment's base image, pinned by digest (plan §17.6 step 10). The tag is
+    documentation only: images are always pulled and checked by digest, never by tag."""
+
+    base_image: str = Field(pattern=r"^[a-z0-9.-]+(?::[0-9]+)?(?:/[a-z0-9._-]+)+$")
+    base_tag: str = Field(pattern=r"^[A-Za-z0-9._-]{1,128}$")
+    base_digest: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
+    python: str = Field(pattern=r"^3\.[0-9]{1,2}$")  # the requirements are resolved for this Python
+
+    @property
+    def reference(self) -> str:
+        return f"{self.base_image}@{self.base_digest}"
+
+
 class Lockfile(_Strict):
     lock_version: Literal[1]
     tools: dict[str, Tool]
     collections: dict[str, Collection] = Field(default_factory=dict)
+    ee: ExecutionEnvironment | None = None
 
     @field_validator("collections")
     @classmethod

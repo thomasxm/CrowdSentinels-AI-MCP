@@ -110,6 +110,14 @@ class ServiceAnswers(_Strict):
     auth: ServiceAuthAnswers = Field(default_factory=ServiceAuthAnswers)
 
 
+class EeAnswers(_Strict):
+    """posture.yaml `executor.ansible_runner.ee` (src/posture/ee.py)."""
+
+    mode: Literal["auto", "on", "off"] | None = None
+    runtime: Literal["auto", "podman", "docker"] | None = None
+    network: Literal["bridge", "host"] | None = None
+
+
 class PostureAnswers(_Strict):
     home: str | None = None
     scope_file: str | None = None
@@ -119,6 +127,7 @@ class PostureAnswers(_Strict):
     tools: ToolsAnswers = Field(default_factory=ToolsAnswers)
     store: StoreAnswers = Field(default_factory=StoreAnswers)
     service: ServiceAnswers = Field(default_factory=ServiceAnswers)
+    ee: EeAnswers = Field(default_factory=EeAnswers)
     mcp_clients: tuple[Literal["claude-code", "claude-desktop", "none"], ...] | None = None
 
 
@@ -193,7 +202,12 @@ def _overrides(answers: Answers, base: Path) -> tuple[tuple[tuple[str, ...], Any
         wanted.append((("tool_store", "mirror"), posture.tools.mirror))
     if answers.network.ca_bundle is not None:
         wanted.append((("tool_store", "ca_bundle"), str(_path(answers.network.ca_bundle, base))))
-    return tuple(wanted) + _store_overrides(posture.store, base) + _service_overrides(posture.service, base)
+    ee = tuple(
+        (("executor", "ansible_runner", "ee", key), value)
+        for key, value in posture.ee.model_dump().items()
+        if value is not None
+    )
+    return tuple(wanted) + _store_overrides(posture.store, base) + _service_overrides(posture.service, base) + ee
 
 
 def _service_overrides(service: ServiceAnswers, base: Path) -> tuple[tuple[tuple[str, ...], Any], ...]:
@@ -329,6 +343,9 @@ def delegated_answers(settings: Settings) -> str:
     service = _delegated_service(overrides)
     if service:
         posture["service"] = service
+    ee = {key[-1]: value for key, value in overrides.items() if key[:3] == ("executor", "ansible_runner", "ee")}
+    if ee:
+        posture["ee"] = ee
     if ("inventory", "sources") in overrides:
         posture["inventory_sources"] = list(overrides[("inventory", "sources")])
     if ("remediation", "enabled") in overrides:

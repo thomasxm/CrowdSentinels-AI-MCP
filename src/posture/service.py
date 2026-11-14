@@ -8,6 +8,7 @@ import logging
 import os
 import re
 import secrets
+import shutil
 import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -16,14 +17,14 @@ from pathlib import Path
 from typing import Any
 
 from src.posture.config.loader import load_posture_config, parse_scope, read_limited
-from src.posture.config.models import PostureConfig, ScopeFile
+from src.posture.config.models import AnsibleRunnerConfig, PostureConfig, ScopeFile
 from src.posture.doctor import run_doctor
 from src.posture.errors import ConfigError, ExecutorError, FindingsError, HoldsError, LedgerError, PostureError
 from src.posture.executors import collections as executor_collections
 from src.posture.executors import eligibility
 from src.posture.executors.collections import WINDOWS_COLLECTION
 from src.posture.executors.limits import group_names
-from src.posture.executors.runner import PLAYBOOK_DIR, HostResult, RunOutcome, RunRequest, run_playbook
+from src.posture.executors.runner import PLAYBOOK_DIR, EeRun, HostResult, RunOutcome, RunRequest, run_playbook
 from src.posture.findings.models import LAYERS, MAX_BATCH_BYTES, SEVERITIES, STATES, parse_batch
 from src.posture.findings.store import Filters, FindingsStore, ts
 from src.posture.generations import active_lockfile
@@ -311,6 +312,32 @@ def _acknowledged(selection: Selection, hosts: tuple[Host, ...]) -> dict[str, li
     return {h.name: by_host[h.name] for h in hosts if h.name in by_host}
 
 
+def _ee_run(ctx: ServiceContext, settings: AnsibleRunnerConfig) -> EeRun | None:
+    """The execution environment for a run, None for in-process runs. A run stops before it starts
+    when the EE is enabled and its image is missing or not the one setup built and recorded for
+    the lockfile in force, and when `auto` finds no podman on a controller that used the EE."""
+    from src.posture import ee as ee_module
+    from src.posture.setup.engine import run_command
+
+    choice = ee_module.resolve(settings.ee, shutil.which)
+    recorded = ee_module.builds(read_entries(ctx.home.ledger_file))
+    if not choice.enabled:
+        if settings.ee.mode == "auto" and recorded:
+            raise ExecutorError(
+                "playbooks ran in the execution environment here before, but podman is not found now: refusing to "
+                "fall back to in-process runs (posture.yaml ee.mode: off allows them)"
+            )
+        return None
+    if choice.runtime is None:
+        raise ExecutorError("posture.yaml ee.mode is on, but no container runtime is installed")
+    env = ee_module.runtime_env(choice.runtime, ctx.home, run_command)
+    target = ee_module.expected(active_lock(ctx))
+    check = ee_module.verify_image(run_command, choice.runtime, target.reference, target.digest, recorded, env)
+    if check.state != "ok" or check.image_id is None:
+        raise ExecutorError(f"execution environment: {check.detail}; run `crowdsentinel posture setup`")
+    return EeRun(choice.runtime, check.image_id, settings.ee.network, env)
+
+
 def _recorded_run(
     ctx: ServiceContext, selection: Selection, playbook: str, hosts: tuple[Host, ...], actor: str
 ) -> tuple[RunOutcome, str | None]:
@@ -322,12 +349,14 @@ def _recorded_run(
     """
     run_id, settings = _new_run_id(ctx), selection.config.executor.ansible_runner
     names = tuple(h.name for h in hosts)
+    ee = _ee_run(ctx, settings)
     append_entry(
         ctx.home.ledger_file,
         actor=actor,
         action="run_started",
         subject=run_id,
         detail={
+            "executor": f"ee {ee.image} ({Path(ee.runtime).name})" if ee else "process",
             "playbook": playbook,
             "selector": selection.result.selector.raw,
             "hosts": list(names),
@@ -346,7 +375,7 @@ def _recorded_run(
         pins=_pins(hosts),
     )
     try:
-        outcome = run_playbook(request, ctx.home)
+        outcome = run_playbook(request, ctx.home, ee)
     except Exception as exc:
         error = f"{type(exc).__name__}: {' '.join(str(exc).split())[:300]}"
         append_entry(

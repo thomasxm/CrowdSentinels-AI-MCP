@@ -30,6 +30,8 @@ class SystemLayout:
     sudoers_dir: Path = Path("/etc/sudoers.d")
     log_dir: Path = Path("/var/log/crowdsentinel")
     systemd_dir: Path = Path("/etc/systemd/system")
+    subuid_file: Path = Path("/etc/subuid")
+    subgid_file: Path = Path("/etc/subgid")
     account: str = "crowdsentinel"
     operators_group: str = "crowdsentinel-posture"
     root_uid: int = field(default=0)  # owner of everything under prefix; tests run as themselves

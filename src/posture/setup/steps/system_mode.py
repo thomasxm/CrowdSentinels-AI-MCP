@@ -23,6 +23,7 @@ import stat
 import sys
 import tempfile
 import zipfile
+from collections.abc import Iterable, Sequence
 from pathlib import Path
 
 from src.posture.setup.engine import Change, SetupContext, Step, StepError
@@ -139,6 +140,41 @@ class SystemPreflight(Step):
         return f"root on Linux, Python {python_version()}, installing from {checkout_root()}"
 
 
+SUBID_COUNT = 65536
+SUBID_FLOOR = 100000
+
+
+def _ranges(path: Path) -> list[tuple[str, int, int]]:
+    try:
+        lines = path.read_text().splitlines()
+    except FileNotFoundError:
+        return []
+    found = []
+    for line in lines:
+        parts = line.strip().split(":")
+        if len(parts) == 3 and parts[1].isdigit() and parts[2].isdigit():
+            found.append((parts[0], int(parts[1]), int(parts[2])))
+    return found
+
+
+def _has_subids(path: Path, account: str) -> bool:
+    return any(name == account and count >= SUBID_COUNT for name, _, count in _ranges(path))
+
+
+def free_subid_start(paths: Sequence[Path], known_ids: Iterable[int] = ()) -> int:
+    """The first 65536-aligned start above every subordinate range in `paths` and every uid/gid
+    the system knows (`known_ids`), so it overlaps neither. Directory ids that NSS cannot list
+    (some LDAP/AD setups) are not seen: such sites allocate the range themselves."""
+    ends = [start + count for path in paths for _, start, count in _ranges(path)]
+    end = max([SUBID_FLOOR, *ends, *(n + 1 for n in known_ids)])
+    return -(-end // SUBID_COUNT) * SUBID_COUNT
+
+
+def known_ids() -> list[int]:
+    """Every uid and gid the name service lists (users and groups, local and enumerable remote)."""
+    return [entry.pw_uid for entry in pwd.getpwall()] + [entry.gr_gid for entry in grp.getgrall()]
+
+
 class ServiceAccountStep(Step):
     """The `crowdsentinel` system account (no login), its home, and the operators group. Existing
     accounts that are not posture's are never modified."""
@@ -185,9 +221,25 @@ class ServiceAccountStep(Step):
             return [Change("fix_var_dir", str(var_dir), f"0750, owned by {layout.account}")]
         return []
 
+    def _subid_changes(self, ctx: SetupContext) -> list[Change]:
+        """Rootless podman (the execution environment) needs subordinate ids, which system
+        accounts do not get. Only added when podman is installed and the EE is not switched off."""
+        layout = ctx.settings.layout
+        overrides = dict(ctx.settings.config_overrides)
+        mode = overrides.get(("executor", "ansible_runner", "ee", "mode"), "auto")
+        runtime = overrides.get(("executor", "ansible_runner", "ee", "runtime"), "auto")
+        if mode == "off" or runtime == "docker" or ctx.which("podman") is None:
+            return []
+        if all(_has_subids(path, layout.account) for path in (layout.subuid_file, layout.subgid_file)):
+            return []
+        start = free_subid_start((layout.subuid_file, layout.subgid_file), known_ids())
+        detail = f"{start}-{start + SUBID_COUNT - 1} for rootless podman (the execution environment)"
+        return [Change("add_subids", layout.account, detail)]
+
     def plan(self, ctx: SetupContext) -> tuple[Change, ...]:
         layout = ctx.settings.layout
-        return tuple(self._account_changes(layout) + self._operator_changes(ctx) + self._var_dir_changes(layout))
+        changes = self._account_changes(layout) + self._operator_changes(ctx) + self._var_dir_changes(layout)
+        return tuple(changes + self._subid_changes(ctx))
 
     def _run(self, ctx: SetupContext, argv: list[str]) -> None:
         result = ctx.run(argv)
@@ -196,6 +248,10 @@ class ServiceAccountStep(Step):
 
     def _argv(self, ctx: SetupContext, change: Change) -> list[str]:
         layout = ctx.settings.layout
+        if change.action == "add_subids":  # computed again now: the files may have changed since the plan
+            start = free_subid_start((layout.subuid_file, layout.subgid_file), known_ids())
+            span = f"{start}-{start + SUBID_COUNT - 1}"
+            return [ctx.which("usermod") or "usermod", "--add-subuids", span, "--add-subgids", span, change.target]
         if change.action == "create_group":
             return [ctx.which("groupadd") or "groupadd", "--system", change.target]
         if change.action == "create_user":
