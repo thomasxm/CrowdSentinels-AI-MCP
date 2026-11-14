@@ -49,6 +49,9 @@ class RunRequest:
     pins: Mapping[str, Mapping[str, str]] = field(default_factory=dict)  # name -> {target, connection}
     extravars: Mapping[str, Any] = field(default_factory=dict)  # playbook inputs (fixed by posture, never inventory)
     identity: str = "scan"  # "patch" only for remediate_* playbooks (plan §12.2), see _identity_extravars
+    # files a play copies verbatim (`copy: src: {{ posture_run_dir }}/inputs/<name>`): content that must
+    # never pass through extra vars, where Ansible would template it on the controller
+    inputs: Mapping[str, bytes] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -193,11 +196,14 @@ def _validate(request: RunRequest) -> None:
         raise ValueError("every host needs exactly one scope pin")
     if request.identity not in IDENTITIES:
         raise ValueError(f"unknown identity {request.identity!r}")
+    if any(not INPUT_NAME.fullmatch(name) for name in request.inputs):
+        raise ValueError("input file names: letters, digits, `._-`, no path")
     if (request.identity == "patch") != request.playbook.startswith(PATCH_PLAYBOOK_PREFIX):
         raise ValueError("the patch identity runs remediate_* playbooks only, and only it runs them")
 
 
 IDENTITIES = ("scan", "patch")
+INPUT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 PATCH_PLAYBOOK_PREFIX = "remediate_"
 INPUT_PREFIXES = ("posture_collect", "posture_remediate")  # playbook inputs a request may pass
 
@@ -229,6 +235,12 @@ def run_playbook(request: RunRequest, home: PostureHome, ee: EeRun | None = None
 
     data_dir = ensure_private_dir(home.runs_dir / request.run_id)
     os.chmod(data_dir, 0o700)
+    if request.inputs:
+        inputs = ensure_private_dir(data_dir / "inputs")
+        for name, content in request.inputs.items():
+            fd = os.open(inputs / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(content)
     managed_cfg = home.ansible_config if home.ansible_config.is_file() else None
     optional = {"forks": request.forks} if request.forks else {}
     try:

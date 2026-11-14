@@ -343,6 +343,7 @@ def _recorded_run(
     actor: str,
     extravars: dict[str, Any] | None = None,
     identity: str = "scan",
+    inputs: dict[str, bytes] | None = None,
 ) -> tuple[RunOutcome, str | None]:
     """One playbook run, bracketed by ledger entries; returns (outcome, warning).
 
@@ -379,6 +380,7 @@ def _recorded_run(
         pins=_pins(hosts),
         extravars=extravars or {},
         identity=identity,
+        inputs=inputs or {},
     )
     try:
         outcome = run_playbook(request, ctx.home, ee)

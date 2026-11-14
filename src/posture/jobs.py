@@ -262,7 +262,9 @@ def _run_remediation(ctx: ServiceContext, job: dict[str, Any], actor: str) -> di
     request = job["request"]
     if job["kind"] == "remediate_plan":
         criteria = Criteria(**request["criteria"])
-        result = commands.plan(ctx, request["selector"], actor, criteria, frozenset())
+        result = commands.plan(
+            ctx, request["selector"], actor, criteria, frozenset(), request.get("layer", "os_packages")
+        )
         return {"plan_id": result["plan_id"], "sha256": result["sha256"], "status": result["status"],
                 "hosts": {h["name"]: h["status"] for h in (result.get("plan") or {}).get("hosts", [])},
                 "not_planned": result["not_planned"]}  # fmt: skip

@@ -37,6 +37,18 @@ def _apply_gate(ctx: ServiceContext, plan_id: str) -> None:
         raise apply.PostureError(f"apply of {plan_id} refused: " + "; ".join(problems))
 
 
+def _without_scripts(shown: dict[str, Any]) -> dict[str, Any]:
+    """Host-generated script text never enters the LLM's context (it could carry instructions)."""
+    hosts = []
+    for entry in shown["plan"]["hosts"]:
+        script = entry.get("script")
+        if script:
+            entry = {**entry, "script": None, "script_lines": script.count("\n"),
+                     "script_note": "host-generated text, withheld here: review it on the controller"}  # fmt: skip
+        hosts.append(entry)
+    return {**shown, "plan": {**shown["plan"], "hosts": hosts}}
+
+
 def register_remediation_tools(mcp: FastMCP, ctx: ServiceContext) -> None:
     @mcp.tool(name="remediate_plan", annotations=LOCAL_STATE, tags=TAGS)
     def remediate_plan(
@@ -47,8 +59,11 @@ def register_remediation_tools(mcp: FastMCP, ctx: ServiceContext) -> None:
         due_within_days: int | None = None,
         severities: list[str] | None = None,
         fingerprints: list[str] | None = None,
+        layer: str = "os_packages",
     ) -> dict[str, Any]:
-        """Plan package fixes for the selected hosts' findings that have a fix (narrow with KEV,
+        """Plan fixes for the selected hosts. `layer`: `os_packages` (default: package updates for
+        findings that have a fix) or `config` (failed OpenSCAP rules, with the bash remediation the
+        host's own OpenSCAP generates, failed rules only; the plan holds the exact script). Package plans: findings that have a fix (narrow with KEV,
         SSVC decisions, a due date, severities or finding fingerprints). Runs as a job: a check-mode
         run per host (only package metadata is refreshed; nothing is installed). The result has a
         `plan_id` and `sha256`: show the user the plan (`remediate_plan_show`). A person must approve
@@ -61,8 +76,10 @@ def register_remediation_tools(mcp: FastMCP, ctx: ServiceContext) -> None:
             jobs._check_selector(selector, confirm_all)
             criteria = Criteria(kev_only, tuple(decisions or ()), due_within_days, tuple(severities or ()),
                                 tuple(fingerprints or ()))  # fmt: skip
+            if layer not in {"os_packages", "config"}:
+                raise jobs.JobError("layer: os_packages or config")
             return jobs.queue_remediation(
-                ctx, "remediate_plan", mcp_actor(), selector=selector, criteria=criteria.to_dict()
+                ctx, "remediate_plan", mcp_actor(), selector=selector, criteria=criteria.to_dict(), layer=layer
             )
 
         return _guarded(queue)
@@ -75,9 +92,11 @@ def register_remediation_tools(mcp: FastMCP, ctx: ServiceContext) -> None:
 
     @mcp.tool(name="remediate_plan_show", annotations=LOCAL_READ, tags=TAGS)
     def remediate_plan_show(plan_id: str) -> dict[str, Any]:
-        """One plan in full: per host the exact package versions, dependencies, findings it fixes,
-        refusals and pre-check results; its SHA-256 and approval state."""
-        return _guarded(lambda: commands.show(ctx, plan_id))
+        """One plan: per host the exact package versions, dependencies, findings it fixes, refusals and
+        pre-check results; its SHA-256 and approval state. A configuration plan's script is not shown
+        here (host-generated text): its sha256, size and rules are; the approver reads it on the
+        controller (`crowdsentinel posture remediate show <plan_id> --script <host>`)."""
+        return _guarded(lambda: _without_scripts(commands.show(ctx, plan_id)))
 
     @mcp.tool(name="remediate_status", annotations=LOCAL_READ, tags=TAGS)
     def remediate_status(plan_id: str) -> dict[str, Any]:

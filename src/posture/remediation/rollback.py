@@ -56,6 +56,8 @@ def make_rollback(ctx: ServiceContext, plan_id: str, actor: str) -> dict[str, An
     config = load_posture_config(ctx.home).config
     require_policy(config)
     original, digest = plans.load(ctx.home, plan_id)
+    if original.get("kind") == "config":
+        raise PostureError("configuration fixes have no automatic rollback: restore from a snapshot (plan §10.4)")
     outcome = applied(ctx, plan_id)
     if outcome is None:
         raise PostureError(f"plan {plan_id} was never applied: nothing to roll back")

@@ -27,6 +27,12 @@ def register(commands: Any, output_parent: argparse.ArgumentParser) -> None:
         "plan", parents=[output_parent], help="Plan package fixes for findings (check mode: nothing is installed)"
     )
     plan.add_argument("selector", help="all | group:<name> | host:<name>")
+    plan.add_argument(
+        "--layer",
+        choices=["os_packages", "config"],
+        default="os_packages",
+        help="os_packages (package updates, default) or config (fix failed OpenSCAP rules with the host's bash fixes)",
+    )
     plan.add_argument("--kev", action="store_true", help="only findings in CISA KEV")
     plan.add_argument("--decision", action="append", default=[], metavar="SSVC", help="act | attend | track* | track")
     plan.add_argument("--due-within", type=int, metavar="DAYS", help="only findings due within DAYS")
@@ -38,6 +44,7 @@ def register(commands: Any, output_parent: argparse.ArgumentParser) -> None:
     listing.set_defaults(func=_cmd_list)
     show = sub.add_parser("show", parents=[output_parent], help="One plan in full, with its SHA-256")
     show.add_argument("plan_id")
+    show.add_argument("--script", metavar="HOST", help="print a configuration plan's script for HOST, line-numbered")
     show.set_defaults(func=_cmd_show)
     approve = sub.add_parser("approve", parents=[output_parent], help="Approve exactly this plan (by its SHA-256)")
     approve.add_argument("plan_id")
@@ -85,7 +92,7 @@ def _cmd_plan(args: argparse.Namespace) -> int:
     actor = _actor()
 
     def action(_svc: Any, ctx: Any) -> dict[str, Any]:
-        return _commands().plan(ctx, args.selector, actor, _criteria(args), frozenset(args.ack_hold))
+        return _commands().plan(ctx, args.selector, actor, _criteria(args), frozenset(args.ack_hold), args.layer)
 
     return _run(args, "remediate_plan", action, _has_ready_host)
 
@@ -100,7 +107,47 @@ def _cmd_list(args: argparse.Namespace) -> int:
     return _run(args, "remediate_list", lambda _svc, ctx: _commands().list_plans(ctx), lambda data: True)
 
 
+def numbered(script: str) -> str:
+    """A script as a person should read it: numbered lines, anything not printable escaped."""
+    lines = script.split("\n")
+    width = len(str(len(lines)))
+    escape = lambda line: "".join(c if c == "\t" or " " <= c <= "~" else ascii(c)[1:-1] for c in line)  # noqa: E731
+    return "\n".join(f"{n:>{width}}  {escape(line)}" for n, line in enumerate(lines, 1))
+
+
+def _scripts(document: dict[str, Any], only: str | None = None) -> str:
+    parts = []
+    for entry in document["hosts"]:
+        if entry.get("script") and (only is None or entry["name"] == only):
+            head = f"=== {entry['name']}: {len(entry['script'].splitlines())} lines, sha256 {entry['script_sha256']}"
+            parts.append(f"{head}\n{numbered(entry['script'])}")
+    return "\n\n".join(parts)
+
+
+def _cmd_show_script(args: argparse.Namespace) -> int:
+    import sys
+
+    from src.posture.cli import EXIT_OK, EXIT_USAGE
+    from src.posture.errors import PostureError
+    from src.posture.remediation import plans
+    from src.posture.service import ServiceContext
+
+    try:
+        document, _ = plans.load(ServiceContext.from_env().home, args.plan_id)
+    except PostureError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+    text = _scripts(document, args.script)
+    if not text:
+        print(f"Error: plan {args.plan_id} has no script for {args.script}", file=sys.stderr)
+        return EXIT_USAGE
+    print(text)
+    return EXIT_OK
+
+
 def _cmd_show(args: argparse.Namespace) -> int:
+    if args.script:
+        return _cmd_show_script(args)
     from src.posture.cli import _run
 
     return _run(args, "remediate_show", lambda _svc, ctx: _commands().show(ctx, args.plan_id), lambda data: True)
@@ -130,7 +177,14 @@ def _cmd_approve(args: argparse.Namespace) -> int:
     actor = _actor()
 
     def action(_svc: Any, ctx: Any) -> dict[str, Any]:
+        import sys
+
+        from src.posture.remediation import plans
+
         commands = _commands()
+        document, _ = plans.load(ctx.home, args.plan_id)
+        if document.get("kind") == "config":  # the approver sees exactly what will run as root
+            print(_scripts(document), file=sys.stderr)
         if not commands.needs_key(ctx):
             _confirm_at_terminal(args.plan_id, args.sha256)
         key = Path(args.key).expanduser() if args.key else None

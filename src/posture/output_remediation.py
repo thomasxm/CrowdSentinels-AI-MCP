@@ -15,7 +15,7 @@ def _host_rows(plan: dict[str, Any]) -> list[tuple]:
     rows = []
     for host in plan.get("hosts", []):
         changes = host.get("transaction") or {}
-        upgrades = len(changes.get("upgrades", [])) + len(changes.get("installs", []))
+        upgrades = len(changes.get("upgrades", [])) + len(changes.get("installs", [])) + len(host.get("rules", []))
         why = "; ".join(host.get("reasons", []) + host.get("notes", []))
         reboot = "pending" if host.get("reboot_pending") else ("likely" if host.get("reboot_likely") else "-")
         rows.append(
@@ -90,6 +90,8 @@ def _show_table(data: dict[str, Any]) -> str:
     )
     hosts = table(("STATUS", "HOST", "OS", "PACKAGES", "FINDINGS", "REBOOT", "DETAIL"), _host_rows(data["plan"]))
     apply = [f"  {h['name']}: {' '.join(h.get('apply', []))}" for h in data["plan"]["hosts"] if h.get("apply")]
+    apply += [f"  {h['name']}: bash script {h['script_sha256'][:12]} fixing {', '.join(h['rules'])} (full text: -o json)"
+              for h in data["plan"]["hosts"] if h.get("script")]  # fmt: skip
     return "\n".join([head, hosts, "exact packages to install:", *apply] if apply else [head, hosts])
 
 

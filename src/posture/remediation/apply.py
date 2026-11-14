@@ -38,9 +38,11 @@ from src.posture.remediation.policy import frozen, in_window
 from src.posture.service import PostureError, ServiceContext, _recorded_run, _sha256, read_limited
 
 PLAYBOOK = "remediate_apply.yml"
+CONFIG_PLAYBOOK = "remediate_config_apply.yml"
 APPLY_TIMEOUT = 540  # per task (an install), under the run's idle timeout
 STRICT_CRITICALITY = ("high", "critical")  # these need health checks (plan §10.8)
 PRE_CHECKS = ("same_pkg_mgr", "health_pre_tcp", "health_pre_systemd", "health_pre_http", "refresh", "preflight",
+              "script_matches",
               "preflight_dnf", "preflight_matches")  # fmt: skip
 STARTED, OUTCOME, RUNNING_LOCK = "apply-started.json", "apply.json", "apply.lock"
 
@@ -187,6 +189,37 @@ def _host_result(entry: dict[str, Any], outputs: dict[str, Any], run_status: str
     return {**base, "status": "applied", "reasons": [], "installed": len(expected)}
 
 
+def _config_result(entry: dict[str, Any], outputs: dict[str, Any], run_status: str) -> dict[str, Any]:
+    """A config plan's host: applied when the approved script ran to exit 0 with health intact."""
+    base = {"host": entry["name"], "reboot": "unknown"}
+    fix = outputs.get("fix")
+    if fix is None:
+        return _not_installed(base, outputs, run_status)
+    failed_checks = sorted(n for n, out in outputs.items() if n.startswith("health_post") and out.get("failed"))
+    why = (
+        [f"the script exited {fix.get('rc')} (post-change health checks were not run; verify rescans)"]
+        if fix.get("rc") != 0 or fix.get("failed")
+        else []
+    )
+    why += [f"health check failed: {', '.join(failed_checks)}"] if failed_checks else []
+    why += [f"run: {run_status}"] if run_status != "ok" and not why else []
+    if why:
+        return {**base, "status": "failed", "reasons": why}
+    return {**base, "status": "applied", "reasons": [], "installed": len(entry.get("rules", []))}
+
+
+def _batch_run(entries: list[dict[str, Any]], hosts: dict[str, Host], kind: str) -> tuple[str, dict, dict]:
+    """(playbook, extravars, input files) for one batch of a plan of this kind."""
+    if kind != "config":
+        return PLAYBOOK, _batch_extravars(entries, hosts, kind == "rollback"), {}
+    extravars = {
+        "posture_remediate_script_sha256": {e["name"]: e["script_sha256"] for e in entries},
+        "posture_remediate_health": {e["name"]: [list(c) for c in hosts[e["name"]].health_checks] for e in entries},
+        "posture_remediate_timeout": APPLY_TIMEOUT,
+    }
+    return CONFIG_PLAYBOOK, extravars, {f"{e['name']}.sh": e["script"].encode() for e in entries}
+
+
 def _batch_extravars(entries: list[dict[str, Any]], hosts: dict[str, Host], downgrade: bool = False) -> dict[str, Any]:
     return {
         "posture_remediate_downgrade": downgrade,  # only a rollback plan (its kind is in the approved hash)
@@ -223,14 +256,15 @@ def _batches(ctx: ServiceContext, plan: dict[str, Any], hosts: tuple[Host, ...],
         else:
             selection, current = state["selection"], state["hosts"]
         batch = tuple(current[n] for n in batch_names)
-        extravars = _batch_extravars([entries[n] for n in batch_names], current, plan["kind"] == "rollback")
-        outcome, warning = _recorded_run(ctx, selection, PLAYBOOK, batch, actor, extravars, identity="patch")
+        playbook, extravars, inputs = _batch_run([entries[n] for n in batch_names], current, plan["kind"])
+        outcome, warning = _recorded_run(
+            ctx, selection, playbook, batch, actor, extravars, identity="patch", inputs=inputs
+        )
+        judge = _config_result if plan["kind"] == "config" else _host_result
         state["runs"].append({"run_id": outcome.run_id, "hosts": batch_names, "warning": warning})
         statuses = {r.host: r.status for r in outcome.hosts}
         for name in batch_names:
-            state["results"].append(
-                _host_result(entries[name], outcome.outputs.get(name, {}), statuses.get(name, "missing"))
-            )
+            state["results"].append(judge(entries[name], outcome.outputs.get(name, {}), statuses.get(name, "missing")))
         failed = sum(1 for r in state["results"] if r["status"] != "applied")
         if failed * 100 > limit * len(state["results"]):
             state["halted"] = f"{failed} of {len(state['results'])} hosts failed (over max_fail_percentage {limit})"

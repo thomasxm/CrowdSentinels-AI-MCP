@@ -11,7 +11,18 @@ from src.posture.remediation.planner import Criteria, make_plan
 from src.posture.service import ServiceContext
 
 
-def plan(ctx: ServiceContext, selector: str, actor: str, criteria: Criteria, acknowledged: frozenset[str]) -> dict:
+def plan(
+    ctx: ServiceContext,
+    selector: str,
+    actor: str,
+    criteria: Criteria,
+    acknowledged: frozenset[str],
+    layer: str = "os_packages",
+) -> dict:
+    if layer == "config":
+        from src.posture.remediation.config_plan import make_config_plan
+
+        return make_config_plan(ctx, selector, actor, criteria, acknowledged)
     return make_plan(ctx, selector, actor, criteria, acknowledged)
 
 
