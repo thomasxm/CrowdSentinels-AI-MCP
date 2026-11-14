@@ -277,7 +277,16 @@ def _scan_table(data: dict[str, Any]) -> str:
     ingested = "; ".join(f"{t}: {i['status']} ({_counts(i['counts'])})" for t, i in data["ingested"].items())
     lines = [table, f"ingested: {ingested or 'nothing'}"]
     lines += [_standing_line(data)] if data.get("standing") else []  # the OS package layer's settled state
+    lines += [_lifecycle_line(data["lifecycle"])] if data.get("lifecycle") else []
     return "\n".join([*lines, f"elasticsearch: {_store_line(data['store'])}"])
+
+
+def _lifecycle_line(lifecycle: dict[str, Any]) -> str:
+    hosts = ", ".join(f"{host} {status}" for host, status in sorted(lifecycle.get("hosts", {}).items()))
+    line = f"lifecycle: {lifecycle.get('status')}" + (f" ({hosts})" if hosts else "")
+    line += f" [{lifecycle['run_id']}]" if lifecycle.get("run_id") else ""
+    line += f"; ERROR: {lifecycle['error']}" if lifecycle.get("error") else ""
+    return line + (f"; WARNING: {lifecycle['stale']}" if lifecycle.get("stale") else "")
 
 
 def _scan_summary(data: dict[str, Any]) -> str:
@@ -290,6 +299,7 @@ def _scan_summary(data: dict[str, Any]) -> str:
     for tool, row in data["ingested"].items():
         lines.append(f"  {tool}: {row['status']}; {_counts(row['counts'])}")
     lines += [f"  {_standing_line(data)}"] if data.get("standing") else []
+    lines += [f"  {_lifecycle_line(data['lifecycle'])}"] if data.get("lifecycle") else []
     lines += [f"  [{r['status']}] {r['host']}: {r.get('detail')}" for r in data["results"] if r["status"] != "scanned"]
     return "\n".join(lines)
 
@@ -326,6 +336,7 @@ def _rematch_table(data: dict[str, Any]) -> str:
     table = _table(("RESULT", "HOST", "FINDINGS", "DETAIL"), rows)
     ingested = "; ".join(f"{t}: {i['status']} ({_counts(i['counts'])})" for t, i in data["ingested"].items())
     lines = [table, f"ingested: {ingested or 'nothing'}", _standing_line(data)]
+    lines += [_lifecycle_line(data["lifecycle"])] if data.get("lifecycle") else []
     lines += [f"elasticsearch: {_store_line(data['store'])}", *(f"problem: {p}" for p in data["problems"])]
     return "\n".join(lines)
 
@@ -337,6 +348,7 @@ def _rematch_summary(data: dict[str, Any]) -> str:
     ]
     lines += [f"  {tool}: {row['status']}; {_counts(row['counts'])}" for tool, row in data["ingested"].items()]
     lines.append(f"  {_standing_line(data)}")
+    lines += [f"  {_lifecycle_line(data['lifecycle'])}"] if data.get("lifecycle") else []
     lines += [
         f"  [{r['status']}] {r['host']}: {r.get('detail')}" for r in data["results"] if r["status"] != "rematched"
     ]

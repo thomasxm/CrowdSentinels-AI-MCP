@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import csv
 import gzip
+import hashlib
 import json
 import os
 import re
@@ -33,14 +34,37 @@ from src.posture.errors import PostureError
 from src.posture.home import PostureHome, ensure_private_dir
 from src.shared.download import DownloadError, download
 
-FEEDS = ("kev", "epss", "vulnrichment")
-MAX_BYTES = {"kev": 64 << 20, "epss": 128 << 20, "vulnrichment": 1 << 30}
-TIMEOUTS = {"kev": 300, "epss": 600, "vulnrichment": 1800}
+FEEDS = ("kev", "epss", "vulnrichment", "endoflife")
+MAX_BYTES = {
+    "kev": 64 << 20,
+    "epss": 128 << 20,
+    "vulnrichment": 1 << 30,
+    "endoflife": 4 << 20,
+}  # endoflife: per product
+TIMEOUTS = {"kev": 300, "epss": 600, "vulnrichment": 1800, "endoflife": 60}
+# endoflife.date products posture maps host OSes to (src/posture/lifecycle.py)
+EOL_PRODUCTS = (
+    "debian",
+    "ubuntu",
+    "rocky-linux",
+    "almalinux",
+    "rhel",
+    "centos",
+    "centos-stream",
+    "oracle-linux",
+    "alpine-linux",
+    "amazon-linux",
+    "fedora",
+    "sles",
+    "opensuse",
+)
+_CYCLE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,31}")
 MAX_MEMBER_BYTES = 4 << 20  # one Vulnrichment record
 # The downloader caps what is fetched (compressed); these cap what it expands to, so a hostile
 # mirror's decompression bomb fails the refresh instead of exhausting memory. Real sizes
 # (2026-11): KEV 1.8k entries, EPSS 406k rows / 12 MB, Vulnrichment 220k records / ~1.5 GB.
-MAX_ROWS = {"kev": 100_000, "epss": 3_000_000, "vulnrichment": 3_000_000}
+MAX_ROWS = {"kev": 100_000, "epss": 3_000_000, "vulnrichment": 3_000_000, "endoflife": 20_000}
+MAX_CYCLES = 1_000  # per endoflife product: Ubuntu, the longest, has fewer than 50
 MAX_EXPANDED_BYTES = {"epss": 512 << 20, "vulnrichment": 16 << 30}
 CLOCK_SKEW = timedelta(minutes=10)
 _CVE = re.compile(r"CVE-\d{4}-\d{4,9}")
@@ -50,6 +74,8 @@ _SSVC_VALUES = {
     "technical_impact": {"partial", "total"},
 }
 _SCHEMAS = {
+    "endoflife": "CREATE TABLE data (product TEXT, cycle TEXT, support TEXT, eol TEXT, extended TEXT, latest TEXT, "
+    "PRIMARY KEY (product, cycle))",
     "kev": "CREATE TABLE data (cve TEXT PRIMARY KEY, date_added TEXT, due_date TEXT, ransomware INTEGER, "
     "vendor TEXT, product TEXT)",
     "epss": "CREATE TABLE data (cve TEXT PRIMARY KEY, score REAL, percentile REAL)",
@@ -230,6 +256,38 @@ def parse_vulnrichment(path: Path) -> tuple[datetime | None, list[tuple]]:
     return (min(newest, now) if newest else None), rows  # one future-dated record cannot date the feed
 
 
+def _lifecycle(value: Any) -> str | None:
+    """endoflife.date's support/eol fields: a date, or true/false (no date known)."""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return _date(value)
+
+
+def parse_endoflife(product: str, path: Path) -> tuple[datetime | None, list[tuple]]:
+    """(the newest release date in the file: the data is at least that recent, rows)."""
+    cycles = json.loads(path.read_bytes())
+    if not isinstance(cycles, list):
+        raise FeedError(f"endoflife {product}: not a list of release cycles")
+    if len(cycles) > MAX_CYCLES:
+        raise FeedError(f"endoflife {product}: more than {MAX_CYCLES} release cycles; not the real data")
+    rows, newest = [], None
+    for cycle in cycles:
+        name = str(cycle.get("cycle", "")) if isinstance(cycle, dict) else ""
+        if not _CYCLE.fullmatch(name):
+            continue
+        support, eol = _lifecycle(cycle.get("support")), _lifecycle(cycle.get("eol"))
+        rows.append(
+            (product, name, support, eol, _lifecycle(cycle.get("extendedSupport")), _text(cycle.get("latest"), 32))
+        )
+        for key in ("latestReleaseDate", "releaseDate"):
+            released = _date(cycle.get(key))
+            newest = max(newest, released) if newest and released else (newest or released)
+    if not rows:
+        raise FeedError(f"endoflife {product}: no release cycles (a renamed product or a broken mirror?)")
+    built = datetime.fromisoformat(newest).replace(tzinfo=timezone.utc) if newest else None
+    return built, rows
+
+
 PARSERS = {"kev": parse_kev, "epss": parse_epss, "vulnrichment": parse_vulnrichment}
 _REFRESH_ERRORS = (
     FeedError,
@@ -320,8 +378,52 @@ class Feeds:
         current = next(s for s in self.status() if s.feed == feed)
         _refuse_replacement(current, feed, built, records, now)
 
+    def _installed_cycles(self) -> dict[str, int]:
+        path = db_path(self.home, "endoflife")
+        if not path.is_file():
+            return {}
+        try:
+            with _reading(path) as db:
+                return dict(db.execute("SELECT product, count(*) FROM data GROUP BY product").fetchall())
+        except sqlite3.Error:
+            return {}  # unreadable: replaced like a missing feed
+
+    def _refresh_endoflife(self, now: datetime) -> dict[str, Any]:
+        """One small JSON per product from the endoflife.date API (or a mirror of its layout); all
+        products or none, each checked on its own (a mirror that empties one product's file would
+        otherwise pass the total-count check and silently stop that OS's verdicts)."""
+        # the config refuses a query or fragment in the URL: products are appended to it
+        base, installed = self._settings("endoflife").url.rstrip("/") + "/", self._installed_cycles()
+        rows, digests, size, built = [], [], 0, None
+        with tempfile.TemporaryDirectory(prefix="posture-endoflife-", dir=feed_dir(self.home)) as scratch:
+            for product in EOL_PRODUCTS:
+                fetched = download(
+                    f"{base}{product}.json",
+                    Path(scratch) / f"{product}.json",
+                    max_bytes=MAX_BYTES["endoflife"],
+                    timeout=TIMEOUTS["endoflife"],
+                    ca_bundle=self.config.ca_bundle,
+                )
+                newest, cycles = parse_endoflife(product, fetched.path)
+                if installed.get(product) and len(cycles) < installed[product] * SHRINK_LIMIT:
+                    raise FeedError(
+                        f"endoflife {product}: {len(cycles)} release cycles, down from {installed[product]}: refusing it"
+                    )
+                rows += cycles
+                built = max(built, newest) if built and newest else (built or newest)
+                digests.append(fetched.sha256)
+                size += fetched.size
+        _check_rows(rows, "endoflife")
+        digest = hashlib.sha256("".join(digests).encode()).hexdigest()
+        self._accept("endoflife", built, len(rows), now)
+        _install(self.home, "endoflife", built, rows, digest, now)
+        stamp = (built or now).isoformat()
+        return {"feed": "endoflife", "sha256": digest, "bytes": size, "records": len(rows), "built": stamp}
+
     def _refresh_one(self, feed: str, now: datetime) -> dict[str, Any]:
         ensure_private_dir(feed_dir(self.home))
+        if feed == "endoflife":
+            return self._refresh_endoflife(now)
         with tempfile.TemporaryDirectory(prefix=f"posture-{feed}-", dir=feed_dir(self.home)) as scratch:
             fetched = download(
                 self._settings(feed).url,
@@ -386,6 +488,13 @@ class FeedReader:
 
     def available(self) -> frozenset[str]:
         return frozenset(self._dbs)
+
+    def lifecycle(self, product: str, cycle: str) -> dict[str, Any] | None:
+        db = self._dbs.get("endoflife")
+        if db is None:
+            return None
+        row = db.execute("SELECT * FROM data WHERE product = ? AND cycle = ?", (product, cycle)).fetchone()
+        return dict(row) if row else None
 
     def lookup(self, feed: str, cve: str) -> dict[str, Any] | None:
         db = self._dbs.get(feed)

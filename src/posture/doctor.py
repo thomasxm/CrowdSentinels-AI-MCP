@@ -425,7 +425,7 @@ def _prioritisation_feeds(ctx: ServiceContext) -> Check:
     statuses = Feeds(ctx.home, config.data_sources.feeds).status()
     problems = [f"{s.feed} {s.to_dict(now)['detail'] or 'stale'}" for s in statuses if not s.fresh(now)]
     if problems:
-        hint = "findings lack KEV/EPSS/SSVC/due dates from them (`crowdsentinel posture data refresh --only feeds`)"
+        hint = "findings lack KEV/EPSS/SSVC/due dates/EOL status from them (`crowdsentinel posture data refresh --only feeds`)"
         return Check("prioritisation_feeds", WARN, f"{'; '.join(problems)}: {hint}")
     ages = ", ".join(f"{s.feed} {(now - s.built).total_seconds() / 3600:.0f}h" for s in statuses if s.built)
     return Check("prioritisation_feeds", OK, f"fresh ({ages})")

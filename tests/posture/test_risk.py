@@ -25,6 +25,7 @@ from src.posture.inventory.models import Host
 
 NOW = datetime(2026, 11, 14, 12, 0, tzinfo=timezone.utc)
 KEV_CVE, PLAIN_CVE, BARE_CVE = "CVE-2026-123158", "CVE-2026-5450", "CVE-2026-99999"
+CVE_FEEDS = ("kev", "epss", "vulnrichment")  # the endoflife feed has its own tests (test_lifecycle.py)
 
 
 class TestDecisionTables:
@@ -180,7 +181,7 @@ def installed(tmp_path, monkeypatch):
     config = FeedsConfig(
         **{f: {"url": f"https://mirror.corp.example/{f}", "max_age_hours": 24 * 7} for f in feeds.FEEDS}
     )
-    done = feeds.Feeds(home, config).refresh(NOW)
+    done = feeds.Feeds(home, config).refresh(NOW, CVE_FEEDS)
     return home, config, done, sources
 
 
@@ -232,7 +233,7 @@ class TestFeeds:
     def test_refresh_installs_each_feed_and_status_reports_it(self, installed):
         home, config, done, _ = installed
         assert [(d["feed"], d["records"]) for d in done] == [("kev", 1), ("epss", 2), ("vulnrichment", 2)]
-        statuses = feeds.Feeds(home, config).status()
+        statuses = [s for s in feeds.Feeds(home, config).status() if s.feed in CVE_FEEDS]
         assert all(s.fresh(NOW) for s in statuses) and [s.records for s in statuses] == [1, 2, 2]
         assert (feeds.db_path(home, "kev").stat().st_mode & 0o777) == 0o600
 
@@ -249,7 +250,7 @@ class TestFeeds:
         home, config, _, sources = installed
         sources["vulnrichment"].write_bytes(b"not a tarball")
         with pytest.raises(feeds.FeedError, match="vulnrichment") as raised:
-            feeds.Feeds(home, config).refresh(NOW)
+            feeds.Feeds(home, config).refresh(NOW, CVE_FEEDS)
         assert raised.value.refreshed == ("kev", "epss")
 
     def test_freshness(self, tmp_path):

@@ -333,7 +333,7 @@ def scan(
     if only_hosts is not None:
         posix = tuple(h for h in posix if h.name in only_hosts)
         results = [r for r in results if r["host"] in only_hosts]
-    runs, warnings, ingested, standing = [], [], {}, {}
+    runs, warnings, ingested, standing, lifecycle = [], [], {}, {}, {}
     if posix and "os_packages" in layers:
         outcome, warning, rows, analysis = _collect_and_analyse(ctx, selection, posix, actor, scanners)
         runs.append(outcome.summary())
@@ -342,6 +342,7 @@ def scan(
         host_attributes.record(ctx.home, [h for h in posix if h.name in {r["host"] for r in analysis.rows}], ctx.now())
         ingested = _ingest(ctx, outcome.run_id, analysis, scanners, actor)
         standing = _standing(ctx, analysis) if ingested else {}
+        lifecycle = _lifecycle(ctx, posix, actor, outcome.run_id)
     if posix and "integrity" in layers:
         from src.posture.integrity import scan_integrity
 
@@ -362,11 +363,27 @@ def scan(
         "results": sorted(results, key=lambda r: (r["host"], r.get("layer", ""))),
         "ingested": ingested,
         "standing": standing,
+        "lifecycle": lifecycle,
         "store": _store_sync(ctx, actor) if ingested else {"status": "nothing to send"},
         "refused": refused,
         "acknowledged_holds": _acknowledged(selection, selection.result.in_scope),
         "warnings": warnings,
     }
+
+
+def _lifecycle(ctx: ServiceContext, hosts: tuple[Host, ...], actor: str, run_id: str) -> dict[str, Any]:
+    """OS end-of-life status from the inventories this scan just stored (src/posture/lifecycle.py)."""
+    from src.posture.lifecycle import evaluate
+
+    records = []
+    for host in hosts:
+        try:
+            record = sboms.load(ctx.home, host.host_id)
+        except sboms.SbomError:
+            continue
+        if record is not None and record.run_id == run_id:
+            records.append(record)
+    return evaluate(ctx, records, actor, f"posture scan {run_id} (lifecycle)") if records else {}
 
 
 def _vulndb(ctx: ServiceContext) -> VulnDb:

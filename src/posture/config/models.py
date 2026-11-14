@@ -335,6 +335,8 @@ class FeedsConfig(_Strict):
     vulnrichment: FeedConfig = _feed(
         "https://codeload.github.com/cisagov/vulnrichment/tar.gz/refs/heads/develop", 24 * 7
     )
+    # "built" is the newest release date in the data, which lags the fetch: a month is still current
+    endoflife: FeedConfig = _feed("https://endoflife.date/api/", 24 * 30)  # one <product>.json per OS
 
 
 class DataSourcesConfig(_Strict):

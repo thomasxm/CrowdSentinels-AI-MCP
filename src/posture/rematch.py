@@ -25,7 +25,7 @@ from typing import Any
 
 from src.posture import sboms
 from src.posture.config.loader import load_posture_config
-from src.posture.data.vulndb import SCANNER_TOOLS
+from src.posture.data.vulndb import SCANNER_TOOLS, DataError
 from src.posture.home import ensure_private_dir
 from src.posture.scanners import os_packages
 from src.posture.scanning import _Analysis, _ingest, _reason, _standing, _vulndb
@@ -143,13 +143,32 @@ def _ingest_all(ctx: ServiceContext, work: _Rematch, scanners: tuple[str, ...], 
     return _merge(results), runs
 
 
+def _lifecycle(ctx: ServiceContext, chosen: list[str], actor: str) -> dict[str, Any]:
+    """OS end-of-life status of the chosen hosts (dates pass without a new login), whatever the
+    CVE matching did: it needs only the OS from an inventory young enough to still describe it."""
+    from src.posture.lifecycle import evaluate
+
+    limit, wanted = _max_age(ctx), set(chosen)
+    records = [r for r in sboms.all_records(ctx.home)[0] if r.host_id in wanted and ctx.now() - r.collected_at <= limit]
+    return evaluate(ctx, records, actor, f"{LABEL} (lifecycle)") if records else {}
+
+
+def _brief(lifecycle: dict[str, Any]) -> str:
+    hosts = ", ".join(f"{name} {status}" for name, status in sorted(lifecycle.get("hosts", {}).items()))
+    return f"{lifecycle.get('status', 'nothing to assess')}" + (f": {hosts}" if hosts else "")
+
+
 def rematch(
     ctx: ServiceContext, actor: str, hosts: tuple[str, ...] = (), scanners: tuple[str, ...] = SCANNER_TOOLS
 ) -> dict[str, Any]:
     """Re-match stored inventories (all, or the named hosts) and ingest the findings."""
-    _vulndb(ctx).require_fresh(run_command, ctx.now(), scanners)
     records, problems = sboms.all_records(ctx.home)
     chosen, unknown = _select(records, hosts)
+    try:
+        _vulndb(ctx).require_fresh(run_command, ctx.now(), scanners)
+    except DataError as exc:  # no CVE matching today; end-of-life dates still pass
+        lifecycle = _lifecycle(ctx, chosen, actor)
+        raise DataError(f"{exc} (end-of-life status evaluated anyway: {_brief(lifecycle)})", exc.refreshed) from exc
     work = _Rematch()
     if chosen:
         store = ToolStore(ctx.home, active_lock(ctx), load_posture_config(ctx.home).config.tool_store)
@@ -163,6 +182,7 @@ def rematch(
         {"host": name, "status": "not_found", "detail": "no stored inventory: scan the host"} for name in unknown
     ]
     ingested, runs = _ingest_all(ctx, work, scanners, actor)
+    lifecycle = _lifecycle(ctx, chosen, actor)
     covered = _Analysis()
     for analysis in work.by_run.values():
         for tool in scanners:
@@ -173,6 +193,7 @@ def rematch(
         "results": sorted(work.rows, key=lambda r: r["host"]),
         "ingested": ingested,
         "standing": _standing(ctx, covered) if ingested else {},
+        "lifecycle": lifecycle,
         "store": _store_sync(ctx, actor) if ingested else {"status": "nothing to send"},
         "problems": problems,
     }
