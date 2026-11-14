@@ -39,6 +39,44 @@ tools:
         sha256: b7815598d48da78bfd16f5b98ef28e1bb09c03d34fc8c3e350f99b6ccb3c7cba
         format: tar.gz
         member: grype
+  nuclei:
+    version: 3.11.1
+    license: MIT
+    distribution: bundled
+    binary: nuclei
+    provenance:
+      checksums_url: https://github.com/projectdiscovery/nuclei/releases/download/v3.11.1/nuclei_3.11.1_checksums.txt
+      signature_bundle_url: null
+    artifacts:
+      linux-x86_64:
+        url: https://github.com/projectdiscovery/nuclei/releases/download/v3.11.1/nuclei_3.11.1_linux_amd64.zip
+        sha256: ea63d4ae232808cd7c6bc00d0142428e231fab59dae01042246097d195835ab6
+        format: zip
+        member: nuclei
+      linux-aarch64:
+        url: https://github.com/projectdiscovery/nuclei/releases/download/v3.11.1/nuclei_3.11.1_linux_arm64.zip
+        sha256: 8044e3d9768ba0a744b2872c1a87e813006f013da97ca9f50f7661a4203bec07
+        format: zip
+        member: nuclei
+  checksec:
+    version: 3.2.0
+    license: BSD-3-Clause
+    distribution: bundled
+    binary: checksec
+    provenance:
+      checksums_url: https://github.com/slimm609/checksec/releases/download/3.2.0/checksec_checksums.sha512
+      signature_bundle_url: null
+    artifacts:
+      linux-x86_64:
+        url: https://github.com/slimm609/checksec/releases/download/3.2.0/checksec_3.2.0_linux_amd64.tar.gz
+        sha256: 921afb5e348b9fbca99cc201bbe5f779199a61efb8f7c91b266c4b1a8eec8185
+        format: tar.gz
+        member: checksec
+      linux-aarch64:
+        url: https://github.com/slimm609/checksec/releases/download/3.2.0/checksec_3.2.0_linux_arm64.tar.gz
+        sha256: 18d395eb0f9829fcf5e448384de409ee24e4137aea1727be531d8eb96fdc41fd
+        format: tar.gz
+        member: checksec
   osv-scanner:
     version: 2.7.1
     license: Apache-2.0
@@ -69,3 +107,31 @@ ee:
   base_tag: 3.13-slim-bookworm
   base_digest: sha256:a5a7017efc5969e00ae2b91c8eb0631049a569652aa4ffc4501769049ae45c72
   python: '3.13'
+content:
+  nuclei-templates:
+    version: 10.5.2
+    license: MIT
+    url: https://github.com/projectdiscovery/nuclei-templates/archive/refs/tags/v10.5.2.tar.gz
+    sha256: 016b7abbf931d4d1a851a5a568e44510dc61691dc8a5202e3b24e701515ec574
+    format: tar.gz
+    root: nuclei-templates-10.5.2
+    pinned: upstream-checksums
+    checksums_url: https://github.com/projectdiscovery/nuclei-templates/releases/download/v10.5.2/nuclei-templates-10.5.2_checksums.txt
+  kernel-hardening-checker:
+    version: 0.6.17.1
+    license: GPL-3.0
+    url: https://github.com/a13xp0p0v/kernel-hardening-checker/archive/refs/tags/v0.6.17.1.tar.gz
+    sha256: 2383e851b44fe74c9a5db32919b897af05f022e676e8d1184cc53594bb9b344c
+    format: tar.gz
+    root: kernel-hardening-checker-0.6.17.1
+    pinned: lock-time
+    checksums_url: null
+  lynis:
+    version: 3.1.7
+    license: GPL-3.0
+    url: https://github.com/CISOfy/lynis/archive/refs/tags/3.1.7.tar.gz
+    sha256: 48d829d0dc2c583a3e838cc09a7190b69a3af844bcb913c7cf9c0226b04b95c5
+    format: tar.gz
+    root: lynis-3.1.7
+    pinned: lock-time
+    checksums_url: null

@@ -206,3 +206,192 @@ class TestDiscovery:
         monkeypatch.setattr(discovery, "_sweep", lambda *a: pytest.fail("nothing is swept"))
         with pytest.raises(layer.PostureError, match=message):
             discovery.discover(ctx, "t")
+
+
+NUCLEI_JSONL = "\n".join(json.dumps(r) for r in [
+    {"template-id": "apache-detect", "info": {"name": "Apache Detection", "severity": "info"}, "ip": "192.0.2.10",
+     "matched-at": "http://192.0.2.10:80", "type": "http"},
+    {"template-id": "CVE-2021-41773", "info": {"name": "Apache 2.4.49 path traversal", "severity": "critical",
+     "classification": {"cve-id": ["cve-2021-41773"]}}, "ip": "192.0.2.10", "matched-at": "http://192.0.2.10:80/cgi-bin/"},
+    {"template-id": "elsewhere", "info": {"name": "x", "severity": "high"}, "ip": "198.51.100.7"},
+    {"template-id": "../evil", "info": {"name": "x", "severity": "high"}, "ip": "192.0.2.10"},
+    {"template-id": "ok-id", "info": {"name": "x", "severity": "apocalyptic"}, "ip": "192.0.2.10"},
+    {"template-id": "ok-id", "info": "not a mapping", "ip": "192.0.2.10"},
+    {"template-id": "shape-1", "info": {"severity": "low", "classification": ["list"]}, "ip": "192.0.2.10"},
+    {"template-id": "shape-2", "info": {"severity": "low", "classification": {"cve-id": 7}, "name": 5}, "ip": 3},
+    {"template-id": "shape-3", "info": {"severity": "low", "classification": {"cve-id": [7, "CVE-2020-0001"]}},
+     "ip": "192.0.2.10", "matched-at": ["x"]},
+    {"template-id": 12, "info": {"severity": "low"}, "ip": "192.0.2.10"},
+    ["not", "an", "object"],
+]) + "\nnot json\n"  # fmt: skip
+
+
+def _nuclei_settings(**overrides):
+    from src.posture.config.models import NetworkConfig
+
+    return NetworkConfig(nuclei=True, **overrides)
+
+
+class TestNuclei:
+    def test_targets_from_open_ports(self):
+        from src.posture.scanners import nuclei
+
+        ports = [{"proto": "tcp", "port": 22, "service": "ssh"}, {"proto": "tcp", "port": 443, "service": "https"},
+                 {"proto": "tcp", "port": 8080, "service": "unknown"}, {"proto": "udp", "port": 161, "service": "snmp"}]  # fmt: skip
+        assert nuclei.targets("192.0.2.10", ports) == [
+            "192.0.2.10:22",
+            "https://192.0.2.10:443",
+            "http://192.0.2.10:8080",
+        ]
+        assert nuclei.targets("2001:db8::1", ports[:1]) == ["[2001:db8::1]:22"]
+
+    def test_safety_flags_are_always_set(self, tmp_path):
+        from src.posture.scanners import nuclei
+
+        argv = nuclei.argv("/bin/nuclei", tmp_path / "t", tmp_path / "l", tmp_path / "o",
+                           _nuclei_settings(nuclei_exclude_tags=("cve2014",), nuclei_rate_limit=20))  # fmt: skip
+        assert {"-ni", "-duc", "-dr", "-or", "-ot"} <= set(argv) and argv[argv.index("-rl") + 1] == "20"
+        assert set(argv[argv.index("-ept") + 1].split(",")) == {
+            "code",
+            "headless",
+            "file",
+            "whois",
+            "dns",
+            "javascript",
+            "workflow",
+        }
+        tags = set(argv[argv.index("-etags") + 1].split(","))
+        assert {"dos", "intrusive", "fuzz", "default-login", "cve2014", "rce", "lfi", "sqli"} <= tags
+        assert argv[argv.index("-t") + 1] == str(tmp_path / "t") and "-u" not in argv
+
+    def test_the_standard_profile_keeps_only_the_hard_exclusions(self, tmp_path):
+        from src.posture.scanners import nuclei
+
+        tags = set(nuclei.excluded_tags(_nuclei_settings(nuclei_profile="standard")))
+        assert "rce" not in tags and {"dos", "intrusive", "fuzz", "bruteforce", "default-login"} <= tags
+
+    def test_results_are_read_as_untrusted(self, tmp_path):
+        from src.posture.scanners import nuclei
+
+        (tmp_path / "r.jsonl").write_text(NUCLEI_JSONL)
+        results, truncated = nuclei.parse(tmp_path / "r.jsonl")
+        assert not truncated
+        assert [r["template"] for r in results] == [
+            "apache-detect",
+            "CVE-2021-41773",
+            "elsewhere",
+            "shape-1",
+            "shape-3",
+        ]
+        assert results[4]["cves"] == ["CVE-2020-0001"] and results[4]["matched"] == ""
+        found = nuclei.findings("web01", [r for r in results if r["address"] == "192.0.2.10"])
+        assert found[0]["rule"]["id"] == "nuclei.apache-detect" and found[0]["rule"]["severity"] == "info"
+        assert found[1]["vulnerability"] == {"id": "CVE-2021-41773", "severity": "critical"}, "CVE templates enrich"
+
+    def test_one_oversized_line_costs_only_itself_and_the_total_is_capped(self, tmp_path, monkeypatch):
+        from src.posture.scanners import nuclei
+
+        good = json.dumps({"template-id": "a", "info": {"severity": "low"}, "ip": "192.0.2.10"})
+        (tmp_path / "r.jsonl").write_text("x" * (nuclei.MAX_LINE_BYTES + 10) + "\n" + good + "\n")
+        assert [r["template"] for r in nuclei.parse(tmp_path / "r.jsonl")[0]] == ["a"]
+        monkeypatch.setattr(nuclei, "MAX_OUTPUT_BYTES", len(good) + 2)
+        (tmp_path / "r.jsonl").write_text(good + "\n" + good + "\n")
+        results, truncated = nuclei.parse(tmp_path / "r.jsonl")
+        assert len(results) == 1 and truncated
+
+    def test_a_failed_or_slow_run_is_an_error_with_a_bounded_reason(self, tmp_path):
+        from src.posture.scanners import nuclei
+
+        script = tmp_path / "fake"
+        script.write_text("#!/bin/sh\nhead -c 100000 /dev/zero | tr '\\0' 'e' >&2\necho boom >&2\nexit 3\n")
+        script.chmod(0o755)
+        with pytest.raises(nuclei.NucleiError, match="exited 3") as caught:
+            nuclei.run([str(script)], tmp_path, 30)
+        assert len(str(caught.value)) < 400 and "boom" in str(caught.value)
+        script.write_text("#!/bin/sh\nsleep 5\n")
+        with pytest.raises(nuclei.NucleiError, match="in time"):
+            nuclei.run([str(script)], tmp_path, 1)
+
+    def _wire(self, ctx, monkeypatch, results=NUCLEI_JSONL):
+        import yaml
+
+        from src.posture.scanners import nuclei
+
+        config_file = ctx.home.config_dir / "posture.yaml"
+        document = yaml.safe_load(config_file.read_text())
+        document["network"] = {"nuclei": True}
+        config_file.write_text(yaml.safe_dump(document))
+        _allow(ctx.home, True, monkeypatch)
+        monkeypatch.setattr(layer.shutil, "which", lambda name: "/usr/bin/nmap")
+        monkeypatch.setattr(layer, "_nmap", lambda *a: NMAP_XML)
+
+        def materialize(self, cid, dest):
+            (dest / cid).mkdir()
+            return dest / cid
+
+        store = type("Store", (), {"materialize": materialize})()
+        tools = type(
+            "Tools", (), {"materialize": lambda self, tool, dest: dest / "nuclei", "version": lambda self, t: "3.11.1"}
+        )()
+        monkeypatch.setattr("src.posture.service.content_store", lambda c: store)
+        monkeypatch.setattr("src.posture.service._tool_store", lambda c: (tools, None))
+        ran = {}
+
+        def fake_run(command, workdir, timeout):
+            ran["targets"] = (workdir / "targets.txt").read_text().split()
+            ran["templates"] = command[command.index("-t") + 1]
+            (workdir / "results.jsonl").write_text(results)
+
+        monkeypatch.setattr(nuclei, "run", fake_run)
+        return ran
+
+    def test_the_network_layer_runs_nuclei_when_enabled(self, ctx, monkeypatch):
+        ran = self._wire(ctx, monkeypatch)
+        _, warning, _, ingested = layer.scan_network(ctx, None, (_host("web01"),), "t")
+        assert warning is None and "http://192.0.2.10:8080" in ran["targets"] and "192.0.2.10:23" in ran["targets"]
+        assert ran["templates"].endswith("/content/nuclei-templates"), "a fresh copy for the run"
+        assert ingested["nuclei"]["counts"]["new"] == 4, "198.51.100.7 was not a target: its result is dropped"
+        assert ingested["nmap"]["counts"]["new"] == 6
+        entries = [json.loads(line) for line in ctx.home.ledger_file.read_text().splitlines()]
+        started = next(e for e in entries if e["action"] == "nuclei_scan_started")
+        assert started["detail"]["target_count"] == len(ran["targets"]) and "rce" in started["detail"]["excluded_tags"]
+        assert any(e["action"] == "nuclei_scan_finished" for e in entries)
+
+    def test_a_later_run_without_a_result_does_not_fix_it(self, ctx, monkeypatch):
+        from src.posture.findings.store import Filters
+        from src.posture.service import findings_query
+
+        self._wire(ctx, monkeypatch)
+        layer.scan_network(ctx, None, (_host("web01"),), "t1")
+        self._wire(ctx, monkeypatch, results="")
+        _, _, _, ingested = layer.scan_network(ctx, None, (_host("web01"),), "t2")
+        assert ingested["nuclei"]["counts"]["fixed"] == 0, "nuclei coverage is partial"
+        assert findings_query(ctx, Filters(scanner="nuclei"))["total"] == 4, "all four stay open"
+
+    def test_nuclei_failure_is_a_warning_and_ledgered(self, ctx, monkeypatch):
+        from src.posture.scanners import nuclei
+
+        self._wire(ctx, monkeypatch)
+
+        def boom(command, workdir, timeout):
+            raise nuclei.NucleiError("nuclei exited 2: bad flag")
+
+        monkeypatch.setattr(nuclei, "run", boom)
+        _, warning, _, ingested = layer.scan_network(ctx, None, (_host("web01"),), "t")
+        assert (
+            "exited 2" in warning
+            and ingested["nuclei"]["status"] == "failed"
+            and ingested["nmap"]["status"] == "ingested"
+        )
+        finished = [
+            json.loads(line) for line in ctx.home.ledger_file.read_text().splitlines() if "nuclei_scan_finished" in line
+        ]
+        assert finished[-1]["detail"]["status"] == "failed"
+
+    def test_nuclei_off_by_default(self):
+        from src.posture.config.models import NetworkConfig
+
+        settings = NetworkConfig()
+        assert (
+            settings.nuclei is False and "info" not in settings.nuclei_severities and settings.nuclei_profile == "safe"
+        )

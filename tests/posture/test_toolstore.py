@@ -330,7 +330,19 @@ def test_tools_list_cli_with_the_packaged_lockfile(posture_home, fmt):
     assert result.returncode == 0, result.stderr
     if fmt == "json":
         states = {t["tool"]: t["state"] for t in json.loads(result.stdout)["tools"]}
-        assert states == {"grype": "missing", "osv-scanner": "missing", "trivy": "missing"}
+        assert states == dict.fromkeys(
+            [
+                "checksec",
+                "grype",
+                "kernel-hardening-checker",
+                "lynis",
+                "nuclei",
+                "nuclei-templates",
+                "osv-scanner",
+                "trivy",
+            ],
+            "missing",
+        ), "every pinned tool and content pack is listed"
     else:
         assert "trivy" in result.stdout or "missing" in result.stdout
 

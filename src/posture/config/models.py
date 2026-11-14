@@ -448,6 +448,18 @@ class NetworkConfig(_Strict):
     max_rate: int = Field(default=100, ge=1, le=10_000)  # packets per second
     top_ports: int = Field(default=1000, ge=1, le=65_535)
     host_timeout_seconds: int = Field(default=300, ge=30, le=3600)
+    # Nuclei on the services nmap found (pinned binary and templates; see src/posture/scanners/nuclei.py)
+    nuclei: bool = False
+    nuclei_severities: tuple[Literal["info", "low", "medium", "high", "critical"], ...] = Field(
+        default=("low", "medium", "high", "critical"), min_length=1
+    )
+    # safe: also skips templates that prove a bug by sending its payload (rce, lfi, sqli, ...)
+    nuclei_profile: Literal["safe", "standard"] = "safe"
+    nuclei_rate_limit: int = Field(default=50, ge=1, le=1000)  # requests per second
+    nuclei_exclude_tags: tuple[
+        Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,63}$")], ...
+    ] = ()  # added to posture's
+    nuclei_timeout_seconds: int = Field(default=3600, ge=60, le=4 * 3600)
     # `posture network discover`: networks swept for hosts in no inventory (inside the scope's include CIDRs)
     discovery_cidrs: tuple[str, ...] = ()
 

@@ -181,11 +181,49 @@ class ExecutionEnvironment(_Strict):
         return f"{self.base_image}@{self.base_digest}"
 
 
+class ContentPack(_Strict):
+    """A pinned archive posture installs as a directory (scanner templates, a scanner written in a
+    scripting language): src/posture/toolstore/content.py. `pinned`: `upstream-checksums` when
+    the project publishes a checksum for it (checked when the lockfile is generated), otherwise
+    `lock-time` (the digest the maintainer's generator computed; every install must match it)."""
+
+    version: str = Field(pattern=r"^[0-9A-Za-z][0-9A-Za-z.+-]{0,31}$")  # never "." or "..": it is a path part
+    license: str
+    url: str
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    format: Literal["tar.gz"] = "tar.gz"
+    root: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")  # the archive's top-level directory
+    pinned: Literal["upstream-checksums", "lock-time"]
+    checksums_url: str | None = None
+
+    @field_validator("url", "checksums_url")
+    @classmethod
+    def _https_url(cls, value: str | None) -> str | None:
+        if value is not None:
+            _https(value)
+            if not _FILENAME.fullmatch(value.rsplit("/", 1)[-1]):
+                raise ValueError(f"content URLs must end in a plain file name: {value!r}")
+        return value
+
+    @property
+    def filename(self) -> str:
+        return self.url.rsplit("/", 1)[-1]
+
+
 class Lockfile(_Strict):
     lock_version: Literal[1]
     tools: dict[str, Tool]
     collections: dict[str, Collection] = Field(default_factory=dict)
     ee: ExecutionEnvironment | None = None
+    content: dict[str, ContentPack] = Field(default_factory=dict)
+
+    @field_validator("content")
+    @classmethod
+    def _content_ids(cls, value: dict[str, ContentPack]) -> dict[str, ContentPack]:
+        bad = [content_id for content_id in value if not _TOOL_ID.fullmatch(content_id)]
+        if bad:
+            raise ValueError(f"invalid content ids {bad}")
+        return value
 
     @field_validator("collections")
     @classmethod

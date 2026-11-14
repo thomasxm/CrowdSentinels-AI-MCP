@@ -16,9 +16,12 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+import tempfile
+from pathlib import Path
 from typing import Any
 
 from src.posture.config.loader import load_posture_config
+from src.posture.home import ensure_private_dir
 from src.posture.inventory.models import Host
 from src.posture.ledger import append_entry
 from src.posture.net import canonical_ip
@@ -113,11 +116,72 @@ def scan_network(
         return summary, None, rows, {}
     batch = {"batch_version": 1, "run_id": f"{run_id}-nmap", "scanner": {"name": SCANNER, "version": "system"},
              "observed_at": ctx.now().isoformat(), "coverage": coverage, "findings": findings}  # fmt: skip
+    ingested = {SCANNER: _ingest(ctx, batch, f"posture scan {run_id} (nmap)", actor)}
+    warning = None
+    if settings.nuclei:
+        scanned = [(h, a, results[a]["ports"]) for a, group in by_address.items() for h in group
+                   if results.get(a, {}).get("up") and results[a]["ports"]]  # fmt: skip
+        nuclei_row, warning = _nuclei(ctx, settings, scanned, actor, run_id)
+        ingested.update(nuclei_row)
+    return summary, warning, rows, ingested
+
+
+def _ingest(ctx: ServiceContext, batch: dict[str, Any], label: str, actor: str) -> dict[str, Any]:
     try:
-        row = ingest_batch(
-            ctx, json.dumps(batch, sort_keys=True).encode(), f"posture scan {run_id} (nmap)", actor, sync=False
-        )
-        ingested = {SCANNER: {"status": row["status"], "counts": row["counts"], "warning": row["warning"]}}
+        row = ingest_batch(ctx, json.dumps(batch, sort_keys=True).encode(), label, actor, sync=False)
+        return {"status": row["status"], "counts": row["counts"], "warning": row["warning"]}
     except PostureError as exc:
-        ingested = {SCANNER: {"status": "failed", "counts": {}, "warning": str(exc)}}
-    return summary, None, rows, ingested
+        return {"status": "failed", "counts": {}, "warning": str(exc)}
+
+
+def _nuclei(ctx: ServiceContext, settings: Any, scanned: list, actor: str, run_id: str) -> tuple[dict, str | None]:
+    """Nuclei on the services nmap found up (scanners/nuclei.py); ({"nuclei": ingest}, warning)."""
+    from src.posture.scanners import nuclei
+    from src.posture.service import _tool_store, content_store
+
+    if not scanned:
+        return {}, None
+    by_address: dict[str, list[Host]] = {}
+    lines = []
+    for host, address, ports in scanned:
+        by_address.setdefault(address, []).append(host)
+        lines += nuclei.targets(address, ports)
+    unique = sorted(set(lines))
+    detail = {"targets": unique[:200], "target_count": len(unique), "rate_limit": settings.nuclei_rate_limit,
+              "severities": list(settings.nuclei_severities), "profile": settings.nuclei_profile,
+              "excluded_tags": nuclei.excluded_tags(settings)}  # fmt: skip
+    append_entry(ctx.home.ledger_file, actor=actor, action="nuclei_scan_started", subject=run_id, detail=detail)
+    try:
+        with tempfile.TemporaryDirectory(prefix="posture-nuclei-") as scratch:
+            work = Path(scratch)
+            templates = content_store(ctx).materialize("nuclei-templates", ensure_private_dir(work / "content"))
+            tools, _ = _tool_store(ctx)
+            binary = tools.materialize("nuclei", ensure_private_dir(work / "bin"))
+            (work / "targets.txt").write_text("\n".join(unique) + "\n")
+            ignored_tags, ignored_files = nuclei.pack_ignores(templates)
+            exclude_list = work / "exclude-templates.txt" if ignored_files else None
+            if exclude_list is not None:
+                exclude_list.write_text("\n".join(str(path) for path in ignored_files) + "\n")
+            command = nuclei.argv(str(binary), templates, work / "targets.txt", work / "results.jsonl", settings,
+                                  exclude_list)  # fmt: skip
+            nuclei.run(command, work, settings.nuclei_timeout_seconds)
+            results, truncated = nuclei.parse(work / "results.jsonl")
+    except (PostureError, OSError, nuclei.NucleiError) as exc:
+        append_entry(ctx.home.ledger_file, actor=actor, action="nuclei_scan_finished", subject=run_id,
+                     detail={"status": "failed", "error": str(exc)[:300]})  # fmt: skip
+        return {"nuclei": {"status": "failed", "counts": {}, "warning": str(exc)}}, f"nuclei: {exc}"
+    append_entry(ctx.home.ledger_file, actor=actor, action="nuclei_scan_finished", subject=run_id,
+                 detail={"status": "successful", "results": len(results), "truncated": truncated,
+                         "pack_ignored_tags": ignored_tags, "pack_ignored_templates": len(ignored_files)})  # fmt: skip
+    findings, coverage = [], []
+    for address, hosts in by_address.items():  # results for an address nuclei was not given are dropped
+        for host in hosts:
+            findings += nuclei.findings(host.host_id, [r for r in results if r["address"] == address])
+            # partial: a template that matched before and not now is not evidence of a fix (scanners/nuclei.py)
+            coverage.append(
+                {"host_id": host.host_id, "host_name": host.fqdn or host.name, "layer": "network", "complete": False}
+            )
+    batch = {"batch_version": 1, "run_id": f"{run_id}-nuclei", "scanner": {"name": "nuclei", "version": tools.version("nuclei")},
+             "observed_at": ctx.now().isoformat(), "coverage": coverage, "findings": findings}  # fmt: skip
+    warning = "nuclei output was cut at its size limit: some results were not read" if truncated else None
+    return {"nuclei": _ingest(ctx, batch, f"posture scan {run_id} (nuclei)", actor)}, warning

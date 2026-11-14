@@ -16,6 +16,7 @@ import json
 import os
 import re
 import shutil
+import time
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -169,7 +170,9 @@ def _host_results(
     def has(key: str, host: str) -> bool:
         return bool((stats.get(key) or {}).get(host))
 
-    unfinished = f"run {run_status} before this host finished" if run_status in {"timeout", "canceled"} else None
+    unfinished = (
+        f"run {run_status} before this host finished" if run_status in {"timeout", "canceled", BUDGET_STATUS} else None
+    )
     results = []
     for host in hosts:
         if has("dark", host):
@@ -226,6 +229,54 @@ def _identity_extravars(identity: str) -> dict[str, Any]:
     }
 
 
+BUDGET_STATUS = "stopped_collection_budget"
+BUDGET_SLACK = 64 << 20  # events, logs and small fetches on top of the per-host allowance
+BUDGET_CHECK_SECONDS = 1.0
+PEXPECT_TIMEOUT = 1  # ansible-runner calls cancel_callback once per this many seconds (default 5)
+
+
+def collect_budget(request: RunRequest) -> int | None:
+    """Bytes a run may fetch into collected/: `posture_collect_budget_bytes` (else
+    `posture_collect_max_bytes`) per host, plus slack; None for playbooks that fetch nothing."""
+    per_host = request.extravars.get("posture_collect_budget_bytes") or request.extravars.get(
+        "posture_collect_max_bytes"
+    )
+    if not isinstance(per_host, int) or isinstance(per_host, bool) or per_host <= 0:
+        return None
+    return per_host * max(1, len(request.hosts)) + BUDGET_SLACK
+
+
+class _BudgetGuard:
+    """ansible-runner's cancel_callback: stops the run once what it wrote (collected/ and the event
+    artifacts, which hold module output) outgrows the budget, so a host cannot fill the controller's
+    disk or memory by serving something endless where a file or output was expected. A custom
+    callback replaces ansible-runner's own SIGINT/SIGTERM handling, so that is kept here too."""
+
+    def __init__(self, folders: tuple[Path, ...], budget: int, signalled: Any = None) -> None:
+        self.folders, self.budget, self.signalled = folders, budget, signalled
+        self.exceeded, self._last = False, 0.0
+
+    def _size(self) -> int:
+        total = 0
+        for folder in self.folders:
+            for root, _dirs, files in os.walk(folder):
+                for name in files:
+                    try:
+                        total += os.lstat(os.path.join(root, name)).st_size
+                    except OSError:
+                        continue
+        return total
+
+    def __call__(self) -> bool:
+        if self.signalled is not None and self.signalled():
+            return True
+        now = time.monotonic()
+        if not self.exceeded and now - self._last >= BUDGET_CHECK_SECONDS:
+            self._last = now
+            self.exceeded = self._size() > self.budget
+        return self.exceeded
+
+
 def run_playbook(request: RunRequest, home: PostureHome, ee: EeRun | None = None) -> RunOutcome:
     """Run one built-in playbook against exactly `request.hosts`. Blocking; returns the outcome."""
     _validate(request)
@@ -242,7 +293,14 @@ def run_playbook(request: RunRequest, home: PostureHome, ee: EeRun | None = None
             with os.fdopen(fd, "wb") as handle:
                 handle.write(content)
     managed_cfg = home.ansible_config if home.ansible_config.is_file() else None
-    optional = {"forks": request.forks} if request.forks else {}
+    optional: dict[str, Any] = {"forks": request.forks} if request.forks else {}
+    budget = collect_budget(request)
+    guard = None
+    if budget:
+        from ansible_runner.utils import signal_handler  # what ansible-runner installs without a callback
+
+        guard = _BudgetGuard((data_dir / "collected", data_dir / "artifacts"), budget, signal_handler())
+        optional = {**optional, "cancel_callback": guard}
     try:
         if ee is not None:
             optional = {**optional, **_ee_options(request, home, data_dir, ee)}
@@ -254,7 +312,7 @@ def run_playbook(request: RunRequest, home: PostureHome, ee: EeRun | None = None
         raise RuntimeError(f"unexpected ansible-runner result type {type(runner).__name__}")
     stats = runner.stats or {}
     unexpected = tuple(sorted(set(stats.get("processed") or {}) - set(request.hosts)))
-    status = "scope_violation" if unexpected else str(runner.status)
+    status = "scope_violation" if unexpected else BUDGET_STATUS if guard and guard.exceeded else str(runner.status)
     return RunOutcome(
         run_id=request.run_id,
         playbook=request.playbook,
@@ -337,7 +395,11 @@ def _invoke(
         limit=",".join(request.hosts),
         extravars=extravars,
         envvars=envvars,
-        settings={"job_timeout": request.job_timeout, "idle_timeout": request.idle_timeout},
+        settings={
+            "job_timeout": request.job_timeout,
+            "idle_timeout": request.idle_timeout,
+            "pexpect_timeout": PEXPECT_TIMEOUT,
+        },  # fmt: skip
         quiet=True,
         **location,
         **optional,

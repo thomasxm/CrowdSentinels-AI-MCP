@@ -1,0 +1,76 @@
+"""`systemd-analyze security` output (plan §6.3) as findings, read as untrusted host data.
+
+systemd scores each service unit's sandboxing 0.0 (fully confined) to 10.0 (none) and names the
+band: PERFECT, SAFE, OK, MEDIUM, EXPOSED, UNSAFE, DANGEROUS. Only running services are attack
+surface, so a finding is a running unit at or above `UNSAFE` (9.0): low, `DANGEROUS` (10.0) medium.
+The score is systemd's judgement of the unit's settings, not of the program, hence confidence
+medium. Everything the host reports is validated: unit names, numbers and bands outside the
+known forms are dropped.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from typing import Any
+
+LAYER = "hardening"
+BANDS = ("PERFECT", "SAFE", "OK", "MEDIUM", "EXPOSED", "UNSAFE", "DANGEROUS")
+THRESHOLD = 9.0
+MAX_UNITS = 5000
+_UNIT = re.compile(r"[A-Za-z0-9:_.@\\-]{1,200}\.service")  # `\` too: systemd escapes `-` as `\x2d`
+_VERSION = re.compile(r"systemd (\d{2,4})\b")
+
+
+class SystemdError(ValueError):
+    """The host's systemd output cannot be used."""
+
+
+def version(text: str) -> str | None:
+    match = _VERSION.search(text)
+    return match.group(1) if match else None
+
+
+def units(text: str) -> tuple[list[dict[str, Any]], int]:
+    """([{unit, exposure, band}], entries dropped or cut) from `--json=short`; raises when it is not
+    that output at all. A dropped entry means the host was not fully judged."""
+    try:
+        data = json.loads(text)
+    except ValueError as exc:
+        raise SystemdError("systemd-analyze printed no JSON") from exc
+    if not isinstance(data, list):
+        raise SystemdError("systemd-analyze JSON is not a list of units")
+    found = []
+    for item in data[:MAX_UNITS]:
+        unit = item.get("unit") if isinstance(item, dict) else None
+        band = item.get("predicate") if isinstance(item, dict) else None
+        try:
+            exposure = float(item.get("exposure"))  # type: ignore[union-attr]
+        except (AttributeError, TypeError, ValueError):
+            continue
+        if isinstance(unit, str) and _UNIT.fullmatch(unit) and band in BANDS and 0.0 <= exposure <= 10.0:
+            found.append({"unit": unit, "exposure": round(exposure, 1), "band": band})
+    return found, len(data) - len(found)
+
+
+def running(text: str) -> tuple[set[str], int]:
+    """(running service names, lines not usable) from `systemctl list-units --plain --no-legend`."""
+    names = [line.split(None, 1)[0] for line in text.splitlines() if line.strip()]
+    usable = {name for name in names if _UNIT.fullmatch(name)}
+    return usable, sum(1 for name in names if not _UNIT.fullmatch(name))
+
+
+def findings(host_id: str, analysed: list[dict[str, Any]], active: set[str]) -> list[dict[str, Any]]:
+    found = []
+    for unit in analysed:
+        if unit["unit"] not in active or unit["exposure"] < THRESHOLD:
+            continue
+        severity = "medium" if unit["band"] == "DANGEROUS" else "low"
+        found.append({
+            "host_id": host_id, "layer": LAYER, "confidence": "medium",
+            "rule": {"id": f"systemd.exposure.{unit['unit']}", "name": f"{unit['unit']} runs with little sandboxing",
+                     "ruleset": "systemd-analyze", "severity": severity},
+            "title": f"{unit['unit']}: systemd exposure {unit['exposure']} ({unit['band']}); "
+                     f"see `systemd-analyze security {unit['unit']}`"[:300],
+        })  # fmt: skip
+    return found

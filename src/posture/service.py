@@ -486,10 +486,29 @@ def _tool_store(ctx: ServiceContext) -> tuple[ToolStore, Lockfile]:
     return ToolStore(ctx.home, lock, load_posture_config(ctx.home).config.tool_store), lock
 
 
+def content_store(ctx: ServiceContext) -> Any:
+    """Pinned content packs (src/posture/toolstore/content.py) with the tool store's download settings."""
+    from src.posture.toolstore.content import ContentStore
+
+    settings = load_posture_config(ctx.home).config.tool_store
+    return ContentStore(
+        ctx.home,
+        active_lock(ctx),
+        settings.max_download_mb,
+        settings.timeout_seconds,
+        settings.ca_bundle,
+        settings.mirror,
+    )
+
+
 def tools_status(ctx: ServiceContext) -> dict[str, Any]:
-    """Every lockfile tool with its state: installed (re-hashed now), missing, tampered, ..."""
+    """Every lockfile tool and content pack with its state: installed (re-hashed now), missing, tampered, ..."""
     store, _ = _tool_store(ctx)
-    return {"platform": controller_platform(), "tools": [status.to_dict() for status in store.status()]}
+    packs = [
+        {"tool": row.content_id, "version": row.version, "state": row.state, "path": None, "detail": row.detail}
+        for row in content_store(ctx).status()
+    ]
+    return {"platform": controller_platform(), "tools": [status.to_dict() for status in store.status()] + packs}
 
 
 TOOL_INSTALLED = "tool_installed"
@@ -528,7 +547,9 @@ def tools_install(ctx: ServiceContext, tool_ids: tuple[str, ...], actor: str) ->
         if e.get("action") == TOOL_INSTALLED
     }
     wanted = tool_ids or tuple(sorted(t for t, tool in lock.tools.items() if tool.distribution == "bundled"))
-    results = []
+    packs = tuple(t for t in wanted if t in lock.content) or (() if tool_ids else tuple(sorted(lock.content)))
+    wanted = tuple(t for t in wanted if t not in lock.content)
+    results = _install_content(ctx, packs, actor)
     for tool_id in wanted:
         try:
             outcome, installed = store.install(tool_id)
@@ -549,6 +570,22 @@ def tools_install(ctx: ServiceContext, tool_ids: tuple[str, ...], actor: str) ->
                 row = {**row, "result": "installed_unrecorded", "detail": f"ledger entry not written: {exc}"}
         results.append(row)
     return {"platform": controller_platform(), "results": results}
+
+
+def _install_content(ctx: ServiceContext, packs: tuple[str, ...], actor: str) -> list[dict[str, Any]]:
+    store, results = content_store(ctx), []
+    for content_id in packs:
+        try:
+            outcome, record = store.install(content_id)
+            if outcome == "installed":
+                append_entry(ctx.home.ledger_file, actor=actor, action="content_installed",
+                             subject=f"{content_id} {record['version']}", detail=record)  # fmt: skip
+        except (PostureError, OSError) as exc:
+            results.append({"tool": content_id, "version": None, "result": "failed", "path": None, "detail": str(exc)})
+            continue
+        results.append({"tool": content_id, "version": record["version"], "result": outcome, "path": None,
+                        "detail": f"archive sha256 {record['archive_sha256']}"})  # fmt: skip
+    return results
 
 
 FINDINGS_INGESTED = "findings_ingested"

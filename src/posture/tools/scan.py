@@ -44,8 +44,13 @@ def register_scan_tools(mcp: FastMCP, ctx: ServiceContext) -> None:
         package sources, world-writable directories, MAC status) and/or `config` (OpenSCAP
         benchmark, e.g. CIS level 1, with the host's own SCAP Security Guide content; failed rules
         with CIS/NIST references; writes nothing on the host) and/or `network` (nmap from the
-        controller: open ports, services, clear-text protocols; only when the scope allows network
-        scanning). `selector`: `group:<name>`,
+        controller: open ports, services, clear-text protocols, and Nuclei on them when enabled; only
+        when the scope allows network scanning) and/or `kernel` (kernel-hardening-checker on the
+        kernel's sysctls, command line and build configuration) and/or `systemd` (running services
+        with little sandboxing, from systemd-analyze security) and/or `binaries` (checksec on service
+        executables and setuid/setgid files: missing NX, PIE, RELRO, canary) and/or `lynis` (posture's
+        pinned Lynis run unprivileged from a temporary directory on the host, removed afterwards: the
+        only layer that places files on a host). `selector`: `group:<name>`,
         `host:<name>`, or `all` (needs `confirm_all=true`). Returns which hosts would be contacted (`will_scan`), which would not
         and why (`not_run`, `refused`: scope, IR holds), whether the vulnerability data is fresh,
         and a one-use `prepare_token` valid for 15 minutes. Show the user the host list before

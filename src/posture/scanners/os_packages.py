@@ -63,6 +63,7 @@ PACKAGE_DBS = (
 )
 COLLECT_PATHS = IDENTITY_FILES + PACKAGE_DBS
 COLLECT_MAX_BYTES = 512 * 1024 * 1024  # the largest rpm databases are a few hundred MB
+COLLECT_BUDGET_BYTES = 1024 * 1024 * 1024  # per host: one package database and the small identity files
 OS_PACKAGE_TYPES = ("deb", "rpm", "apk")
 _TRIVY_SEVERITY = {"CRITICAL": "critical", "HIGH": "high", "MEDIUM": "medium", "LOW": "low"}
 _GRYPE_SEVERITY = {"critical": "critical", "high": "high", "medium": "medium", "low": "low", "negligible": "info"}

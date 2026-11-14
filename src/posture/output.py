@@ -278,6 +278,7 @@ def _scan_table(data: dict[str, Any]) -> str:
     lines = [table, f"ingested: {ingested or 'nothing'}"]
     lines += [_standing_line(data)] if data.get("standing") else []  # the OS package layer's settled state
     lines += [_lifecycle_line(data["lifecycle"])] if data.get("lifecycle") else []
+    lines += [f"WARNING: {w}" for w in data.get("warnings") or []]
     return "\n".join([*lines, f"elasticsearch: {_store_line(data['store'])}"])
 
 
@@ -290,9 +291,11 @@ def _lifecycle_line(lifecycle: dict[str, Any]) -> str:
 
 
 def _scan_summary(data: dict[str, Any]) -> str:
-    scanned = sum(1 for r in data["results"] if r["status"] == "scanned")
+    partial = sum(1 for r in data["results"] if r["status"] == "partial")
+    scanned = sum(1 for r in data["results"] if r["status"] == "scanned") + partial
     head = (
-        f"{data['selector']}: {scanned} scanned, {len(data['results']) - scanned} not, "
+        f"{data['selector']}: {scanned} scanned{f' ({partial} partial)' if partial else ''}, "
+        f"{len(data['results']) - scanned} not, "
         f"{len(data.get('refused', []))} refused (scope or IR hold); layers {', '.join(data.get('layers', ['os_packages']))}"
     )
     lines = [head]
@@ -301,6 +304,7 @@ def _scan_summary(data: dict[str, Any]) -> str:
     lines += [f"  {_standing_line(data)}"] if data.get("standing") else []
     lines += [f"  {_lifecycle_line(data['lifecycle'])}"] if data.get("lifecycle") else []
     lines += [f"  [{r['status']}] {r['host']}: {r.get('detail')}" for r in data["results"] if r["status"] != "scanned"]
+    lines += [f"  WARNING: {w}" for w in data.get("warnings") or []]
     return "\n".join(lines)
 
 

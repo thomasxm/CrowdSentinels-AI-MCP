@@ -1,0 +1,36 @@
+---
+# Service sandboxing (plan §6.3, systemd-analyze security): read-only, as the scan identity.
+# systemd's own exposure score (0-10) for every loaded service unit, and which services are
+# running. Unit properties are readable without privileges over D-Bus; nothing is written.
+- name: Posture service sandboxing (read-only)
+  hosts: all
+  gather_facts: false
+  pre_tasks:
+    - name: Posture scope pin
+      ansible.builtin.import_tasks: scope_pin.yml
+  tasks:
+    - name: "collect: version"
+      ansible.builtin.command:
+        argv: [systemd-analyze, --version]
+      environment:
+        PATH: /usr/bin:/bin:/usr/sbin:/sbin
+      changed_when: false
+      failed_when: false
+
+    - name: "collect: security"
+      ansible.builtin.command:
+        argv: [systemd-analyze, security, --no-pager, --json=short]
+      environment:
+        PATH: /usr/bin:/bin:/usr/sbin:/sbin
+        SYSTEMD_COLORS: "0"
+      changed_when: false
+      failed_when: false
+
+    - name: "collect: running"
+      ansible.builtin.command:
+        argv: [systemctl, list-units, --type=service, --state=running, --plain, --no-legend, --no-pager]
+      environment:
+        PATH: /usr/bin:/bin:/usr/sbin:/sbin
+        SYSTEMD_COLORS: "0"
+      changed_when: false
+      failed_when: false

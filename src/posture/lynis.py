@@ -1,0 +1,113 @@
+"""The `lynis` layer of `posture scan`: a Lynis audit (plan §6.3), unprivileged on the host.
+
+collect_lynis.yml runs posture's pinned Lynis from a private temporary directory on the host
+(removed afterwards) as the scan identity with `--pentest` (no root), and fetches its report;
+src/posture/scanners/lynis.py turns warnings and suggestions into findings (scanner `lynis`, layer
+`hardening`). The archive is the content pack's verified bytes, passed as a run input. Coverage is
+complete when Lynis finished its report (the same unprivileged test set every run), else partial.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import stat
+from pathlib import Path
+from typing import Any
+
+from src.posture.inventory.models import Host
+from src.posture.scanners import lynis
+from src.posture.service import PostureError, ServiceContext, _recorded_run, content_store, ingest_batch
+
+PLAYBOOK = "collect_lynis.yml"
+SCANNER = "lynis"
+
+
+def _row(host: Host, status: str, detail: str | None, count: int = 0) -> dict[str, Any]:
+    return {"host": host.name, "layer": "lynis", "status": status, "detail": detail,
+            "findings": {"hardening": count} if count else {}}  # fmt: skip
+
+
+def _report(collected: Path, host: Host, outputs: dict[str, Any]) -> bytes | None:
+    fetch = outputs.get("fetch")
+    if not fetch or fetch.get("failed") or fetch.get("skipped"):
+        return None
+    try:
+        fd = os.open(collected / host.name / "report.dat", os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        return None
+    with os.fdopen(fd, "rb") as handle:
+        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            return None
+        return handle.read(lynis.MAX_REPORT_BYTES + 1)
+
+
+def _judge(host: Host, outputs: dict[str, Any], collected: Path) -> tuple[dict, list, dict | None, str | None]:
+    data = _report(collected, host, outputs)
+    if data is None:
+        audit = outputs.get("audit") or {}
+        reason = " ".join(str(audit.get("stderr") or audit.get("msg") or "no report").split())[-200:]
+        return _row(host, "failed", f"no Lynis report: {reason}"), [], None, None
+    try:
+        report = lynis.parse(data)
+    except lynis.LynisError as exc:
+        return _row(host, "failed", str(exc)), [], None, None
+    found = lynis.findings(host.host_id, report["items"])
+    warnings = sum(1 for item in report["items"] if item["kind"] == "warning")
+    index = f", hardening index {report['hardening_index']}" if report["hardening_index"] is not None else ""
+    note = "" if report["finished"] else "; partial: Lynis did not finish its report"
+    detail = f"{warnings} warnings, {len(found) - warnings} suggestions{index}{note}"
+    coverage = {"host_id": host.host_id, "host_name": host.fqdn or host.name, "layer": "hardening",
+                "complete": report["finished"]}  # fmt: skip
+    return (
+        _row(host, "scanned" if report["finished"] else "partial", detail, len(found)),
+        found,
+        coverage,
+        report["version"],
+    )
+
+
+def scan_lynis(
+    ctx: ServiceContext, selection: Any, hosts: tuple[Host, ...], actor: str
+) -> tuple[dict[str, Any], str | None, list[dict[str, Any]], dict[str, Any]]:
+    """(run summary, warning, result rows, ingest summary) for the lynis layer."""
+    store = content_store(ctx)
+    try:
+        archive = store.archive_bytes(SCANNER)
+    except PostureError as exc:
+        return {"status": "not_run"}, None, [_row(h, "not_run", str(exc)) for h in hosts], {}
+    pack = store.lock.content[SCANNER]
+    extravars = {"posture_collect_max_bytes": lynis.MAX_REPORT_BYTES, "posture_collect_lynis_root": pack.root}
+    outcome, warning = _recorded_run(
+        ctx, selection, PLAYBOOK, hosts, actor, extravars, inputs={"lynis.tar.gz": archive}
+    )
+    collected = ctx.home.runs_dir / outcome.run_id / "collected"
+    rows = [{**r.to_dict(), "layer": "lynis"} for r in outcome.hosts if r.status != "ok"]
+    try:
+        if outcome.status == "scope_violation" or outcome.unexpected_hosts:
+            return (
+                outcome.summary(),
+                "the run touched hosts outside the selection: nothing it collected is used",
+                rows,
+                {},
+            )
+        findings, coverage = [], []
+        for host in (h for h in hosts if h.name in {r.host for r in outcome.hosts if r.status == "ok"}):
+            row, found, covered, _ = _judge(host, outcome.outputs.get(host.name, {}), collected)
+            rows.append(row)
+            findings += found
+            coverage += [covered] if covered else []
+    finally:
+        shutil.rmtree(collected, ignore_errors=True)
+    if not coverage:
+        return outcome.summary(), warning, rows, {}
+    batch = {"batch_version": 1, "run_id": f"{outcome.run_id}-lynis", "scanner": {"name": SCANNER, "version": pack.version},
+             "observed_at": ctx.now().isoformat(), "coverage": coverage, "findings": findings}  # fmt: skip
+    try:
+        row = ingest_batch(ctx, json.dumps(batch, sort_keys=True).encode(), f"posture scan {outcome.run_id} (lynis)",
+                           actor, sync=False)  # fmt: skip
+        ingested = {SCANNER: {"status": row["status"], "counts": row["counts"], "warning": row["warning"]}}
+    except PostureError as exc:
+        ingested = {SCANNER: {"status": "failed", "counts": {}, "warning": str(exc)}}
+    return outcome.summary(), warning, rows, ingested

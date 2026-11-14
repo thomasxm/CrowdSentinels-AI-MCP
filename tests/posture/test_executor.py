@@ -406,6 +406,10 @@ class TestSecondReviewFixes:
             "collect_health.yml",
             "remediate_config_check.yml",
             "remediate_config_apply.yml",
+            "collect_kernel.yml",
+            "collect_systemd.yml",
+            "collect_checksec.yml",
+            "collect_lynis.yml",
         } == BUILTIN_PLAYBOOKS
         assert RUN_ID.fullmatch("20261112T224207Z-10044f5a")
         assert not RUN_ID.fullmatch("../../etc")
@@ -473,3 +477,78 @@ def test_run_artefacts_do_not_keep_environment_secrets(posture_home, tmp_path, w
     (command,) = run_dir.glob("artifacts/*/command")
     record = json.loads(command.read_text())
     assert record["env"]["POSTURE_TEST_CLOUD_SECRET"] == "<redacted>"
+
+
+class TestCollectionBudget:
+    def _request(self, **extravars):
+        from src.posture.executors import runner as runner_module
+
+        return runner_module.RunRequest(
+            run_id="20261114T000000Z-0000beef", playbook="collect_kernel.yml", hosts=("h1", "h2"),
+            sources=("/srv/inventory.yml",), job_timeout=60, idle_timeout=60, extravars=extravars,
+            pins={h: {"target": h, "connection": "ssh"} for h in ("h1", "h2")},
+        )  # fmt: skip
+
+    def test_budget_follows_the_playbook_inputs(self):
+        from src.posture.executors import runner as runner_module
+
+        assert runner_module.collect_budget(self._request()) is None, "a playbook that fetches nothing has none"
+        slack = runner_module.BUDGET_SLACK
+        assert runner_module.collect_budget(self._request(posture_collect_max_bytes=100)) == 200 + slack
+        both = self._request(posture_collect_max_bytes=100, posture_collect_budget_bytes=1000)
+        assert runner_module.collect_budget(both) == 2000 + slack
+        assert runner_module.collect_budget(self._request(posture_collect_max_bytes=True)) is None
+
+    def test_a_run_that_outgrows_it_is_stopped(self, tmp_path, monkeypatch):
+        import ansible_runner
+
+        from src.posture.executors import runner as runner_module
+        from src.posture.home import PostureHome
+
+        class FakeRunner:  # what a killed run leaves: no stats, no events
+            status, rc, events, stats = "canceled", 254, (), {}
+
+        def fake_invoke(module, request, home, data_dir, managed_cfg, optional, ee=None):
+            guard = optional["cancel_callback"]
+            assert guard() is False
+            folder = data_dir / "artifacts" / "job_events"  # module output counts, not only fetched files
+            folder.mkdir(parents=True)
+            with (folder / "1-event.json").open("wb") as handle:
+                handle.truncate(runner_module.BUDGET_SLACK + 10_000)
+            monkeypatch.setattr(runner_module, "BUDGET_CHECK_SECONDS", 0.0)
+            assert guard() is True and guard() is True
+            return FakeRunner()
+
+        monkeypatch.setattr(ansible_runner, "Runner", FakeRunner)
+        monkeypatch.setattr(runner_module, "_invoke", fake_invoke)
+        monkeypatch.setattr(runner_module, "ansible_tool", lambda name: "/usr/bin/ansible-playbook")
+        outcome = runner_module.run_playbook(self._request(posture_collect_max_bytes=100), PostureHome(tmp_path))
+        assert outcome.status == runner_module.BUDGET_STATUS
+        assert all(h.status != "ok" for h in outcome.hosts) and len(outcome.hosts) == 2
+
+    def test_ctrl_c_still_cancels_while_the_guard_is_installed(self, tmp_path):
+        from src.posture.executors import runner as runner_module
+
+        pressed = {"now": False}
+        guard = runner_module._BudgetGuard((tmp_path,), 10**9, lambda: pressed["now"])
+        assert guard() is False
+        pressed["now"] = True
+        assert guard() is True and guard.exceeded is False, "a signal cancels without blaming the budget"
+
+    def test_the_callback_is_polled_every_second(self, monkeypatch, tmp_path):
+        import ansible_runner
+
+        from src.posture.executors import runner as runner_module
+        from src.posture.home import PostureHome
+
+        captured = {}
+
+        def spy(**kwargs):
+            captured.update(kwargs)
+            raise RuntimeError("stop after capturing the invocation")
+
+        monkeypatch.setattr(ansible_runner, "run", spy)
+        monkeypatch.setattr(runner_module, "ansible_tool", lambda name: "/usr/bin/ansible-playbook")
+        with pytest.raises(RuntimeError, match="stop after capturing"):
+            runner_module.run_playbook(self._request(posture_collect_max_bytes=100), PostureHome(tmp_path))
+        assert captured["settings"]["pexpect_timeout"] == 1 and callable(captured["cancel_callback"])

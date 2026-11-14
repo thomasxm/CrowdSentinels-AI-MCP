@@ -186,10 +186,13 @@ def _register_scan(commands: Any, output_parent: argparse.ArgumentParser) -> Non
     scan.add_argument(
         "--layer",
         action="append",
-        choices=["os_packages", "integrity", "config", "network"],
+        choices=["os_packages", "integrity", "config", "network", "kernel", "systemd", "binaries", "lynis"],
         help="os_packages (CVEs), integrity (integrity and hardening checks) and/or config (OpenSCAP benchmark"
         " with the host's own SCAP Security Guide content) and/or network (nmap from here, if the scope allows"
-        " network scanning); repeatable; default os_packages",
+        " network scanning) and/or kernel (kernel-hardening-checker on what the host's kernel reports)"
+        " and/or systemd (systemd-analyze security: running services with little sandboxing) and/or binaries"
+        " (checksec on service executables and setuid/setgid files) and/or lynis (posture's pinned Lynis, run"
+        " unprivileged from a temporary directory it removes); repeatable; default os_packages",
     )
     scan.add_argument("--ack-hold", action="append", default=[], metavar="INVESTIGATION_ID", help="as for check-access")
     scan.set_defaults(func=_cmd_scan)

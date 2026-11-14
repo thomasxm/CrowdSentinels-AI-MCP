@@ -124,6 +124,10 @@ class ToolStore:
     def max_bytes(self) -> int:
         return self._settings.max_download_mb * 1024 * 1024
 
+    def version(self, tool_id: str) -> str:
+        """The pinned version this store's lockfile (possibly a rollback generation) names."""
+        return self._tool(tool_id).version
+
     def _tool(self, tool_id: str) -> Tool:
         if tool_id not in self._lock.tools:
             raise ToolStoreError(f"unknown tool {tool_id!r} (lockfile: {', '.join(sorted(self._lock.tools))})")
