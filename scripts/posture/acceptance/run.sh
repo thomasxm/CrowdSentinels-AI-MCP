@@ -35,7 +35,8 @@ for image in "$@"; do
     docker rm -f "$name" >/dev/null 2>&1
     if ! docker run -d --name "$name" --network posture-acc "$image" sleep 3600 >/dev/null || \
        ! docker exec "$name" true 2>/dev/null; then
-        echo "PLATFORM $image"; echo "RESULT start FAIL $(docker logs "$name" 2>&1 | tail -1)"; failed=1; continue
+        echo "PLATFORM $image"; echo "RESULT start FAIL $(docker logs "$name" 2>&1 | tail -1)"
+        docker rm -f "$name" >/dev/null 2>&1; failed=1; continue
     fi
     docker cp "$work/repo.tgz" "$name:/tmp/repo.tgz" >/dev/null
     docker exec -i "$name" sh -c 'cat > /usr/local/bin/uv && chmod 755 /usr/local/bin/uv' < "$uv_binary"
