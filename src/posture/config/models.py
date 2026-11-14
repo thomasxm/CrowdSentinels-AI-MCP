@@ -441,6 +441,15 @@ class ScheduleConfig(_Strict):
     sbom_rematch: Annotated[str, AfterValidator(_schedule)] = "daily"
 
 
+class NetworkConfig(_Strict):
+    """nmap for the network layer (src/posture/network.py); scanning also needs the scope's
+    `network_scanning: allowed: true`."""
+
+    max_rate: int = Field(default=100, ge=1, le=10_000)  # packets per second
+    top_ports: int = Field(default=1000, ge=1, le=65_535)
+    host_timeout_seconds: int = Field(default=300, ge=30, le=3600)
+
+
 class BenchmarkConfig(_Strict):
     """OpenSCAP (src/posture/benchmark.py): profiles in order of preference, by the SCAP Security
     Guide's short id (`xccdf_org.ssgproject.content_profile_<id>`); the first one the host's
@@ -642,3 +651,4 @@ class PostureConfig(_Strict):
     risk: RiskConfig = Field(default_factory=RiskConfig)
     schedule: ScheduleConfig = Field(default_factory=ScheduleConfig)
     benchmarks: BenchmarkConfig = Field(default_factory=BenchmarkConfig)
+    network: NetworkConfig = Field(default_factory=NetworkConfig)

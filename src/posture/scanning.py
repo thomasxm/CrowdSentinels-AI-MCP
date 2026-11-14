@@ -308,7 +308,7 @@ def scan_plan(
     return posix, rows + [r.to_dict() for r in held]
 
 
-SCAN_LAYERS = ("os_packages", "integrity", "config")  # `integrity` also reports the hardening layer
+SCAN_LAYERS = ("os_packages", "integrity", "config", "network")  # `integrity` also reports the hardening layer
 
 
 def _scan_integrity() -> Any:
@@ -323,8 +323,14 @@ def _scan_benchmark() -> Any:
     return scan_benchmark
 
 
-# layers run by their own playbook; each returns (run summary, warning, rows, ingest summary)
-_SIDE_LAYERS = {"integrity": _scan_integrity, "config": _scan_benchmark}
+def _scan_network() -> Any:
+    from src.posture.network import scan_network
+
+    return scan_network
+
+
+# layers run on their own; each returns (run summary, warning, rows, ingest summary)
+_SIDE_LAYERS = {"integrity": _scan_integrity, "config": _scan_benchmark, "network": _scan_network}
 
 
 def scan(
@@ -359,7 +365,7 @@ def scan(
         ingested = _ingest(ctx, outcome.run_id, analysis, scanners, actor)
         standing = _standing(ctx, analysis) if ingested else {}
         lifecycle = _lifecycle(ctx, posix, actor, outcome.run_id)
-    for layer in (name for name in ("integrity", "config") if posix and name in layers):
+    for layer in (name for name in ("integrity", "config", "network") if posix and name in layers):
         summary, warning, rows, more = _SIDE_LAYERS[layer]()(ctx, selection, posix, actor)
         runs.append(summary)
         warnings += [warning] if warning else []

@@ -179,9 +179,10 @@ def _register_scan(commands: Any, output_parent: argparse.ArgumentParser) -> Non
     scan.add_argument(
         "--layer",
         action="append",
-        choices=["os_packages", "integrity", "config"],
+        choices=["os_packages", "integrity", "config", "network"],
         help="os_packages (CVEs), integrity (integrity and hardening checks) and/or config (OpenSCAP benchmark"
-        " with the host's own SCAP Security Guide content); repeatable; default os_packages",
+        " with the host's own SCAP Security Guide content) and/or network (nmap from here, if the scope allows"
+        " network scanning); repeatable; default os_packages",
     )
     scan.add_argument("--ack-hold", action="append", default=[], metavar="INVESTIGATION_ID", help="as for check-access")
     scan.set_defaults(func=_cmd_scan)

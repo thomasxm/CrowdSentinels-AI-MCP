@@ -43,7 +43,9 @@ def register_scan_tools(mcp: FastMCP, ctx: ServiceContext) -> None:
         (unowned SUID files, package files that differ from the package database, unsigned
         package sources, world-writable directories, MAC status) and/or `config` (OpenSCAP
         benchmark, e.g. CIS level 1, with the host's own SCAP Security Guide content; failed rules
-        with CIS/NIST references; writes nothing on the host). `selector`: `group:<name>`,
+        with CIS/NIST references; writes nothing on the host) and/or `network` (nmap from the
+        controller: open ports, services, clear-text protocols; only when the scope allows network
+        scanning). `selector`: `group:<name>`,
         `host:<name>`, or `all` (needs `confirm_all=true`). Returns which hosts would be contacted (`will_scan`), which would not
         and why (`not_run`, `refused`: scope, IR holds), whether the vulnerability data is fresh,
         and a one-use `prepare_token` valid for 15 minutes. Show the user the host list before
