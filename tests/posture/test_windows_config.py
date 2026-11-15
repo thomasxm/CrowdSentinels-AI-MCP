@@ -392,6 +392,8 @@ REAL = "\n".join([
     _row(WINREG_RULE, "Remotely accessible registry paths",
          r"HKLM:\SYSTEM\CurrentControlSet\Control\SecurePipeServers\Winreg\AllowedExactPaths", "Machine", "a", "a",
          level="L1"),
+    _row("10701", "LDAP server signing (DC)", r"HKLM:\System\CurrentControlSet\Services\NTDS\Parameters",
+         "LDAPServerIntegrity", "1", "2"),
     _row("19.1", "A level 2 rule", r"HKLM:\SYSTEM\X", "Y", "0", "1", level="L2"),
 ]).encode()  # fmt: skip
 CIS_2022 = "finding_list_cis_microsoft_windows_server_2022_22h2_4.0.0_machine.csv"
@@ -434,6 +436,10 @@ def test_keys_only_administrators_open_are_not_assessed_and_never_read():
     flist = _real()
     assert {c.id for c in flist.checks} == {"10654", CIPHER_RULE}
     assert flist.not_assessed == 2, "Eventlog\\Security and the winreg ACL (seen live as denied)"
+    on_dc = hk.parse_list(CIS_2022, "cis", REAL, ("L1",), "dc")
+    assert "10701" not in {c.id for c in on_dc.checks} and on_dc.not_assessed == 3, (
+        "NTDS\\Parameters (seen live on a DC)"
+    )
     assert not any("eventlog" in q["p"].lower() or "winreg" in q["p"].lower() for q in hk.queries([flist]))
 
 
@@ -501,3 +507,16 @@ def test_judge_turns_any_unexpected_answer_error_into_a_failed_row(monkeypatch):
     monkeypatch.setattr(hk, "parse_collected", lambda s: (_ for _ in ()).throw(TypeError("unhashable")))
     row, found, coverage = layer._judge(None, host, {"registry": {"stdout": "{}"}})
     assert row["status"] == "failed" and "TypeError" in row["detail"] and found == [] and coverage is None
+
+
+def test_a_windows_only_package_scan_needs_no_trivy_or_grype_data(windows_inventory, monkeypatch):
+    """Seen live on the domain controller: stale Trivy data refused a scan that only Microsoft data serves."""
+    from src.posture import scanning, windows
+    from src.posture.service import ServiceContext
+
+    seen = []
+    monkeypatch.setattr(windows, "scan_windows", lambda c, sel, hosts, actor: (
+        seen.extend(h.name for h in hosts) or {"status": "successful"}, None,
+        [{"host": h.name, "layer": "os_packages", "status": "scanned"} for h in hosts], {}))  # fmt: skip
+    data = scanning.scan(ServiceContext.from_env(), "host:win01.corp.example", "t", layers=("os_packages",))
+    assert seen == ["win01.corp.example"] and data["warnings"] == []

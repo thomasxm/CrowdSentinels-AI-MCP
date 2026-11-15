@@ -47,10 +47,12 @@ PRODUCT_TYPES = {"WinNT": "client", "ServerNT": "member", "LanmanNT": "dc"}
 KINDS = {"DWord", "QWord", "String", "ExpandString", "MultiString", "Binary", "None", "Unknown"}
 INSTALLATION_TYPES = {"Client", "Server", "Server Core"}
 MULTI_SESSION = "ServerRdsh"  # Windows 10/11 Enterprise multi-session: a client with a server product type
-# keys Windows lets only administrators open (seen live as the scan identity: the winreg ACL and the
-# Security event log's key), so their checks are not assessed, like the other administrator checks
+# keys Windows lets only administrators open (seen live as the scan identity: the winreg ACL, the
+# Security event log's key, and on a domain controller NTDS\Parameters, the LDAP signing and channel
+# binding settings), so their checks are not assessed, like the other administrator checks
 ADMIN_KEYS = (r"system\currentcontrolset\control\securepipeservers\winreg",
-              r"system\currentcontrolset\services\eventlog\security")  # fmt: skip
+              r"system\currentcontrolset\services\eventlog\security",
+              r"system\currentcontrolset\services\ntds\parameters")  # fmt: skip
 HARDENED_PATHS = r"software\policies\microsoft\windows\networkprovider\hardenedpaths"
 _ID = re.compile(r"[0-9A-Za-z][0-9A-Za-z.]{0,31}")
 _MANIFEST = re.compile(r"^\s*'(finding_list_[a-z0-9_.]+\.csv)'\s*=\s*'([0-9A-Fa-f]{64})'\s*$", re.MULTILINE)

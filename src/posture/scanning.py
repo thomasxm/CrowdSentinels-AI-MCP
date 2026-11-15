@@ -441,8 +441,6 @@ def scan(
     unknown = [layer for layer in layers if layer not in SCAN_LAYERS]
     if unknown or not layers:
         raise PostureError(f"layers: one or more of {', '.join(SCAN_LAYERS)}")
-    if "os_packages" in layers:  # refused before anything is resolved, as before Windows hosts were scanned
-        _vulndb(ctx).require_fresh(run_command, ctx.now(), scanners)
     selection = _select(ctx, selector_text, acknowledged)
     windows, freebsd = platform_flags(layers)
     planned, results = scan_plan(ctx, selection, acknowledged, windows=windows, freebsd=freebsd)
@@ -450,6 +448,8 @@ def scan(
         planned = tuple(h for h in planned if h.name in only_hosts)
         results = [r for r in results if r["host"] in only_hosts]
     posix = tuple(h for h in planned if not h.is_windows and not h.is_freebsd)
+    if posix and "os_packages" in layers:  # Trivy/Grype match only POSIX hosts: refused before any is contacted
+        _vulndb(ctx).require_fresh(run_command, ctx.now(), scanners)
     runs, warnings, ingested, standing, lifecycle = [], [], {}, {}, {}
     for platform, hosts in (("windows", tuple(h for h in planned if h.is_windows)),
                             ("freebsd", tuple(h for h in planned if h.is_freebsd))):  # fmt: skip

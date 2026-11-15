@@ -432,15 +432,23 @@ class TestIngest:
         assert sent == [f"posture scan {RUN_ID} (grype)"]
 
 
-def test_a_scan_refuses_stale_data_before_touching_any_host(posture_home, monkeypatch):
+def test_a_scan_refuses_stale_data_before_touching_any_host(configured_home, monkeypatch):
     from src.posture import scanning
     from src.posture.service import ServiceContext
 
-    touched = []
-    monkeypatch.setattr(scanning, "_select", lambda *a, **k: touched.append("selected"))
+    monkeypatch.setattr(scanning, "_collect_and_analyse", lambda *a, **k: pytest.fail("no host may be contacted"))
     with pytest.raises(vulndb.DataError):
-        scanning.scan(ServiceContext.from_env(), "all", "tester")
-    assert touched == []
+        scanning.scan(ServiceContext.from_env(), "group:linux", "tester")
+
+
+def test_scanner_data_is_needed_only_when_posix_hosts_are_scanned_for_packages(configured_home, monkeypatch):
+    """Seen live: a domain controller's os_packages scan (Microsoft data) refused for stale Trivy data."""
+    from src.posture import scanning
+    from src.posture.service import ServiceContext
+
+    monkeypatch.setattr(scanning, "_collect_and_analyse", lambda *a, **k: pytest.fail("no POSIX host selected"))
+    data = scanning.scan(ServiceContext.from_env(), "host:nonexistent-host", "tester")  # nothing to scan: no refusal
+    assert data["results"] == [] and data["runs"] == []
 
 
 def test_host_ids_that_cannot_name_a_record_are_not_run():
