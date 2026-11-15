@@ -80,11 +80,11 @@ def _scope_digest(ctx: ServiceContext) -> str:
 def _plan(
     ctx: ServiceContext, selector: str, layers: tuple[str, ...] | list[str] = ("os_packages",)
 ) -> tuple[Any, tuple[Any, ...], list[dict[str, Any]]]:
-    from src.posture.scanning import scan_plan
+    from src.posture.scanning import platform_flags, scan_plan
 
     selection = _select(ctx, selector, frozenset())  # holds are acknowledged on the CLI only
-    packages = "os_packages" in layers  # Windows and FreeBSD hosts: os_packages only
-    hosts, rows = scan_plan(ctx, selection, windows=packages, freebsd=packages)
+    windows, freebsd = platform_flags(layers)  # Windows: os_packages and config; FreeBSD: os_packages
+    hosts, rows = scan_plan(ctx, selection, windows=windows, freebsd=freebsd)
     return selection, hosts, rows
 
 

@@ -488,13 +488,18 @@ class UpstreamConfig(_Strict):
 
 
 class BenchmarkConfig(_Strict):
-    """OpenSCAP (src/posture/benchmark.py): profiles in order of preference, by the SCAP Security
-    Guide's short id (`xccdf_org.ssgproject.content_profile_<id>`); the first one the host's
-    content offers is evaluated."""
+    """The `config` layer. Linux, OpenSCAP (src/posture/benchmark.py): profiles in order of
+    preference, by the SCAP Security Guide's short id (`xccdf_org.ssgproject.content_profile_<id>`);
+    the first one the host's content offers is evaluated. Windows: HardeningKitty's lists."""
 
     profiles: tuple[Annotated[str, Field(pattern=r"^[a-z0-9_]{1,50}$")], ...] = Field(
         default=("cis_server_l1", "cis_level1_server", "cis", "standard"), min_length=1
     )
+    # Windows (src/posture/windows_config.py): HardeningKitty's Microsoft security baselines (`msft`)
+    # or CIS benchmarks (`cis`); `windows_levels` picks the CIS rows (L1, L2, NG next-generation
+    # security, BL BitLocker); rows without a level are always checked.
+    windows_family: Literal["msft", "cis"] = "msft"
+    windows_levels: tuple[Literal["L1", "L2", "NG", "BL"], ...] = Field(default=("L1",), min_length=1)
 
 
 MissionImpact = Literal["low", "medium", "high"]

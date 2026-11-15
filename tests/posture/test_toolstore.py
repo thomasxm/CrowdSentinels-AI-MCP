@@ -334,6 +334,7 @@ def test_tools_list_cli_with_the_packaged_lockfile(posture_home, fmt):
             [
                 "checksec",
                 "grype",
+                "hardeningkitty",
                 "kernel-hardening-checker",
                 "lynis",
                 "nuclei",

@@ -135,3 +135,12 @@ content:
     root: lynis-3.1.7
     pinned: lock-time
     checksums_url: null
+  hardeningkitty:
+    version: 0.9.4
+    license: MIT
+    url: https://github.com/scipag/HardeningKitty/archive/refs/tags/v.0.9.4.tar.gz
+    sha256: a39adf262da5e81c3552238350e97f6aae3931745ded4329989db4cc6e7c8d38
+    format: tar.gz
+    root: HardeningKitty-v.0.9.4
+    pinned: lock-time
+    checksums_url: null

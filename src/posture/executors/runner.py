@@ -116,13 +116,22 @@ MAX_OUTPUT_CHARS = 8 << 20  # per collector and host
 _OUTPUT_EVENTS = {"runner_on_ok", "runner_on_failed"}
 
 
+def _stdout(item: dict[str, Any]) -> str:
+    """A module's stdout; for win_powershell (no stdout), the strings its script wrote to the pipeline."""
+    stdout = item.get("stdout")
+    if not stdout and isinstance(item.get("output"), list):
+        stdout = "\n".join(o for o in item["output"] if isinstance(o, str))
+    return str(stdout or "")
+
+
 def _output(res: dict[str, Any]) -> dict[str, Any]:
     def one(item: dict[str, Any]) -> dict[str, Any]:
+        stdout = _stdout(item)
         return {
-            "stdout": str(item.get("stdout") or "")[:MAX_OUTPUT_CHARS],
+            "stdout": stdout[:MAX_OUTPUT_CHARS],
             "stderr": str(item.get("stderr") or "")[:MAX_OUTPUT_CHARS],
             "msg": "" if item.get("msg") is None else str(item["msg"])[:4096],  # ansible-core 2.19+: native 0
-            "truncated": len(str(item.get("stdout") or "")) > MAX_OUTPUT_CHARS,
+            "truncated": len(stdout) > MAX_OUTPUT_CHARS,
             "rc": item.get("rc"),
             "content": str(item.get("content") or "")[:MAX_OUTPUT_CHARS],  # slurp (base64)
             "item": str(item.get("item") or "")[:4096] if not isinstance(item.get("item"), dict) else "",

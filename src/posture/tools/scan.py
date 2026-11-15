@@ -38,14 +38,16 @@ def register_scan_tools(mcp: FastMCP, ctx: ServiceContext) -> None:
     def posture_scan_prepare(
         selector: str, scanners: list[str] | None = None, confirm_all: bool = False, layers: list[str] | None = None
     ) -> dict[str, Any]:
-        """Prepare a read-only scan of in-scope hosts (Linux over SSH; Windows over PSRP or OpenSSH and
-        FreeBSD over SSH, both for os_packages only). `layers`: `os_packages` (default: OS package
+        """Prepare a read-only scan of in-scope hosts (Linux over SSH; Windows over PSRP or OpenSSH for
+        os_packages and config; FreeBSD over SSH for os_packages only). `layers`: `os_packages` (default: OS package
         vulnerabilities, Trivy and Grype matching on the controller; on Windows hosts the missing Microsoft
         security updates; on FreeBSD hosts the base system and packages against FreeBSD's VuXML) and/or `integrity`
         (unowned SUID files, package files that differ from the package database, unsigned
         package sources, world-writable directories, MAC status) and/or `config` (OpenSCAP
         benchmark, e.g. CIS level 1, with the host's own SCAP Security Guide content; failed rules
-        with CIS/NIST references; writes nothing on the host) and/or `network` (nmap from the
+        with CIS/NIST references; writes nothing on the host; on Windows hosts HardeningKitty's
+        Microsoft security baseline or CIS list for the release, evaluated on the controller from
+        registry values the scan identity reads) and/or `network` (nmap from the
         controller: open ports, services, clear-text protocols, and Nuclei on them when enabled; only
         when the scope allows network scanning) and/or `kernel` (kernel-hardening-checker on the
         kernel's sysctls, command line and build configuration) and/or `systemd` (running services

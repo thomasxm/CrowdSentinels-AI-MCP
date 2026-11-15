@@ -341,7 +341,24 @@ def _scan_freebsd() -> Any:
     return scan_freebsd
 
 
-_PLATFORMS = {"windows": _scan_windows, "freebsd": _scan_freebsd}  # os_packages collectors without Python on the host
+def _scan_windows_config() -> Any:
+    from src.posture.windows_config import scan_windows_config
+
+    return scan_windows_config
+
+
+# (platform, layer) -> its collector, for hosts without Python (each returns run summary, warning,
+# rows, ingest summary); any other layer is `layer_not_on_<platform>` for them
+_PLATFORMS = {
+    ("windows", "os_packages"): _scan_windows,
+    ("windows", "config"): _scan_windows_config,
+    ("freebsd", "os_packages"): _scan_freebsd,
+}
+
+
+def platform_flags(layers: tuple[str, ...] | list[str]) -> tuple[bool, bool]:
+    """(windows, freebsd): whether a scan of these layers includes those hosts (scan_plan's flags)."""
+    return tuple(any((name, layer) in _PLATFORMS for layer in layers) for name in ("windows", "freebsd"))  # type: ignore[return-value]
 
 
 def _scan_integrity() -> Any:
@@ -398,6 +415,17 @@ _SIDE_LAYERS = {
 }
 
 
+def _platform_layer(
+    ctx: ServiceContext, selection: Any, hosts: tuple[Host, ...], actor: str, platform: str, layer: str
+) -> tuple[dict[str, Any], str | None, list[dict[str, Any]], dict[str, Any]]:
+    try:  # a platform collector never stops the other hosts' scan
+        return _PLATFORMS[(platform, layer)]()(ctx, selection, hosts, actor)
+    except (PostureError, OSError, ValueError) as exc:
+        rows = [HostResult(h.name, "failed", f"{platform} {layer} scan: {exc}"[:300]).to_dict() | {"layer": layer}
+                for h in hosts]  # fmt: skip
+        return {"status": "error"}, f"{platform} {layer} scan failed: {exc}", rows, {}
+
+
 def scan(
     ctx: ServiceContext,
     selector_text: str,
@@ -416,8 +444,8 @@ def scan(
     if "os_packages" in layers:  # refused before anything is resolved, as before Windows hosts were scanned
         _vulndb(ctx).require_fresh(run_command, ctx.now(), scanners)
     selection = _select(ctx, selector_text, acknowledged)
-    packages = "os_packages" in layers  # Windows and FreeBSD hosts: os_packages only
-    planned, results = scan_plan(ctx, selection, acknowledged, windows=packages, freebsd=packages)
+    windows, freebsd = platform_flags(layers)
+    planned, results = scan_plan(ctx, selection, acknowledged, windows=windows, freebsd=freebsd)
     if only_hosts is not None:
         planned = tuple(h for h in planned if h.name in only_hosts)
         results = [r for r in results if r["host"] in only_hosts]
@@ -427,18 +455,16 @@ def scan(
                             ("freebsd", tuple(h for h in planned if h.is_freebsd))):  # fmt: skip
         if not hosts:
             continue
-        try:  # a platform collector never stops the other hosts' scan
-            summary, warning, rows, more = _PLATFORMS[platform]()(ctx, selection, hosts, actor)
-        except (PostureError, OSError, ValueError) as exc:
-            summary, warning, more = {"status": "error"}, f"{platform} scan failed: {exc}", {}
-            rows = [HostResult(h.name, "failed", f"{platform} scan: {exc}"[:300]).to_dict() | {"layer": "os_packages"}
-                    for h in hosts]  # fmt: skip
-        runs.append(summary)
-        warnings += [warning] if warning else []
-        results += rows
-        ingested = {**ingested, **more}
-        results += [HostResult(h.name, "not_run", f"layer_not_on_{platform}").to_dict() | {"layer": layer}
-                    for h in hosts for layer in layers if layer != "os_packages"]  # fmt: skip
+        for layer in layers:
+            if (platform, layer) not in _PLATFORMS:
+                results += [HostResult(h.name, "not_run", f"layer_not_on_{platform}").to_dict() | {"layer": layer}
+                            for h in hosts]  # fmt: skip
+                continue
+            summary, warning, rows, more = _platform_layer(ctx, selection, hosts, actor, platform, layer)
+            runs.append(summary)
+            warnings += [warning] if warning else []
+            results += rows
+            ingested = {**ingested, **more}
     if posix and "os_packages" in layers:
         outcome, warning, rows, analysis = _collect_and_analyse(ctx, selection, posix, actor, scanners)
         runs.append(outcome.summary())

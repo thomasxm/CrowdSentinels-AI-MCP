@@ -1,0 +1,73 @@
+---
+# Windows configuration values for HardeningKitty's finding lists (src/posture/windows_config.py,
+# src/posture/scanners/hardeningkitty.py): read-only, as the scan identity, registry only. The
+# controller passes the values to read (posture_collect_registry_queries: base64 of {"q": [{"p":
+# path below HKLM, "i": value name}]}, built from the pinned lists, never from inventory) as the
+# script's parameter: `win_powershell` runs the script inside the module (win_shell starts
+# powershell.exe with the script on its command line, which Windows caps at 32767 characters: 388
+# values do not fit). Each is opened read-only through Microsoft.Win32.RegistryKey (no PowerShell
+# provider paths, so nothing in a name is a wildcard) and reported typed, or as missing (the value
+# or the whole key), denied or unreadable; values over 4096 characters (256 strings, 4096 bytes)
+# are reported as truncated, not sent. The OS build, product type (WinNT, ServerNT, LanmanNT),
+# installation type and edition choose the list. Nothing third-party runs on the host and posture
+# writes nothing (where WDAC enforces constrained language, win_powershell itself stages the script
+# in the module's temporary directory, and the host fails the read).
+- name: Posture Windows configuration values (read-only)
+  hosts: all
+  gather_facts: false
+  pre_tasks:
+    - name: Posture scope pin
+      ansible.builtin.import_tasks: scope_pin.yml
+  tasks:
+    - name: "collect: registry"
+      ansible.windows.win_powershell:
+        parameters:
+          Queries: "{{ posture_collect_registry_queries }}"
+        script: |
+          param([Parameter(Mandatory = $true)][string]$Queries)
+          $ErrorActionPreference = 'Stop'
+          $doc = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($Queries)) | ConvertFrom-Json
+          $cv = Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
+          $po = Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\ProductOptions' -ErrorAction SilentlyContinue
+          $hklm = [Microsoft.Win32.Registry]::LocalMachine
+          $limit = 4096
+          $values = foreach ($q in $doc.q) {
+              $s = 'nokey'; $k = $null; $v = $null
+              try {
+                  $key = $hklm.OpenSubKey([string]$q.p, $false)
+                  if ($null -ne $key) {
+                      $s = 'missing'
+                      try {
+                          $raw = $key.GetValue([string]$q.i)
+                          if ($null -ne $raw) {
+                              $s = 'value'; $k = [string]$key.GetValueKind([string]$q.i)
+                              if ($raw -is [byte[]]) {
+                                  if ($raw.Length -gt $limit) { $s = 'truncated' } else { $v = [Convert]::ToBase64String($raw) }
+                              } elseif ($raw -is [string[]]) {
+                                  $long = @($raw | Where-Object { $_.Length -gt $limit }).Count
+                                  if ($raw.Count -gt 256 -or $long) { $s = 'truncated' } else { $v = @($raw) }
+                              } elseif ($raw -is [string]) {
+                                  if ($raw.Length -gt $limit) { $s = 'truncated' } else { $v = $raw }
+                              } else { $v = $raw }
+                          }
+                      } finally { $key.Close() }
+                  }
+              } catch [System.Security.SecurityException], [System.UnauthorizedAccessException] {
+                  $s = 'denied'
+              } catch {
+                  $s = 'error'
+              }
+              [ordered]@{ p = [string]$q.p; i = [string]$q.i; s = $s; k = $k; v = $v }
+          }
+          [ordered]@{
+              identity = [ordered]@{
+                  product_name    = [string]$cv.ProductName
+                  current_build   = [string]$cv.CurrentBuild
+                  display_version = [string]$cv.DisplayVersion
+                  product_type    = [string]$po.ProductType
+                  installation    = [string]$cv.InstallationType
+                  edition         = [string]$cv.EditionID
+              }
+              values   = @($values)
+          } | ConvertTo-Json -Compress -Depth 5
+      changed_when: false

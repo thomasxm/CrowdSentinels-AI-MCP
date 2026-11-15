@@ -137,6 +137,15 @@ CONTENT: dict[str, dict] = {
         "tag": "v{v}",
     },
     "lynis": {"repo": "CISOfy/lynis", "version": "3.1.7", "license": "GPL-3.0", "tag": "{v}"},
+    # finding lists only, read on the controller (src/posture/scanners/hardeningkitty.py); the tag
+    # keeps its "v." so GitHub's archive root does too
+    "hardeningkitty": {
+        "repo": "scipag/HardeningKitty",
+        "version": "0.9.4",
+        "license": "MIT",
+        "tag": "v.{v}",
+        "root": "HardeningKitty-v.{v}",
+    },
 }
 MAX_CONTENT_BYTES = 64 * 1024 * 1024
 
@@ -146,7 +155,9 @@ def _content_entry(spec: dict) -> dict:
     url = f"https://github.com/{spec['repo']}/archive/refs/tags/{tag}.tar.gz"
     digest = hashlib.sha256(_fetch(url, MAX_CONTENT_BYTES)).hexdigest()
     entry = {"version": version, "license": spec["license"], "url": url, "sha256": digest, "format": "tar.gz",
-             "root": f"{spec['repo'].split('/')[1]}-{tag.removeprefix('v')}", "pinned": "lock-time",
+             "root": spec.get("root", "{name}-{tag}").format(v=version, name=spec["repo"].split("/")[1],
+                                                              tag=tag.removeprefix("v")),
+             "pinned": "lock-time",
              "checksums_url": None}  # fmt: skip
     if spec.get("checksums"):
         checksums_url = _release_url(spec["repo"], version, spec["checksums"].format(v=version), spec["tag"])

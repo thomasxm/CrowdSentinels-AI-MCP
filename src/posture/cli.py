@@ -188,7 +188,8 @@ def _register_scan(commands: Any, output_parent: argparse.ArgumentParser) -> Non
         action="append",
         choices=["os_packages", "integrity", "config", "network", "kernel", "systemd", "binaries", "lynis"],
         help="os_packages (CVEs), integrity (integrity and hardening checks) and/or config (OpenSCAP benchmark"
-        " with the host's own SCAP Security Guide content) and/or network (nmap from here, if the scope allows"
+        " with the host's own SCAP Security Guide content; on Windows hosts HardeningKitty's Microsoft security"
+        " baseline or CIS list for the release, from registry values read here) and/or network (nmap from here, if the scope allows"
         " network scanning) and/or kernel (kernel-hardening-checker on what the host's kernel reports)"
         " and/or systemd (systemd-analyze security: running services with little sandboxing) and/or binaries"
         " (checksec on service executables and setuid/setgid files) and/or lynis (posture's pinned Lynis, run"
