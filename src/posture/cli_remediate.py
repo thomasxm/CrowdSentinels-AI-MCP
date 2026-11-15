@@ -1,4 +1,4 @@
-"""`crowdsentinel posture remediate ...` (plan §10). Approval is a person's: on the CLI they
+"""`crowdsentinel posture remediate ...`. Approval is a person's: on the CLI they
 type the plan's SHA-256 (or sign with their approver key); an AI client over MCP asks for
 approval and the person signs the request with `posture approvals sign` or ssh-keygen
 (src/posture/approval_gate.py, src/posture/cli_approvals.py)."""
@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import argparse
 from typing import Any
+
+from src.posture.output_remediation import printable  # one escape for every display (re-exported)
 
 SEVERITIES = ["critical", "high", "medium", "low", "unknown"]
 
@@ -128,12 +130,6 @@ def _cmd_list(args: argparse.Namespace) -> int:
     return _run(args, "remediate_list", lambda _svc, ctx: _commands().list_plans(ctx), lambda data: True)
 
 
-def printable(text: str) -> str:
-    """One line as a terminal should show it: anything but printable ASCII escaped (control,
-    C1 and bidirectional characters cannot move the cursor or reorder what a person reads)."""
-    return "".join(c if c == "\t" or " " <= c <= "~" else ascii(c)[1:-1] for c in text)
-
-
 def numbered(script: str) -> str:
     """A script as a person should read it: numbered lines, anything not printable escaped."""
     lines = script.split("\n")
@@ -145,7 +141,8 @@ def _scripts(document: dict[str, Any], only: str | None = None) -> str:
     parts = []
     for entry in document["hosts"]:
         if entry.get("script") and (only is None or entry["name"] == only):
-            head = f"=== {entry['name']}: {len(entry['script'].splitlines())} lines, sha256 {entry['script_sha256']}"
+            head = printable(f"=== {entry['name']}: {len(entry['script'].splitlines())} lines, "
+                             f"sha256 {entry['script_sha256']}")  # fmt: skip
             parts.append(f"{head}\n{numbered(entry['script'])}")
     return "\n\n".join(parts)
 

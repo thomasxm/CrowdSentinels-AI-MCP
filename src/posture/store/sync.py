@@ -1,4 +1,4 @@
-"""Findings to Elasticsearch (plan §8.5). The local store stays the source of truth.
+"""Findings to Elasticsearch. The local store stays the source of truth.
 
 What lands in Elasticsearch: the data stream `<prefix>-findings-<tenant>` is an append-only
 history of finding states. Each sync adds one document for every finding whose state document
@@ -95,7 +95,8 @@ def _sent_db(home: PostureHome) -> Iterator[sqlite3.Connection]:
             present = {row[1] for row in db.execute("PRAGMA table_info(sent)")}
             for name, kind in _ADDED_COLUMNS:
                 if name not in present:
-                    db.execute(f"ALTER TABLE sent ADD COLUMN {name} {kind}")  # names are constants above
+                    # the names are constants above
+                    db.execute(f"ALTER TABLE sent ADD COLUMN {name} {kind}")  # nosemgrep
             yield db
     except sqlite3.Error as exc:
         raise StoreError(f"{state / 'store-sync.db'}: {exc}") from exc

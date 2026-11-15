@@ -17,9 +17,10 @@ recording the signer in the ledger. The AI can ask, show and follow; it cannot s
 approver keys nothing gated runs over MCP: the terminal confirmation the CLI offers cannot reach
 a person through an AI client.
 
-A request is carried out only by the caller that made it, its signed message names its own id
-and expiry (a signature fits that one request), and at most MAX_PENDING wait at a time (expired
-ones are removed as new ones come).
+A request is carried out (or cancelled) only by the caller that made it, its signed message names
+its own id and expiry (a signature fits that one request), and each caller has at most
+MAX_PENDING_PER_CALLER waiting (MAX_PENDING in all), so no caller can crowd out another's; expired
+ones are removed as new ones come.
 
 The boundary is the approver key and the account posture runs as. In system mode the service
 account owns posture.yaml and the state; operators (and an AI with an operator's shell) reach
@@ -46,10 +47,12 @@ from src.posture.remediation import approvals
 ACTIONS = ("remediate_approve", "scope_import", "hold_ack", "token_create", "setup_apply")
 REQUEST_TTL = timedelta(minutes=30)
 REQUEST_ID = re.compile(r"apr-[0-9a-f]{16}")
-MAX_MESSAGE = 16 << 10
+MAX_MESSAGE = 64 << 10
 MAX_PAYLOAD = 3 << 20  # setup answers with the scope and known_hosts they import, base64 in JSON
-MAX_PENDING = 32  # unexpired requests at a time
+MAX_PENDING_PER_CALLER = 8  # unexpired requests one caller may have waiting
+MAX_PENDING = 64  # unexpired requests in all (disk: payloads are kept with them)
 KEEP_USED = timedelta(days=1)  # a used request's record, then it goes (the ledger keeps the history)
+GRACE = timedelta(minutes=2)  # a file being written, or a request being made, is never pruned
 _ARMOUR = "-----BEGIN SSH SIGNATURE-----"
 
 
@@ -80,36 +83,62 @@ def new_request_id() -> str:
     return f"apr-{secrets.token_hex(8)}"
 
 
-def _prune(home: PostureHome, now: datetime) -> int:
-    """Remove expired requests and old used ones; the number still waiting."""
-    folder, waiting = _folder(home), 0
+def _age(path: Path, now: datetime) -> float | None:
+    try:
+        return now.timestamp() - path.stat().st_mtime
+    except OSError:
+        return None
+
+
+def _remove(home: PostureHome, request_id: str, *suffixes: str) -> None:
+    for suffix in suffixes:
+        _path(home, request_id, suffix).unlink(missing_ok=True)
+
+
+def _prune(home: PostureHome, now: datetime) -> dict[str, int]:
+    """Remove expired requests, old used ones, and leftovers of a request that was never finished
+    (each only once older than GRACE); the number still waiting per caller."""
+    folder, waiting = _folder(home), {}
     for path in folder.glob("apr-*.json"):
         if not REQUEST_ID.fullmatch(path.stem):
             continue
         try:
-            expired = now >= datetime.fromisoformat(json.loads(path.read_bytes())["valid_until"])
+            record = json.loads(path.read_bytes())
+            expired = now >= datetime.fromisoformat(record["valid_until"])
         except (OSError, ValueError, KeyError, TypeError):
-            expired = True
-        if not expired:
-            waiting += 1
+            age = _age(path, now)
+            if age is not None and age > GRACE.total_seconds():
+                _remove(home, path.stem, ".json", ".payload", ".sig")
             continue
-        for suffix in (".json", ".payload", ".sig"):
-            _path(home, path.stem, suffix).unlink(missing_ok=True)
+        if expired:
+            _remove(home, path.stem, ".json", ".payload", ".sig")
+        else:
+            caller = str(record.get("requested_by"))
+            waiting[caller] = waiting.get(caller, 0) + 1
     for path in folder.glob("apr-*.used"):
-        try:
-            old = now.timestamp() - path.stat().st_mtime > KEEP_USED.total_seconds()
-        except OSError:
-            continue
-        if old and REQUEST_ID.fullmatch(path.stem):
+        age = _age(path, now)
+        if age is not None and age > KEEP_USED.total_seconds() and REQUEST_ID.fullmatch(path.stem):
+            _remove(home, path.stem, ".used", ".payload")
+    for path in [*folder.glob("apr-*.payload"), *folder.glob("apr-*.sig")]:  # a request that never got its record
+        stem, age = path.name.rsplit(".", 1)[0], _age(path, now)
+        orphan = not (folder / f"{stem}.json").exists() and not (folder / f"{stem}.used").exists()
+        if REQUEST_ID.fullmatch(stem) and orphan and age is not None and age > GRACE.total_seconds():
             path.unlink(missing_ok=True)
-            _path(home, path.stem, ".payload").unlink(missing_ok=True)
     return waiting
 
 
 def _write_private(path: Path, content: bytes) -> None:
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, "wb") as handle:
-        handle.write(content)
+    """Write whole or not at all: a temporary name, then a rename (never over an existing file)."""
+    temporary = path.with_name(f".{path.name}.{secrets.token_hex(4)}.tmp")
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.link(temporary, path)  # fails if `path` exists: a request id is never reused
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def request(
@@ -119,12 +148,18 @@ def request(
     """A one-use request for the person to sign; returns what the caller shows them. `payload`
     (content the action uses) must already be named by its SHA-256 inside `message`, and
     `request_id` (from new_request_id) too when given."""
-    if action not in ACTIONS or len(message) > MAX_MESSAGE:
+    if action not in ACTIONS:
         raise GateError(f"no approval request for {action!r}")
+    if len(message) > MAX_MESSAGE:
+        raise GateError(f"the record to sign is larger than {MAX_MESSAGE >> 10} KiB (a scope with very many rules?)")
     if len(payload or b"") > MAX_PAYLOAD:
         raise GateError(f"the content to approve is larger than {MAX_PAYLOAD >> 20} MiB")
-    if _prune(home, now) >= MAX_PENDING:
-        raise GateError(f"{MAX_PENDING} approval requests are waiting already: sign, use or let them expire first")
+    waiting = _prune(home, now)
+    if waiting.get(actor, 0) >= MAX_PENDING_PER_CALLER:
+        raise GateError(f"you have {MAX_PENDING_PER_CALLER} approval requests waiting already: have them signed, "
+                        "cancel some (`approvals cancel`, posture_approval_cancel) or let them expire")  # fmt: skip
+    if sum(waiting.values()) >= MAX_PENDING:
+        raise GateError(f"{MAX_PENDING} approval requests are waiting already: let them be signed or expire first")
     request_id = request_id or new_request_id()
     if not REQUEST_ID.fullmatch(request_id):
         raise GateError("request_id: apr-<16 hex>")
@@ -169,11 +204,25 @@ def pending(home: PostureHome, now: datetime) -> list[dict[str, Any]]:
     return rows
 
 
+def cancel(home: PostureHome, request_id: str, actor: str, now: datetime) -> dict[str, Any]:
+    """Withdraw a pending request; only the caller that made it can."""
+    record = _load(home, request_id, now)
+    if record.get("requested_by") != actor:
+        raise GateError(f"request {request_id} was made by another caller: only that caller can cancel it")
+    _remove(home, request_id, ".json", ".payload", ".sig")
+    append_entry(home.ledger_file, actor=actor, action="approval_cancelled", subject=request_id,
+                 detail={"action": record["action"], "subject": record["subject"]})  # fmt: skip
+    return {"request_id": request_id, "action": record["action"], "subject": record["subject"], "cancelled": True}
+
+
 def sign_stored(home: PostureHome, request_id: str, key_file: Path, keys: tuple[Any, ...], now: datetime,
-                actor: str) -> dict[str, Any]:  # fmt: skip
-    """The person signs a pending request on the controller; the AI's next call finds the signature."""
+                actor: str, shown: bytes | None = None) -> dict[str, Any]:  # fmt: skip
+    """The person signs a pending request on the controller; the AI's next call finds the signature.
+    `shown`: the record the person was shown; anything else is not signed."""
     record = _load(home, request_id, now)
     message = base64.b64decode(record["message_b64"])
+    if shown is not None and message != shown:
+        raise GateError(f"request {request_id} changed while it was shown: nothing signed")
     signature = approvals.sign(key_file, message)
     signer = approvals.signer_of(keys, signature, message)
     if signer is None:

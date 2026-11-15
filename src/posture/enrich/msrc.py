@@ -1,4 +1,4 @@
-"""Microsoft security updates (MSRC CVRF API) as the Windows OS vulnerability data (plan §7.1).
+"""Microsoft security updates (MSRC CVRF API) as the Windows OS vulnerability data.
 
 Windows cumulative updates make matching a build comparison: every CVE Microsoft fixes for a
 Windows product names the fixed OS build (`<major>.<minor>.<build>.<ubr>`) and the KB. A host
@@ -23,7 +23,9 @@ import resource
 import subprocess
 import sys
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import datetime, timezone
+
+UTC = timezone.utc  # datetime.UTC is 3.11+; posture supports 3.10
 from pathlib import Path
 from typing import Any
 

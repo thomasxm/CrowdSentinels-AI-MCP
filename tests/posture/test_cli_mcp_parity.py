@@ -36,6 +36,7 @@ PARITY = {
     "posture_setup_check": "setup",  # --check
     "posture_token_revoke": "token revoke",
     "posture_approval_requests": "approvals list",
+    "posture_approval_cancel": "approvals cancel",
     "posture_scope_import_request": "approvals request scope-import",
     "posture_hold_ack_request": "approvals request hold-ack",
     "posture_token_create_request": "approvals request token",

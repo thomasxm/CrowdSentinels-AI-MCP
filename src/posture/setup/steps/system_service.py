@@ -1,6 +1,6 @@
-"""System mode, step 16 (plan §17.7): root installs and runs the HTTP service unit.
+"""System mode, step 16: root installs and runs the HTTP service unit.
 
-The unit runs `<libexec>/posture-http` as the service account under the sandbox of plan §17.7.
+The unit runs `<libexec>/posture-http` as the service account under its systemd sandbox.
 The transport comes from the answers, else from the service home's posture.yaml. Switching back
 to stdio stops and removes the unit. The signing key was made by the service account's own run
 (service_home), so root never handles it.
@@ -28,8 +28,10 @@ def system_service(ctx: SetupContext) -> ServiceConfig:
     `service` values applied (as the service account's run writes them)."""
     try:
         installed = load_posture_config(PostureHome(ctx.settings.layout.home)).config.service.model_dump()
-    except (ConfigError, OSError):
-        installed = ServiceConfig().model_dump()
+    except ConfigError as exc:  # never fall back to the defaults: that would stop a running HTTP service
+        raise StepError(f"the service home's posture.yaml: {exc}") from exc
+    except OSError:
+        installed = ServiceConfig().model_dump()  # no home yet (first install)
     wanted = [(key[1:], value) for key, value in ctx.settings.config_overrides if key[0] == "service"]
     try:
         return ServiceConfig.model_validate(reduce(_set, wanted, installed))

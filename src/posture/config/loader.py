@@ -41,7 +41,7 @@ def read_limited(path: Path) -> bytes:
     device, a FIFO or a socket: /dev/zero reports size 0 and never ends, a FIFO blocks). Opened
     without blocking, checked on the open descriptor, and never read past the limit."""
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC)
     except FileNotFoundError as exc:
         raise ConfigError(f"{path}: file not found") from exc
     except OSError as exc:

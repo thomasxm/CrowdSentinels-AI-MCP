@@ -43,7 +43,7 @@ UNINSTALL=false
 FULL_INSTALL=false   # --full: base + ALL optional extras (deobf/chepy, velociraptor) so every
                      # MCP tool's dependencies are present — a production-ready install
 
-# Posture toolset (scan/patch, plan §17). Empty = IR only, exactly as before.
+# Posture toolset (scan/patch). Empty = IR only, exactly as before.
 POSTURE_COMPONENT=""   # "with" (IR, then posture) | "only" (posture only)
 POSTURE_ARGS=()        # passed through to `crowdsentinel posture setup`
 NON_INTERACTIVE=false  # never prompt, clear the screen or print the banner
@@ -709,16 +709,21 @@ install_dependencies() {
 
     cd "$SCRIPT_DIR"
 
-    # --full pulls in ALL optional extras (deobf/chepy, velociraptor, …) so every MCP tool's
-    # dependencies are present; the default install stays light (base + dev only).
-    local sync_extras=""
+    # --full pulls in ALL optional extras (deobf/chepy, velociraptor, posture, …) so every MCP tool's
+    # dependencies are present, except posture-kerberos: gssapi and krb5 build from source (they need
+    # libkrb5-dev and a compiler); posture setup adds it when asked. The default install stays light
+    # (base + dev only), but keeps posture's extra when posture is installed: a plain sync would
+    # remove ansible-core, ansible-runner and pypsrp from under posture's MCP server and timers.
+    local sync_extras=()
     if [ "$FULL_INSTALL" = true ]; then
-        sync_extras="--all-extras"
+        sync_extras=(--all-extras --no-extra posture-kerberos)
+    elif [ -x "$SCRIPT_DIR/.venv/bin/ansible-runner" ]; then
+        sync_extras=(--extra posture)
     fi
 
     if [ "$DRY_RUN" = true ]; then
-        print_dry_run "Would run: uv sync ${sync_extras:+$sync_extras }--python $REQUIRED_PYTHON_VERSION"
-        if [ -n "$sync_extras" ]; then
+        print_dry_run "Would run: uv sync ${sync_extras[*]:+${sync_extras[*]} }--python $REQUIRED_PYTHON_VERSION"
+        if [ "${#sync_extras[@]}" -gt 0 ]; then
             print_dry_run "Would include ALL optional extras (deobf/chepy, velociraptor)"
         else
             print_dry_run "Would install base packages only (re-run with --full for all tool deps)"
@@ -726,17 +731,17 @@ install_dependencies() {
         return 0
     fi
 
-    if [ -n "$sync_extras" ]; then
-        print_info "Full install: base + ALL optional extras (deobf/chepy, velociraptor)..."
+    if [ "${#sync_extras[@]}" -gt 0 ]; then
+        print_info "Installing with: ${sync_extras[*]}..."
     else
         print_info "Installing Python packages with uv (Python $REQUIRED_PYTHON_VERSION)..."
     fi
 
     # Use --python flag to ensure we use the correct Python version
     # This will use uv-managed Python if system Python doesn't match
-    if uv sync $sync_extras --python "$REQUIRED_PYTHON_VERSION" 2>/dev/null; then
+    if uv sync "${sync_extras[@]}" --python "$REQUIRED_PYTHON_VERSION" 2>/dev/null; then
         print_success "All Python dependencies installed"
-    elif uv sync $sync_extras 2>/dev/null; then
+    elif uv sync "${sync_extras[@]}" 2>/dev/null; then
         # Fallback: try without explicit Python version
         print_warning "Installed with default Python (may not be $REQUIRED_PYTHON_VERSION)"
         print_success "Dependencies installed"
@@ -1848,7 +1853,7 @@ uninstall() {
 }
 
 ################################################################################
-# Posture toolset (plan §17): a thin layer. It prepares the Python environment
+# Posture toolset: a thin layer. It prepares the Python environment
 # from uv.lock, then hands over to `crowdsentinel posture setup`, which does the
 # idempotent work and owns the exit codes.
 ################################################################################
@@ -2169,7 +2174,7 @@ main() {
     parse_args "$@"
     validate_posture_args
 
-    # Posture only: no banner, IR prompts or IR steps (plan §17.1)
+    # Posture only: no banner, IR prompts or IR steps
     if [ "$POSTURE_COMPONENT" = "only" ]; then
         posture_only
     fi

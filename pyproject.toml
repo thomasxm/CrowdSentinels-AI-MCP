@@ -113,7 +113,7 @@ Changelog = "https://github.com/thomasxm/CrowdSentinels-AI-MCP/blob/main/CHANGEL
 [project.scripts]
 crowdsentinel-mcp-server = "src.server:elasticsearch_mcp_server"
 crowdsentinel-opensearch-mcp-server = "src.server:opensearch_mcp_server"
-crowdsentinel-posture-mcp-server = "src.posture.server:main"
+crowdsentinel-posture-mcp-server = "src.posture.entry:main"
 crowdsentinel = "src.cli.main:main"
 
 [tool.hatch.build.targets.wheel]
@@ -165,6 +165,7 @@ markers = [
     "integration: Trust-boundary tests against a real Elasticsearch (testcontainers or CS_TEST_ES_URL); opt in with --run-integration",
     "api: MCP-over-HTTP contract tests against a real server subprocess; opt in with --run-api",
     "e2e: Full analyst-journey tests via a real MCP client over the wire; opt in with --run-e2e",
+    "container_runtime: posture tests that may see the machine's podman/docker (others never do)",
 ]
 
 # ---------------------------------------------------------------------------

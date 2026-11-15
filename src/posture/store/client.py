@@ -74,9 +74,13 @@ def resolve_hosts(config: ElasticsearchStoreConfig, environ: dict[str, str] | No
         return config.hosts
     env = os.environ if environ is None else environ
     raw = env.get(config.hosts_env or "", "")
-    hosts = tuple(_store_url(part.strip()) for part in raw.split(",") if part.strip())
+    try:  # a StoreError, like every store problem: doctor and the MCP tools report it, never crash on it
+        hosts = tuple(_store_url(part.strip()) for part in raw.split(",") if part.strip())
+    except ValueError as exc:
+        raise StoreError(f"${config.hosts_env}: {exc}") from exc
     if not hosts:
-        raise StoreError(f"no Elasticsearch hosts: set posture.yaml stores.elasticsearch.hosts or ${config.hosts_env}")
+        where = f" or ${config.hosts_env}" if config.hosts_env else ""
+        raise StoreError(f"no Elasticsearch hosts: set posture.yaml stores.elasticsearch.hosts{where}")
     return hosts
 
 

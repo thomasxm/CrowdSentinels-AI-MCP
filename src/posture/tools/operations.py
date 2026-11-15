@@ -136,6 +136,18 @@ def register_operation_tools(mcp: FastMCP, ctx: ServiceContext) -> None:  # noqa
         a person with `posture_setup_apply_request`, then `posture_setup_apply`."""
         return _guarded(lambda: _setup_check(ctx, answers_path, steps))
 
+    @mcp.tool(name="posture_approval_cancel", annotations=LOCAL_STATE, tags=TAGS)
+    def posture_approval_cancel(request_id: str) -> dict[str, Any]:
+        """Withdraw one of this caller's approval requests before it is used (each caller may have a
+        few waiting at a time)."""
+
+        def cancel() -> dict[str, Any]:
+            from src.posture import approval_gate
+
+            return approval_gate.cancel(ctx.home, request_id, mcp_actor(), ctx.now())
+
+        return _guarded(cancel)
+
     @mcp.tool(name="posture_approval_requests", annotations=LOCAL_READ, tags=TAGS)
     def posture_approval_requests() -> dict[str, Any]:
         """This caller's approval requests waiting for a person's signature (any gated request:

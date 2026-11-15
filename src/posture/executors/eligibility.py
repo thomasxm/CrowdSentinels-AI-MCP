@@ -24,7 +24,10 @@ CONNECTION_MODULES = {"psrp": "pypsrp", "winrm": "winrm"}
 
 
 def module_available(name: str) -> bool:
-    return importlib.util.find_spec(name) is not None
+    try:
+        return importlib.util.find_spec(name) is not None
+    except ModuleNotFoundError:  # a dotted name whose parent package is missing
+        return False
 
 
 def _is_controller(host: Host) -> bool:

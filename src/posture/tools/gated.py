@@ -48,9 +48,9 @@ def register_gated_tools(mcp: FastMCP, ctx: ServiceContext) -> None:
         return _guarded(lambda: gated.hold_ack_confirm(ctx, request_id, signature, mcp_actor()))
 
     @mcp.tool(name="posture_token_create_request", annotations=LOCAL_STATE, tags=TAGS)
-    def posture_token_create_request(subject: str, lifetime: str = "30d", scopes: list[str] | None = None) -> dict:
+    def posture_token_create_request(subject: str, lifetime: str = "8h", scopes: list[str] | None = None) -> dict:
         """Ask a person to approve a bearer token for the HTTP transport (`subject`: who it is for;
-        `lifetime` like 12h or 30d; `scopes`, default the configured required ones)."""
+        `lifetime` like 8h or 30m, at most service.auth.max_token_lifetime_hours (24 by default); `scopes`, default the configured required ones)."""
         return _guarded(lambda: gated.token_create_request(ctx, subject, lifetime, scopes or [], mcp_actor()))
 
     @mcp.tool(name="posture_token_create", annotations=LOCAL_STATE, tags=TAGS)

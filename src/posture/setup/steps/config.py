@@ -1,4 +1,4 @@
-"""Steps 5-7 (plan §17.6): posture.yaml, the scope, and Ansible configuration plus host-key trust."""
+"""Steps 5-7: posture.yaml, the scope, and Ansible configuration plus host-key trust."""
 
 from __future__ import annotations
 
@@ -196,9 +196,15 @@ def _key_fields(fields: list[str], where: str) -> list[str]:
     return fields[:2]
 
 
+def _printable_entry(line: str, where: str) -> None:
+    """known_hosts entries are printable ASCII (and tabs): anything else (control characters, DEL,
+    C1, a form feed that str.splitlines would take as a line break) is refused, not trusted."""
+    if any(not (ch == "\t" or " " <= ch <= "~") for ch in line):
+        raise StepError(f"{where}: characters a known_hosts entry never has")
+
+
 def _known_hosts_entry(line: str, where: str) -> str:
-    if any(ord(ch) < 32 and ch != "\t" for ch in line):
-        raise StepError(f"{where}: control characters")
+    _printable_entry(line, where)
     fields = line.split()
     marker = [fields.pop(0)] if fields and fields[0] in {"@cert-authority", "@revoked"} else []
     if len(fields) < 3:
@@ -217,11 +223,12 @@ def known_hosts_body(ctx: SetupContext) -> str | None:
         text = read_source(ctx.settings, source.path).decode("utf-8")
     except UnicodeDecodeError as exc:
         raise StepError(f"{source.path}: not UTF-8 text") from exc
-    lines = [(n, line.strip()) for n, line in enumerate(text.splitlines(), 1)]
+    lines = [(n, line.rstrip("\r").strip(" \t")) for n, line in enumerate(text.split("\n"), 1)]  # \n only
     entries = [(n, line) for n, line in lines if line and not line.startswith("#")]
     if source.source == "host_ca":
         if len(entries) != 1:
             raise StepError(f"{source.path}: expected exactly one public key (the host CA)")
+        _printable_entry(entries[0][1], f"{source.path} line {entries[0][0]}")
         key = _key_fields(entries[0][1].split(), f"{source.path} line {entries[0][0]}")
         return f"# host CA from {source.path}\n@cert-authority * {' '.join(key)}"
     rendered = [_known_hosts_entry(line, f"{source.path} line {n}") for n, line in entries]
@@ -231,7 +238,7 @@ def known_hosts_body(ctx: SetupContext) -> str | None:
 def render_ansible_cfg(ctx: SetupContext) -> bytes:
     forks = load_posture_config(ctx.home).config.executor.ansible_runner.forks
     lines = [
-        "# ansible.cfg for posture runs, rendered by `crowdsentinel posture setup` (plan §17.6 step 7).",
+        "# ansible.cfg for posture runs, rendered by `crowdsentinel posture setup`.",
         "# Change behaviour in posture.yaml; setup keeps local edits by writing ansible.cfg.new instead.",
         "# Host-key checking and the SSH options are also forced on every run, whatever this file says.",
         "[defaults]",

@@ -12,7 +12,91 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-import yaml
+
+try:
+    import yaml
+except ModuleNotFoundError:  # the posture extra is not installed (a plain `uv sync`)
+    yaml = None  # type: ignore[assignment]
+
+# Without the posture extra (`uv sync --extra posture`) nothing here can run: no posture test is
+# collected (CI installs the extra; a plain dev environment skips posture instead of erroring).
+collect_ignore_glob = [] if yaml is not None else ["test_*.py"]
+
+# Posture needs Python >= 3.11: ansible-core's controller floor (the posture extra installs without
+# Ansible on 3.10, and `crowdsentinel posture doctor` says why). On an older Python the posture tests
+# are skipped, except those that check what posture reports there.
+POSTURE_PYTHON = (3, 11)
+RUN_ON_OLDER_PYTHON = frozenset({"test_platform.py"})
+
+
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    import sys
+
+    if sys.version_info >= POSTURE_PYTHON:
+        return
+    skip = pytest.mark.skip(reason="posture needs Python >= 3.11 (ansible-core's controller floor)")
+    here = Path(__file__).resolve().parent
+    for item in items:
+        path = Path(str(item.fspath)).resolve()
+        if path.parent == here and path.name not in RUN_ON_OLDER_PYTHON:
+            item.add_marker(skip)
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _ansible_temp(tmp_path_factory: pytest.TempPathFactory) -> Any:
+    """Ansible's temporary files go under pytest's tmp, not the real ~/.ansible/tmp."""
+    base = tmp_path_factory.mktemp("ansible-tmp")
+    patch = pytest.MonkeyPatch()
+    patch.setenv("ANSIBLE_LOCAL_TEMP", str(base / "local"))
+    patch.setenv("ANSIBLE_REMOTE_TEMP", str(base / "remote"))
+    yield
+    patch.undo()
+
+
+@pytest.fixture(autouse=True)
+def _no_container_runtime(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Posture picks the execution environment when podman is installed (ee.mode auto), so tests
+    would differ between a machine without it and one with it (GitHub's runners have podman and
+    docker). Unless a test is marked `container_runtime`, posture finds neither, in this process
+    and in the CLI processes tests start (their PATH leaves out directories holding them)."""
+    if request.node.get_closest_marker("container_runtime"):
+        return
+    import os
+    import shutil
+
+    real = shutil.which
+    hidden = {"podman", "docker"}
+    monkeypatch.setattr(
+        shutil, "which", lambda name, *a, **k: None if Path(str(name)).name in hidden else real(name, *a, **k)
+    )
+    monkeypatch.setenv("PATH", os.pathsep.join(_without_runtimes(os.environ.get("PATH", ""), hidden)))
+
+
+def _without_runtimes(path: str, hidden: set[str]) -> list[str]:
+    """PATH entries, those holding podman or docker replaced by a directory of links to the rest."""
+    import hashlib
+    import os
+    import tempfile
+
+    kept = []
+    for entry in path.split(os.pathsep):
+        folder = Path(entry or ".")
+        if not any((folder / name).exists() for name in hidden):
+            kept.append(entry)
+            continue
+        digest = hashlib.sha256(str(folder.resolve()).encode()).hexdigest()[:16]  # stable across runs
+        shadow = Path(tempfile.gettempdir()) / f"posture-tests-path-{os.getuid()}" / digest
+        if not shadow.is_dir():
+            shadow.mkdir(parents=True, exist_ok=True)
+            for item in folder.iterdir():
+                if item.name not in hidden and not (shadow / item.name).exists():
+                    try:
+                        (shadow / item.name).symlink_to(item)
+                    except OSError:
+                        continue
+        kept.append(str(shadow))
+    return kept
+
 
 FIXED_NOW = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
 

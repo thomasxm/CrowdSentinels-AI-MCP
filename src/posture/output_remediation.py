@@ -5,6 +5,12 @@ from __future__ import annotations
 from typing import Any
 
 
+def printable(text: str) -> str:
+    """One line as a terminal should show it: anything but printable ASCII escaped (control,
+    C1 and bidirectional characters cannot move the cursor or reorder what a person reads)."""
+    return "".join(c if c == "\t" or " " <= c <= "~" else ascii(c)[1:-1] for c in text)
+
+
 def _helpers() -> tuple[Any, Any]:
     from src.posture.output import _key_values, _table
 
@@ -175,8 +181,8 @@ def _requests_summary(data: dict[str, Any]) -> str:
 
 
 def _signed(data: dict[str, Any]) -> str:
-    return (f"signed {data['request_id']} ({data['action']} {data['subject']}) as {data['signer']}: "
-            "the client can now approve it")  # fmt: skip
+    return printable(f"signed {data['request_id']} ({data['action']} {data['subject']}) as {data['signer']}: "
+                     "the client can now approve it")  # fmt: skip
 
 
 def _guidance_table(data: dict[str, Any]) -> str:
@@ -222,6 +228,12 @@ def _grant(data: dict[str, Any]) -> str:
             f"{data['approved_by']}, valid until {data['valid_until']} (pass --hold-grant {data['grant_id']})")  # fmt: skip
 
 
+def _cancelled(data: dict[str, Any]) -> str:
+    return printable(
+        f"cancelled {data['request_id']} ({data['action']} {data['subject']}): no longer signable or usable"
+    )
+
+
 RENDERERS = {
     "remediate_apply": {"table": _apply_table, "summary": _apply_summary},
     "remediate_verify": {"table": _verify_table, "summary": _verify_summary},
@@ -231,6 +243,7 @@ RENDERERS = {
     "remediate_decision": {"table": _decision, "summary": _decision},
     "approvals": {"table": _requests_table, "summary": _requests_summary},
     "approval_signed": {"table": _signed, "summary": _signed},
+    "approval_cancelled": {"table": _cancelled, "summary": _cancelled},
     "approval_request": {"table": _approval_request, "summary": _approval_request},
     "remediate_status": {"table": _status, "summary": _status},
     "remediate_guidance": {"table": _guidance_table, "summary": _guidance_summary},

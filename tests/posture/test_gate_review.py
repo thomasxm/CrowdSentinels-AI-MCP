@@ -167,15 +167,39 @@ def test_an_unknown_action_on_disk_is_refused_not_a_crash(approver):
 
 
 # ── MEDIUM: approval state stays bounded ───────────────────────────────────────────────────────
-def test_requests_are_capped_and_expired_ones_removed(approver):
+def test_one_caller_cannot_crowd_out_another_and_expired_requests_go(approver):
     ctx, _, _ = approver
-    for n in range(gate.MAX_PENDING):
-        gated.hold_ack_request(ctx, "group:linux", [f"IR-{n}"], "mcp")
-    with pytest.raises(gate.GateError, match="waiting already"):
-        gated.hold_ack_request(ctx, "group:linux", ["IR-x"], "mcp")
+    for n in range(gate.MAX_PENDING_PER_CALLER):
+        gated.hold_ack_request(ctx, "group:linux", [f"IR-{n}"], "mcp:noisy")
+    with pytest.raises(gate.GateError, match="you have 8 approval requests waiting"):
+        gated.hold_ack_request(ctx, "group:linux", ["IR-x"], "mcp:noisy")
+    other = gated.hold_ack_request(ctx, "group:linux", ["IR-x"], "mcp:admin")
+    assert other["request_id"], "another caller still gets through"
+    mine = gate.pending(ctx.home, ctx.now())[0]
+    with pytest.raises(gate.GateError, match="only that caller can cancel"):
+        gate.cancel(ctx.home, mine["request_id"], "mcp:admin", ctx.now())
+    assert gate.cancel(ctx.home, mine["request_id"], mine["requested_by"], ctx.now())["cancelled"] is True
+    gated.hold_ack_request(ctx, "group:linux", ["IR-y"], "mcp:noisy")  # room again
     later = _later(ctx, gate.REQUEST_TTL + timedelta(minutes=1))
-    gated.hold_ack_request(later, "group:linux", ["IR-y"], "mcp")
+    gated.hold_ack_request(later, "group:linux", ["IR-z"], "mcp")
     assert len(list(gate._folder(ctx.home).glob("apr-*.json"))) == 1, "the expired requests are gone"
+    assert ("approval_cancelled", "mcp:noisy") in [(e["action"], e["actor"]) for e in
+                                                   map(json.loads, ctx.home.ledger_file.read_text().splitlines())]  # fmt: skip
+
+
+def test_a_request_being_written_is_never_pruned_and_leftovers_go_later(approver):
+    ctx, _, _ = approver
+    folder = gate._folder(ctx.home)
+    half = folder / f"{gate.new_request_id()}.json"
+    half.write_bytes(b"")  # a record being written right now
+    orphan = folder / f"{gate.new_request_id()}.payload"
+    orphan.write_bytes(b"x" * 10)  # a request that never got its record
+    gated.hold_ack_request(ctx, "group:linux", ["IR-1"], "mcp")
+    assert half.exists() and orphan.exists(), "younger than the grace period: left alone"
+    later = _later(ctx, gate.GRACE + timedelta(seconds=5))
+    gated.hold_ack_request(later, "group:linux", ["IR-2"], "mcp")
+    assert not half.exists() and not orphan.exists()
+    assert not list(folder.glob(".*.tmp")), "records are written whole: no temporary file is left"
 
 
 # ── MEDIUM: the signer sees everything, escaped ────────────────────────────────────────────────
@@ -297,3 +321,107 @@ def test_without_keys_a_typed_hold_acknowledgement_needs_a_terminal(configured_h
 
     refused = run_cli(configured_home, "posture", "check-access", "group:linux", "--ack-hold", "INV-2026-0042")
     assert refused.returncode == 2 and "interactive terminal" in refused.stderr
+
+
+# ── second review (53e70c1): references, targets, mode, what is shown is what is signed ────────
+def _setup_request(ctx, folder: Path, extra: str = "") -> tuple[dict, Path]:
+    key = folder / "jwt.pub"
+    key.write_text("-----BEGIN PUBLIC KEY-----\nMIIB\n-----END PUBLIC KEY-----\n")
+    answers = folder / "answers.yaml"
+    answers.write_text(f"setup_version: 1\nposture:\n  service:\n    auth:\n      public_key_file: {key}\n{extra}")
+    return gated.setup_apply_request(ctx, str(answers), [], "mcp"), key
+
+
+def test_files_posture_will_trust_are_signed_by_content_and_checked_before_setup_runs(approver, tmp_path, monkeypatch):
+    from src.posture.setup import engine
+
+    ctx, alice, _ = approver
+    shown, key = _setup_request(ctx, tmp_path)
+    record = json.loads(shown["message"])
+    assert record["reference_sha256"][str(key)] == gated._sha256(key.read_bytes())
+    assert record["targets"] == gated.setup_targets(gated._setup_settings(tmp_path / "answers.yaml",
+                                                                           (tmp_path / "answers.yaml").read_bytes()))  # fmt: skip
+    assert set(gated.setup_imports(gated._setup_settings(tmp_path / "a.yaml", b"setup_version: 1\n"))) == set()
+    assert str(key) in json.dumps(gated.setup_references(gated._setup_settings(tmp_path / "answers.yaml",
+                                                                              (tmp_path / "answers.yaml").read_bytes())))  # fmt: skip
+    key.write_text("-----BEGIN PUBLIC KEY-----\nATTACKER\n-----END PUBLIC KEY-----\n")
+    monkeypatch.setattr(engine, "run_setup", lambda *a, **k: pytest.fail("setup must not run"))
+    with pytest.raises(gate.GateError, match="changed since it was signed"):
+        gated.setup_apply_confirm(ctx, shown["request_id"], _sign(shown, alice), "mcp")
+
+
+def test_another_environment_at_confirm_cannot_move_where_setup_writes(approver, tmp_path, monkeypatch):
+    from src.posture.setup import engine
+
+    ctx, alice, _ = approver
+    shown, _ = _setup_request(ctx, tmp_path)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "elsewhere"))
+    monkeypatch.setattr(engine, "run_setup", lambda *a, **k: pytest.fail("setup must not run"))
+    with pytest.raises(gate.GateError, match="other files or places than were signed"):
+        gated.setup_apply_confirm(ctx, shown["request_id"], _sign(shown, alice), "mcp")
+
+
+def test_system_mode_setup_is_not_asked_for_over_the_gate(approver, tmp_path, monkeypatch):
+    """System mode (root's setup, delegated to the service account) re-reads files: never gated here."""
+    from types import SimpleNamespace
+
+    answers = tmp_path / "answers.yaml"
+    answers.write_text("setup_version: 1\ninstall:\n  mode: system\n")
+    monkeypatch.setattr(gated, "_setup_settings", lambda path, content: SimpleNamespace(mode="system"))
+    with pytest.raises(PostureError, match="user mode only"):
+        gated.setup_apply_request(approver[0], str(answers), [], "mcp")
+
+
+def test_what_is_shown_is_what_is_signed(approver, make_scope, capsys):
+    from src.posture.cli_approvals import _show
+
+    ctx, alice, _ = approver
+    shown = gated.scope_import_request(ctx, yaml.safe_dump(make_scope(datetime.now(timezone.utc))), "mcp")
+    record = gate._load(ctx.home, shown["request_id"], ctx.now())
+    seen = _show(ctx, record)
+    assert gated.kept_content_matches(json.loads(seen), gate.payload(ctx.home, shown["request_id"]))
+    with pytest.raises(gate.GateError, match="changed while it was shown"):
+        gate.sign_stored(ctx.home, shown["request_id"], alice, gated._keys(ctx), ctx.now(), "alice", shown=b"{}")
+    gate._path(ctx.home, shown["request_id"], ".payload").write_text("version: 1\nauthorised_by: someone else\n")
+    with pytest.raises(gate.GateError, match="not what its record names"):
+        _show(ctx, record)
+    capsys.readouterr()
+
+
+def test_plan_display_escapes_host_names(capsys):
+    from src.posture.cli_remediate import _scripts
+
+    text = _scripts({"hosts": [{"name": "web\x1b]0;PWNED\x07\x1b[2J", "script": "true\n", "script_sha256": "a" * 64}]})
+    assert "\x1b" not in text and "\\x1b]0;PWNED" in text
+
+
+def test_helpers_of_the_gate():
+    assert gate.REQUEST_ID.fullmatch(gate.new_request_id())
+    assert gate.new_request_id() != gate.new_request_id()
+    from src.posture.service import ServiceContext
+
+    ctx = ServiceContext(home=None, now=lambda: datetime(2026, 11, 15, 12, tzinfo=timezone.utc))  # type: ignore[arg-type]
+    gated.holds_current(ctx, None)
+    gated.holds_current(ctx, "2026-11-15T12:00:01+00:00")
+    with pytest.raises(PostureError, match="ended at"):
+        gated.holds_current(ctx, "2026-11-15T12:00:00+00:00")
+    assert gated.reference_digests({"x": "/nonexistent/posture-test"}) == {"/nonexistent/posture-test": "missing"}
+
+
+# ── the MCP server's entry point without the posture extra ──────────────────────────────────────
+def test_the_server_entry_point_says_when_the_extra_is_missing(monkeypatch, capsys):
+    import builtins
+
+    from src.posture import entry
+
+    real_import = builtins.__import__
+
+    def without_server(name, *args, **kwargs):
+        if name == "src.posture.server":
+            raise ModuleNotFoundError("No module named 'yaml'")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", without_server)
+    assert entry.main() == entry.EXIT_UNAVAILABLE
+    err = capsys.readouterr().err
+    assert "posture unavailable (No module named 'yaml')" in err and "pip install" in err

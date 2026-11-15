@@ -71,8 +71,9 @@ class TestCall:
             upstreams.call(ctx, "osv", "scan_vulnerable_dependencies", {"paths": []}, "tester")
         entries = [json.loads(line) for line in ctx.home.ledger_file.read_text().splitlines()]
         audit = [e for e in entries if e["action"] == "upstream_call"]
-        assert audit[-1]["detail"]["outcome"] == "ok" and "CVE-2024-3094" not in json.dumps(audit[-1])
-        assert len(audit[-1]["detail"]["arguments_sha256"]) == 64
+        assert audit[-2]["detail"]["outcome"] == "ok" and "CVE-2024-3094" not in json.dumps(audit[-2])
+        assert len(audit[-2]["detail"]["arguments_sha256"]) == 64
+        assert audit[-1]["detail"]["outcome"] == "refused: not allowed", "a refused call is in the ledger too"
 
     def test_upstream_failures_are_reported_and_audited(self, ctx, monkeypatch):
         _configure(ctx, ["get_vulnerability_details"])

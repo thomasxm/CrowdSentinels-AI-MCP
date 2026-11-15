@@ -50,6 +50,11 @@ def feed_problem(ctx: ServiceContext, spec: FeedScan) -> tuple[str | None, str]:
     if status.built is None:
         return f"no {spec.data}: {spec.hint}", "unknown"
     if not status.fresh(ctx.now()):
+        if status.built > ctx.now():
+            return (
+                f"{spec.data} dated in the future ({status.built.isoformat()}): check the controller clock",
+                "unknown",
+            )
         return f"{spec.data} older than {status.max_age}: {spec.hint}", "unknown"
     return None, status.built.date().isoformat()
 

@@ -1,4 +1,4 @@
-"""What setup installs in Elasticsearch (plan §8.5, §17.6 step 12), derived from posture.yaml.
+"""What setup installs in Elasticsearch, derived from posture.yaml.
 
 One index family for now, findings: data streams `<prefix>-findings-<tenant>`, an ILM policy
 (rollover, then delete after the configured retention), one component template with the
@@ -31,7 +31,7 @@ READER_INDEX = ("read", "view_index_metadata")
 
 _KEYWORD = {"type": "keyword", "ignore_above": 1024}
 _DATE = {"type": "date"}
-_TEXT = {"type": "match_only_text"}  # text a scanned host chose: searchable, never aggregated (plan §12.6)
+_TEXT = {"type": "match_only_text"}  # text a scanned host chose: searchable, never aggregated
 
 
 def _keywords(*names: str) -> dict[str, Any]:
@@ -243,19 +243,23 @@ def desired_assets(config: ElasticsearchStoreConfig) -> tuple[Asset, ...]:
     )
 
 
+def _as_dict(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
 def installed_version(kind: str, name: str, body: Any) -> str | None:
-    """The `_meta.version` of an asset as a GET returned it, or None."""
-    if not isinstance(body, dict):
-        return None
+    """The `_meta.version` of an asset as a GET returned it, or None (whatever shape came back)."""
+    body = _as_dict(body)
     if kind == "ilm_policy":
-        found = body.get(name, {}).get("policy", {})
-        meta = found.get("_meta", {}) if isinstance(found, dict) else {}
+        meta = _as_dict(_as_dict(_as_dict(body.get(name)).get("policy")).get("_meta"))
     elif kind == "role":
-        meta = body.get(name, {}).get("metadata", {})
+        meta = _as_dict(_as_dict(body.get(name)).get("metadata"))
     else:
         key = "component_templates" if kind == "component_template" else "index_templates"
-        entries = [e for e in body.get(key, []) if isinstance(e, dict) and e.get("name") == name]
-        inner = entries[0].get(kind, {}) if entries else {}
-        meta = inner.get("_meta", {}) if isinstance(inner, dict) else {}
-    version = meta.get("version") if isinstance(meta, dict) else None
+        listed = body.get(key)
+        entries = [
+            e for e in (listed if isinstance(listed, list) else []) if isinstance(e, dict) and e.get("name") == name
+        ]
+        meta = _as_dict(_as_dict(entries[0].get(kind) if entries else None).get("_meta"))
+    version = meta.get("version")
     return str(version) if version is not None else None

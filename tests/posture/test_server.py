@@ -38,9 +38,10 @@ SCAN_TOOLS = {"posture_scan_prepare", "posture_scan_start", "posture_run_cancel"
 OPERATION_TOOLS = {"posture_check_access", "posture_tools_install", "posture_data_refresh", "posture_sbom_rematch",
                    "posture_network_discover", "posture_findings_sync", "posture_findings_import"}  # fmt: skip
 # what changes what the AI may do: each needs a person's signature (request, then confirm), but revoke
+# and cancel (which withdraws the caller's own request)
 GATED_TOOLS = {"posture_scope_import_request", "posture_scope_import", "posture_hold_ack_request", "posture_hold_ack",
                "posture_token_create_request", "posture_token_create", "posture_token_revoke",
-               "posture_setup_apply_request", "posture_setup_apply"}  # fmt: skip
+               "posture_setup_apply_request", "posture_setup_apply", "posture_approval_cancel"}  # fmt: skip
 EXPECTED_TOOLS = READ_ONLY_TOOLS | SCAN_TOOLS | OPERATION_TOOLS | GATED_TOOLS
 
 

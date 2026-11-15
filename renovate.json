@@ -14,7 +14,10 @@
   "assignees": ["thomasxm"],
   "lockFileMaintenance": {
     "enabled": true,
-    "schedule": ["before 6am on Monday"]
+    "schedule": ["before 6am on Monday"],
+    "prBodyNotes": [
+      "Posture keeps a hash-pinned export of uv.lock: after this update, run `uv export --frozen --no-dev --extra posture --no-emit-project --format requirements-txt -q -o src/posture/setup/requirements-posture.lock.txt` and commit it (tests/posture/test_setup_packages.py checks it)."
+    ]
   },
   "packageRules": [
     {

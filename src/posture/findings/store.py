@@ -1,4 +1,4 @@
-"""Local findings store (SQLite, `<home>/state/findings.db`, 0600) with the lifecycle of plan §8.3.
+"""Local findings store (SQLite, `<home>/state/findings.db`, 0600) and the findings lifecycle (new, open, fixed, reopened).
 
 Lifecycle, per finding (one fingerprint):
 - first observation -> `new`; seen again in a later run -> `open`.
@@ -7,7 +7,7 @@ Lifecycle, per finding (one fingerprint):
   more, the finding is `fixed`. Partial scans never retire anything.
 - Seen again after `fixed` -> `reopened`.
 - Sources that disagree (one still reports it, another's complete rescan no longer does) set
-  `conflict`; the disagreement is kept for review, never resolved silently (plan §8.4).
+  `conflict`; the disagreement is kept for review, never resolved silently.
 
 Batches are idempotent: the same run and scanner with the same content is a no-op; different
 content under a used run id is an error. A batch older than one already ingested for the same
@@ -204,7 +204,8 @@ def _initialise(db: sqlite3.Connection) -> None:
         if db.execute("PRAGMA user_version").fetchone()[0] == 0:
             for statement in filter(str.strip, _SCHEMA.split(";")):
                 db.execute(statement)
-            db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+            # an int constant: PRAGMA takes no parameter
+            db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")  # nosemgrep
     except BaseException:
         db.execute("ROLLBACK")
         raise
@@ -508,8 +509,10 @@ class FindingsStore:
         limit = max(1, min(filters.limit, MAX_PAGE))
         offset = max(0, filters.offset)
         with self._reader() as db:
+            # Filters.where builds fixed column clauses with ? placeholders: every value is a parameter
+            # nosemgrep
             total = db.execute(f"SELECT count(*) FROM findings f WHERE {where}", params).fetchone()[0]  # noqa: S608
-            grouped = db.execute(
+            grouped = db.execute(  # nosemgrep
                 f"SELECT f.state, f.severity, count(*) AS n FROM findings f WHERE {where} GROUP BY f.state, f.severity",  # noqa: S608
                 params,
             ).fetchall()
@@ -571,7 +574,8 @@ class FindingsStore:
         with self._reader() as db:
             check = db.execute("PRAGMA quick_check").fetchone()[0]
             total = db.execute("SELECT count(*) FROM findings").fetchone()[0]
-            active = db.execute(
+            # only ? placeholders are joined in: the states are parameters
+            active = db.execute(  # nosemgrep
                 f"SELECT count(*) FROM findings WHERE state IN ({', '.join('?' * len(ACTIVE_STATES))})", ACTIVE_STATES
             ).fetchone()[0]
             batches = db.execute("SELECT count(*) FROM batches").fetchone()[0]
@@ -579,7 +583,7 @@ class FindingsStore:
 
 
 def to_ecs(row: sqlite3.Row, sources: list[dict[str, Any]]) -> dict[str, Any]:
-    """ECS-first document (plan §8.1). Free text goes under `posture.untrusted` (plan §12.6)."""
+    """ECS-first document. Free text goes under `posture.untrusted`."""
     observation = json.loads(row["observation"])
     vulnerability, rule = observation.get("vulnerability"), observation.get("rule")
     untrusted = {

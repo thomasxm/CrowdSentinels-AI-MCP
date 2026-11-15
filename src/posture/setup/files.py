@@ -1,4 +1,4 @@
-"""File handling for the setup engine (plan §17.5): atomic writes, setup-owned versus operator-owned
+"""File handling for the setup engine: atomic writes, setup-owned versus operator-owned
 files, and managed blocks inside files that others also edit.
 
 - Writes go to a temp file in the target directory, are fsync'd, get their mode before the
@@ -49,10 +49,11 @@ def read_regular(path: Path, max_bytes: int = MAX_MANAGED_BYTES, owner: int | No
         if path.is_symlink():
             raise UnsafeFileError(f"{path} is a symlink: setup never writes through links") from exc
         raise
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode):  # checked before wrapping: a directory cannot be wrapped, and the fd is closed
+        os.close(fd)
+        raise UnsafeFileError(f"{path} is not a regular file")
     with os.fdopen(fd, "rb") as handle:
-        info = os.fstat(handle.fileno())
-        if not stat.S_ISREG(info.st_mode):
-            raise UnsafeFileError(f"{path} is not a regular file")
         if info.st_uid != (os.geteuid() if owner is None else owner):
             raise UnsafeFileError(f"{path} is owned by uid {info.st_uid}, not by the posture user")
         if info.st_size > max_bytes:
@@ -101,14 +102,20 @@ def atomic_write(path: Path, content: bytes, mode: int = 0o600) -> None:
         os.close(directory)
 
 
+def _diff_lines(data: bytes) -> list[str]:
+    text = data.decode("utf-8", errors="replace")
+    return text[:-1].split("\n") if text.endswith("\n") else (text.split("\n") if text else [])
+
+
 def text_diff(old: bytes, new: bytes, name: str) -> str:
-    lines = difflib.unified_diff(
-        old.decode("utf-8", errors="replace").splitlines(keepends=True),
-        new.decode("utf-8", errors="replace").splitlines(keepends=True),
-        fromfile=f"{name} (installed)",
-        tofile=f"{name} (setup)",
-    )
-    return "".join(lines)
+    """A unified diff, one line per line (split on newlines only), whether or not either side
+    ends with a newline; a change in the final newline alone is said, not hidden."""
+    head = [f"--- {name} (installed)", f"+++ {name} (setup)"]
+    lines = list(difflib.unified_diff(_diff_lines(old), _diff_lines(new), head[0][4:], head[1][4:], lineterm=""))
+    if old and new and old.endswith(b"\n") != new.endswith(b"\n"):
+        change = "removed" if old.endswith(b"\n") else "added"
+        lines = (lines or head) + [f"\\ final newline {change} by setup"]
+    return "\n".join(lines) + "\n" if lines else ""
 
 
 class SetupState:

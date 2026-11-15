@@ -119,10 +119,19 @@ jobs:
         run: |
           uv run pytest tests/cli/ -v --tb=short
 
-      - name: Posture lockfile matches upstream release checksums
+      - name: Posture lockfile matches upstream release checksums (when a pull request changes it)
         # Re-derives src/posture/setup/lock.yaml from each pinned release's own checksum file, so a
-        # hand-edited hash or URL in a pull request fails here.
-        run: uv run python scripts/posture/update_lock.py --check
+        # hand-edited hash or URL in a pull request fails here. Only when the lockfile or its generator
+        # changes: the check needs the upstreams reachable, and the base image's moving tag would fail
+        # unrelated pull requests the day it is republished. posture-lock.yml checks weekly.
+        if: github.event_name == 'pull_request'
+        run: |
+          git fetch --depth=1 origin "${{ github.base_ref }}"
+          if git diff --name-only FETCH_HEAD HEAD -- src/posture/setup/lock.yaml scripts/posture/update_lock.py | grep -q .; then
+            uv run python scripts/posture/update_lock.py --check
+          else
+            echo "posture lockfile unchanged by this pull request: not re-derived"
+          fi
 
   sast:
     name: SAST

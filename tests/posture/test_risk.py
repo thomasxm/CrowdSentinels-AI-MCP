@@ -454,7 +454,10 @@ def ingested(installed, posture_home, monkeypatch):
     from src.posture.scanners import os_packages
     from src.posture.service import ServiceContext, ingest_batch
 
-    ctx = ServiceContext.from_env()
+    # risk is computed at ingest, so ingest at NOW, the feeds' own clock: at the wall clock the KEV
+    # fixture (released 2026-11-13T20:24Z) went stale 48 h later and every due date became the
+    # strictest one. `now` is a per-instance field: set it here, patching the class does nothing.
+    ctx = ServiceContext(home=ServiceContext.from_env().home, now=lambda: NOW)
     shutil.copytree(feeds.feed_dir(installed[0]), feeds.feed_dir(ctx.home))
     _attributes(ctx.home, web01={"exposed": True, "impact": "high"}, db01={"exposed": False, "impact": "low"})
 

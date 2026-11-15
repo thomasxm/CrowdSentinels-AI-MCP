@@ -1,4 +1,4 @@
-"""Setup engine (plan §17.2-17.5): answers, ordering, check mode, exit codes, run lock and report.
+"""Setup engine: answers, ordering, check mode, exit codes, run lock and report.
 
 The engine is exercised with small stand-in steps here; tests/posture/test_setup_steps.py runs
 the real steps against a real posture home.
@@ -454,3 +454,28 @@ class TestCli:
         bad = write_yaml(tmp_path / "bad.yaml", {"setup_version": 1, "posture": {"api_key": "sk-not-echoed"}})
         result = _cli(tmp_path, "posture", "setup", "--answers", str(bad))
         assert result.returncode == 2 and "posture.api_key" in result.stderr and "sk-not-echoed" not in result.stderr
+
+
+def test_programs_are_looked_up_when_asked_and_runtimes_hidden_from_tests(tmp_path, monkeypatch):
+    """SetupContext's default `which` (find_program) looks up at call time; the posture conftest
+    hides podman and docker from every test not marked container_runtime (CI runners have both)."""
+    import shutil
+
+    from src.posture.setup.engine import find_program
+
+    assert find_program("podman") is None and find_program("docker") is None
+    assert find_program("sh") == shutil.which("sh") is not None
+    monkeypatch.setattr(shutil, "which", lambda name, *a, **k: f"/stand-in/{name}")
+    assert find_program("anything") == "/stand-in/anything"
+
+
+@pytest.mark.container_runtime
+def test_a_marked_test_sees_the_machine_as_it_is(monkeypatch, tmp_path):
+    import os
+    import shutil
+
+    fake = tmp_path / "podman"
+    fake.write_text("#!/bin/sh\nexit 0\n")
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+    assert shutil.which("podman") == str(fake)

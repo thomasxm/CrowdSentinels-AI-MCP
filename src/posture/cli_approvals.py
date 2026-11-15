@@ -18,7 +18,7 @@ def register(commands: Any, output_parent: argparse.ArgumentParser) -> None:
 
     approvals = commands.add_parser("approvals", help="Approval requests from MCP clients: list them, sign them")
     approvals.set_defaults(func=_print_help(approvals))
-    sub = approvals.add_subparsers(dest="approvals_command", metavar="{list,sign}")
+    sub = approvals.add_subparsers(dest="approvals_command", metavar="{list,sign,request,confirm,cancel}")
     listing = sub.add_parser("list", parents=[output_parent], help="Requests waiting for an approver's signature")
     listing.set_defaults(func=_cmd_list)
     sign = sub.add_parser("sign", parents=[output_parent], help="Sign a request with your approver key")
@@ -32,6 +32,9 @@ def register(commands: Any, output_parent: argparse.ArgumentParser) -> None:
     confirm.add_argument("--signature-file", type=Path, help="the signature ssh-keygen wrote (default: the one "
                          "`approvals sign` stored)")  # fmt: skip
     confirm.set_defaults(func=_cmd_confirm)
+    cancel = sub.add_parser("cancel", parents=[output_parent], help="Withdraw a request you made (before it is used)")
+    cancel.add_argument("request_id", help="apr-<16 hex>")
+    cancel.set_defaults(func=_cmd_cancel)
 
 
 def _register_request(sub: Any, output_parent: argparse.ArgumentParser) -> None:
@@ -48,7 +51,7 @@ def _register_request(sub: Any, output_parent: argparse.ArgumentParser) -> None:
     hold.add_argument("--investigation", action="append", required=True, help="(repeatable) from `holds list`")
     token = actions.add_parser("token", parents=[output_parent], help="Issue an HTTP bearer token")
     token.add_argument("subject")
-    token.add_argument("--lifetime", default="30d")
+    token.add_argument("--lifetime", default="8h", help="e.g. 8h, 30m (at most service.auth.max_token_lifetime_hours)")
     token.add_argument("--scope", action="append", default=[])
     setup = actions.add_parser("setup", parents=[output_parent], help="Run setup with this answers file")
     setup.add_argument("answers", type=Path)
@@ -106,6 +109,15 @@ def _cmd_confirm(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _cmd_cancel(args: argparse.Namespace) -> int:
+    from src.posture import approval_gate
+    from src.posture.cli import _actor, _run
+
+    actor = _actor()
+    action = lambda _svc, ctx: approval_gate.cancel(ctx.home, args.request_id, actor, ctx.now())  # noqa: E731
+    return _run(args, "approval_cancelled", action, lambda _data: True)
+
+
 def _cmd_list(args: argparse.Namespace) -> int:
     from src.posture import approval_gate
     from src.posture.cli import _run
@@ -127,8 +139,8 @@ def _show_plan(ctx: Any, record: dict[str, Any], message: dict[str, Any]) -> lis
     from src.posture.remediation import plans
 
     document, _ = plans.load(ctx.home, record["subject"])
-    lines = [f"plan {record['subject']}  sha256 {message.get('sha256')}  approval valid until "
-             f"{message.get('expires_at')}"]  # fmt: skip
+    lines = [printable(f"plan {record['subject']}  sha256 {message.get('sha256')}  approval valid until "
+                       f"{message.get('expires_at')}")]  # fmt: skip
     for host in document["hosts"]:
         if host["status"] != "ready":
             continue
@@ -146,13 +158,15 @@ def _show_content(ctx: Any, record: dict[str, Any], message: dict[str, Any]) -> 
     import base64
     import json
 
-    from src.posture import approval_gate
-    from src.posture.cli_remediate import numbered
+    from src.posture import approval_gate, gated
+    from src.posture.cli_remediate import numbered, printable
 
     try:
         content = approval_gate.payload(ctx.home, record["request_id"])
     except approval_gate.GateError:
         return []
+    if not gated.kept_content_matches(message, content):
+        raise approval_gate.GateError("the content kept with this request is not what its record names: nothing signed")
     if record["action"] == "scope_import":
         return ["the scope, as it will be installed:", numbered(content.decode("utf-8", errors="replace"))]
     if record["action"] != "setup_apply":
@@ -162,12 +176,12 @@ def _show_content(ctx: Any, record: dict[str, Any], message: dict[str, Any]) -> 
              numbered(base64.b64decode(bundle["answers"]).decode("utf-8", errors="replace"))]  # fmt: skip
     for name, data in sorted(bundle.get("imports", {}).items()):
         where = (message.get("imports") or {}).get(name, {}).get("path", "?")
-        lines += [f"{name} from {where}, as it will be imported:",
+        lines += [printable(f"{name} from {where}, as it will be imported:"),
                   numbered(base64.b64decode(data).decode("utf-8", errors="replace"))]  # fmt: skip
     return lines
 
 
-def _show(ctx: Any, record: dict[str, Any]) -> None:
+def _show(ctx: Any, record: dict[str, Any]) -> bytes:
     import base64
     import json
     import sys
@@ -181,9 +195,15 @@ def _show(ctx: Any, record: dict[str, Any]) -> None:
     if record["action"] == "remediate_approve":
         lines += _show_plan(ctx, record, message)
     lines += _show_content(ctx, record, message)
+    if record["action"] == "setup_apply":
+        lines.append("files posture.yaml will point at, as they are now (checked again before setup runs):")
+        lines += [
+            printable(f"  {path}  {digest}") for path, digest in sorted(message.get("reference_sha256", {}).items())
+        ]
     lines += ["the signed record, exactly:", numbered(json.dumps(message, indent=2, sort_keys=True,
                                                                   ensure_ascii=False))]  # fmt: skip
     print("\n".join(lines), file=sys.stderr)
+    return raw
 
 
 def _confirm_signing(request_id: str, yes: bool) -> None:
@@ -208,6 +228,8 @@ def _warn_untouched_key(key: Path) -> None:
     try:
         kind = public.read_text(encoding="utf-8", errors="replace").split(maxsplit=1)[0]
     except (OSError, IndexError):
+        print(f"Note: no {public.name} next to the key: posture cannot tell whether it needs a touch to sign.",
+              file=sys.stderr)  # fmt: skip
         return
     if not kind.startswith("sk-"):
         print(f"Warning: {key} ({kind[:40]}) signs without a touch: anything that can read it can approve. "
@@ -225,11 +247,11 @@ def _cmd_sign(args: argparse.Namespace) -> int:
         from src.posture import approval_gate
         from src.posture.config.loader import load_posture_config
 
-        _show(ctx, approval_gate._load(ctx.home, args.request_id, ctx.now()))
+        shown = _show(ctx, approval_gate._load(ctx.home, args.request_id, ctx.now()))
         key = Path(args.key).expanduser()
         _warn_untouched_key(key)
         _confirm_signing(args.request_id, args.yes)
         keys = load_posture_config(ctx.home).config.remediation.approver_keys
-        return approval_gate.sign_stored(ctx.home, args.request_id, key, keys, ctx.now(), actor)
+        return approval_gate.sign_stored(ctx.home, args.request_id, key, keys, ctx.now(), actor, shown=shown)
 
     return _run(args, "approval_signed", action, lambda _data: True)

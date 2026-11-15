@@ -11,9 +11,12 @@ names its request id, its expiry and the caller; only that caller confirms it.
 - token_create: issue an HTTP bearer token (subject, lifetime, scopes), checked as issuing
   checks it, scopes resolved before signing.
 - setup_apply: run setup with the answers the client gave (it writes posture.yaml, approver keys
-  included). Signed: the answers' SHA-256, every file setup imports (the scope, known_hosts or
-  the host CA: their SHA-256, the content kept with the request and used in place of the file),
-  and the paths posture.yaml will point at (read when posture runs, not now).
+  included). Signed: the answers' SHA-256; every file setup imports (the scope, known_hosts or
+  the host CA: their content kept with the request and used in place of the file); the files
+  posture.yaml will point at (JWT key, TLS, CA bundles, inventories, the store keys) with their
+  SHA-256 now, checked again before setup runs (posture reads them whenever it runs: whoever can
+  write them later still can); and where setup writes (posture home, user home, MCP client
+  config, mode). User mode only: system mode is set up by root (`crowdsentinel-posture-admin`).
 """
 
 from __future__ import annotations
@@ -63,6 +66,7 @@ def _keys(ctx: ServiceContext) -> tuple[Any, ...]:
 def _ask(ctx: ServiceContext, action: str, subject: str, record: dict[str, Any], actor: str,
          payload: bytes | None = None) -> dict[str, Any]:  # fmt: skip
     _keys(ctx)
+    _prune_grants(ctx)
     now, request_id = ctx.now(), gate.new_request_id()
     message = _canonical({"action": action, **record, "request_id": request_id,
                           "request_valid_until": (now + gate.REQUEST_TTL).isoformat(), "requested_by": actor,
@@ -140,7 +144,6 @@ def hold_ack_request(ctx: ServiceContext, selector: str, investigations: list[st
     if not ids or len(ids) > 50 or any(not _INVESTIGATION.fullmatch(i) for i in ids):
         raise PostureError("investigations: one to 50 investigation ids as `posture_holds_list` shows them")
     chosen = _selector(selector)
-    _prune_grants(ctx)
     until = (ctx.now() + GRANT_TTL).isoformat()
     return _ask(ctx, "hold_ack", chosen, {"selector": chosen, "investigations": ids, "grant_valid_until": until}, actor)
 
@@ -253,19 +256,61 @@ def mcp_answers_path(ctx: ServiceContext, raw: str) -> str:
     return str(path)
 
 
+def setup_targets(settings: Any) -> dict[str, str]:
+    """Where setup writes: signed, so another environment at confirm cannot move it."""
+    return {"mode": settings.mode, "posture_home": str(settings.home.root), "user_home": str(settings.user_home),
+            "claude_config_dir": str(settings.claude_config_dir)}  # fmt: skip
+
+
+def reference_digests(references: dict[str, Any]) -> dict[str, str]:
+    """SHA-256 of each referenced file as it is now ("missing" or "unreadable" otherwise)."""
+    from src.posture.config.loader import read_limited
+    from src.posture.errors import ConfigError
+
+    paths = [p for value in references.values() for p in (value if isinstance(value, list) else [value])]
+    digests = {}
+    for raw in sorted(set(paths)):
+        try:
+            digests[raw] = _sha256(read_limited(Path(raw)))
+        except ConfigError as exc:
+            digests[raw] = "missing" if "not found" in str(exc) else "unreadable"
+    return digests
+
+
+def kept_content_matches(message: dict[str, Any], content: bytes) -> bool:
+    """Whether the content kept with a request is what its signed record names (shown, then signed)."""
+    if message.get("action") == "scope_import":
+        return _sha256(content) == message.get("sha256")
+    if message.get("action") != "setup_apply":
+        return True
+    try:
+        bundle = json.loads(content)
+        answers = base64.b64decode(bundle["answers"], validate=True)
+        imported = {name: base64.b64decode(data, validate=True) for name, data in bundle["imports"].items()}
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return False
+    signed = message.get("imports") or {}
+    return (_sha256(answers) == message.get("answers_sha256") and set(imported) == set(signed)
+            and all(_sha256(imported[n]) == signed[n]["sha256"] for n in signed))  # fmt: skip
+
+
 def setup_apply_request(ctx: ServiceContext, answers_path: str, steps: list[str] | None, actor: str) -> dict:
     from src.posture.config.loader import read_limited
 
     path = Path(answers_path).expanduser().resolve()
     content = read_limited(path)
     settings = _setup_settings(path, content)  # malformed answers are refused before anyone signs
+    if settings.mode != "user":
+        raise PostureError("setup over the approval gate is user mode only: system mode is set up by root "
+                           "(crowdsentinel-posture-admin setup)")  # fmt: skip
     imported = {name: read_limited(file) for name, file in setup_imports(settings).items()}
     if len(content) + sum(map(len, imported.values())) > MAX_SETUP_BYTES:
         raise PostureError(f"the answers and the files they import are larger than {MAX_SETUP_BYTES >> 20} MiB")
     record = {"answers_path": str(path), "answers_sha256": _sha256(content), "steps": sorted(set(steps or ())),
               "imports": {name: {"path": str(file), "sha256": _sha256(imported[name])}
                           for name, file in setup_imports(settings).items()},
-              "references": setup_references(settings)}  # fmt: skip
+              "references": setup_references(settings), "targets": setup_targets(settings)}  # fmt: skip
+    record["reference_sha256"] = reference_digests(record["references"])
     bundle = {"answers": base64.b64encode(content).decode(),
               "imports": {name: base64.b64encode(data).decode() for name, data in imported.items()}}  # fmt: skip
     shown = _ask(ctx, "setup_apply", str(path), record, actor, json.dumps(bundle, sort_keys=True).encode())
@@ -288,10 +333,17 @@ def _signed_setup(ctx: ServiceContext, request_id: str, record: dict[str, Any]) 
     ):
         raise gate.GateError(f"the content kept with {request_id} is not what was signed: nothing done")
     settings = _setup_settings(Path(record["answers_path"]), content)
-    if {n: str(p) for n, p in setup_imports(settings).items()} != {n: s["path"] for n, s in signed.items()} or (
-        _canonical(setup_references(settings)) != _canonical(record["references"])
+    if (
+        {n: str(p) for n, p in setup_imports(settings).items()} != {n: s["path"] for n, s in signed.items()}
+        or _canonical(setup_references(settings)) != _canonical(record["references"])
+        or setup_targets(settings) != record["targets"]
     ):
-        raise gate.GateError("the answers now resolve to other files than were signed: nothing done")
+        raise gate.GateError("the answers now resolve to other files or places than were signed: nothing done")
+    changed = sorted(
+        k for k, v in reference_digests(record["references"]).items() if record["reference_sha256"].get(k) != v
+    )
+    if changed:
+        raise gate.GateError(f"changed since it was signed: {', '.join(changed)[:300]}: nothing done, ask again")
     pinned = tuple((Path(signed[name]["path"]), imported[name]) for name in signed)
     return dataclasses.replace(settings, pinned=pinned)
 

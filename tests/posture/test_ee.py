@@ -1,4 +1,4 @@
-"""Execution environment (plan §4.2, §17.6 step 10): image recipe and digest, runtime choice,
+"""Execution environment: image recipe and digest, runtime choice,
 mounts, the ee_image setup step, the run-time check and doctor.
 
 The real image build and a real run inside it (docker or podman) are in TestRealImage, which
@@ -238,6 +238,7 @@ def test_runs_refuse_a_missing_image(tmp_path, monkeypatch):
     assert _ee_run(ctx, AnsibleRunnerConfig(ee=EeConfig(mode="off"))) is None
 
 
+@pytest.mark.container_runtime
 @pytest.mark.skipif(os.environ.get("CROWDSENTINEL_POSTURE_EE_TESTS") != "1", reason="builds a real image")
 class TestRealImage:
     def test_build_and_run_ansible_in_the_image(self, tmp_path):

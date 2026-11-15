@@ -1,4 +1,4 @@
-"""Upstream MCP servers behind posture's policy gateway (plan §5.1, §11).
+"""Upstream MCP servers behind posture's policy gateway.
 
 Posture re-registers only the upstream tools posture.yaml `upstreams[].allow` lists (default:
 none), each as a posture tool `<upstream>_<tool>` with posture's own argument policy, and calls
@@ -9,7 +9,7 @@ the upstream through a short-lived MCP client:
    working directory `<home>/upstreams/<name>/`.
 2. Argument policy: per tool (identifier forms, paths that must resolve inside the upstream's
    `artefacts/` directory, size limits); a refusal never reaches the upstream.
-3. Output policy: text only, capped, returned under `untrusted` (upstream data, plan §12.6).
+3. Output policy: text only, capped, returned under `untrusted` (upstream data).
 4. Audit: every call is in the ledger (upstream, tool, SHA-256 of the arguments, caller,
    outcome, duration); arguments themselves are not logged.
 
@@ -128,10 +128,13 @@ async def acall(ctx: ServiceContext, name: str, tool: str, arguments: dict[str, 
     from src.posture.config.loader import load_posture_config
 
     upstream = next((u for u in load_posture_config(ctx.home).config.upstreams if u.name == name), None)
-    if upstream is None or tool not in upstream.allow:
+    digest = hashlib.sha256(json.dumps(arguments, sort_keys=True, default=str).encode()).hexdigest()
+    if upstream is None or tool not in upstream.allow:  # recorded too: every call is in the ledger
+        detail = {"upstream": name, "tool": tool, "arguments_sha256": digest, "outcome": "refused: not allowed",
+                  "seconds": 0.0}  # fmt: skip
+        append_entry(ctx.home.ledger_file, actor=actor, action="upstream_call", subject=f"{name}.{tool}", detail=detail)
         raise UpstreamError(f"{name}.{tool} is not allowed by posture.yaml upstreams")
     preset = PRESETS[upstream.preset]
-    digest = hashlib.sha256(json.dumps(arguments, sort_keys=True).encode()).hexdigest()
     started, outcome = time.monotonic(), "ok"
     try:
         workdir = upstream_dir(ctx, name)

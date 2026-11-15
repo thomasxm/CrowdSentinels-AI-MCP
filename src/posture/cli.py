@@ -4,7 +4,7 @@ Imports only the standard library at module level, so the IR CLI keeps working w
 posture extra is not installed (enforced by tests/posture/test_boundaries.py).
 
 Exit codes: 0 ok; 1 not ready (doctor) or no usable scope (scope show); 2 usage/config error.
-`posture setup` has its own (plan §17.2): 0 converged, 1 failed or locked, 2 usage, 3 preflight,
+`posture setup` has its own: 0 converged, 1 failed or locked, 2 usage, 3 preflight,
 4 manual actions outstanding, 10 check found pending changes.
 """
 
@@ -30,7 +30,8 @@ def register(subparsers: Any, output_parent: argparse.ArgumentParser) -> None:
     posture.set_defaults(func=_print_help(posture))
     commands = posture.add_subparsers(
         dest="posture_command",
-        metavar="{setup,doctor,scope,inventory,check-access,scan,sbom,data,jobs,leads,holds,findings,tools,token}",
+        metavar="{setup,doctor,scope,inventory,check-access,scan,sbom,data,jobs,leads,holds,findings,token,network,"
+        "remediate,approvals,upstream,tools}",
     )
 
     _register_setup(commands, output_parent)
@@ -66,8 +67,8 @@ def register(subparsers: Any, output_parent: argparse.ArgumentParser) -> None:
         default=[],
         metavar="INVESTIGATION_ID",
         help="acknowledge IR holds of this investigation for this run, typed again at an interactive terminal "
-        "(repeatable; recorded in the ledger). With approver keys set, holds are acknowledged by signature: "
-        "--hold-grant",
+        "(repeatable; recorded in the ledger; only without approver keys, and it stops slips, not a determined "
+        "shell). With approver keys set, holds are acknowledged by signature: --hold-grant",
     )
     access.add_argument(
         "--hold-grant", metavar="GRANT_ID", help="IR holds an approver acknowledged (`approvals request hold-ack`)"
@@ -190,7 +191,8 @@ def _register_scan(commands: Any, output_parent: argparse.ArgumentParser) -> Non
     scan = commands.add_parser(
         "scan",
         parents=[output_parent],
-        help="Read-only scan of in-scope POSIX hosts: OS package vulnerabilities, integrity, OpenSCAP benchmark",
+        help="Read-only scan of in-scope hosts (Linux, FreeBSD, Windows; Active Directory through a Windows "
+        "host): OS package vulnerabilities, configuration, hardening, network and more (--layer)",
     )
     scan.add_argument("selector", help="all | group:<name> | host:<name>")
     scan.add_argument("--scanner", action="append", choices=["trivy", "grype"], help="(repeatable; default both)")
@@ -320,9 +322,10 @@ def _cmd_scan(args: argparse.Namespace) -> int:
 
 
 def _acknowledged(ctx: Any, args: argparse.Namespace, actor: str) -> frozenset[str]:
-    """IR holds acknowledged by a signed grant (--hold-grant), or here by a person (--ack-hold):
-    with approver keys set only a signature counts; without, the ids are typed again at an
-    interactive terminal (a script, a pipe or an AI's shell cannot answer)."""
+    """IR holds acknowledged by a signed grant (--hold-grant), or here (--ack-hold): with approver
+    keys set only a signature counts. Without keys the ids are typed again at an interactive
+    terminal: that stops slips and plain scripts, not a shell that fakes a terminal; the boundary is
+    an approver key (and, in user mode, the account that owns posture.yaml)."""
     from src.posture.gated import grant_holds
 
     typed = frozenset(args.ack_hold)

@@ -1,4 +1,4 @@
-"""Setup engine (plan §17.5): declarative convergence of a posture controller.
+"""Setup engine: declarative convergence of a posture controller.
 
 Each step plans by probing the real system and diffing it against the desired state, applies only
 that diff, then plans again: whatever is still pending afterwards means the step did not converge
@@ -13,7 +13,7 @@ never a reason to skip a step.
 - One run at a time: an exclusive lock on `<home>/state/setup.lock`; a second run exits 1 and names
   the holder's PID.
 
-Exit codes are shared with setup.sh (§17.2): 0 converged, 1 a step failed or the lock is held,
+Exit codes are shared with setup.sh: 0 converged, 1 a step failed or the lock is held,
 2 usage or answers invalid, 3 preflight failed, 4 manual actions outstanding, 10 check found
 pending changes.
 """
@@ -111,6 +111,11 @@ def run_command(
     )
 
 
+def find_program(name: str) -> str | None:
+    """shutil.which, looked up when called (so a test can stand in for the machine's programs)."""
+    return shutil.which(name)
+
+
 @dataclass(frozen=True)
 class SetupContext:
     settings: Settings
@@ -119,10 +124,10 @@ class SetupContext:
     run_id: str
     state: SetupState
     run: Runner = run_command
-    which: Callable[[str], str | None] = shutil.which
+    which: Callable[[str], str | None] = find_program
     now: Callable[[], datetime] = utc_now
     lock: Lockfile | None = None  # this release's lockfile; None = the packaged one (tests inject their own)
-    lock_request: str | None = None  # "rollback" | "upgrade" | None (setup/generations: plan §17.8)
+    lock_request: str | None = None  # "rollback" | "upgrade" | None (setup/generations)
     lock_choice: LockChoice | None = None  # what tools and collections converge to (user mode)
 
     @property
