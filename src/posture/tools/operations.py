@@ -25,12 +25,13 @@ def _queue(ctx: ServiceContext, kind: str, **request: Any) -> dict[str, Any]:
     return jobs.queue_operation(ctx, kind, mcp_actor(), request)
 
 
-def _setup_check(answers_path: str | None, steps: list[str] | None) -> dict[str, Any]:
+def _setup_check(ctx: ServiceContext, answers_path: str | None, steps: list[str] | None) -> dict[str, Any]:
+    from src.posture.gated import mcp_answers_path
     from src.posture.setup import engine
     from src.posture.setup.answers import load_answers, resolve_settings
     from src.posture.setup.steps import catalogue
 
-    answers_file = Path(answers_path).expanduser() if answers_path else None
+    answers_file = Path(mcp_answers_path(ctx, answers_path)) if answers_path else None
     answers = load_answers(answers_file, None) if answers_file else None
     settings = resolve_settings(answers, answers_dir=answers_file.resolve().parent if answers_file else None,
                                 mode_flag=None, purge=False)  # fmt: skip
@@ -52,10 +53,11 @@ def register_operation_tools(mcp: FastMCP, ctx: ServiceContext) -> None:  # noqa
         (the result lists each host: ok, unreachable, auth failed, refused)."""
 
         def queue() -> dict[str, Any]:
-            from src.posture.gated import acknowledged
+            from src.posture.gated import grant_holds
 
-            held = sorted(acknowledged(ctx, hold_grant, selector))
-            return _queue(ctx, "check_access", selector=selector, confirm_all=confirm_all, acknowledged=held)
+            held, until = grant_holds(ctx, hold_grant, selector, mcp_actor())
+            return _queue(ctx, "check_access", selector=selector, confirm_all=confirm_all, acknowledged=sorted(held),
+                          acknowledged_until=until)  # fmt: skip
 
         return _guarded(queue)
 
@@ -129,19 +131,22 @@ def register_operation_tools(mcp: FastMCP, ctx: ServiceContext) -> None:  # noqa
     @mcp.tool(name="posture_setup_check", annotations=LOCAL_READ, tags=TAGS)
     def posture_setup_check(answers_path: str | None = None, steps: list[str] | None = None) -> dict[str, Any]:
         """What `crowdsentinel posture setup` would change, in check mode (nothing is written):
-        each step's state and pending changes, optionally against an answers file. Applying setup
-        changes posture's own configuration, approval keys included, so it is not a tool here."""
-        return _guarded(lambda: _setup_check(answers_path, steps))
+        each step's state and pending changes, optionally against an answers file in <posture
+        home>/answers. Applying it changes posture's own configuration, approver keys included: ask
+        a person with `posture_setup_apply_request`, then `posture_setup_apply`."""
+        return _guarded(lambda: _setup_check(ctx, answers_path, steps))
 
     @mcp.tool(name="posture_approval_requests", annotations=LOCAL_READ, tags=TAGS)
     def posture_approval_requests() -> dict[str, Any]:
-        """Approval requests waiting for a person's signature (from `remediate_approval_request`),
-        and whether each is signed yet (then `remediate_approve` records it)."""
+        """This caller's approval requests waiting for a person's signature (any gated request:
+        remediation approval, scope import, hold acknowledgement, token, setup), and whether each
+        is signed yet (then the matching confirm tool carries it out; only this caller can)."""
 
         def read() -> dict[str, Any]:
             from src.posture import approval_gate
 
-            return {"requests": approval_gate.pending(ctx.home, ctx.now())}
+            mine = mcp_actor()
+            return {"requests": [r for r in approval_gate.pending(ctx.home, ctx.now()) if r["requested_by"] == mine]}
 
         return _guarded(read)
 

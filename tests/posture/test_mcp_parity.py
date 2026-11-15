@@ -47,9 +47,12 @@ def signed(posture_home, tmp_path):
     return home, policy, digest, alice, mallory
 
 
+AGENT = "mcp client via agent"
+
+
 def _request(home, policy, digest, now=NOW):
-    core = plans.approval_core(home, PLAN_ID, digest, "mcp client via agent", now, policy)
-    return core, gate.request(home, "remediate_approve", PLAN_ID, plans.canonical(core), "mcp client via agent", now)
+    core = plans.approval_core(home, PLAN_ID, digest, AGENT, now, policy)
+    return core, gate.request(home, "remediate_approve", PLAN_ID, plans.canonical(core), AGENT, now)
 
 
 def _sign_anywhere(shown: dict, key: Path) -> str:
@@ -65,14 +68,14 @@ class TestGate:
         assert json.loads(shown["message"]) == core and shown["request_id"].startswith("apr-")
         assert oct(gate._path(home, shown["request_id"]).stat().st_mode & 0o777) == "0o600"
         record, message, signature, signer = gate.take(home, shown["request_id"], "remediate_approve",
-                                                       _sign_anywhere(shown, alice), policy.approver_keys, NOW)  # fmt: skip
+                                                       _sign_anywhere(shown, alice), policy.approver_keys, NOW, AGENT)  # fmt: skip
         assert signer == "alice@corp" and json.loads(message) == core
         approval = plans.approve_signed(home, json.loads(message), signature, signer, "mcp client", NOW, policy)
         assert approval["signer"] == "alice@corp" and approval["method"] == "signature"
         assert plans.status(home, PLAN_ID, NOW, policy)["state"] == "approved", "re-verified like a CLI approval"
         with pytest.raises(gate.GateError, match="used, or never made"):
             gate.take(home, shown["request_id"], "remediate_approve", _sign_anywhere(shown, alice),
-                      policy.approver_keys, NOW)  # fmt: skip
+                      policy.approver_keys, NOW, AGENT)  # fmt: skip
         entries = [json.loads(line)["action"] for line in home.ledger_file.read_text().splitlines()]
         assert entries[-2:] == ["approval_requested", "plan_approved"]
 
@@ -81,17 +84,17 @@ class TestGate:
         _, shown = _request(home, policy, digest)
         with pytest.raises(gate.GateError, match="does not verify"):
             gate.take(home, shown["request_id"], "remediate_approve", _sign_anywhere(shown, mallory),
-                      policy.approver_keys, NOW)  # fmt: skip
+                      policy.approver_keys, NOW, AGENT)  # fmt: skip
         with pytest.raises(gate.GateError, match="armoured SSH signature"):
-            gate.take(home, shown["request_id"], "remediate_approve", "yes, approved", policy.approver_keys, NOW)
+            gate.take(home, shown["request_id"], "remediate_approve", "yes, approved", policy.approver_keys, NOW, AGENT)
         assert gate.take(home, shown["request_id"], "remediate_approve", _sign_anywhere(shown, alice),
-                         policy.approver_keys, NOW)[3] == "alice@corp"  # fmt: skip
+                         policy.approver_keys, NOW, AGENT)[3] == "alice@corp"  # fmt: skip
 
     def test_signing_on_the_controller_stores_the_signature_for_the_client(self, signed):
         home, policy, digest, alice, mallory = signed
         _, shown = _request(home, policy, digest)
         with pytest.raises(gate.GateError, match="not signed yet"):
-            gate.take(home, shown["request_id"], "remediate_approve", None, policy.approver_keys, NOW)
+            gate.take(home, shown["request_id"], "remediate_approve", None, policy.approver_keys, NOW, AGENT)
         with pytest.raises(gate.GateError, match="not one of remediation.approver_keys"):
             gate.sign_stored(home, shown["request_id"], mallory, policy.approver_keys, NOW, "mallory")
         assert gate.pending(home, NOW)[0]["signed"] is False
@@ -101,7 +104,7 @@ class TestGate:
         )
         assert gate.pending(home, NOW)[0]["signed"] is True
         assert (
-            gate.take(home, shown["request_id"], "remediate_approve", None, policy.approver_keys, NOW)[3]
+            gate.take(home, shown["request_id"], "remediate_approve", None, policy.approver_keys, NOW, AGENT)[3]
             == "alice@corp"
         )
         assert gate.pending(home, NOW) == []
@@ -112,14 +115,14 @@ class TestGate:
         later = NOW + gate.REQUEST_TTL
         with pytest.raises(gate.GateError, match="expired"):
             gate.take(home, shown["request_id"], "remediate_approve", _sign_anywhere(shown, alice),
-                      policy.approver_keys, later)  # fmt: skip
+                      policy.approver_keys, later, AGENT)  # fmt: skip
         with pytest.raises(gate.GateError, match="approver_keys is not set"):
-            gate.take(home, shown["request_id"], "remediate_approve", None, (), NOW)
+            gate.take(home, shown["request_id"], "remediate_approve", None, (), NOW, AGENT)
         with pytest.raises(gate.GateError, match="not remediate_reject"):
-            gate.take(home, shown["request_id"], "remediate_reject", None, policy.approver_keys, NOW)
+            gate.take(home, shown["request_id"], "remediate_reject", None, policy.approver_keys, NOW, AGENT)
         for bad in ("apr-x", "../../etc/passwd", ""):
             with pytest.raises(gate.GateError, match="request_id"):
-                gate.take(home, bad, "remediate_approve", None, policy.approver_keys, NOW)
+                gate.take(home, bad, "remediate_approve", None, policy.approver_keys, NOW, AGENT)
         with pytest.raises(gate.GateError):
             gate.request(home, "reboot", "x", b"{}", "agent", NOW)
 
@@ -127,7 +130,7 @@ class TestGate:
         home, policy, digest, alice, _ = signed
         core, shown = _request(home, policy, digest)
         _, message, signature, signer = gate.take(home, shown["request_id"], "remediate_approve",
-                                                  _sign_anywhere(shown, alice), policy.approver_keys, NOW)  # fmt: skip
+                                                  _sign_anywhere(shown, alice), policy.approver_keys, NOW, AGENT)  # fmt: skip
         plans.reject(home, PLAN_ID, "changed my mind", "alice", NOW, policy)
         with pytest.raises(plans.PlanError, match="rejected"):
             plans.approve_signed(home, json.loads(message), signature, signer, "mcp", NOW, policy)

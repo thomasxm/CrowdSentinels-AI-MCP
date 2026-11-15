@@ -1,8 +1,10 @@
 """`crowdsentinel posture approvals list | sign | request | confirm`: the signed approval gate
 (src/posture/approval_gate.py, src/posture/gated.py) on the CLI as over MCP. Whoever drives
 posture (an AI over MCP or through this CLI) makes a `request`; the person holding an approver key
-`sign`s it, shown first what they approve (a plan's ready hosts and a configuration plan's
-scripts, or the exact record); `confirm` then carries it out."""
+`sign`s it, shown first what they approve (for a plan its hash, expiry, ready hosts and what
+each will install, and a configuration plan's scripts; for setup the answers and the files they
+import; for a scope its text; always the exact signed record), with everything a terminal could
+act on escaped, and types part of the request id to sign; `confirm` then carries it out."""
 
 from __future__ import annotations
 
@@ -22,6 +24,7 @@ def register(commands: Any, output_parent: argparse.ArgumentParser) -> None:
     sign = sub.add_parser("sign", parents=[output_parent], help="Sign a request with your approver key")
     sign.add_argument("request_id", help="apr-<16 hex>, from `approvals list` or the client")
     sign.add_argument("--key", required=True, help="your approver key (private key file, or its .pub with ssh-agent)")
+    sign.add_argument("--yes", action="store_true", help="sign without the typed confirmation (no terminal)")
     sign.set_defaults(func=_cmd_sign)
     _register_request(sub, output_parent)
     confirm = sub.add_parser("confirm", parents=[output_parent], help="Carry out a signed request")
@@ -99,7 +102,7 @@ def _cmd_confirm(args: argparse.Namespace) -> int:
     except (PostureError, OSError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return EXIT_USAGE
-    print(render(_RESULT_KINDS[action], data, args.output))
+    print(render(_RESULT_KINDS.get(action, "approval_signed"), data, args.output))
     return EXIT_OK
 
 
@@ -107,27 +110,108 @@ def _cmd_list(args: argparse.Namespace) -> int:
     from src.posture import approval_gate
     from src.posture.cli import _run
 
-    action = lambda _svc, ctx: {"requests": approval_gate.pending(ctx.home, ctx.now())}  # noqa: E731
-    return _run(args, "approvals", action, lambda _data: True)
+    def listing(_svc: Any, ctx: Any) -> dict[str, Any]:
+        from src.posture.cli_remediate import printable
+
+        rows = approval_gate.pending(ctx.home, ctx.now())
+        return {"requests": [{k: printable(v) if isinstance(v, str) else v for k, v in row.items()} for row in rows]}
+
+    return _run(args, "approvals", listing, lambda _data: True)
+
+
+MAX_SHOWN = 40  # packages listed per host before "... and N more"
+
+
+def _show_plan(ctx: Any, record: dict[str, Any], message: dict[str, Any]) -> list[str]:
+    from src.posture.cli_remediate import _scripts, printable
+    from src.posture.remediation import plans
+
+    document, _ = plans.load(ctx.home, record["subject"])
+    lines = [f"plan {record['subject']}  sha256 {message.get('sha256')}  approval valid until "
+             f"{message.get('expires_at')}"]  # fmt: skip
+    for host in document["hosts"]:
+        if host["status"] != "ready":
+            continue
+        specs = [str(spec) for spec in host.get("apply") or ()]
+        more = f" ... and {len(specs) - MAX_SHOWN} more" if len(specs) > MAX_SHOWN else ""
+        reboot = "; a reboot is likely" if host.get("reboot_likely") else ""
+        lines.append(printable(f"  {host['name']}: {', '.join(specs[:MAX_SHOWN]) or '-'}{more}{reboot}"))
+    if document.get("kind") == "config":
+        lines.append(_scripts(document))
+    return lines
+
+
+def _show_content(ctx: Any, record: dict[str, Any], message: dict[str, Any]) -> list[str]:
+    """What a request acts on beyond its record: a scope's text, setup's answers and imports."""
+    import base64
+    import json
+
+    from src.posture import approval_gate
+    from src.posture.cli_remediate import numbered
+
+    try:
+        content = approval_gate.payload(ctx.home, record["request_id"])
+    except approval_gate.GateError:
+        return []
+    if record["action"] == "scope_import":
+        return ["the scope, as it will be installed:", numbered(content.decode("utf-8", errors="replace"))]
+    if record["action"] != "setup_apply":
+        return []
+    bundle = json.loads(content)
+    lines = ["the answers, as setup will run them:",
+             numbered(base64.b64decode(bundle["answers"]).decode("utf-8", errors="replace"))]  # fmt: skip
+    for name, data in sorted(bundle.get("imports", {}).items()):
+        where = (message.get("imports") or {}).get(name, {}).get("path", "?")
+        lines += [f"{name} from {where}, as it will be imported:",
+                  numbered(base64.b64decode(data).decode("utf-8", errors="replace"))]  # fmt: skip
+    return lines
 
 
 def _show(ctx: Any, record: dict[str, Any]) -> None:
     import base64
+    import json
     import sys
 
-    if record["action"] == "remediate_approve":
-        from src.posture.cli_remediate import _scripts
-        from src.posture.remediation import plans
+    from src.posture.cli_remediate import numbered, printable
 
-        document, _ = plans.load(ctx.home, record["subject"])
-        ready = [h["name"] for h in document["hosts"] if h["status"] == "ready"]
-        print(f"{record['subject']}: ready hosts {', '.join(ready) or '-'}; requested by {record['requested_by']}",
-              file=sys.stderr)  # fmt: skip
-        if document.get("kind") == "config":
-            print(_scripts(document), file=sys.stderr)
+    raw = base64.b64decode(record["message_b64"])
+    message = json.loads(raw)
+    lines = [printable(f"{record['request_id']}: {record['action']} {record['subject']}, requested by "
+                       f"{record['requested_by']}, valid until {record['valid_until']}")]  # fmt: skip
+    if record["action"] == "remediate_approve":
+        lines += _show_plan(ctx, record, message)
+    lines += _show_content(ctx, record, message)
+    lines += ["the signed record, exactly:", numbered(json.dumps(message, indent=2, sort_keys=True,
+                                                                  ensure_ascii=False))]  # fmt: skip
+    print("\n".join(lines), file=sys.stderr)
+
+
+def _confirm_signing(request_id: str, yes: bool) -> None:
+    import sys
+
+    from src.posture.errors import PostureError
+
+    if yes:
         return
-    print(f"{record['action']} requested by {record['requested_by']}, exactly:", file=sys.stderr)
-    print(base64.b64decode(record["message_b64"]).decode(errors="replace"), file=sys.stderr)
+    if not (sys.stdin.isatty() and sys.stderr.isatty()):
+        raise PostureError("signing asks for a typed confirmation at a terminal (or --yes): nothing signed")
+    print(f"Sign {request_id}? Type its last 4 characters to sign: ", end="", file=sys.stderr, flush=True)
+    if sys.stdin.readline().strip().lower() != request_id[-4:]:
+        raise PostureError("confirmation did not match: nothing signed")
+
+
+def _warn_untouched_key(key: Path) -> None:
+    """A key that signs without a touch lets anything that can read it (or reach its agent) approve."""
+    import sys
+
+    public = key if key.suffix == ".pub" else key.with_name(key.name + ".pub")
+    try:
+        kind = public.read_text(encoding="utf-8", errors="replace").split(maxsplit=1)[0]
+    except (OSError, IndexError):
+        return
+    if not kind.startswith("sk-"):
+        print(f"Warning: {key} ({kind[:40]}) signs without a touch: anything that can read it can approve. "
+              "A FIDO key (ssh-keygen -t ed25519-sk) needs a person's touch for every signature.", file=sys.stderr)  # fmt: skip
 
 
 def _cmd_sign(args: argparse.Namespace) -> int:
@@ -142,7 +226,10 @@ def _cmd_sign(args: argparse.Namespace) -> int:
         from src.posture.config.loader import load_posture_config
 
         _show(ctx, approval_gate._load(ctx.home, args.request_id, ctx.now()))
+        key = Path(args.key).expanduser()
+        _warn_untouched_key(key)
+        _confirm_signing(args.request_id, args.yes)
         keys = load_posture_config(ctx.home).config.remediation.approver_keys
-        return approval_gate.sign_stored(ctx.home, args.request_id, Path(args.key).expanduser(), keys, ctx.now(), actor)
+        return approval_gate.sign_stored(ctx.home, args.request_id, key, keys, ctx.now(), actor)
 
     return _run(args, "approval_signed", action, lambda _data: True)

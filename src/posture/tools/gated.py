@@ -73,9 +73,13 @@ def register_gated_tools(mcp: FastMCP, ctx: ServiceContext) -> None:
     @mcp.tool(name="posture_setup_apply_request", annotations=LOCAL_STATE, tags=TAGS)
     def posture_setup_apply_request(answers_path: str, steps: list[str] | None = None) -> dict[str, Any]:
         """Ask a person to approve running setup with this answers file (it writes posture.yaml,
-        approver keys included, units and tools; `steps`: only these). Check first with
-        `posture_setup_check`. The answers' SHA-256 is in the signed record."""
-        return _guarded(lambda: gated.setup_apply_request(ctx, answers_path, steps, mcp_actor()))
+        approver keys included, units and tools; `steps`: only these). `answers_path`: a file in
+        <posture home>/answers (a name, or a path inside it). Check first with `posture_setup_check`.
+        Signed: the answers' SHA-256, the content of every file they import (scope, known_hosts or
+        host CA: used as signed, whatever the file holds later) and the paths posture.yaml will point
+        at. Show the user `answers` and the record before they sign."""
+        return _guarded(lambda: gated.setup_apply_request(ctx, gated.mcp_answers_path(ctx, answers_path), steps,
+                                                          mcp_actor()))  # fmt: skip
 
     @mcp.tool(name="posture_setup_apply", annotations=LOCAL_STATE, tags=TAGS)
     def posture_setup_apply(request_id: str, signature: str | None = None) -> dict[str, Any]:

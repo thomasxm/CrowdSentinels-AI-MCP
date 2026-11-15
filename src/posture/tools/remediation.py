@@ -62,6 +62,7 @@ def register_remediation_tools(mcp: FastMCP, ctx: ServiceContext) -> None:
         severities: list[str] | None = None,
         fingerprints: list[str] | None = None,
         layer: str = "os_packages",
+        hold_grant: str | None = None,
     ) -> dict[str, Any]:
         """Plan fixes for the selected hosts. `layer`: `os_packages` (default: package updates for
         findings that have a fix) or `config` (failed OpenSCAP rules, with the bash remediation the
@@ -70,9 +71,11 @@ def register_remediation_tools(mcp: FastMCP, ctx: ServiceContext) -> None:
         run per host (only package metadata is refreshed; nothing is installed). The result has a
         `plan_id` and `sha256`: show the user the plan (`remediate_plan_show`), then ask for approval
         (`remediate_approval_request`): a person signs it, this server never approves on its own.
-        `all` needs `confirm_all=true`."""
+        `all` needs `confirm_all=true`. Hosts on an IR hold are planned only with `hold_grant` (a
+        person-signed grant from `posture_hold_ack`, asked for by this caller)."""
 
         def queue() -> dict[str, Any]:
+            from src.posture.gated import grant_holds
             from src.posture.remediation.planner import Criteria
 
             jobs._check_selector(selector, confirm_all)
@@ -80,9 +83,10 @@ def register_remediation_tools(mcp: FastMCP, ctx: ServiceContext) -> None:
                                 tuple(fingerprints or ()))  # fmt: skip
             if layer not in {"os_packages", "config"}:
                 raise jobs.JobError("layer: os_packages or config")
-            return jobs.queue_remediation(
-                ctx, "remediate_plan", mcp_actor(), selector=selector, criteria=criteria.to_dict(), layer=layer
-            )
+            actor = mcp_actor()
+            held, until = grant_holds(ctx, hold_grant, selector, actor)
+            return jobs.queue_remediation(ctx, "remediate_plan", actor, selector=selector, criteria=criteria.to_dict(),
+                                          layer=layer, acknowledged=sorted(held), acknowledged_until=until)  # fmt: skip
 
         return _guarded(queue)
 

@@ -72,10 +72,11 @@ def register_scan_tools(mcp: FastMCP, ctx: ServiceContext) -> None:
         chosen = tuple(layers or ("os_packages",))
 
         def prepare() -> dict[str, Any]:
-            from src.posture.gated import acknowledged
+            from src.posture.gated import grant_holds
 
-            held = acknowledged(ctx, hold_grant, selector)
-            return jobs.prepare(ctx, selector, mcp_actor(), wanted, confirm_all, chosen, held)
+            actor = mcp_actor()
+            held, until = grant_holds(ctx, hold_grant, selector, actor)
+            return jobs.prepare(ctx, selector, actor, wanted, confirm_all, chosen, held, until)
 
         return _guarded(prepare)
 

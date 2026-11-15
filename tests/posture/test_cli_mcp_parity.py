@@ -148,9 +148,14 @@ def test_the_cli_requests_signs_and_confirms_like_mcp(configured_home, tmp_path,
     assert request_id in table.stdout and "scope_import" in table.stdout
     early = run_cli(configured_home, "posture", "approvals", "confirm", request_id, "-o", "summary")
     assert early.returncode == 2 and "not signed yet" in early.stderr
-    signed = run_cli(configured_home, "posture", "approvals", "sign", request_id, "--key", str(alice), "-o", "summary")
+    unasked = run_cli(configured_home, "posture", "approvals", "sign", request_id, "--key", str(alice))
+    assert unasked.returncode == 2 and "typed confirmation" in unasked.stderr, "no terminal, no --yes: nothing signed"
+    signed = run_cli(configured_home, "posture", "approvals", "sign", request_id, "--key", str(alice), "--yes",
+                     "-o", "summary")  # fmt: skip
     assert signed.returncode == 0 and "as alice@corp" in signed.stdout
     assert "CISO (CLI)" in signed.stderr, "the signer is shown exactly what they sign"
+    assert "the scope, as it will be installed:" in signed.stderr and f'"request_id": "{request_id}"' in signed.stderr
+    assert "signs without a touch" in signed.stderr, "an ed25519 file key is no FIDO key: the signer is told"
     done = run_cli(configured_home, "posture", "approvals", "confirm", request_id, "-o", "json")
     assert done.returncode == 0, done.stderr
     assert json.loads(done.stdout)["approved_by"] == "alice@corp"

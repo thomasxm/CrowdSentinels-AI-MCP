@@ -215,11 +215,13 @@ def _store_approval(
 ) -> dict[str, Any]:
     record: dict[str, Any] = {**core, **({"signer": signer} if signer else {})}
     detail = {"sha256": core["sha256"], "expires_at": core["expires_at"], "method": core["method"], "signer": signer}
-    append_entry(home.ledger_file, actor=actor, action="plan_approved", subject=plan_id, detail=detail)
     folder = _dir(home, plan_id)
+    # written once before the ledger entry: of two approvals at the same moment one fails here, and
+    # only the one that was stored is recorded (a ledger entry without its record reads as tampered)
     if signature is not None:
         _write_once(folder / "approval.sig", signature)
     _write_once(folder / "approval.json", canonical(record))
+    append_entry(home.ledger_file, actor=actor, action="plan_approved", subject=plan_id, detail=detail)
     return record
 
 

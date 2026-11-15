@@ -41,6 +41,7 @@ def register(commands: Any, output_parent: argparse.ArgumentParser) -> None:
     plan.add_argument("--severity", action="append", default=[], choices=SEVERITIES, help="(repeatable)")
     plan.add_argument("--finding", action="append", default=[], metavar="FINGERPRINT", help="(repeatable; >= 12 chars)")
     plan.add_argument("--ack-hold", action="append", default=[], metavar="INVESTIGATION_ID", help="as for check-access")
+    plan.add_argument("--hold-grant", metavar="GRANT_ID", help="as for check-access")
     plan.set_defaults(func=_cmd_plan)
     listing = sub.add_parser("list", parents=[output_parent], help="Stored plans and their approval state")
     listing.set_defaults(func=_cmd_list)
@@ -109,7 +110,10 @@ def _cmd_plan(args: argparse.Namespace) -> int:
     actor = _actor()
 
     def action(_svc: Any, ctx: Any) -> dict[str, Any]:
-        return _commands().plan(ctx, args.selector, actor, _criteria(args), frozenset(args.ack_hold), args.layer)
+        from src.posture.cli import _acknowledged
+
+        held = _acknowledged(ctx, args, actor)
+        return _commands().plan(ctx, args.selector, actor, _criteria(args), held, args.layer)
 
     return _run(args, "remediate_plan", action, _has_ready_host)
 
@@ -124,12 +128,17 @@ def _cmd_list(args: argparse.Namespace) -> int:
     return _run(args, "remediate_list", lambda _svc, ctx: _commands().list_plans(ctx), lambda data: True)
 
 
+def printable(text: str) -> str:
+    """One line as a terminal should show it: anything but printable ASCII escaped (control,
+    C1 and bidirectional characters cannot move the cursor or reorder what a person reads)."""
+    return "".join(c if c == "\t" or " " <= c <= "~" else ascii(c)[1:-1] for c in text)
+
+
 def numbered(script: str) -> str:
     """A script as a person should read it: numbered lines, anything not printable escaped."""
     lines = script.split("\n")
     width = len(str(len(lines)))
-    escape = lambda line: "".join(c if c == "\t" or " " <= c <= "~" else ascii(c)[1:-1] for c in line)  # noqa: E731
-    return "\n".join(f"{n:>{width}}  {escape(line)}" for n, line in enumerate(lines, 1))
+    return "\n".join(f"{n:>{width}}  {printable(line)}" for n, line in enumerate(lines, 1))
 
 
 def _scripts(document: dict[str, Any], only: str | None = None) -> str:

@@ -65,7 +65,9 @@ def register(subparsers: Any, output_parent: argparse.ArgumentParser) -> None:
         action="append",
         default=[],
         metavar="INVESTIGATION_ID",
-        help="acknowledge IR holds of this investigation for this run (repeatable; recorded in the ledger)",
+        help="acknowledge IR holds of this investigation for this run, typed again at an interactive terminal "
+        "(repeatable; recorded in the ledger). With approver keys set, holds are acknowledged by signature: "
+        "--hold-grant",
     )
     access.add_argument(
         "--hold-grant", metavar="GRANT_ID", help="IR holds an approver acknowledged (`approvals request hold-ack`)"
@@ -311,17 +313,42 @@ def _cmd_scan(args: argparse.Namespace) -> int:
     layers = tuple(dict.fromkeys(args.layer or ["os_packages"]))
 
     def run(_svc: Any, ctx: Any) -> dict[str, Any]:
-        acknowledged = _acknowledged(ctx, args)
+        acknowledged = _acknowledged(ctx, args, actor)
         return _scanning().scan(ctx, args.selector, actor, scanners, acknowledged, layers=layers)
 
     return _run(args, "scan", run, _all_scanned)
 
 
-def _acknowledged(ctx: Any, args: argparse.Namespace) -> frozenset[str]:
-    """IR holds acknowledged here (--ack-hold, a person at this terminal) or by a signed grant."""
-    from src.posture.gated import acknowledged
+def _acknowledged(ctx: Any, args: argparse.Namespace, actor: str) -> frozenset[str]:
+    """IR holds acknowledged by a signed grant (--hold-grant), or here by a person (--ack-hold):
+    with approver keys set only a signature counts; without, the ids are typed again at an
+    interactive terminal (a script, a pipe or an AI's shell cannot answer)."""
+    from src.posture.gated import grant_holds
 
-    return frozenset(args.ack_hold) | acknowledged(ctx, args.hold_grant, args.selector)
+    typed = frozenset(args.ack_hold)
+    if typed:
+        _confirm_holds_here(ctx, typed)
+    held, _ = grant_holds(ctx, args.hold_grant, args.selector, actor)
+    return typed | held
+
+
+def _confirm_holds_here(ctx: Any, investigations: frozenset[str]) -> None:
+    from src.posture.config.loader import load_posture_config
+    from src.posture.errors import PostureError
+
+    if load_posture_config(ctx.home).config.remediation.approver_keys:
+        raise PostureError(
+            "--ack-hold: with approver keys set, a person acknowledges IR holds by signing: "
+            "`approvals request hold-ack`, `approvals sign`, `approvals confirm`, then --hold-grant: nothing contacted"
+        )
+    if not (sys.stdin.isatty() and sys.stderr.isatty()):
+        raise PostureError("--ack-hold needs a person at an interactive terminal (or approver keys and "
+                           "--hold-grant): nothing contacted")  # fmt: skip
+    wanted = sorted(investigations)
+    print(f"Contact hosts held for investigation {', '.join(wanted)}? Type the id(s) again to confirm: ",
+          end="", file=sys.stderr, flush=True)  # fmt: skip
+    if sorted(sys.stdin.readline().replace(",", " ").split()) != wanted:
+        raise PostureError("confirmation did not match: nothing contacted")
 
 
 def _all_scanned(data: dict[str, Any]) -> bool:
@@ -531,7 +558,7 @@ def _all_ok(data: dict[str, Any]) -> bool:
 
 def _cmd_check_access(args: argparse.Namespace) -> int:
     actor = _actor()
-    action = lambda svc, ctx: svc.check_access(ctx, args.selector, actor, _acknowledged(ctx, args))  # noqa: E731
+    action = lambda svc, ctx: svc.check_access(ctx, args.selector, actor, _acknowledged(ctx, args, actor))  # noqa: E731
     return _run(args, "check_access", action, _all_ok)
 
 

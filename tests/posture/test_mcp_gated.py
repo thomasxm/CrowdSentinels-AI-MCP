@@ -15,30 +15,9 @@ from src.posture import approval_gate as gate
 from src.posture import gated
 
 
-def _keypair(folder: Path, name: str) -> tuple[Path, str]:
-    key = folder / name
-    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", name, "-f", str(key)], check=True)
-    return key, (folder / f"{name}.pub").read_text().strip()
-
-
 def _sign(shown: dict, key: Path) -> str:
     command = shown["sign_anywhere"].replace("<your approver key>", str(key))
     return subprocess.run(["sh", "-c", command], capture_output=True, text=True, check=True).stdout
-
-
-@pytest.fixture
-def approver(configured_home, tmp_path):
-    """A configured home whose posture.yaml names alice's key as the approver; also mallory's key."""
-    from src.posture.service import ServiceContext
-
-    alice, alice_pub = _keypair(tmp_path, "alice")
-    mallory, _ = _keypair(tmp_path, "mallory")
-    config_file = configured_home / "config" / "posture.yaml"
-    document = yaml.safe_load(config_file.read_text())
-    document["remediation"] = {"enabled": True, "max_fail_percentage": 0,
-                               "approver_keys": [{"identity": "alice@corp", "key": alice_pub}]}  # fmt: skip
-    config_file.write_text(yaml.safe_dump(document))
-    return ServiceContext.from_env(), alice, mallory
 
 
 def _actions(ctx) -> list[tuple[str, str]]:
@@ -96,15 +75,15 @@ class TestHoldGrant:
         shown = gated.hold_ack_request(ctx, "group:linux", ["IR-2026-0042"], "mcp")
         grant = gated.hold_ack_confirm(ctx, shown["request_id"], _sign(shown, alice), "mcp")
         assert grant["approved_by"] == "alice@corp" and grant["investigations"] == ["IR-2026-0042"]
-        assert gated.acknowledged(ctx, grant["grant_id"], "group:linux") == frozenset({"IR-2026-0042"})
-        assert gated.acknowledged(ctx, None, "group:linux") == frozenset()
+        assert gated.grant_holds(ctx, grant["grant_id"], "group:linux", "mcp")[0] == frozenset({"IR-2026-0042"})
+        assert gated.grant_holds(ctx, None, "group:linux", "mcp")[0] == frozenset()
         with pytest.raises(PostureError, match="not 'all'"):
-            gated.acknowledged(ctx, grant["grant_id"], "all")
+            gated.grant_holds(ctx, grant["grant_id"], "all", "mcp")[0]
         with pytest.raises(PostureError, match="no hold grant"):
-            gated.acknowledged(ctx, "apr-0000000000000000", "group:linux")
+            gated.grant_holds(ctx, "apr-0000000000000000", "group:linux", "mcp")[0]
         later = type(ctx)(home=ctx.home, now=lambda: datetime.now(timezone.utc) + gated.GRANT_TTL)
         with pytest.raises(PostureError, match="expired"):
-            gated.acknowledged(later, grant["grant_id"], "group:linux")
+            gated.grant_holds(later, grant["grant_id"], "group:linux", "mcp")[0]
         assert ("hold_ack_granted", "mcp, approved by alice@corp") in _actions(ctx)
 
     @pytest.mark.parametrize("ids", [[], ["../x"], [f"IR-{n}" for n in range(51)]])
@@ -133,15 +112,23 @@ class TestHoldGrant:
         assert without["will_scan"] == [] and "ir_hold:INV-2026-0042" in json.dumps(without["refused"])
         shown = gated.hold_ack_request(ctx, "group:linux", ["INV-2026-0042"], "mcp")
         grant = gated.hold_ack_confirm(ctx, shown["request_id"], _sign(shown, alice), "mcp")
-        held = gated.acknowledged(ctx, grant["grant_id"], "group:linux")
-        prepared = jobs.prepare(ctx, "group:linux", "mcp", acknowledged=held)
+        held, until = gated.grant_holds(ctx, grant["grant_id"], "group:linux", "mcp")
+        assert until == grant["valid_until"] == json.loads(shown["message"])["grant_valid_until"], "the end is signed"
+        prepared = jobs.prepare(ctx, "group:linux", "mcp", acknowledged=held, acknowledged_until=until)
         assert [h["host"] for h in prepared["will_scan"]] == ["web01.corp.example"]
         job = jobs.start(ctx, prepared["prepare_token"], "mcp")
         assert json.loads(jobs._job_path(ctx, job["job_id"]).read_text())["acknowledged"] == ["INV-2026-0042"]
         queued = jobs.queue_operation(
-            ctx, "check_access", "mcp", {"selector": "group:linux", "acknowledged": sorted(held)}
+            ctx,
+            "check_access",
+            "mcp",
+            {"selector": "group:linux", "acknowledged": sorted(held), "acknowledged_until": until},
         )
-        assert queued["request"] == {"selector": "group:linux", "acknowledged": ["INV-2026-0042"]}
+        assert queued["request"] == {
+            "selector": "group:linux",
+            "acknowledged": ["INV-2026-0042"],
+            "acknowledged_until": until,
+        }
 
 
 class TestTokensAndSetup:

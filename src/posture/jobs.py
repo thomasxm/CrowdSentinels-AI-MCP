@@ -2,8 +2,9 @@
 
 - `prepare` resolves the selector exactly as a scan would (scope, IR holds, eligibility) and says
   which hosts would be contacted and why the others would not, then returns a token (one use,
-  PREPARE_TTL). `all` needs `confirm_all`. IR holds can only be acknowledged on the CLI, so held
-  hosts are never part of a prepared scan.
+  PREPARE_TTL). `all` needs `confirm_all`. Held hosts are part of a prepared scan only with a
+  person-signed hold grant the caller asked for (src/posture/gated.py); the grant's end is kept
+  with the scan, and `start` and the run refuse once it has passed.
 - `start` takes the token, re-resolves, and refuses unless the same hosts are still runnable and
   the scope file is unchanged; then the job is queued (`state/jobs/<id>.json`, plus a marker in
   `state/jobs/queued/` that a systemd path unit watches).
@@ -92,6 +93,15 @@ def _plan(
     return selection, hosts, rows
 
 
+def _holds_current(ctx: ServiceContext, until: str | None) -> None:
+    from src.posture.gated import holds_current
+
+    try:
+        holds_current(ctx, until)
+    except PostureError as exc:
+        raise JobError(str(exc)) from exc
+
+
 def _check_selector(selector: str, confirm_all: bool) -> None:
     if selector.strip() == "all" and not confirm_all:
         raise JobError(
@@ -122,9 +132,11 @@ def prepare(
     confirm_all: bool = False,
     layers: tuple[str, ...] = ("os_packages",),
     acknowledged: frozenset[str] = frozenset(),
+    acknowledged_until: str | None = None,
 ) -> dict[str, Any]:
     """Which hosts a scan would contact now, and a one-use token to start exactly that scan
-    (`acknowledged`: IR holds a person acknowledged with a signed grant)."""
+    (`acknowledged`: IR holds a person acknowledged with a signed grant, which ends at
+    `acknowledged_until`: the scan is refused after that, even once queued)."""
     _check_selector(selector, confirm_all)
     unknown = [s for s in scanners if s not in SCANNER_TOOLS]
     if unknown or not scanners:
@@ -141,6 +153,7 @@ def prepare(
         "scanners": list(scanners),
         "layers": list(layers),
         "acknowledged": sorted(acknowledged),
+        "acknowledged_until": acknowledged_until if acknowledged else None,
         "hosts": sorted(h.name for h in posix),
         "scope_sha256": _scope_digest(ctx),
         "prepared_at": now.isoformat(),
@@ -236,6 +249,7 @@ def start(ctx: ServiceContext, token: str, actor: str) -> dict[str, Any]:
         "scanners": prepared["scanners"],
         "layers": prepared.get("layers", ["os_packages"]),
         "acknowledged": prepared.get("acknowledged", []),
+        "acknowledged_until": prepared.get("acknowledged_until"),
         "hosts": prepared["hosts"],
         "actor": actor,
         "queued_at": ctx.now().isoformat(),
@@ -301,9 +315,9 @@ def _run_remediation(ctx: ServiceContext, job: dict[str, Any], actor: str) -> di
     request = job["request"]
     if job["kind"] == "remediate_plan":
         criteria = Criteria(**request["criteria"])
-        result = commands.plan(
-            ctx, request["selector"], actor, criteria, frozenset(), request.get("layer", "os_packages")
-        )
+        _holds_current(ctx, request.get("acknowledged_until"))
+        held = frozenset(request.get("acknowledged") or ())
+        result = commands.plan(ctx, request["selector"], actor, criteria, held, request.get("layer", "os_packages"))
         return {"plan_id": result["plan_id"], "sha256": result["sha256"], "status": result["status"],
                 "hosts": {h["name"]: h["status"] for h in (result.get("plan") or {}).get("hosts", [])},
                 "not_planned": result["not_planned"]}  # fmt: skip
@@ -326,6 +340,7 @@ def _checked(ctx: ServiceContext, token: str, actor: str) -> dict[str, Any]:
         raise JobError("this scan was prepared by another caller: prepare it yourself")
     if _scope_digest(ctx) != prepared["scope_sha256"]:
         raise JobError("the scope changed since the scan was prepared: prepare it again")
+    _holds_current(ctx, prepared.get("acknowledged_until"))
     _, posix, _ = _plan(ctx, prepared["selector"], prepared.get("layers") or ("os_packages",),
                         frozenset(prepared.get("acknowledged") or ()))  # fmt: skip
     gone = sorted(set(prepared["hosts"]) - {h.name for h in posix})
@@ -591,6 +606,7 @@ def run_one(ctx: ServiceContext, job_id: str) -> dict[str, Any]:
                 raise PostureError(f"{type(exc).__name__}: {str(exc)[:200]}") from exc
         else:
             layers = tuple(job.get("layers") or ("os_packages",))
+            _holds_current(ctx, job.get("acknowledged_until"))
             result = scan(
                 ctx,
                 job["selector"],

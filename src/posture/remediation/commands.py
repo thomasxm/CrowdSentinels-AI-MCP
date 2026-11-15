@@ -95,7 +95,7 @@ def approve_requested(ctx: ServiceContext, request_id: str, signature: str | Non
 
     policy = _policy(ctx)
     _, message, signed, signer = approval_gate.take(
-        ctx.home, request_id, "remediate_approve", signature, policy.approver_keys, ctx.now()
+        ctx.home, request_id, "remediate_approve", signature, policy.approver_keys, ctx.now(), actor
     )
     core = json.loads(message)
     approval = plans.approve_signed(ctx.home, core, signed, signer, actor, ctx.now(), policy)

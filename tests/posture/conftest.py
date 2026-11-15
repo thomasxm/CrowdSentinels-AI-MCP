@@ -105,3 +105,26 @@ def configured_home(posture_home: Path, inventory_file: Path, write_yaml, make_s
     incoming = write_yaml(tmp_path / "incoming-scope.yaml", make_scope(datetime.now(timezone.utc)))
     scope_import(ServiceContext.from_env(), incoming, actor="fixture@test")
     return posture_home
+
+
+def _approver_keypair(folder: Path, name: str) -> tuple[Path, str]:
+    import subprocess
+
+    key = folder / name
+    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", name, "-f", str(key)], check=True)
+    return key, (folder / f"{name}.pub").read_text().strip()
+
+
+@pytest.fixture
+def approver(configured_home: Path, tmp_path: Path) -> tuple[Any, Path, Path]:
+    """A configured home whose posture.yaml names alice's key as the approver; also mallory's key."""
+    from src.posture.service import ServiceContext
+
+    alice, alice_pub = _approver_keypair(tmp_path, "alice")
+    mallory, _ = _approver_keypair(tmp_path, "mallory")
+    config_file = configured_home / "config" / "posture.yaml"
+    document = yaml.safe_load(config_file.read_text())
+    document["remediation"] = {"enabled": True, "max_fail_percentage": 0,
+                               "approver_keys": [{"identity": "alice@corp", "key": alice_pub}]}  # fmt: skip
+    config_file.write_text(yaml.safe_dump(document))
+    return ServiceContext.from_env(), alice, mallory

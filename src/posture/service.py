@@ -157,14 +157,16 @@ def _restore(target: Path, previous: bytes | None) -> None:
         _write_private(target, previous)
 
 
-def scope_import(ctx: ServiceContext, source: Path, actor: str) -> dict[str, Any]:
+def scope_import(ctx: ServiceContext, source: Path, actor: str, content: bytes | None = None) -> dict[str, Any]:
     """Validate and install a scope (0600) and record it, atomically with respect to the ledger.
+    `content`: the scope itself when it did not come from `source` (a signed request's copy; `source`
+    then only names where it came from).
 
     Holds the ledger lock throughout. If recording fails, the previous scope is restored, so a
     scope is never live without its ledger entry. Re-importing identical, already recorded content
     changes nothing.
     """
-    content = read_limited(source)
+    content = read_limited(source) if content is None else content
     scope = parse_scope(content, source)
     status = ScopeGuard(scope, now=ctx.now).status()
     if status is ScopeStatus.EXPIRED:

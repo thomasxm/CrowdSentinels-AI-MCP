@@ -16,6 +16,15 @@ against the approver keys, takes the request so it can never be used again, and 
 recording the signer in the ledger. The AI can ask, show and follow; it cannot sign. Without
 approver keys nothing gated runs over MCP: the terminal confirmation the CLI offers cannot reach
 a person through an AI client.
+
+A request is carried out only by the caller that made it, its signed message names its own id
+and expiry (a signature fits that one request), and at most MAX_PENDING wait at a time (expired
+ones are removed as new ones come).
+
+The boundary is the approver key and the account posture runs as. In system mode the service
+account owns posture.yaml and the state; operators (and an AI with an operator's shell) reach
+administrator actions only through this gate. In user mode the AI's own account owns
+posture.yaml, approver keys included: the gate then binds a client that has MCP and no shell.
 """
 
 from __future__ import annotations
@@ -37,8 +46,10 @@ from src.posture.remediation import approvals
 ACTIONS = ("remediate_approve", "scope_import", "hold_ack", "token_create", "setup_apply")
 REQUEST_TTL = timedelta(minutes=30)
 REQUEST_ID = re.compile(r"apr-[0-9a-f]{16}")
-MAX_MESSAGE = 8 << 10
-MAX_PAYLOAD = 1 << 20
+MAX_MESSAGE = 16 << 10
+MAX_PAYLOAD = 3 << 20  # setup answers with the scope and known_hosts they import, base64 in JSON
+MAX_PENDING = 32  # unexpired requests at a time
+KEEP_USED = timedelta(days=1)  # a used request's record, then it goes (the ledger keeps the history)
 _ARMOUR = "-----BEGIN SSH SIGNATURE-----"
 
 
@@ -56,10 +67,43 @@ def _path(home: PostureHome, request_id: str, suffix: str = ".json") -> Path:
     return _folder(home) / f"{request_id}{suffix}"
 
 
-def sign_command(message: bytes) -> str:
+def sign_command(message: bytes, request_id: str = "", action: str = "") -> str:
+    """The command a person runs anywhere: the first line says which request it signs (the bytes
+    are exactly `message`, which names the request id too)."""
     encoded = base64.b64encode(message).decode()
-    return (f"printf %s '{encoded}' | base64 -d | ssh-keygen -Y sign -n {approvals.NAMESPACE} "
+    head = f"# {request_id} {action}: signs exactly the request's `message`\n" if request_id else ""
+    return (f"{head}printf %s '{encoded}' | base64 -d | ssh-keygen -Y sign -n {approvals.NAMESPACE} "
             "-f <your approver key>")  # fmt: skip
+
+
+def new_request_id() -> str:
+    return f"apr-{secrets.token_hex(8)}"
+
+
+def _prune(home: PostureHome, now: datetime) -> int:
+    """Remove expired requests and old used ones; the number still waiting."""
+    folder, waiting = _folder(home), 0
+    for path in folder.glob("apr-*.json"):
+        if not REQUEST_ID.fullmatch(path.stem):
+            continue
+        try:
+            expired = now >= datetime.fromisoformat(json.loads(path.read_bytes())["valid_until"])
+        except (OSError, ValueError, KeyError, TypeError):
+            expired = True
+        if not expired:
+            waiting += 1
+            continue
+        for suffix in (".json", ".payload", ".sig"):
+            _path(home, path.stem, suffix).unlink(missing_ok=True)
+    for path in folder.glob("apr-*.used"):
+        try:
+            old = now.timestamp() - path.stat().st_mtime > KEEP_USED.total_seconds()
+        except OSError:
+            continue
+        if old and REQUEST_ID.fullmatch(path.stem):
+            path.unlink(missing_ok=True)
+            _path(home, path.stem, ".payload").unlink(missing_ok=True)
+    return waiting
 
 
 def _write_private(path: Path, content: bytes) -> None:
@@ -70,13 +114,20 @@ def _write_private(path: Path, content: bytes) -> None:
 
 def request(
     home: PostureHome, action: str, subject: str, message: bytes, actor: str, now: datetime,
-    payload: bytes | None = None,
+    payload: bytes | None = None, request_id: str | None = None,
 ) -> dict[str, Any]:  # fmt: skip
     """A one-use request for the person to sign; returns what the caller shows them. `payload`
-    (content the action uses) must already be named by its SHA-256 inside `message`."""
-    if action not in ACTIONS or len(message) > MAX_MESSAGE or len(payload or b"") > MAX_PAYLOAD:
+    (content the action uses) must already be named by its SHA-256 inside `message`, and
+    `request_id` (from new_request_id) too when given."""
+    if action not in ACTIONS or len(message) > MAX_MESSAGE:
         raise GateError(f"no approval request for {action!r}")
-    request_id = f"apr-{secrets.token_hex(8)}"
+    if len(payload or b"") > MAX_PAYLOAD:
+        raise GateError(f"the content to approve is larger than {MAX_PAYLOAD >> 20} MiB")
+    if _prune(home, now) >= MAX_PENDING:
+        raise GateError(f"{MAX_PENDING} approval requests are waiting already: sign, use or let them expire first")
+    request_id = request_id or new_request_id()
+    if not REQUEST_ID.fullmatch(request_id):
+        raise GateError("request_id: apr-<16 hex>")
     if payload is not None:
         _write_private(_path(home, request_id, ".payload"), payload)
     record = {"request_id": request_id, "action": action, "subject": subject, "requested_by": actor,
@@ -87,7 +138,7 @@ def request(
                  detail={"action": action, "subject": subject, "valid_until": record["valid_until"]})  # fmt: skip
     return {**{k: record[k] for k in ("request_id", "action", "subject", "valid_until")},
             "message": message.decode(), "sign_on_controller": f"crowdsentinel posture approvals sign {request_id} --key <your approver key>",
-            "sign_anywhere": sign_command(message)}  # fmt: skip
+            "sign_anywhere": sign_command(message, request_id, action)}  # fmt: skip
 
 
 def _load(home: PostureHome, request_id: str, now: datetime) -> dict[str, Any]:
@@ -96,8 +147,12 @@ def _load(home: PostureHome, request_id: str, now: datetime) -> dict[str, Any]:
     except FileNotFoundError as exc:
         raise GateError(f"no pending approval request {request_id} (used, or never made): request it again") from exc
     with os.fdopen(fd) as handle:
-        record = json.load(handle)
-    if now >= datetime.fromisoformat(record["valid_until"]):
+        try:
+            record = json.load(handle)
+            until = datetime.fromisoformat(record["valid_until"])
+        except (ValueError, KeyError, TypeError) as exc:
+            raise GateError(f"approval request {request_id} is unreadable: request it again") from exc
+    if now >= until:
         raise GateError(f"approval request {request_id} expired at {record['valid_until']}: request it again")
     return record
 
@@ -152,14 +207,17 @@ def payload(home: PostureHome, request_id: str) -> bytes:
 
 
 def take(home: PostureHome, request_id: str, action: str, signature: str | None, keys: tuple[Any, ...],
-         now: datetime) -> tuple[dict[str, Any], bytes, bytes, str]:  # fmt: skip
+         now: datetime, actor: str) -> tuple[dict[str, Any], bytes, bytes, str]:  # fmt: skip
     """(request, message, signature, signer) once the signature verifies; the request is used up
-    (its content, if any, stays readable with `payload` until `done`)."""
+    (its content, if any, stays readable with `payload` until `done`). Only `actor`, the caller
+    that made the request, can take it."""
     if not keys:
         raise GateError("remediation.approver_keys is not set: over MCP an approval needs a person's signing key")
     record = _load(home, request_id, now)
     if record["action"] != action:
         raise GateError(f"request {request_id} is for {record['action']}, not {action}")
+    if record.get("requested_by") != actor:
+        raise GateError(f"request {request_id} was made by another caller: only that caller can carry it out")
     message = base64.b64decode(record["message_b64"])
     signed = _signature(home, request_id, signature)
     signer = approvals.signer_of(keys, signed, message)

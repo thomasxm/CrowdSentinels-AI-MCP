@@ -15,6 +15,7 @@ from src.posture.config.models import PostureConfig
 from src.posture.errors import ConfigError, LedgerError
 from src.posture.ledger import read_entries, recorded_scope_sha
 from src.posture.scope import ScopeGuard, ScopeStatus
+from src.posture.setup.answers import read_source
 from src.posture.setup.engine import Change, SetupContext, Step, StepError
 from src.posture.setup.files import atomic_write, plan_managed, read_regular, replace_block, sha256
 from src.posture.setup.steps._common import apply_managed, managed_changes
@@ -106,7 +107,7 @@ class ScopeStep(Step):
         return ctx.home.config_dir / SCOPE_EXAMPLE.name
 
     def _source_changes(self, ctx: SetupContext, source: Path, installed: str | None, recorded: str | None) -> list:
-        content = read_limited(source)
+        content = read_source(ctx.settings, source)
         scope = parse_scope(content, source)
         if ScopeGuard(scope, now=ctx.now).status() is ScopeStatus.EXPIRED:
             raise StepError(f"{source}: scope expired at {scope.valid_until.isoformat()}; get a current one signed off")
@@ -161,7 +162,9 @@ class ScopeStep(Step):
         apply_managed(ctx, tuple(c for c in changes if c.action in {"create", "update"}))
         for change in changes:
             if change.action == "import_scope" and ctx.settings.scope_file is not None:
-                scope_import(ServiceContext(home=ctx.home, now=ctx.now), ctx.settings.scope_file, ctx.actor)
+                source = ctx.settings.scope_file
+                scope_import(ServiceContext(home=ctx.home, now=ctx.now), source, ctx.actor,
+                             content=read_source(ctx.settings, source))  # fmt: skip
 
     def describe(self, ctx: SetupContext) -> str:
         scope = parse_scope(read_limited(ctx.home.scope_file), ctx.home.scope_file)
@@ -211,7 +214,7 @@ def known_hosts_body(ctx: SetupContext) -> str | None:
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in str(source.path)):
         raise StepError("the known_hosts source path contains control characters")
     try:
-        text = read_limited(source.path).decode("utf-8")
+        text = read_source(ctx.settings, source.path).decode("utf-8")
     except UnicodeDecodeError as exc:
         raise StepError(f"{source.path}: not UTF-8 text") from exc
     lines = [(n, line.strip()) for n, line in enumerate(text.splitlines(), 1)]

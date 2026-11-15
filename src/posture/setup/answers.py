@@ -191,6 +191,17 @@ class Settings:
     layout: SystemLayout = SystemLayout()  # system mode only
     operators: tuple[str, ...] = ()  # system mode: members of the operators group
     store_admin_key_file: Path | None = None  # Elasticsearch admin key: setup reads it, nothing stores it
+    # files setup imports, as a person signed them (src/posture/gated.py): read instead of the path
+    pinned: tuple[tuple[Path, bytes], ...] = ()
+
+
+def read_source(settings: Settings, path: Path) -> bytes:
+    """A file setup imports (the scope, known_hosts or the host CA): the signed copy when the run
+    came through the approval gate, else the file."""
+    for pinned_path, content in settings.pinned:
+        if pinned_path == path:
+            return content
+    return read_limited(path)
 
 
 def _path(raw: str | None, base: Path) -> Path | None:

@@ -19,19 +19,20 @@ KINDS = ("check_access", "tools_install", "data_refresh", "sbom_rematch", "netwo
 PARTS = ("databases", "feeds")
 SCANNERS = ("trivy", "grype")
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._@-]{0,127}")
+_INVESTIGATION = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")  # as the IR holds schema allows
 
 
 class OperationError(PostureError):
     """An operation request is malformed."""
 
 
-def _names(values: Any, field: str, limit: int = 200) -> list[str]:
+def _names(values: Any, field: str, limit: int = 200, pattern: re.Pattern[str] = _NAME) -> list[str]:
     if values is None:
         return []
     if not isinstance(values, (list, tuple)) or len(values) > limit:
         raise OperationError(f"{field}: a list of at most {limit} names")
     names = [str(v) for v in values]
-    bad = [n for n in names if not _NAME.fullmatch(n)]
+    bad = [n for n in names if not pattern.fullmatch(n)]
     if bad:
         raise OperationError(f"{field}: not a name posture uses: {bad[0][:60]!r}")
     return list(dict.fromkeys(names))
@@ -45,7 +46,11 @@ def validate(kind: str, request: dict[str, Any]) -> dict[str, Any]:
         selector = str(request.get("selector") or "")
         if not selector or len(selector) > 256:
             raise OperationError("selector: all | group:<name> | host:<name>")
-        return {"selector": selector, "acknowledged": _names(request.get("acknowledged"), "acknowledged", 50)}
+        held = _names(request.get("acknowledged"), "acknowledged", 50, _INVESTIGATION)
+        until = request.get("acknowledged_until")
+        if until is not None and not isinstance(until, str):
+            raise OperationError("acknowledged_until: when the hold grant ends (ISO 8601)")
+        return {"selector": selector, "acknowledged": held, "acknowledged_until": until if held else None}
     if kind == "tools_install":
         tools = _names(request.get("tools"), "tools", 50)
         if not tools:
@@ -72,6 +77,9 @@ def run(ctx: ServiceContext, kind: str, request: dict[str, Any], actor: str) -> 
 
     checked = validate(kind, request)
     if kind == "check_access":
+        from src.posture.gated import holds_current
+
+        holds_current(ctx, checked["acknowledged_until"])
         return service.check_access(ctx, checked["selector"], actor, frozenset(checked["acknowledged"]))
     if kind == "tools_install":
         return service.tools_install(ctx, tuple(checked["tools"]), actor)

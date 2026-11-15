@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TypeVar
@@ -35,15 +37,26 @@ class LoadedPostureConfig:
 
 
 def read_limited(path: Path) -> bytes:
-    """Read a config file, refusing missing, unreadable or oversized files."""
+    """Read a config file, refusing missing, unreadable, oversized and non-regular files (a
+    device, a FIFO or a socket: /dev/zero reports size 0 and never ends, a FIFO blocks). Opened
+    without blocking, checked on the open descriptor, and never read past the limit."""
     try:
-        if path.stat().st_size > MAX_CONFIG_BYTES:
-            raise ConfigError(f"{path}: larger than {MAX_CONFIG_BYTES} bytes")
-        return path.read_bytes()
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
     except FileNotFoundError as exc:
         raise ConfigError(f"{path}: file not found") from exc
     except OSError as exc:
         raise ConfigError(f"{path}: cannot read ({exc.strerror})") from exc
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            os.close(fd)
+            raise ConfigError(f"{path}: not a regular file")
+        with os.fdopen(fd, "rb") as handle:
+            content = handle.read(MAX_CONFIG_BYTES + 1)
+    except OSError as exc:
+        raise ConfigError(f"{path}: cannot read ({exc.strerror})") from exc
+    if len(content) > MAX_CONFIG_BYTES:
+        raise ConfigError(f"{path}: larger than {MAX_CONFIG_BYTES} bytes")
+    return content
 
 
 def _mapping(content: bytes, origin: Path) -> dict[str, Any]:
