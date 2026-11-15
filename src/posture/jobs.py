@@ -78,13 +78,17 @@ def _scope_digest(ctx: ServiceContext) -> str:
 
 
 def _plan(
-    ctx: ServiceContext, selector: str, layers: tuple[str, ...] | list[str] = ("os_packages",)
+    ctx: ServiceContext,
+    selector: str,
+    layers: tuple[str, ...] | list[str] = ("os_packages",),
+    acknowledged: frozenset[str] = frozenset(),
 ) -> tuple[Any, tuple[Any, ...], list[dict[str, Any]]]:
+    """`acknowledged`: IR holds a person acknowledged (the CLI's --ack-hold, or a signed MCP grant)."""
     from src.posture.scanning import platform_flags, scan_plan
 
-    selection = _select(ctx, selector, frozenset())  # holds are acknowledged on the CLI only
+    selection = _select(ctx, selector, acknowledged)
     windows, freebsd = platform_flags(layers)  # Windows: os_packages and config; FreeBSD: os_packages
-    hosts, rows = scan_plan(ctx, selection, windows=windows, freebsd=freebsd)
+    hosts, rows = scan_plan(ctx, selection, acknowledged, windows=windows, freebsd=freebsd)
     return selection, hosts, rows
 
 
@@ -117,8 +121,10 @@ def prepare(
     scanners: tuple[str, ...] = SCANNER_TOOLS,
     confirm_all: bool = False,
     layers: tuple[str, ...] = ("os_packages",),
+    acknowledged: frozenset[str] = frozenset(),
 ) -> dict[str, Any]:
-    """Which hosts a scan would contact now, and a one-use token to start exactly that scan."""
+    """Which hosts a scan would contact now, and a one-use token to start exactly that scan
+    (`acknowledged`: IR holds a person acknowledged with a signed grant)."""
     _check_selector(selector, confirm_all)
     unknown = [s for s in scanners if s not in SCANNER_TOOLS]
     if unknown or not scanners:
@@ -127,13 +133,14 @@ def prepare(
 
     if not layers or any(layer not in SCAN_LAYERS for layer in layers):
         raise JobError(f"layers: one or more of {', '.join(SCAN_LAYERS)}")
-    selection, posix, rows = _plan(ctx, selector, layers)
+    selection, posix, rows = _plan(ctx, selector, layers, acknowledged)
     token = secrets.token_urlsafe(24)
     now = ctx.now()
     prepared = {
         "selector": selection.result.selector.raw,
         "scanners": list(scanners),
         "layers": list(layers),
+        "acknowledged": sorted(acknowledged),
         "hosts": sorted(h.name for h in posix),
         "scope_sha256": _scope_digest(ctx),
         "prepared_at": now.isoformat(),
@@ -226,6 +233,7 @@ def start(ctx: ServiceContext, token: str, actor: str) -> dict[str, Any]:
         "selector": prepared["selector"],
         "scanners": prepared["scanners"],
         "layers": prepared.get("layers", ["os_packages"]),
+        "acknowledged": prepared.get("acknowledged", []),
         "hosts": prepared["hosts"],
         "actor": actor,
         "queued_at": ctx.now().isoformat(),
@@ -316,7 +324,8 @@ def _checked(ctx: ServiceContext, token: str, actor: str) -> dict[str, Any]:
         raise JobError("this scan was prepared by another caller: prepare it yourself")
     if _scope_digest(ctx) != prepared["scope_sha256"]:
         raise JobError("the scope changed since the scan was prepared: prepare it again")
-    _, posix, _ = _plan(ctx, prepared["selector"], prepared.get("layers") or ("os_packages",))
+    _, posix, _ = _plan(ctx, prepared["selector"], prepared.get("layers") or ("os_packages",),
+                        frozenset(prepared.get("acknowledged") or ()))  # fmt: skip
     gone = sorted(set(prepared["hosts"]) - {h.name for h in posix})
     if gone:
         raise JobError(f"no longer runnable since prepare: {', '.join(gone[:10])}: prepare the scan again")
@@ -581,7 +590,13 @@ def run_one(ctx: ServiceContext, job_id: str) -> dict[str, Any]:
         else:
             layers = tuple(job.get("layers") or ("os_packages",))
             result = scan(
-                ctx, job["selector"], actor, tuple(job["scanners"]), only_hosts=frozenset(job["hosts"]), layers=layers
+                ctx,
+                job["selector"],
+                actor,
+                tuple(job["scanners"]),
+                acknowledged=frozenset(job.get("acknowledged") or ()),
+                only_hosts=frozenset(job["hosts"]),
+                layers=layers,
             )
             outcome = {"status": FINISHED, "result": _summary(result)}
     except PostureError as exc:

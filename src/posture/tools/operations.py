@@ -44,12 +44,20 @@ def register_operation_tools(mcp: FastMCP, ctx: ServiceContext) -> None:  # noqa
     from src.posture import service
 
     @mcp.tool(name="posture_check_access", annotations=LOCAL_STATE, tags=TAGS)
-    def posture_check_access(selector: str, confirm_all: bool = False) -> dict[str, Any]:
+    def posture_check_access(selector: str, confirm_all: bool = False, hold_grant: str | None = None) -> dict:
         """Prove posture can reach and authenticate to the selected in-scope hosts (read-only ping
         playbooks with host-key and certificate checks; nothing changes). Hosts on an IR hold are
-        not contacted. `all` needs `confirm_all=true`. Runs as a job: follow it with
-        `posture_run_status` (the result lists each host: ok, unreachable, auth failed, refused)."""
-        return _guarded(lambda: _queue(ctx, "check_access", selector=selector, confirm_all=confirm_all))
+        not contacted unless `hold_grant` (a person-signed grant from `posture_hold_ack`) covers
+        them. `all` needs `confirm_all=true`. Runs as a job: follow it with `posture_run_status`
+        (the result lists each host: ok, unreachable, auth failed, refused)."""
+
+        def queue() -> dict[str, Any]:
+            from src.posture.gated import acknowledged
+
+            held = sorted(acknowledged(ctx, hold_grant, selector))
+            return _queue(ctx, "check_access", selector=selector, confirm_all=confirm_all, acknowledged=held)
+
+        return _guarded(queue)
 
     @mcp.tool(name="posture_holds_list", annotations=LOCAL_READ, tags=TAGS)
     def posture_holds_list() -> dict[str, Any]:

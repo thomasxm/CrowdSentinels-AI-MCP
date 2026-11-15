@@ -88,7 +88,7 @@ def approval_request(ctx: ServiceContext, plan_id: str, sha256: str, actor: str)
 
 def approve_requested(ctx: ServiceContext, request_id: str, signature: str | None, actor: str) -> dict[str, Any]:
     """Over MCP: approve with the approver's signature over a request (given, or stored by
-    `posture remediate sign`); verified against remediation.approver_keys before anything is recorded."""
+    `posture approvals sign`); verified against remediation.approver_keys before anything is recorded."""
     import json
 
     from src.posture import approval_gate

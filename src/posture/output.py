@@ -692,7 +692,7 @@ def render(kind: str, data: dict[str, Any], fmt: str) -> str:
         lines += [f"  inventory gap: {address}" for address in data["gaps"]]
         lines += [f"ingested: {k}: {v['status']} ({_counts(v['counts'])})" for k, v in data["ingested"].items()]
         return "\n".join(lines)
-    if kind.startswith("remediate_"):
+    if kind.startswith(("remediate_", "approval")):
         from src.posture.output_remediation import RENDERERS
 
         return RENDERERS[kind][fmt](data)

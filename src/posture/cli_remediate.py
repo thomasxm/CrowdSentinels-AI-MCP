@@ -1,7 +1,7 @@
 """`crowdsentinel posture remediate ...` (plan §10). Approval is a person's: on the CLI they
 type the plan's SHA-256 (or sign with their approver key); an AI client over MCP asks for
-approval and the person signs the request here (`remediate sign`) or with ssh-keygen
-(src/posture/approval_gate.py)."""
+approval and the person signs the request with `posture approvals sign` or ssh-keygen
+(src/posture/approval_gate.py, src/posture/cli_approvals.py)."""
 
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ def _commands() -> Any:
 def register(commands: Any, output_parent: argparse.ArgumentParser) -> None:
     remediate = commands.add_parser("remediate", help="Plan, approve and apply remediation (patching)")
     sub = remediate.add_subparsers(
-        dest="remediate_command", metavar="{plan,list,show,approve,reject,apply,verify,rollback,requests,sign}"
+        dest="remediate_command", metavar="{plan,list,show,approve,reject,apply,verify,rollback}"
     )
     from src.posture.cli import _print_help
 
@@ -57,20 +57,6 @@ def register(commands: Any, output_parent: argparse.ArgumentParser) -> None:
     reject.add_argument("plan_id")
     reject.add_argument("--reason", required=True)
     reject.set_defaults(func=_cmd_reject)
-    requests = sub.add_parser(
-        "requests",
-        parents=[output_parent],
-        help="Approval requests an AI client made over MCP, waiting for a signature",
-    )
-    requests.set_defaults(func=_cmd_requests)
-    sign = sub.add_parser(
-        "sign",
-        parents=[output_parent],
-        help="Sign an approval request with your approver key (the client then approves)",
-    )
-    sign.add_argument("request_id", help="apr-<16 hex>, from `remediate requests` or the client")
-    sign.add_argument("--key", required=True, help="your approver key (private key file, or its .pub with ssh-agent)")
-    sign.set_defaults(func=_cmd_sign)
     apply = sub.add_parser("apply", parents=[output_parent], help="Apply an approved plan (changes the hosts)")
     apply.add_argument("plan_id")
     apply.set_defaults(func=_cmd_apply)
@@ -207,40 +193,6 @@ def _cmd_approve(args: argparse.Namespace) -> int:
         return commands.approve(ctx, args.plan_id, args.sha256, actor, key)
 
     return _run(args, "remediate_decision", action, lambda data: data["state"] == "approved")
-
-
-def _cmd_requests(args: argparse.Namespace) -> int:
-    from src.posture import approval_gate
-    from src.posture.cli import _run
-
-    action = lambda _svc, ctx: {"requests": approval_gate.pending(ctx.home, ctx.now())}  # noqa: E731
-    return _run(args, "remediate_requests", action, lambda _data: True)
-
-
-def _cmd_sign(args: argparse.Namespace) -> int:
-    from pathlib import Path
-
-    from src.posture.cli import _actor, _run
-
-    actor = _actor()
-
-    def action(_svc: Any, ctx: Any) -> dict[str, Any]:
-        import sys
-
-        from src.posture import approval_gate
-        from src.posture.remediation import plans
-
-        record = approval_gate._load(ctx.home, args.request_id, ctx.now())
-        if record["action"] == "remediate_approve":  # the signer sees what they approve, as with `approve`
-            document, _ = plans.load(ctx.home, record["subject"])
-            print(f"{record['subject']}: {len([h for h in document['hosts'] if h['status'] == 'ready'])} ready "
-                  f"hosts, requested by {record['requested_by']}", file=sys.stderr)  # fmt: skip
-            if document.get("kind") == "config":
-                print(_scripts(document), file=sys.stderr)
-        keys = _commands()._policy(ctx).approver_keys
-        return approval_gate.sign_stored(ctx.home, args.request_id, Path(args.key).expanduser(), keys, ctx.now(), actor)
-
-    return _run(args, "remediate_signed", action, lambda _data: True)
 
 
 def _cmd_reject(args: argparse.Namespace) -> int:

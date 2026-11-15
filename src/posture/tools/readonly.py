@@ -1,7 +1,7 @@
 """Read-only posture tools (plan §11). Nothing here can change a host or posture state.
 
-Scope import is deliberately CLI-only: an LLM must never be able to widen its own rules of
-engagement.
+Scope import widens what posture may touch, so over MCP it needs a person's signature
+(src/posture/tools/gated.py): an LLM can propose its rules of engagement, never grant them itself.
 
 No `from __future__ import annotations` here: FastMCP builds each tool's schema from its type
 hints, and string annotations on these closures cannot be resolved at registration time.

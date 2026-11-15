@@ -90,6 +90,9 @@ def register(subparsers: Any, output_parent: argparse.ArgumentParser) -> None:
     from src.posture import cli_remediate
 
     cli_remediate.register(commands, output_parent)
+    from src.posture import cli_approvals
+
+    cli_approvals.register(commands, output_parent)
 
     tools = commands.add_parser("tools", help="Pinned, hash-verified scanner binaries (tool store)")
     tools.set_defaults(func=_print_help(tools))

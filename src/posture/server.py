@@ -27,6 +27,7 @@ from src.posture.config.models import ServiceConfig
 from src.posture.errors import ConfigError, validation_problems
 from src.posture.home import PostureHome, ensure_private_dir
 from src.posture.service import ServiceContext
+from src.posture.tools.gated import register_gated_tools
 from src.posture.tools.operations import register_operation_tools
 from src.posture.tools.readonly import register_readonly_tools
 from src.posture.tools.scan import register_scan_tools
@@ -60,6 +61,7 @@ def build_server(ctx: ServiceContext | None = None) -> FastMCP:
     register_readonly_tools(mcp, service_ctx)
     register_scan_tools(mcp, service_ctx)
     register_operation_tools(mcp, service_ctx)
+    register_gated_tools(mcp, service_ctx)
     _register_upstreams(mcp, service_ctx)
     if _remediation_enabled(service_ctx):
         from src.posture.tools.remediation import register_remediation_tools

@@ -43,7 +43,7 @@ def ctx(configured_home, monkeypatch):
 
     runnable = {"hosts": (_host("web01"), _host("db01"))}
 
-    def plan(context, selector, layers=("os_packages",)):
+    def plan(context, selector, layers=("os_packages",), acknowledged=frozenset()):
         selection = type(
             "Sel", (), {"result": type("R", (), {"selector": type("S", (), {"raw": selector})(), "refused": ()})()}
         )()
@@ -203,8 +203,10 @@ class TestRunning:
         job = jobs.start(ctx, jobs.prepare(ctx, "group:linux", "tester")["prepare_token"], "tester")
         seen = {}
 
-        def scan(context, selector, actor, scanners, only_hosts=None, layers=("os_packages",)):
-            seen.update(selector=selector, actor=actor, only=only_hosts, layers=layers)
+        def scan(
+            context, selector, actor, scanners, acknowledged=frozenset(), only_hosts=None, layers=("os_packages",)
+        ):
+            seen.update(selector=selector, actor=actor, only=only_hosts, layers=layers, acknowledged=acknowledged)
             return {
                 "results": [{"host": "web01", "status": "scanned"}],
                 "refused": [],
@@ -223,6 +225,7 @@ class TestRunning:
             "actor": f"tester (job {job['job_id']})",
             "only": frozenset({"web01", "db01"}),
             "layers": ("os_packages",),
+            "acknowledged": frozenset(),  # no IR hold acknowledged unless a person granted it
         }
 
     def test_a_failed_job_says_why(self, ctx, monkeypatch):

@@ -37,6 +37,7 @@ OPERATOR_COMMANDS = (
     "leads export",
     "data status",
     "holds list",
+    "approvals list",  # what MCP clients asked a person to sign (signing: ssh-keygen with their own key)
     "findings list",
     "findings show",
     "tools list",

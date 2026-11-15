@@ -183,6 +183,6 @@ RENDERERS = {
     "remediate_list": {"table": _list_table, "summary": _list_summary},
     "remediate_show": {"table": _show_table, "summary": _show_summary},
     "remediate_decision": {"table": _decision, "summary": _decision},
-    "remediate_requests": {"table": _requests_table, "summary": _requests_summary},
-    "remediate_signed": {"table": _signed, "summary": _signed},
+    "approvals": {"table": _requests_table, "summary": _requests_summary},
+    "approval_signed": {"table": _signed, "summary": _signed},
 }

@@ -7,8 +7,11 @@ what will happen as a canonical record (for a remediation plan, the approval rec
 sign: plan id, SHA-256, caller, times) and stores it as a one-use request under
 `state/approvals/`, valid for REQUEST_TTL. The person holding an approver key
 (`remediation.approver_keys`, ideally a FIDO key that needs a touch) signs those bytes, either
-with `crowdsentinel posture remediate sign <request>` on the controller or with `ssh-keygen -Y sign`
-anywhere. The second call passes the signature (or finds the stored one); posture verifies it
+with `crowdsentinel posture approvals sign <request>` on the controller or with `ssh-keygen -Y sign`
+anywhere. Gated: approving a remediation plan (it changes hosts), and what changes what the AI may
+do: importing a scope, acknowledging an IR hold, creating an access token, applying setup (which
+writes posture.yaml, approver keys included). Content a request acts on (a scope, setup answers)
+is kept with it and its SHA-256 is in the signed record. The second call passes the signature (or finds the stored one); posture verifies it
 against the approver keys, takes the request so it can never be used again, and only then acts,
 recording the signer in the ledger. The AI can ask, show and follow; it cannot sign. Without
 approver keys nothing gated runs over MCP: the terminal confirmation the CLI offers cannot reach
@@ -31,10 +34,11 @@ from src.posture.home import PostureHome, ensure_private_dir
 from src.posture.ledger import append_entry
 from src.posture.remediation import approvals
 
-ACTIONS = ("remediate_approve",)
+ACTIONS = ("remediate_approve", "scope_import", "hold_ack", "token_create", "setup_apply")
 REQUEST_TTL = timedelta(minutes=30)
 REQUEST_ID = re.compile(r"apr-[0-9a-f]{16}")
 MAX_MESSAGE = 8 << 10
+MAX_PAYLOAD = 1 << 20
 _ARMOUR = "-----BEGIN SSH SIGNATURE-----"
 
 
@@ -58,21 +62,31 @@ def sign_command(message: bytes) -> str:
             "-f <your approver key>")  # fmt: skip
 
 
-def request(home: PostureHome, action: str, subject: str, message: bytes, actor: str, now: datetime) -> dict[str, Any]:
-    """A one-use request for the person to sign; returns what the caller shows them."""
-    if action not in ACTIONS or len(message) > MAX_MESSAGE:
+def _write_private(path: Path, content: bytes) -> None:
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(content)
+
+
+def request(
+    home: PostureHome, action: str, subject: str, message: bytes, actor: str, now: datetime,
+    payload: bytes | None = None,
+) -> dict[str, Any]:  # fmt: skip
+    """A one-use request for the person to sign; returns what the caller shows them. `payload`
+    (content the action uses) must already be named by its SHA-256 inside `message`."""
+    if action not in ACTIONS or len(message) > MAX_MESSAGE or len(payload or b"") > MAX_PAYLOAD:
         raise GateError(f"no approval request for {action!r}")
     request_id = f"apr-{secrets.token_hex(8)}"
+    if payload is not None:
+        _write_private(_path(home, request_id, ".payload"), payload)
     record = {"request_id": request_id, "action": action, "subject": subject, "requested_by": actor,
               "issued_at": now.isoformat(), "valid_until": (now + REQUEST_TTL).isoformat(),
               "message_b64": base64.b64encode(message).decode()}  # fmt: skip
-    fd = os.open(_path(home, request_id), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, "w") as handle:
-        json.dump(record, handle, sort_keys=True)
+    _write_private(_path(home, request_id), json.dumps(record, sort_keys=True).encode())
     append_entry(home.ledger_file, actor=actor, action="approval_requested", subject=request_id,
                  detail={"action": action, "subject": subject, "valid_until": record["valid_until"]})  # fmt: skip
     return {**{k: record[k] for k in ("request_id", "action", "subject", "valid_until")},
-            "message": message.decode(), "sign_on_controller": f"crowdsentinel posture remediate sign {request_id} --key <your approver key>",
+            "message": message.decode(), "sign_on_controller": f"crowdsentinel posture approvals sign {request_id} --key <your approver key>",
             "sign_anywhere": sign_command(message)}  # fmt: skip
 
 
@@ -129,9 +143,18 @@ def _signature(home: PostureHome, request_id: str, given: str | None) -> bytes:
     return (text + "\n").encode()
 
 
+def payload(home: PostureHome, request_id: str) -> bytes:
+    """The content kept with a request (read after `take`, before the action runs)."""
+    try:
+        return _path(home, request_id, ".payload").read_bytes()
+    except FileNotFoundError as exc:
+        raise GateError(f"request {request_id} carries no content") from exc
+
+
 def take(home: PostureHome, request_id: str, action: str, signature: str | None, keys: tuple[Any, ...],
          now: datetime) -> tuple[dict[str, Any], bytes, bytes, str]:  # fmt: skip
-    """(request, message, signature, signer) once the signature verifies; the request is used up."""
+    """(request, message, signature, signer) once the signature verifies; the request is used up
+    (its content, if any, stays readable with `payload` until `done`)."""
     if not keys:
         raise GateError("remediation.approver_keys is not set: over MCP an approval needs a person's signing key")
     record = _load(home, request_id, now)
@@ -148,3 +171,8 @@ def take(home: PostureHome, request_id: str, action: str, signature: str | None,
         raise GateError(f"approval request {request_id} was already used") from exc
     _path(home, request_id, ".sig").unlink(missing_ok=True)
     return record, message, signed, signer
+
+
+def done(home: PostureHome, request_id: str) -> None:
+    """Remove what a used request kept (its content)."""
+    _path(home, request_id, ".payload").unlink(missing_ok=True)

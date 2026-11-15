@@ -144,7 +144,7 @@ def register_remediation_tools(mcp: FastMCP, ctx: ServiceContext) -> None:
         """Ask a person to approve exactly this plan (`sha256` from `remediate_plan_show`). Returns a
         one-use `request_id` (valid 30 minutes) and the exact record to sign: show the user the
         plan, its hosts and changes, and the two ways to sign (`sign_on_controller`:
-        `crowdsentinel posture remediate sign <request_id> --key <their approver key>`;
+        `crowdsentinel posture approvals sign <request_id> --key <their approver key>`;
         `sign_anywhere`: `ssh-keygen -Y sign` on the record). Then call `remediate_approve`. Nothing
         is approved here. For a configuration plan the approver reads the script on the controller
         first (`crowdsentinel posture remediate show <plan_id> --script <host>`). Needs
@@ -163,7 +163,7 @@ def register_remediation_tools(mcp: FastMCP, ctx: ServiceContext) -> None:
     def remediate_approve(request_id: str, signature: str | None = None) -> dict[str, Any]:
         """Approve the plan an approval request names, with the approver's SSH signature over its
         record: `signature` (the armoured text `ssh-keygen -Y sign` printed, if the person gave it to
-        you), or none when they signed on the controller with `posture remediate sign`. Recorded only
+        you), or none when they signed on the controller with `posture approvals sign`. Recorded only
         if the signature verifies against remediation.approver_keys and the plan is unchanged; the
         request is then used up. After this, `remediate_apply` can run the plan."""
         return _guarded(lambda: commands.approve_requested(ctx, request_id, signature, mcp_actor()))

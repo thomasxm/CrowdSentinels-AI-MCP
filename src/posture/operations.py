@@ -3,7 +3,8 @@ AI via MCP"): what `crowdsentinel posture check-access | tools install | data re
 rematch | network discover | findings sync` do on the CLI, queued like scans because they contact
 hosts or the network and can take minutes (src/posture/jobs.py). Each request is validated when it
 is queued and again when it runs; each run is in the ledger with the caller. None of them changes a
-host, widens the scope or acknowledges an IR hold: those keep their own gates.
+host or widens the scope; check-access passes IR holds only with a person's signed grant
+(src/posture/gated.py), resolved before the job is queued.
 """
 
 from __future__ import annotations
@@ -44,7 +45,7 @@ def validate(kind: str, request: dict[str, Any]) -> dict[str, Any]:
         selector = str(request.get("selector") or "")
         if not selector or len(selector) > 256:
             raise OperationError("selector: all | group:<name> | host:<name>")
-        return {"selector": selector}
+        return {"selector": selector, "acknowledged": _names(request.get("acknowledged"), "acknowledged", 50)}
     if kind == "tools_install":
         tools = _names(request.get("tools"), "tools", 50)
         if not tools:
@@ -71,7 +72,7 @@ def run(ctx: ServiceContext, kind: str, request: dict[str, Any], actor: str) -> 
 
     checked = validate(kind, request)
     if kind == "check_access":
-        return service.check_access(ctx, checked["selector"], actor, frozenset())
+        return service.check_access(ctx, checked["selector"], actor, frozenset(checked["acknowledged"]))
     if kind == "tools_install":
         return service.tools_install(ctx, tuple(checked["tools"]), actor)
     if kind == "data_refresh":

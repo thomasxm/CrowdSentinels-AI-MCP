@@ -121,7 +121,7 @@ class TestGate:
             with pytest.raises(gate.GateError, match="request_id"):
                 gate.take(home, bad, "remediate_approve", None, policy.approver_keys, NOW)
         with pytest.raises(gate.GateError):
-            gate.request(home, "scope_import", "x", b"{}", "agent", NOW)
+            gate.request(home, "reboot", "x", b"{}", "agent", NOW)
 
     def test_a_plan_that_changed_or_was_rejected_is_never_approved(self, signed):
         home, policy, digest, alice, _ = signed

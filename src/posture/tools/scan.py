@@ -36,7 +36,11 @@ def mcp_actor() -> str:
 def register_scan_tools(mcp: FastMCP, ctx: ServiceContext) -> None:
     @mcp.tool(name="posture_scan_prepare", annotations=LOCAL_STATE, tags=TAGS)
     def posture_scan_prepare(
-        selector: str, scanners: list[str] | None = None, confirm_all: bool = False, layers: list[str] | None = None
+        selector: str,
+        scanners: list[str] | None = None,
+        confirm_all: bool = False,
+        layers: list[str] | None = None,
+        hold_grant: str | None = None,
     ) -> dict[str, Any]:
         """Prepare a read-only scan of in-scope hosts (Linux over SSH; Windows over PSRP or OpenSSH for
         os_packages and config; FreeBSD over SSH for os_packages only). `layers`: `os_packages` (default: OS package
@@ -58,10 +62,18 @@ def register_scan_tools(mcp: FastMCP, ctx: ServiceContext) -> None:
         `host:<name>`, or `all` (needs `confirm_all=true`). Returns which hosts would be contacted (`will_scan`), which would not
         and why (`not_run`, `refused`: scope, IR holds), whether the vulnerability data is fresh,
         and a one-use `prepare_token` valid for 15 minutes. Show the user the host list before
-        starting. Contacts no host."""
+        starting. Hosts on an IR hold are scanned only with `hold_grant` (a person-signed grant
+        from `posture_hold_ack`). Contacts no host."""
         wanted = tuple(scanners or jobs.SCANNER_TOOLS)
         chosen = tuple(layers or ("os_packages",))
-        return _guarded(lambda: jobs.prepare(ctx, selector, mcp_actor(), wanted, confirm_all, chosen))
+
+        def prepare() -> dict[str, Any]:
+            from src.posture.gated import acknowledged
+
+            held = acknowledged(ctx, hold_grant, selector)
+            return jobs.prepare(ctx, selector, mcp_actor(), wanted, confirm_all, chosen, held)
+
+        return _guarded(prepare)
 
     @mcp.tool(name="posture_scan_start", annotations=LOCAL_STATE, tags=TAGS)
     def posture_scan_start(prepare_token: str) -> dict[str, Any]:
