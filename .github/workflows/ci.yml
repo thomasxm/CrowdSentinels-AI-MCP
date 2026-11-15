@@ -70,6 +70,7 @@ jobs:
     name: Tests (Python ${{ matrix.python-version }})
     needs: [lint]
     runs-on: ubuntu-latest
+    timeout-minutes: 30  # a hung test fails the job (with its stack, below) instead of running for hours
     strategy:
       fail-fast: false
       matrix:
@@ -90,11 +91,12 @@ jobs:
         run: uv sync --extra posture
 
       - name: Run tests
+        # as the coverage job runs them (python -m pytest: the repository on sys.path); a test still
+        # running after 10 minutes dumps every thread's stack into the log
         run: |
-          uv run pytest tests/ \
+          uv run python -m pytest tests/ -q --tb=short -o faulthandler_timeout=600 \
             --ignore=tests/test_live_elasticsearch_integration.py \
-            --ignore=tests/wireshark/test_tshark_executor.py \
-            -v --tb=short
+            --ignore=tests/wireshark/test_tshark_executor.py
 
   cli-tests:
     name: CLI Integration Tests
