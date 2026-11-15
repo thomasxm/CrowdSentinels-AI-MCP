@@ -38,6 +38,7 @@ class Host:
     platform: str | None = None  # posture_platform: freebsd (no Python: posture's raw-command collector)
     audit_user: str | None = None  # posture_audit_user: Windows administrator for read-only audit checks
     audit_password: bool = False  # whether posture_audit_password_file is set (the path is not kept)
+    ad_domain: str | None = None  # posture_ad_domain: the AD domain this host may speak for (the `ad` layer)
 
     @property
     def has_audit_identity(self) -> bool:

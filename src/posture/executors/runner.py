@@ -235,6 +235,11 @@ def _identity_extravars(identity: str) -> dict[str, Any]:
             "ansible_user": "{{ posture_audit_user }}",
             "ansible_password": "{{ lookup('ansible.builtin.file', posture_audit_password_file) }}",
             "ansible_become": False,
+            # the administrator's credential stays with posture: no delegation (CredSSP/forwardable
+            # tickets are refused by audit_identity.yml), the default endpoint, the certificate checked
+            "ansible_psrp_negotiate_delegate": False,
+            "ansible_psrp_configuration_name": "Microsoft.PowerShell",
+            "ansible_psrp_cert_validation": "validate",
         }
     return {
         "ansible_user": "{{ posture_patch_user }}",

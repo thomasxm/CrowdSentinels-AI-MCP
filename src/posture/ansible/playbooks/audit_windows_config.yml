@@ -76,9 +76,11 @@
               }
           }
           $accounts = $null
+          $machineSid = $null
           try {
               $accounts = [ordered]@{}
               foreach ($user in Get-LocalUser) {
+                  if (-not $machineSid) { $machineSid = $user.SID.AccountDomainSid.Value }
                   $rid = $user.SID.Value.Split('-')[-1]
                   if ($rid -eq '500' -or $rid -eq '501') { $accounts[$rid] = [ordered]@{ enabled = [bool]$user.Enabled; name = [string]$user.Name } }
               }
@@ -98,6 +100,7 @@
               user       = [string]$identity.Name
               elevated   = $elevated
               domain_sid = if ($identity.User.AccountDomainSid) { $identity.User.AccountDomainSid.Value } else { $null }
+              machine_sid = $machineSid
               secedit    = $secedit
               auditpol   = $auditpol
               net        = @(& net.exe accounts)

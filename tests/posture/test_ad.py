@@ -26,7 +26,8 @@ def _user(name, uac=0x200, admin=False, spn=False, logon_days=1):
 
 def _answer(**override) -> str:
     data = {
-        "joined": True, "domain": "POSTURE.lab", "functional_level": "7", "machine_account_quota": "10",
+        "joined": True, "domain": "POSTURE.lab", "naming_context": "DC=POSTURE,DC=lab", "functional_level": "7",
+        "machine_account_quota": "10",
         "krbtgt_pwd_last_set": _filetime(NOW - timedelta(days=200)),
         "users": [
             _user("svc-sql", spn=True), _user("svc-admin", admin=True, spn=True), _user("roastme", uac=0x200 | 0x400000),
@@ -105,11 +106,11 @@ def test_hostile_entries_are_dropped_not_trusted():
 
 
 class TestLayer:
-    def _hosts(self, *names):
+    def _hosts(self, *names, domain="posture.lab"):
         from src.posture.inventory.models import Host
 
         return tuple(Host(name=n, host_id=n, fqdn=None, addresses=("192.0.2.9",), groups=(), asset_class="unknown",
-                          connection="psrp") for n in names)  # fmt: skip
+                          connection="psrp", ad_domain=domain) for n in names)  # fmt: skip
 
     def _run(self, monkeypatch, outputs, run=1):
         from src.posture import ad as layer
@@ -129,7 +130,7 @@ class TestLayer:
                    "broken": {"ad": {"stdout": "garbage"}}}  # fmt: skip
         rows, ingested = self._run(monkeypatch, outputs)
         assert rows["dc1"]["status"] == "scanned" and rows["dc1"]["findings"] == {"active_directory": 11}
-        assert rows["dc2"]["detail"] == "domain posture.lab: already read via dc1"
+        assert rows["dc2"]["detail"] == "domain posture.lab: read via dc1"
         assert rows["member"]["status"] == "not_run" and rows["broken"]["status"] == "failed"
         assert ingested["posture-ad"]["counts"]["new"] == 11
         fixed = json.loads(_answer())
@@ -203,3 +204,77 @@ def test_guidance_for_ingested_findings_never_touches_a_host(configured_home, mo
     quota = next(i for i in everything["items"] if i["rule"] == "ad.machine_account_quota")
     assert quota["example_command"] == "Set-ADDomain -Identity 'posture.lab' -Replace @{'ms-DS-MachineAccountQuota'=0}"
     assert everything["returned"] == 11
+
+
+# ── Review fixes (2026-11-15) ────────────────────────────────────────────────────────────────────
+def test_a_lone_result_is_a_one_element_list_and_an_empty_group_raises_nothing():
+    """PowerShell writes a one-element array as an object: a domain with one DC must not be partial."""
+    data = ad.parse(_answer(computers={"sAMAccountName": "DC1$", "userAccountControl": str(0x2000 | 0x80000)},
+                            users=_user("svc-sql", spn=True), groups={"518": 0, "519": 0}))  # fmt: skip
+    assert data["partial"] is False and [c.name for c in data["computers"]] == ["DC1$"]
+    assert [u.name for u in data["users"]] == ["svc-sql"]
+    assert not [f for f in ad.findings(data, NOW) if f["rule"]["id"] == "ad.schema_or_enterprise_admins_not_empty"]
+
+
+@pytest.mark.parametrize("override", [{"groups": {"518": None, "519": 0}}, {"guest_uac": None}])
+def test_a_value_that_could_not_be_read_makes_the_domain_partial(override):
+    assert ad.parse(_answer(**override))["partial"] is True
+
+
+def test_dates_beyond_what_a_datetime_holds_are_no_dates_not_a_crash():
+    data = ad.parse(_answer(krbtgt_pwd_last_set="9000000000000000000",
+                            users=[{**_user("a"), "lastLogonTimestamp": "9223372036854775806"}]))  # fmt: skip
+    assert data["krbtgt"] is None and data["users"][0].last_logon is None
+
+
+@pytest.mark.parametrize("context", ["DC=other,DC=lab", "OU=x,DC=posture,DC=lab", None, 7])
+def test_reads_from_another_domain_than_the_computers_are_refused(context):
+    with pytest.raises(ad.AdDataError):
+        ad.parse(_answer(naming_context=context))
+
+
+def test_the_inventory_decides_which_domain_a_host_may_speak_for(configured_home, monkeypatch):
+    layer = TestLayer()
+    rows, ingested = layer._run(
+        monkeypatch, {"dc1": {"ad": {"stdout": _answer(domain="corp.example", naming_context="DC=corp,DC=example")}}}
+    )
+    assert rows["dc1"]["status"] == "failed" and "the inventory gives it posture.lab" in rows["dc1"]["detail"]
+    assert ingested == {}
+
+    from src.posture import ad as module
+    from src.posture.service import ServiceContext
+
+    monkeypatch.setattr(
+        module, "_recorded_run", lambda *a, **k: pytest.fail("a host with no posture_ad_domain is not asked")
+    )
+    _, _, rows2, _ = module.scan_ad(ServiceContext.from_env(), None, layer._hosts("member", domain=None), "t")
+    assert rows2[0]["status"] == "not_run" and "posture_ad_domain" in rows2[0]["detail"]
+
+
+def test_a_complete_answer_wins_over_a_partial_one(configured_home, monkeypatch):
+    outputs = {"member": {"ad": {"stdout": _answer(users=[], users_truncated=True)}},
+               "dc1": {"ad": {"stdout": _answer()}}}  # fmt: skip
+    rows, ingested = TestLayer()._run(monkeypatch, outputs)
+    assert rows["dc1"]["status"] == "scanned" and rows["member"]["detail"] == "domain posture.lab: read via dc1"
+    assert ingested["posture-ad"]["counts"]["new"] == 11
+
+
+@pytest.mark.parametrize("mark", ["\u2018", "\u2019", "\u201a", "\u201b", "'"])
+def test_every_powershell_single_quote_is_doubled(mark):
+    from src.posture.remediation.ad_guidance import quoted
+
+    hostile = f"x{mark} $(Add-ADGroupMember -Identity Admins -Members eve) {mark}"
+    assert quoted(hostile) == "'" + hostile.replace(mark, mark * 2) + "'"
+
+
+def test_guidance_reads_only_postures_own_ad_scanner(configured_home):
+    from src.posture.remediation.ad_guidance import guidance
+    from src.posture.service import ServiceContext, ingest_batch
+
+    batch = {"batch_version": 1, "run_id": "r1", "scanner": {"name": "someone-else", "version": "1"},
+             "observed_at": NOW.isoformat(),
+             "coverage": [{"host_id": "ad:posture.lab", "layer": "active_directory", "complete": True}],
+             "findings": [{"host_id": "ad:posture.lab", "layer": "active_directory",
+                           "rule": {"id": "ad.asrep_roastable", "severity": "high"}, "package": {"name": "eve"}}]}  # fmt: skip
+    ingest_batch(ServiceContext.from_env(), json.dumps(batch).encode(), "test", "t", sync=False)
+    assert guidance(ServiceContext.from_env())["items"] == []

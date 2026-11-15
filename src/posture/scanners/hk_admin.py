@@ -67,7 +67,8 @@ class AdminDataError(ValueError):
 @dataclass(frozen=True)
 class AdminData:
     elevated: bool
-    domain_sid: str | None
+    domain_sid: str | None  # the audit account's domain (or machine) SID
+
     audit: dict[str, str] | None  # subcategory GUID (upper) -> setting text
     security: dict[str, dict[str, str]] | None  # secedit section -> key -> value (both lower-cased)
     net: list[str] | None
@@ -75,6 +76,7 @@ class AdminData:
     asr: tuple[tuple[str, ...], tuple[Any, ...]] | None
     services: dict[str, dict[str, Any]] = field(default_factory=dict)  # name lower -> {type, start}
     user: str = ""  # the account Windows says ran (DOMAIN\\user)
+    machine_sid: str | None = None  # the local accounts' SID (HardeningKitty's $ComputerSid); None on a DC
     values: tuple[dict[str, Any], ...] = ()  # registry reads of the administrator-only keys
 
 
@@ -156,6 +158,9 @@ def parse(stdout: str) -> AdminData:
         asr=_asr(data.get("asr")),
         services=_services(data.get("services")),
         user=(_text(data.get("user")) or "")[:256],
+        machine_sid=data["machine_sid"]
+        if isinstance(data.get("machine_sid"), str) and _SID.fullmatch(data["machine_sid"])
+        else None,
         values=tuple(v for v in data.get("values") or [] if isinstance(v, dict))[:4000]
         if isinstance(data.get("values"), list)
         else (),
@@ -186,14 +191,16 @@ def _rights(check: Any, data: AdminData) -> tuple[pscompare.Result, bool] | None
 
 def recommended(check: Any, data: AdminData, result: pscompare.Result) -> str:
     """HardeningKitty translates a user right's recommended names to SIDs (sorted) when the host
-    holds any; the built-in Administrator and Guest by the account domain's SID."""
+    holds any; the built-in Administrator and Guest by the local accounts' SID (the computer's, as
+    upstream; on a domain controller, which has none, the domain's)."""
     if check.method != "accesschk" or result == "":
         return check.recommended
     sids = []
     for name in check.recommended.split(";"):
         key = name.strip().lower()
-        if key in {"administrator", "guest"} and data.domain_sid:
-            sids.append(f"{data.domain_sid}-{500 if key == 'administrator' else 501}")
+        base = data.machine_sid or data.domain_sid
+        if key in {"administrator", "guest"} and base:
+            sids.append(f"{base}-{500 if key == 'administrator' else 501}")
         else:
             sids.append(WELL_KNOWN.get(key, name))
     return ";".join(sorted(sids, key=str.lower))
@@ -222,9 +229,11 @@ def result(check: Any, data: AdminData) -> tuple[pscompare.Result, bool] | None:
     if check.method == "accountpolicy":
         return _account_policy(check, data)
     if check.method == "localaccount":
-        account = (data.accounts or {}).get(check.argument.strip())
+        if data.accounts is None:
+            return None  # Get-LocalUser failed: unread, never the default (it could retire a finding)
+        account = data.accounts.get(check.argument.strip())
         if account is None or not ("account status" in check.name or "Rename" in check.name):
-            return check.default, True  # as upstream: no such account (a domain controller), or another check
+            return check.default, True  # as upstream: no such account, or another kind of check
         return (str(account["enabled"]) if "account status" in check.name else account["name"]), False
     if check.method == "MpPreferenceAsr":
         if data.asr is None:

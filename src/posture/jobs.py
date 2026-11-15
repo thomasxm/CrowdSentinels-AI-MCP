@@ -163,6 +163,8 @@ def prepare(
         "selector": prepared["selector"],
         "scanners": list(scanners),
         "will_scan": [{"host": h.name, "addresses": list(h.addresses), "groups": list(h.groups)} for h in posix],
+        # hosts an administrator account (the audit identity) will also connect to: show the user first
+        "administrator_connects": sorted(h.name for h in posix if "config" in layers and h.has_audit_identity),
         "not_run": rows,
         "refused": _refused(selection.result),
         "layers": list(layers),

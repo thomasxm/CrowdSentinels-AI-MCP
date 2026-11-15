@@ -429,7 +429,7 @@ def _platform_layer(
 ) -> tuple[dict[str, Any], str | None, list[dict[str, Any]], dict[str, Any]]:
     try:  # a platform collector never stops the other hosts' scan
         return _PLATFORMS[(platform, layer)]()(ctx, selection, hosts, actor)
-    except (PostureError, OSError, ValueError) as exc:
+    except (PostureError, OSError, ValueError, ArithmeticError) as exc:  # one platform's failure never stops the scan
         rows = [HostResult(h.name, "failed", f"{platform} {layer} scan: {exc}"[:300]).to_dict() | {"layer": layer}
                 for h in hosts]  # fmt: skip
         return {"status": "error"}, f"{platform} {layer} scan failed: {exc}", rows, {}

@@ -64,7 +64,8 @@ def register_scan_tools(mcp: FastMCP, ctx: ServiceContext) -> None:
         LAPS; findings under host `ad:<domain>`). `selector`: `group:<name>`,
         `host:<name>`, or `all` (needs `confirm_all=true`). Returns which hosts would be contacted (`will_scan`), which would not
         and why (`not_run`, `refused`: scope, IR holds), whether the vulnerability data is fresh,
-        and a one-use `prepare_token` valid for 15 minutes. Show the user the host list before
+        `administrator_connects` (hosts where the `config` layer also connects as their audit identity, an
+        administrator account), and a one-use `prepare_token` valid for 15 minutes. Show the user the host list before
         starting. Hosts on an IR hold are scanned only with `hold_grant` (a person-signed grant
         from `posture_hold_ack`). Contacts no host."""
         wanted = tuple(scanners or jobs.SCANNER_TOOLS)

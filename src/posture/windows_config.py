@@ -139,7 +139,17 @@ def scan_windows_config(
     if chosen:  # the administrator half, on hosts that name an audit identity (src/posture/windows_audit.py)
         from src.posture import windows_audit
 
-        audit_summary, audit_warning, notes, more = windows_audit.run(ctx, selection, chosen, actor, version)
+        try:  # the registry half is ingested already: an audit failure must not discard its rows
+            audit_summary, audit_warning, notes, more = windows_audit.run(ctx, selection, chosen, actor, version)
+        except (PostureError, OSError, ValueError) as exc:
+            failed = {"detail": f"administrator checks: the audit run failed ({' '.join(str(exc).split())[:200]})",
+                      "complete": False, "count": 0}  # fmt: skip
+            audit_summary, audit_warning, notes, more = (
+                {"status": "error"},
+                None,
+                {h.name: failed for h, _ in chosen},
+                {},
+            )
         rows = [_with_note(row, notes.get(row["host"])) for row in rows]
         summary, ingested = {**summary, "audit_run": audit_summary}, {**ingested, **more}
         warning = "; ".join(w for w in (warning, audit_warning) if w) or None

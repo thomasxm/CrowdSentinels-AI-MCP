@@ -65,6 +65,9 @@ def enforced_extravars(known_hosts: Path) -> dict[str, Any]:
     }
 
 
+MAX_EVENT_RES = 9 << 20  # above runner.MAX_OUTPUT_CHARS (8 MiB) and the collectors' own caps
+
+
 def run_envvars(
     known_hosts: Path, ansible_config: Path | None, overrides: dict[str, str] | None = None
 ) -> dict[str, str]:
@@ -76,6 +79,9 @@ def run_envvars(
         "ANSIBLE_NOCOLOR": "1",
         "ANSIBLE_INVENTORY_UNPARSED_FAILED": "True",
         "ANSIBLE_INVENTORY_ANY_UNPARSED_IS_FAILED": "True",
+        # ansible-runner empties a task's result above this many characters (700000 by default): a
+        # collector's whole answer would vanish; posture caps what it keeps itself (runner.py)
+        "MAX_EVENT_RES": str(MAX_EVENT_RES),
     }
     if ansible_config is not None:
         env["ANSIBLE_CONFIG"] = str(ansible_config)

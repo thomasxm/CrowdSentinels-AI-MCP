@@ -192,6 +192,7 @@ def _host(name: str, hostvars: Mapping[str, Any], groups: tuple[str, ...]) -> Ho
         platform=_choice(hostvars.get("posture_platform"), PLATFORMS),
         audit_user=_audit_user(hostvars.get("posture_audit_user")),
         audit_password=bool(str(hostvars.get("posture_audit_password_file") or "").strip()),
+        ad_domain=_ad_domain(hostvars.get("posture_ad_domain")),
     )
 
 
@@ -245,6 +246,15 @@ def _patch_user(value: Any) -> str | None:
 
 
 _AUDIT_USER = re.compile(r"(?:[A-Za-z0-9][A-Za-z0-9.-]{0,14}\\)?[A-Za-z0-9][A-Za-z0-9._-]{0,19}")
+
+
+_AD_DOMAIN = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,62}[.])+[a-z0-9-]{1,63}")
+
+
+def _ad_domain(value: Any) -> str | None:
+    """A DNS domain name (lower-cased); anything else names no domain."""
+    text = str(value).strip().lower() if isinstance(value, str) else ""
+    return text if len(text) <= 253 and _AD_DOMAIN.fullmatch(text) else None
 
 
 def _audit_user(value: Any) -> str | None:

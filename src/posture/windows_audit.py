@@ -75,12 +75,22 @@ def _ingest(ctx: ServiceContext, run_id: str, version: str, actor: str, findings
         return {SCANNER: {"status": "failed", "counts": {}, "warning": str(exc)}}
 
 
+def _in_container(ctx: ServiceContext, selection: Any) -> bool:
+    from src.posture.service import _ee_run
+
+    return _ee_run(ctx, selection.config.executor.ansible_runner) is not None
+
+
 def run(
     ctx: ServiceContext, selection: Any, chosen: list[tuple[Host, hk.FindingList]], actor: str, version: str
 ) -> tuple[dict[str, Any], str | None, dict[str, Note], dict[str, Any]]:
     """(run summary, warning, a note per host name, ingest summary) for the hosts given with the
     list each one's registry half chose."""
     hosts = tuple(host for host, _ in chosen)
+    if _in_container(ctx, selection):  # the password file is read by Ansible, inside the image: not mounted
+        note = {"detail": "administrator checks: not run in the execution environment yet (the audit password "
+                          "file is not mounted there)", "complete": False, "count": 0}  # fmt: skip
+        return {"status": "not_run"}, None, {h.name: note for h in hosts}, {}
     services = sorted({c.argument for _, flist in chosen for c in flist.admin_checks if c.method == "service"})
     queries = hk.queries([hk.FindingList(f.name, f.family, f.admin_registry, 0, 0) for _, f in chosen])
     extravars = {"posture_collect_services": _encoded({"s": services}),

@@ -27,6 +27,8 @@ UAC = {"disabled": 0x2, "passwd_notreqd": 0x20, "reversible": 0x80, "server_trus
 _DOMAIN = re.compile(r"[A-Za-z0-9][A-Za-z0-9.-]{0,252}")
 _ACCOUNT = re.compile(r"[^\x00-\x1f\x7f\"/\\\[\]:;|=,+*?<>]{1,104}")
 _FILETIME_EPOCH = datetime(1601, 1, 1, tzinfo=timezone.utc)
+# the last tick a datetime can hold (9999-12-31): beyond it a host's value is no date at all
+_MAX_TICKS = int((datetime(9999, 12, 31, tzinfo=timezone.utc) - _FILETIME_EPOCH).total_seconds()) * 10_000_000
 
 # rule id -> (severity, title template, ATT&CK refs)
 RULES = {
@@ -80,7 +82,7 @@ def _int(value: Any) -> int | None:
 
 def _filetime(value: Any) -> datetime | None:
     ticks = _int(value)
-    if ticks is None or ticks <= 0 or ticks >= 2**63 - 1:
+    if ticks is None or ticks <= 0 or ticks > _MAX_TICKS:
         return None
     return _FILETIME_EPOCH + timedelta(microseconds=ticks // 10)
 
@@ -110,13 +112,19 @@ def parse(stdout: str) -> dict[str, Any]:
     domain = data.get("domain")
     if not isinstance(domain, str) or not _DOMAIN.fullmatch(domain):
         raise AdDataError("the AD answer names no usable domain")
-    users_raw, computers_raw = data.get("users"), data.get("computers")
+    if _dns(data.get("naming_context")) != domain.lower():
+        raise AdDataError(
+            "the LDAP reads came from another domain than the computer's (a scan account of another domain?)"
+        )
+    users_raw, computers_raw = _listed(data.get("users")), _listed(data.get("computers"))
     users = [a for a in (map(_account, users_raw[:MAX_ACCOUNTS]) if isinstance(users_raw, list) else []) if a]
     computers = [
         a for a in (map(_account, computers_raw[:MAX_ACCOUNTS]) if isinstance(computers_raw, list) else []) if a
     ]
     groups_raw = data.get("groups")
     groups: dict[str, Any] = groups_raw if isinstance(groups_raw, dict) else {}
+    counts = {rid: _int(groups.get(rid)) for rid in ("512", "518", "519", "525")}
+    guest = _int(data.get("guest_uac"))
     laps = data.get("laps")
     return {
         "joined": True,
@@ -126,15 +134,33 @@ def parse(stdout: str) -> dict[str, Any]:
         "krbtgt": _filetime(data.get("krbtgt_pwd_last_set")),
         "quota": _int(data.get("machine_account_quota")),
         "level": _int(data.get("functional_level")),
-        "groups": {rid: _int(groups.get(rid)) for rid in ("512", "518", "519", "525")},
-        "guest_uac": _int(data.get("guest_uac")),
+        "groups": counts,
+        "guest_uac": guest,
         "laps": [n for n in laps if isinstance(n, str)][:4] if isinstance(laps, list) else None,
         "partial": bool(data.get("users_truncated"))
         or bool(data.get("computers_truncated"))
         or not isinstance(users_raw, list)
         or not isinstance(computers_raw, list)
-        or not isinstance(laps, list),
+        or not isinstance(laps, list)
+        or counts["518"] is None  # a value that could not be read: what it would show must not retire
+        or counts["519"] is None
+        or guest is None,
     }
+
+
+def _listed(value: Any) -> Any:
+    """A lone result as a one-element list (PowerShell writes a one-element array as an object)."""
+    return [value] if isinstance(value, dict) else value
+
+
+def _dns(naming_context: Any) -> str | None:
+    """DC=corp,DC=example -> corp.example (None when it is not a plain domain naming context)."""
+    if not isinstance(naming_context, str) or len(naming_context) > 512:
+        return None
+    parts = [p.strip() for p in naming_context.split(",")]
+    if any(not p.upper().startswith("DC=") or not p[3:] for p in parts):
+        return None
+    return ".".join(p[3:] for p in parts).lower()
 
 
 def _account_rules(account: Account, now: datetime) -> list[str]:

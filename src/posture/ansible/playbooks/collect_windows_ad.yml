@@ -44,15 +44,16 @@
           $accountFields = 'sAMAccountName', 'userAccountControl', 'adminCount', 'servicePrincipalName', 'pwdLastSet', 'lastLogonTimestamp'
           # users that any rule looks at: SPNs, the userAccountControl flags checked, or adminCount=1
           $bit = 'userAccountControl:1.2.840.113556.1.4.803:='
-          $users = Find-DirectoryEntry $base ("(&(objectCategory=person)(objectClass=user)(|(servicePrincipalName=*)(adminCount=1)" +
-              "($($bit)4194304)($($bit)32)($($bit)524288)($($bit)128)($($bit)2097152)))") $accountFields
-          $computers = Find-DirectoryEntry $base "(&(objectCategory=computer)($($bit)524288))" @('sAMAccountName', 'userAccountControl')
+          # @(...): PowerShell unrolls a one-element array on output, and ConvertTo-Json would write an object
+          $users = @(Find-DirectoryEntry $base ("(&(objectCategory=person)(objectClass=user)(|(servicePrincipalName=*)(adminCount=1)" +
+              "($($bit)4194304)($($bit)32)($($bit)524288)($($bit)128)($($bit)2097152)))") $accountFields)
+          $computers = @(Find-DirectoryEntry $base "(&(objectCategory=computer)($($bit)524288))" @('sAMAccountName', 'userAccountControl'))
           $krbtgt = @(Find-DirectoryEntry $base '(&(objectCategory=person)(sAMAccountName=krbtgt))' @('pwdLastSet'))
           $domainEntry = [adsi]"LDAP://$base"
           $domainSid = (New-Object System.Security.Principal.SecurityIdentifier($domainEntry.objectSid[0], 0)).Value
           $groups = [ordered]@{}
           foreach ($rid in 512, 518, 519, 525) {
-              try { $groups["$rid"] = @(([adsi]"LDAP://<SID=$domainSid-$rid>").member).Count } catch { $groups["$rid"] = $null }
+              try { $groups["$rid"] = ([adsi]"LDAP://<SID=$domainSid-$rid>").Properties['member'].Count } catch { $groups["$rid"] = $null }
           }
           $guest = $null
           try { $guest = [string]([adsi]"LDAP://<SID=$domainSid-501>").userAccountControl[0] } catch { $guest = $null }
@@ -61,6 +62,7 @@
           [ordered]@{
               joined                = $true
               domain                = [string]$domain.Name
+              naming_context        = $base
               functional_level      = [string]$domainEntry.'msDS-Behavior-Version'[0]
               machine_account_quota = [string]$domainEntry.'ms-DS-MachineAccountQuota'[0]
               krbtgt_pwd_last_set   = if ($krbtgt.Count -eq 1) { $krbtgt[0]['pwdLastSet'] } else { $null }

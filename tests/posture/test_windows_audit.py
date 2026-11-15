@@ -88,10 +88,13 @@ class TestMethods:
         data = hk_admin.parse(_answer(secedit=SECEDIT.replace("SeNetworkLogonRight = *S-1-5-11,*S-1-5-32-544\n", "")))
         assert hk_admin.result(_check("accesschk", "SeNetworkLogonRight", ""), data) == ("", False)
 
-    def test_the_builtin_accounts_use_the_account_domain_sid(self):
-        data = hk_admin.parse(_answer())
+    def test_the_builtin_accounts_use_the_computers_sid_and_the_domains_on_a_dc(self):
         check = _check("accesschk", "SeRemoteShutdownPrivilege", "Administrator;BUILTIN\\Administrators")
-        assert hk_admin.recommended(check, data, "S-1-5-32-544") == f"{DOMAIN}-500;S-1-5-32-544"
+        machine = "S-1-5-21-9-9-9"
+        member = hk_admin.parse(_answer(machine_sid=machine))
+        assert hk_admin.recommended(check, member, "S-1-5-32-544") == f"{machine}-500;S-1-5-32-544", "as upstream"
+        dc = hk_admin.parse(_answer(machine_sid=None))
+        assert hk_admin.recommended(check, dc, "S-1-5-32-544") == f"{DOMAIN}-500;S-1-5-32-544"
 
     def test_data_the_identity_could_not_read_is_unread_and_defaults_follow_upstream(self):
         data = hk_admin.parse(_answer(secedit=None, auditpol=None, net=None, accounts=None, asr=None, services={}))
@@ -104,8 +107,8 @@ class TestMethods:
             "Automatic",
             True,
         )
-        on_dc = _check("localaccount", "501", "False", name="Accounts: Guest account status", default="False")
-        assert hk_admin.result(on_dc, data) == ("False", True), "no local accounts on a DC: the default, as upstream"
+        guest = _check("localaccount", "501", "False", name="Accounts: Guest account status", default="False")
+        assert hk_admin.result(guest, data) is None, "Get-LocalUser failed: unread, never the default"
 
     def test_nothing_counts_without_an_elevated_token(self):
         data = hk_admin.parse(_answer(elevated=False))
@@ -193,6 +196,8 @@ def test_the_runner_keeps_the_audit_identity_to_audit_playbooks():
     extra = runner._identity_extravars("audit")
     assert extra["ansible_user"] == "{{ posture_audit_user }}" and extra["ansible_become"] is False
     assert "posture_audit_password_file" in extra["ansible_password"], "a lookup, never the password itself"
+    assert extra["ansible_psrp_negotiate_delegate"] is False and extra["ansible_psrp_cert_validation"] == "validate"
+    assert extra["ansible_psrp_configuration_name"] == "Microsoft.PowerShell"
 
 
 def test_the_inventory_names_an_audit_identity_only_for_psrp(tmp_path):
@@ -218,7 +223,11 @@ def test_the_audit_playbook_reads_only_and_cleans_up():
                       "{{"):  # fmt: skip
         assert forbidden not in script
     identity = yaml.safe_load((folder / "audit_identity.yml").read_text())[0]["ansible.builtin.assert"]["that"]
-    assert "ansible_connection == 'psrp'" in identity and "ansible_psrp_password is not defined" in identity
+    assert "ansible_connection == 'psrp'" in identity
+    for alias in ("ansible_psrp_user", "ansible_winrm_pass", "ansible_winrm_password", "ansible_psrp_proxy",
+                  "ansible_psrp_certificate_pem"):  # fmt: skip
+        assert f"{alias} is not defined" in identity, alias
+    assert "ansible_psrp_auth is not defined or ansible_psrp_auth in ['negotiate', 'kerberos', 'ntlm']" in identity
 
 
 def test_no_script_variable_shadows_a_parameter():
@@ -253,3 +262,40 @@ def test_exported_documents_of_any_real_size_are_read():
     data = hk_admin.parse(_answer(secedit=big, auditpol=AUDITPOL * 40))
     assert data.security is not None and data.audit is not None
     assert hk_admin.parse(_answer(secedit="[System Access]\x00")).security is None, "NUL: not a document"
+
+
+def test_an_audit_run_failure_keeps_the_registry_halfs_rows(configured_home, monkeypatch):
+    """Review: an ExecutorError from the audit run came after the registry half was ingested and
+    turned every row into a failure."""
+    from tests.posture.test_windows_config import HARDENED, LIST, MEMBER_2022, ROOT, _pack
+    from tests.posture.test_windows_config import _answer as registry_answer
+
+    from src.posture import windows_audit, windows_config
+    from src.posture.errors import ExecutorError
+    from src.posture.executors.runner import HostResult, RunOutcome
+    from src.posture.inventory.models import Host
+    from src.posture.service import ServiceContext
+    from src.posture.toolstore.lockfile import ContentPack
+
+    pack = ContentPack(version="0.9.4", license="MIT", url="https://example.invalid/v.0.9.4.tar.gz", sha256="a" * 64,
+                       root=ROOT, pinned="lock-time")  # fmt: skip
+    store = type("S", (), {"lock": type("L", (), {"content": {"hardeningkitty": pack}})(),
+                           "archive_bytes": lambda self, c: _pack({MEMBER_2022: LIST})})()  # fmt: skip
+    monkeypatch.setattr(windows_config, "content_store", lambda c: store)
+    monkeypatch.setattr(windows_config, "_recorded_run", lambda *a, **k: (RunOutcome(
+        "20261115T000001Z-0000abcd", "collect_windows_config.yml", "successful", 0, (HostResult("dc1", "ok"),), (),
+        {"dc1": {"registry": {"stdout": registry_answer(HARDENED)}}}), None))  # fmt: skip
+    monkeypatch.setattr(windows_audit, "run", lambda *a, **k: (_ for _ in ()).throw(ExecutorError("winrm refused")))
+    host = Host(name="dc1", host_id="dc1", fqdn=None, addresses=("192.0.2.9",), groups=(), asset_class="unknown",
+                connection="psrp", audit_user="posture-audit", audit_password=True)  # fmt: skip
+    _, _, rows, ingested = windows_config.scan_windows_config(ServiceContext.from_env(), None, (host,), "t")
+    assert rows[0]["status"] == "partial" and "the audit run failed (winrm refused)" in rows[0]["detail"]
+    assert "registry checks" in rows[0]["detail"] and "hardeningkitty" in ingested
+
+
+def test_runs_keep_whole_collector_answers():
+    from src.posture.executors.runner import MAX_OUTPUT_CHARS
+    from src.posture.executors.settings import run_envvars
+
+    env = run_envvars(Path("/k"), None)
+    assert int(env["MAX_EVENT_RES"]) > MAX_OUTPUT_CHARS, "ansible-runner empties results above MAX_EVENT_RES"

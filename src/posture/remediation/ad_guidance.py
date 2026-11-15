@@ -1,8 +1,9 @@
 """Active Directory remediation guidance (plan §10.7): for each open `active_directory` finding,
 what to change and an example command for an administrator to review and run. Guidance only:
 posture never writes to the directory, and nothing here contacts a host. Account names come from
-the findings store (validated when the scan was ingested) and are quoted for PowerShell's
-single-quoted strings, so a name cannot end the string it sits in.
+the findings store (only findings of posture's own AD scanner) and are quoted for PowerShell's
+single-quoted strings: every character PowerShell takes as a single quote (' and the typographic
+U+2018, U+2019, U+201A, U+201B) is doubled, so a name cannot end the string it sits in.
 """
 
 from __future__ import annotations
@@ -55,9 +56,15 @@ GUIDANCE: dict[str, tuple[str, str | None]] = {
 }  # fmt: skip
 
 
+SINGLE_QUOTES = ("'", "\u2018", "\u2019", "\u201a", "\u201b")  # PowerShell's IsSingleQuote set
+
+
 def quoted(text: str) -> str:
-    """A PowerShell single-quoted string: a quote inside is doubled, so it cannot end the string."""
-    return "'" + text.replace("'", "''") + "'"
+    """A PowerShell single-quoted string: every single-quote character inside is doubled, so none
+    can end the string."""
+    for mark in SINGLE_QUOTES:
+        text = text.replace(mark, mark * 2)
+    return "'" + text + "'"
 
 
 def _item(finding: dict[str, Any]) -> dict[str, Any] | None:
@@ -83,6 +90,6 @@ def _item(finding: dict[str, Any]) -> dict[str, Any] | None:
 def guidance(ctx: ServiceContext, hosts: tuple[str, ...] = (), severities: tuple[str, ...] = ()) -> dict[str, Any]:
     """Guidance for the open AD findings (of these `ad:<domain>` hosts and severities), most severe first."""
     result = findings_query(ctx, make_filters(hosts=hosts, layers=("active_directory",), severities=severities,
-                                              limit=MAX_ITEMS))  # fmt: skip
+                                              scanner="posture-ad", limit=MAX_ITEMS))  # fmt: skip
     items = [item for item in map(_item, result["findings"]) if item]
     return {"total": result["total"], "returned": len(items), "items": items, "note": NOTE}
