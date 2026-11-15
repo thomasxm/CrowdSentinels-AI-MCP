@@ -1,0 +1,86 @@
+---
+# Read-only. Runs fixed inspection commands on each in-scope POSIX host
+# and returns their output to the controller through the run's events (`collect: <name>` tasks);
+# nothing is written on the host and nothing is installed. Analysis happens on the controller
+# (src/posture/scanners/integrity.py). Host data is untrusted: it reaches a command only as one
+# argv item after `--`, one path per command, never through a shell or as an option.
+- name: Posture integrity and hardening collection (POSIX)
+  hosts: all
+  gather_facts: false
+  pre_tasks:
+    - name: Posture scope pin
+      ansible.builtin.import_tasks: scope_pin.yml
+  tasks:
+    - name: Which package manager owns this host
+      ansible.builtin.stat:
+        path: "{{ item }}"
+        get_checksum: false
+        get_mime: false
+        get_attributes: false
+      loop: [/var/lib/dpkg/status, /usr/bin/rpm]
+      register: posture_pm
+
+    - name: "collect: package_manager"
+      ansible.builtin.debug:
+        msg: "{{ 'dpkg' if posture_pm.results[0].stat.exists else ('rpm' if posture_pm.results[1].stat.exists else 'none') }}"
+
+    - name: "collect: suid"
+      ansible.builtin.command:
+        argv: [find, /, -xdev, "(", -perm, "-4000", -o, -perm, "-2000", ")", -type, f, -print]
+      register: posture_suid
+      changed_when: false
+      failed_when: false
+      timeout: "{{ posture_collect_timeout | int }}"
+
+    - name: "collect: owners"
+      vars:
+        found: "{{ (posture_suid.stdout_lines | select('match', '^/') | sort | list)[: posture_collect_max_paths | int] }}"
+        # merged /usr: Debian's package database may record /bin/x for /usr/bin/x
+        aliases: "{{ found | map('regex_replace', '^/usr/(bin|sbin|lib|lib32|lib64)/', '/\\1/') | list }}"
+      ansible.builtin.command:
+        argv: "{{ ['dpkg-query', '-S', '--', item] if posture_pm.results[0].stat.exists else ['rpm', '-qf', '--', item] }}"
+      loop: "{{ (found + aliases) | unique if posture_pm.results[0].stat.exists else found }}"
+      when: posture_pm.results | selectattr('stat.exists') | list | length > 0
+      changed_when: false
+      failed_when: false
+      timeout: 30
+
+    - name: "collect: verify"
+      ansible.builtin.command:
+        argv: "{{ ['dpkg', '--verify'] if posture_pm.results[0].stat.exists else ['rpm', '-Va', '--nomtime'] }}"
+      when: posture_pm.results | selectattr('stat.exists') | list | length > 0
+      changed_when: false
+      failed_when: false
+      timeout: "{{ posture_collect_timeout | int }}"
+
+    - name: "collect: world_writable"
+      ansible.builtin.command:
+        argv: [find, /, -xdev, -type, d, -perm, "-0002", "!", -perm, "-1000", -print]
+      changed_when: false
+      failed_when: false
+      timeout: "{{ posture_collect_timeout | int }}"
+
+    - name: Find package source definitions
+      ansible.builtin.find:
+        paths: [/etc/apt/sources.list.d, /etc/yum.repos.d]
+        patterns: ["*.list", "*.sources", "*.repo"]
+        file_type: file
+      register: posture_repo_files
+
+    - name: "collect: repo_count"
+      ansible.builtin.debug:
+        msg: "{{ posture_repo_files.files | length }} {{ posture_repo_files.files | selectattr('size', 'gt', 1048576) | list | length }}"
+
+    - name: "collect: repos"
+      ansible.builtin.slurp:
+        src: "{{ item }}"
+      loop: >-
+        {{ (posture_repo_files.files | selectattr('size', 'le', 1048576) | map(attribute='path') | sort | list)[:200]
+           + ['/etc/apt/sources.list', '/etc/dnf/dnf.conf', '/etc/yum.conf'] }}
+      failed_when: false
+
+    - name: "collect: mac"
+      ansible.builtin.slurp:
+        src: "{{ item }}"
+      loop: [/sys/module/apparmor/parameters/enabled, /sys/fs/selinux/enforce]
+      failed_when: false

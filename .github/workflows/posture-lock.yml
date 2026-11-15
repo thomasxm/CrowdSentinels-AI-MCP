@@ -1,0 +1,32 @@
+name: Posture lockfile drift
+
+# Weekly: is src/posture/setup/lock.yaml still what each pinned upstream release publishes (and the
+# execution environment's base image tag still at its pinned digest)? A failure means "regenerate
+# the lockfile" (`uv run python scripts/posture/update_lock.py`), not a broken build: pull requests
+# run this check only when they change the lockfile (ci.yml).
+on:
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  lock-drift:
+    name: Posture lockfile matches upstream
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v4
+
+      - name: Clone detection-rules
+        # required by hatchling build (pyproject force-include), as in every other workflow
+        run: git clone --depth 1 https://github.com/elastic/detection-rules.git detection-rules
+
+      - name: Install dependencies
+        run: uv sync --extra posture
+
+      - name: Re-derive and compare
+        run: uv run python scripts/posture/update_lock.py --check

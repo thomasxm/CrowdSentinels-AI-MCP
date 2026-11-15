@@ -1,0 +1,70 @@
+---
+# Lynis audit, as the scan identity, unprivileged (`--pentest`). Posture's pinned,
+# hash-verified Lynis archive (a run input, never an extra var) is copied into a private temporary
+# directory on the host, unpacked and run there with its report and log in that directory; the
+# report is fetched and the directory removed whatever happens. That directory, for the length of
+# the run, is the only change on the host.
+- name: Posture Lynis audit (unprivileged, temporary)
+  hosts: all
+  gather_facts: false
+  pre_tasks:
+    - name: Posture scope pin
+      ansible.builtin.import_tasks: scope_pin.yml
+  tasks:
+    - name: Lynis in a private temporary directory
+      block:
+        - name: Temporary directory
+          ansible.builtin.tempfile:
+            state: directory
+            prefix: posture-lynis.
+          register: posture_tmp
+
+        - name: Copy the verified archive
+          ansible.builtin.copy:
+            src: "{{ posture_run_dir }}/inputs/lynis.tar.gz"
+            dest: "{{ posture_tmp.path }}/lynis.tar.gz"
+            mode: "0600"
+
+        - name: Unpack
+          ansible.builtin.command:
+            argv: [tar, -xzf, lynis.tar.gz, --no-same-owner, --no-same-permissions]
+            chdir: "{{ posture_tmp.path }}"
+          environment: {PATH: /usr/bin:/bin}
+          changed_when: false
+
+        - name: "collect: audit"
+          timeout: 1200
+          ansible.builtin.command:
+            argv:
+              - sh
+              - ./lynis
+              - audit
+              - system
+              - --pentest
+              - --quick
+              - --no-colors
+              - --report-file
+              - "{{ posture_tmp.path }}/report.dat"
+              - --log-file
+              - "{{ posture_tmp.path }}/lynis.log"
+            chdir: "{{ posture_tmp.path }}/{{ posture_collect_lynis_root }}"
+          environment: {PATH: /usr/bin:/bin:/usr/sbin:/sbin, LANG: C, LC_ALL: C}
+          changed_when: false
+          failed_when: false
+          register: posture_audit
+
+        # registered as `collect: fetch`: a failed fetch leaves what arrived unused
+        - name: "collect: fetch"
+          timeout: 120
+          ansible.builtin.fetch:
+            src: "{{ posture_tmp.path }}/report.dat"
+            dest: "{{ posture_run_dir }}/collected/{{ inventory_hostname }}/report.dat"
+            flat: true
+            validate_checksum: true
+          ignore_errors: true  # noqa: ignore-errors (a failed fetch must stay visible: see above) # keeps `failed` (failed_when: false would clear it)
+      always:
+        - name: Remove the temporary directory
+          ansible.builtin.file:
+            path: "{{ posture_tmp.path }}"
+            state: absent
+          when: posture_tmp.path is defined

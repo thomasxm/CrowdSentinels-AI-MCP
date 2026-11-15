@@ -1,0 +1,28 @@
+---
+# FreeBSD OS identity and installed packages (src/posture/scanners/freebsd_os.py), read-only, as
+# the scan identity. FreeBSD ships no Python: one `raw` command run by /bin/sh (whatever the
+# account's login shell), no module, nothing copied to the host. Labelled lines, so a command
+# that prints nothing (freebsd-version -k inside a jail) cannot shift the others:
+# `freebsd-version` gives the installed kernel, the running kernel and the userland
+# (14.4-RELEASE-p3); `security.jail.jailed` says whether the kernel is this host's at all.
+# `pkg query` reads the local package database; when pkg itself is not installed there are no
+# packages (the bootstrapper /usr/sbin/pkg is never run: it would try to fetch pkg), and a
+# database pkg cannot read is reported as such, never as "no packages". Nothing is written.
+- name: Posture FreeBSD OS inventory (read-only)
+  hosts: all
+  gather_facts: false
+  pre_tasks:
+    - name: Posture scope pin
+      ansible.builtin.import_tasks: scope_pin.yml
+  tasks:
+    - name: "collect: freebsd"
+      ansible.builtin.raw: >-
+        echo ---POSTURE-FREEBSD---; echo "os=$(uname -s)"; echo "arch=$(uname -m)";
+        echo "jailed=$(sysctl -n security.jail.jailed 2>/dev/null)";
+        echo "kernel=$(freebsd-version -k 2>/dev/null)"; echo "running=$(freebsd-version -r 2>/dev/null)";
+        echo "userland=$(freebsd-version -u 2>/dev/null)";
+        if [ -x /usr/local/sbin/pkg ]; then echo ---PKG---; /usr/local/sbin/pkg query '%n %v' || echo ---PKG-FAILED---;
+        else echo ---NOPKG---; fi
+      args:
+        executable: /bin/sh
+      changed_when: false

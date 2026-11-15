@@ -1,0 +1,10 @@
+# gitleaks (pre-commit, and anywhere it runs from the repository root): the default rules, plus
+# .secrets.baseline allowlisted. That file holds detect-secrets' SHA-1 hashes of reviewed false
+# positives (lockfile SHA-256 pins, field names, test placeholders), never a secret; its hashes
+# look like API keys to the generic rule.
+[extend]
+useDefault = true
+
+[allowlist]
+description = "detect-secrets baseline: hashes of reviewed false positives"
+paths = ['''^\.secrets\.baseline$''']

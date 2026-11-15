@@ -1,0 +1,337 @@
+"""P3: the `config` layer, OpenSCAP benchmark verdicts (src/posture/benchmark.py,
+src/posture/scanners/benchmark.py, collect_openscap.yml). Progress lines and rule metadata
+below follow the shape `oscap` 1.3 and SCAP Security Guide content for Rocky 9 produced live
+(2026-11-14): 295 selected rules, 6 failing as root, 8 without root."""
+
+from __future__ import annotations
+
+import hashlib
+
+import pytest
+import yaml
+
+from src.posture import benchmark as layer
+from src.posture.scanners import benchmark
+
+PROFILE = "xccdf_org.ssgproject.content_profile_cis_server_l1"
+DS_PATH = "/usr/share/xml/scap/ssg/content/ssg-rl9-ds.xml"
+RULE = benchmark.RULE_PREFIX
+DATASTREAM = f"""<?xml version="1.0" encoding="UTF-8"?>
+<ds:data-stream-collection xmlns:ds="http://scap.nist.gov/schema/scap/source/1.2">
+ <ds:component id="c">
+  <x:Benchmark xmlns:x="http://checklists.nist.gov/xccdf/1.2" id="xccdf_org.ssgproject.content_benchmark_RHEL-9">
+   <x:Rule id="{RULE}package_telnet-server_removed" severity="high">
+    <x:title>Uninstall telnet-server Package</x:title>
+    <x:reference href="https://www.cisecurity.org/benchmark/red_hat_linux/">2.1.15, enable_authselect</x:reference>
+    <x:reference href="http://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-53r4.pdf">CM-7(a), AC-7 (a),
+     CM-6.1(iv), ignore me please</x:reference>
+    <x:reference href="https://www.iso.org/standard/54534.html">A.12.1.2</x:reference>
+   </x:Rule>
+   <x:Rule id="{RULE}accounts_umask_etc_bashrc" severity="medium">
+    <x:title>Ensure the Default Bash Umask is Set Correctly</x:title>
+   </x:Rule>
+   <x:Rule id="{RULE}root_path_all_dirs" severity="bogus"><x:title>All Root PATH Entries Are Directories</x:title></x:Rule>
+   <x:Rule id="not_an_ssg_rule"><x:title>ignored</x:title></x:Rule>
+  </x:Benchmark>
+ </ds:component>
+</ds:data-stream-collection>
+"""
+SHA = hashlib.sha256(DATASTREAM.encode()).hexdigest()
+PROGRESS = "\n".join(
+    [
+        f"{RULE}package_telnet-server_removed:fail",
+        f"{RULE}accounts_umask_etc_bashrc:fail",
+        f"{RULE}root_path_all_dirs:pass",
+        f"{RULE}package_aide_installed:notapplicable",
+    ]
+)
+
+
+class TestParse:
+    def test_progress_lines(self):
+        verdicts, other = benchmark.parse_progress(PROGRESS + f"\nnoise\n{RULE}x:bogusresult\n{RULE}Bad:fail\n\n")
+        assert verdicts["package_telnet-server_removed"] == "fail" and len(verdicts) == 4
+        assert other == 3, "anything that is not a known verdict is counted, never taken"
+
+    def test_a_rule_listed_twice_keeps_the_worse_result_and_counts_as_stray(self):
+        verdicts, other = benchmark.parse_progress(f"{RULE}a_rule:fail\n{RULE}a_rule:pass\n{RULE}b_rule:pass")
+        assert verdicts == {"a_rule": "fail", "b_rule": "pass"} and other == 1
+
+    def test_datastream_index(self, tmp_path):
+        path = tmp_path / "ds.xml"
+        path.write_text(DATASTREAM)
+        index = benchmark.index_datastream(path)
+        assert sorted(index) == ["accounts_umask_etc_bashrc", "package_telnet-server_removed", "root_path_all_dirs"]
+        telnet = index["package_telnet-server_removed"]
+        assert telnet["severity"] == "high" and telnet["title"] == "Uninstall telnet-server Package"
+        assert telnet["refs"] == ["CIS 2.1.15", "NIST 800-53 CM-7(a)", "NIST 800-53 AC-7(a)", "NIST 800-53 CM-6.1(iv)"]
+        assert index["root_path_all_dirs"]["severity"] == "unknown", "only known severities"
+
+    @pytest.mark.parametrize(
+        ("content", "message"),
+        [
+            ('<?xml version="1.0"?><!DOCTYPE x [<!ENTITY a "aaaa">]><x>&a;</x>', "DTD"),
+            ("<not xml", "not XML"),
+            ('<x xmlns="http://checklists.nist.gov/xccdf/1.2"><Rule id="nope"/></x>', "no SCAP Security Guide rules"),
+        ],
+    )
+    def test_unusable_datastreams_are_refused(self, tmp_path, content, message):
+        path = tmp_path / "ds.xml"
+        path.write_text(content)
+        with pytest.raises(benchmark.BenchmarkError, match=message):
+            benchmark.index_datastream(path)
+
+    @pytest.mark.parametrize("encoding", ["utf-16", "utf-32"])
+    def test_a_dtd_hidden_by_another_encoding_is_refused(self, tmp_path, encoding):
+        hidden = f'<?xml version="1.0" encoding="{encoding}"?><!DOCTYPE x [<!ENTITY a "aaaa">]><x>&a;</x>'
+        path = tmp_path / "ds.xml"
+        path.write_bytes(hidden.encode(encoding))
+        with pytest.raises(benchmark.BenchmarkError, match="not UTF-8"):
+            benchmark.index_datastream(path)
+
+    def test_a_declared_single_byte_encoding_is_refused(self, tmp_path):
+        path = tmp_path / "ds.xml"
+        path.write_bytes(b'<?xml version="1.0" encoding="cp037"?>' + "<x/>".encode("cp037"))
+        with pytest.raises(benchmark.BenchmarkError, match="not UTF-8"):
+            benchmark.index_datastream(path)
+
+    def test_oversized_datastream_is_refused_before_reading(self, tmp_path, monkeypatch):
+        path = tmp_path / "ds.xml"
+        path.write_text(DATASTREAM)
+        monkeypatch.setattr(benchmark, "MAX_DATASTREAM_BYTES", 100)
+        with pytest.raises(benchmark.BenchmarkError, match="larger than"):
+            benchmark.index_datastream(path)
+
+    def test_findings_only_for_failures_with_fallback_metadata(self):
+        found = benchmark.findings({"a_rule": "fail", "b_rule": "pass"}, {}, "h1", "cis_server_l1", "low")
+        assert [(f["rule"]["id"], f["rule"]["severity"], f["confidence"]) for f in found] == [
+            ("a_rule", "unknown", "low")
+        ]
+        assert found[0]["rule"]["name"] == "a_rule", "the free-text title stays in `title` (untrusted)"
+
+
+def _out(stdout: str = "", rc: int | None = 0, msg: str = "", stderr: str = "", truncated: bool = False) -> dict:
+    return {"stdout": stdout, "stderr": stderr, "msg": msg, "rc": rc, "truncated": truncated}
+
+
+def _outputs(uid: str = "uid=1001", sudo_rc: int | None = 1, **override) -> dict:
+    found = {
+        "datastream": _out(msg=f"{DS_PATH} {SHA} {len(DATASTREAM)}"),
+        "uid": _out(msg=uid),
+        "profiles": _out(f"{PROFILE}:CIS Level 1 - Server"),
+        "profile": _out(msg=PROFILE),
+        "evaluate": _out(PROGRESS, rc=2),
+    }
+    if sudo_rc is not None:
+        found["sudo"] = _out(rc=sudo_rc)
+    return {**found, **override}
+
+
+class TestOrchestrator:
+    """scan_benchmark with a stand-in run (outputs and fetched files as the runner leaves them)."""
+
+    def _hosts(self, *names):
+        from src.posture.inventory.models import Host
+
+        return tuple(
+            Host(
+                name=n,
+                host_id=n,
+                fqdn=None,
+                addresses=("192.0.2.1",),
+                groups=(),
+                asset_class="unknown",
+                connection=None,
+            )
+            for n in names
+        )
+
+    def _run(self, monkeypatch, outputs: dict, fetched: tuple[str, ...] = (), unexpected=(), run: int = 1):
+        from src.posture.executors.runner import HostResult, RunOutcome
+        from src.posture.service import ServiceContext
+
+        ctx = ServiceContext.from_env()
+        run_id = f"20261114T00000{run}Z-0000abcd"
+        seen = {}
+
+        def fake_run(context, selection, playbook, hosts, actor, extravars):
+            assert playbook == "collect_openscap.yml"
+            seen.update(extravars)
+            for name in fetched:
+                folder = context.home.runs_dir / run_id / "collected" / name
+                folder.mkdir(parents=True, exist_ok=True)
+                (folder / "datastream.xml").write_text(DATASTREAM)
+            results = tuple(HostResult(n, "ok") for n in outputs)
+            return RunOutcome(run_id, playbook, "successful", 0, results, unexpected, outputs), None
+
+        monkeypatch.setattr(layer, "_recorded_run", fake_run)
+        summary, warning, rows, ingested = layer.scan_benchmark(ctx, None, self._hosts(*outputs), "tester")
+        assert not (ctx.home.runs_dir / run_id / "collected").exists(), "fetched content is removed"
+        return ctx, {r["host"]: r for r in rows}, ingested, warning, seen
+
+    def test_unprivileged_verdicts_are_low_confidence_and_partial(self, configured_home, monkeypatch):
+        ctx, rows, ingested, _, seen = self._run(monkeypatch, {"h1": _outputs()}, fetched=("h1",))
+        assert all(k.startswith("posture_collect") for k in seen), "the runner passes only posture_collect* inputs"
+        assert (
+            seen["posture_collect_oscap_known"] == [] and seen["posture_collect_oscap_profiles"][0] == "cis_server_l1"
+        )
+        row = rows["h1"]
+        assert row["status"] == "partial" and row["findings"] == {"config": 2}
+        assert f"NOPASSWD: /usr/bin/oscap xccdf eval --progress --profile {PROFILE} {DS_PATH}" in row["detail"]
+        assert ingested["openscap"]["counts"]["new"] == 2
+        assert (layer.index_dir(ctx) / f"{SHA}-v{layer.INDEX_VERSION}.json").is_file(), "indexed once, by checksum"
+
+    def test_root_via_exact_sudo_rule_is_complete_and_retires(self, configured_home, monkeypatch):
+        from src.posture.findings.store import Filters, FindingsStore
+
+        ctx, rows, _, _, _ = self._run(monkeypatch, {"h1": _outputs(sudo_rc=0)}, fetched=("h1",))
+        assert rows["h1"]["status"] == "scanned" and "NOPASSWD" not in rows["h1"]["detail"]
+        progress = PROGRESS.replace("accounts_umask_etc_bashrc:fail", "accounts_umask_etc_bashrc:pass")
+        _, rows, ingested, _, seen = self._run(
+            monkeypatch, {"h1": _outputs(uid="uid=0", sudo_rc=None, evaluate=_out(progress, rc=2))}, run=2
+        )
+        assert seen["posture_collect_oscap_known"] == [SHA], "known content is not fetched again"
+        assert rows["h1"]["status"] == "scanned" and ingested["openscap"]["counts"]["fixed"] == 1
+        open_ = FindingsStore(ctx.home.findings_db).query("default", Filters(hosts=("h1",), layers=("config",)))
+        (finding,) = open_["findings"]
+        assert finding["rule"]["severity"] == "high" and "CIS 2.1.15" in finding["posture"]["control_refs"]
+
+    def test_unjudged_rules_or_truncated_output_make_it_partial(self, configured_home, monkeypatch):
+        progress = PROGRESS.replace("root_path_all_dirs:pass", "root_path_all_dirs:error")
+        _, rows, _, _, _ = self._run(
+            monkeypatch,
+            {
+                "unjudged": _outputs(sudo_rc=0, evaluate=_out(progress, rc=2)),
+                "truncated": _outputs(sudo_rc=0, evaluate=_out(PROGRESS, rc=2, truncated=True)),
+            },
+            fetched=("unjudged",),
+        )
+        assert (
+            rows["unjudged"]["status"] == "partial" and "not judged: root_path_all_dirs" in rows["unjudged"]["detail"]
+        )
+        assert rows["truncated"]["status"] == "partial"
+
+    @pytest.mark.parametrize(
+        ("override", "status", "detail"),
+        [
+            ({"datastream": _out(msg=" - 0")}, "not_run", "no SCAP Security Guide content"),
+            ({"datastream": _out(msg="/etc/shadow abc 1")}, "not_run", "no SCAP Security Guide content"),
+            ({"profile": None}, "not_run", "no OpenSCAP scanner"),
+            ({"profile": _out(msg="")}, "not_run", "offers none of benchmarks.profiles"),
+            ({"evaluate": _out("", rc=1, stderr="x\nroot ALL=(ALL) ALL")}, "failed", "oscap exited 1: an error"),
+            ({"evaluate": _out("", rc=124)}, "failed", "oscap exited 124: timed out"),
+            ({"datastream": _out(msg=f"{DS_PATH}/../../../etc/x {SHA} 1")}, "not_run", "no SCAP Security Guide"),
+            ({"datastream": _out(msg=f"{DS_PATH}\nscan\tALL=(ALL)\tALL {SHA} 1")}, "not_run", "no SCAP Security"),
+            ({"evaluate": _out("garbage\n", rc=0)}, "failed", "no verdicts"),
+        ],
+    )
+    def test_hosts_that_cannot_be_evaluated_claim_nothing(self, configured_home, monkeypatch, override, status, detail):
+        outputs = {k: v for k, v in {**_outputs(sudo_rc=0), **override}.items() if v is not None}
+        _, rows, ingested, _, _ = self._run(monkeypatch, {"h1": outputs})
+        assert rows["h1"]["status"] == status and detail in rows["h1"]["detail"] and ingested == {}
+        assert "ALL=(ALL)" not in rows["h1"]["detail"], "host output is never echoed"
+
+    def test_content_that_does_not_match_its_checksum_is_not_indexed(self, configured_home, monkeypatch):
+        bad = _outputs(sudo_rc=0, datastream=_out(msg=f"{DS_PATH} {'0' * 64} 10"))
+        ctx, rows, ingested, _, _ = self._run(monkeypatch, {"h1": bad}, fetched=("h1",))
+        assert "does not match the checksum" in rows["h1"]["detail"] and not list(layer.index_dir(ctx).glob("*"))
+        assert ingested["openscap"]["counts"]["new"] == 2, "verdicts stand; titles unknown"
+
+    def test_sudo_that_wants_a_password_falls_back_to_unprivileged(self, configured_home, monkeypatch):
+        outputs = _outputs(
+            sudo_rc=0,
+            evaluate=_out("", rc=1, stderr="sudo: a password is required"),
+            evaluate_unprivileged=_out(PROGRESS, rc=2),
+        )
+        _, rows, ingested, _, _ = self._run(monkeypatch, {"h1": outputs})
+        assert rows["h1"]["status"] == "partial" and "run without root" in rows["h1"]["detail"]
+        assert ingested["openscap"]["counts"]["new"] == 2
+
+    def test_a_complete_run_under_another_profile_retires_what_it_does_not_evaluate(self, configured_home, monkeypatch):
+        from src.posture.findings.store import Filters, FindingsStore
+
+        ctx, *_ = self._run(monkeypatch, {"h1": _outputs(sudo_rc=0)}, fetched=("h1",))
+        other = "xccdf_org.ssgproject.content_profile_standard"
+        progress = f"{RULE}package_telnet-server_removed:fail"
+        _, _, ingested, _, _ = self._run(
+            monkeypatch, {"h1": _outputs(sudo_rc=0, profile=_out(msg=other), evaluate=_out(progress, rc=2))}, run=2
+        )
+        assert ingested["openscap"]["counts"]["fixed"] == 1
+        (finding,) = FindingsStore(ctx.home.findings_db).query("default", Filters(hosts=("h1",)))["findings"]
+        assert finding["rule"]["ruleset"] == "standard" and finding["posture"]["conflict"] is False
+
+    def test_an_index_that_cannot_be_cached_is_still_used(self, configured_home, monkeypatch):
+        def broken(*_a, **_k):
+            raise OSError("disk full")
+
+        monkeypatch.setattr(layer, "atomic_write", broken)
+        _, rows, ingested, _, _ = self._run(monkeypatch, {"h1": _outputs(sudo_rc=0)}, fetched=("h1",))
+        assert "not cached (OSError)" in rows["h1"]["detail"] and ingested["openscap"]["counts"]["new"] == 2
+
+    def test_a_run_that_left_its_selection_is_not_used(self, configured_home, monkeypatch):
+        _, rows, ingested, warning, _ = self._run(monkeypatch, {"h1": _outputs()}, unexpected=("intruder",))
+        assert "outside the selection" in warning and ingested == {} and rows == {}
+
+
+def test_the_playbook_writes_nothing_and_uses_only_the_exact_sudo_command():
+    from src.posture.executors.runner import BUILTIN_PLAYBOOKS, PLAYBOOK_DIR
+
+    text = (PLAYBOOK_DIR / "collect_openscap.yml").read_text()
+    play = yaml.safe_load(text)[0]
+    (block,) = [t for t in play["tasks"] if "block" in t]
+    tasks = play["tasks"] + block["block"]
+    modules = {key for task in tasks for key in task if key.startswith("ansible.")}
+    assert "collect_openscap.yml" in BUILTIN_PLAYBOOKS and "import_tasks: scope_pin.yml" in text
+    assert modules == {
+        "ansible.builtin.setup", "ansible.builtin.stat", "ansible.builtin.debug",
+        "ansible.builtin.command", "ansible.builtin.fetch",
+    }  # fmt: skip
+    assert "become" not in yaml.safe_dump(play).replace("never privilege", "") and "--results" not in text
+    argv = {t["name"]: t["ansible.builtin.command"]["argv"] for t in block["block"] if "ansible.builtin.command" in t}
+    oscap = block["vars"]["posture_oscap_argv"]
+    assert oscap[:5] == ["/usr/bin/oscap", "xccdf", "eval", "--progress", "--profile"] and len(oscap) == 7
+    # the command sudo is asked about is exactly the one run under sudo
+    assert argv["collect: sudo"] == "{{ ['sudo', '-n', '-l'] + posture_oscap_argv }}"
+    assert argv["collect: evaluate"].endswith(
+        "(['sudo', '-n'] if (posture_sudo.rc | default(1)) == 0 else []) + posture_oscap_argv }}"
+    )
+    assert "sudo" not in argv["collect: evaluate_unprivileged"]
+    # the host's datastream path is checked before anything uses it
+    assert block["when"][0] == (
+        "posture_datastream.msg.split(' ')[0] is match('^/usr/share/xml/scap/ssg/content/ssg-[a-z0-9]{1,40}-ds[.]xml$')"
+    )
+    # YAML block and plain scalars keep a backslash literally, so a regex escape there never matches (seen live)
+    assert chr(92) not in text
+
+
+def test_runner_keeps_falsy_native_values():
+    from src.posture.executors.runner import _output
+
+    assert _output({"msg": 0})["msg"] == "0" and _output({})["msg"] == ""
+
+
+def test_profiles_config_is_validated():
+    from pydantic import ValidationError
+
+    from src.posture.config.models import BenchmarkConfig
+
+    assert BenchmarkConfig().profiles[0] == "cis_server_l1"
+    for bad in (("CIS",), ("x" * 51,), ("a b",), ()):
+        with pytest.raises(ValidationError):
+            BenchmarkConfig(profiles=bad)
+
+
+def test_scan_dispatches_the_config_layer(configured_home, monkeypatch):
+    from src.posture import scanning
+    from src.posture.service import ServiceContext
+
+    called = {}
+
+    def fake(context, selection, hosts, actor):
+        called["hosts"] = [h.name for h in hosts]
+        return {"run_id": "r"}, None, [{"host": "web01.corp.example", "layer": "config", "status": "scanned"}], {}
+
+    monkeypatch.setattr(layer, "scan_benchmark", fake)
+    monkeypatch.setattr(scanning, "_vulndb", lambda c: pytest.fail("the config layer needs no vulnerability data"))
+    result = scanning.scan(ServiceContext.from_env(), "group:linux", "t", layers=("config",))
+    assert result["layers"] == ["config"] and called["hosts"] == ["web01.corp.example"]

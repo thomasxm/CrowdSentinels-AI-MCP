@@ -1,0 +1,270 @@
+"""`crowdsentinel posture remediate ...`. Approval is a person's: on the CLI they
+type the plan's SHA-256 (or sign with their approver key); an AI client over MCP asks for
+approval and the person signs the request with `posture approvals sign` or ssh-keygen
+(src/posture/approval_gate.py, src/posture/cli_approvals.py)."""
+
+from __future__ import annotations
+
+import argparse
+from typing import Any
+
+from src.posture.output_remediation import printable  # one escape for every display (re-exported)
+
+SEVERITIES = ["critical", "high", "medium", "low", "unknown"]
+
+
+def _commands() -> Any:
+    from src.posture.remediation import commands  # imported only when used
+
+    return commands
+
+
+def register(commands: Any, output_parent: argparse.ArgumentParser) -> None:
+    remediate = commands.add_parser("remediate", help="Plan, approve and apply remediation (patching)")
+    sub = remediate.add_subparsers(
+        dest="remediate_command", metavar="{plan,list,show,status,guidance,approve,reject,apply,verify,rollback}"
+    )
+    from src.posture.cli import _print_help
+
+    remediate.set_defaults(func=_print_help(remediate))
+    plan = sub.add_parser(
+        "plan", parents=[output_parent], help="Plan package fixes for findings (check mode: nothing is installed)"
+    )
+    plan.add_argument("selector", help="all | group:<name> | host:<name>")
+    plan.add_argument(
+        "--layer",
+        choices=["os_packages", "config"],
+        default="os_packages",
+        help="os_packages (package updates, default) or config (fix failed OpenSCAP rules with the host's bash fixes)",
+    )
+    plan.add_argument("--kev", action="store_true", help="only findings in CISA KEV")
+    plan.add_argument("--decision", action="append", default=[], metavar="SSVC", help="act | attend | track* | track")
+    plan.add_argument("--due-within", type=int, metavar="DAYS", help="only findings due within DAYS")
+    plan.add_argument("--severity", action="append", default=[], choices=SEVERITIES, help="(repeatable)")
+    plan.add_argument("--finding", action="append", default=[], metavar="FINGERPRINT", help="(repeatable; >= 12 chars)")
+    plan.add_argument("--ack-hold", action="append", default=[], metavar="INVESTIGATION_ID", help="as for check-access")
+    plan.add_argument("--hold-grant", metavar="GRANT_ID", help="as for check-access")
+    plan.set_defaults(func=_cmd_plan)
+    listing = sub.add_parser("list", parents=[output_parent], help="Stored plans and their approval state")
+    listing.set_defaults(func=_cmd_list)
+    show = sub.add_parser("show", parents=[output_parent], help="One plan in full, with its SHA-256")
+    show.add_argument("plan_id")
+    show.add_argument("--script", metavar="HOST", help="print a configuration plan's script for HOST, line-numbered")
+    show.set_defaults(func=_cmd_show)
+    approve = sub.add_parser("approve", parents=[output_parent], help="Approve exactly this plan (by its SHA-256)")
+    approve.add_argument("plan_id")
+    approve.add_argument("--sha256", required=True, help="the plan's SHA-256, as `remediate show` prints it")
+    approve.add_argument("--key", help="your approver key (private key, or its .pub with ssh-agent / a FIDO key)")
+    approve.set_defaults(func=_cmd_approve)
+    reject = sub.add_parser("reject", parents=[output_parent], help="Reject a plan (it can never be applied)")
+    reject.add_argument("plan_id")
+    reject.add_argument("--reason", required=True)
+    reject.set_defaults(func=_cmd_reject)
+    guidance = sub.add_parser(
+        "guidance",
+        parents=[output_parent],
+        help="Active Directory fixes to review and run yourself (posture never writes AD)",
+    )
+    guidance.add_argument(
+        "--host", action="append", default=[], metavar="ad:DOMAIN", help="(repeatable) e.g. ad:corp.example"
+    )
+    guidance.add_argument("--severity", action="append", default=[], choices=SEVERITIES, help="(repeatable)")
+    guidance.set_defaults(func=_cmd_guidance)
+    status = sub.add_parser(
+        "status", parents=[output_parent], help="A plan's state and, once applied, each host's outcome"
+    )
+    status.add_argument("plan_id")
+    status.set_defaults(func=_cmd_status)
+    apply = sub.add_parser("apply", parents=[output_parent], help="Apply an approved plan (changes the hosts)")
+    apply.add_argument("plan_id")
+    apply.set_defaults(func=_cmd_apply)
+    verify = sub.add_parser("verify", parents=[output_parent], help="Rescan an applied plan's hosts; what it fixed")
+    verify.add_argument("plan_id")
+    verify.set_defaults(func=_cmd_verify)
+    rollback = sub.add_parser(
+        "rollback", parents=[output_parent], help="Plan putting an applied plan's packages back (needs approval)"
+    )
+    rollback.add_argument("plan_id")
+    rollback.set_defaults(func=_cmd_rollback)
+
+
+def _criteria(args: argparse.Namespace) -> Any:
+    from src.posture.errors import PostureError
+    from src.posture.remediation.planner import Criteria
+
+    short = [f for f in args.finding if len(f) < 12 or not all(c in "0123456789abcdef" for c in f)]
+    if short:
+        raise PostureError(f"--finding takes a fingerprint or a prefix of at least 12 hex characters: {short[0]!r}")
+    if args.due_within is not None and args.due_within < 0:
+        raise PostureError("--due-within takes a number of days (0 or more)")
+    return Criteria(
+        kev_only=args.kev,
+        decisions=tuple(d.lower() for d in args.decision),
+        due_within_days=args.due_within,
+        severities=tuple(dict.fromkeys(args.severity)),
+        fingerprints=tuple(dict.fromkeys(args.finding)),
+    )
+
+
+def _cmd_plan(args: argparse.Namespace) -> int:
+    from src.posture.cli import _actor, _run
+
+    actor = _actor()
+
+    def action(_svc: Any, ctx: Any) -> dict[str, Any]:
+        from src.posture.cli import _acknowledged
+
+        held = _acknowledged(ctx, args, actor)
+        return _commands().plan(ctx, args.selector, actor, _criteria(args), held, args.layer)
+
+    return _run(args, "remediate_plan", action, _has_ready_host)
+
+
+def _has_ready_host(data: dict[str, Any]) -> bool:
+    return any(h["status"] == "ready" for h in (data.get("plan") or {}).get("hosts", []))
+
+
+def _cmd_list(args: argparse.Namespace) -> int:
+    from src.posture.cli import _run
+
+    return _run(args, "remediate_list", lambda _svc, ctx: _commands().list_plans(ctx), lambda data: True)
+
+
+def numbered(script: str) -> str:
+    """A script as a person should read it: numbered lines, anything not printable escaped."""
+    lines = script.split("\n")
+    width = len(str(len(lines)))
+    return "\n".join(f"{n:>{width}}  {printable(line)}" for n, line in enumerate(lines, 1))
+
+
+def _scripts(document: dict[str, Any], only: str | None = None) -> str:
+    parts = []
+    for entry in document["hosts"]:
+        if entry.get("script") and (only is None or entry["name"] == only):
+            head = printable(f"=== {entry['name']}: {len(entry['script'].splitlines())} lines, "
+                             f"sha256 {entry['script_sha256']}")  # fmt: skip
+            parts.append(f"{head}\n{numbered(entry['script'])}")
+    return "\n\n".join(parts)
+
+
+def _cmd_show_script(args: argparse.Namespace) -> int:
+    import sys
+
+    from src.posture.cli import EXIT_OK, EXIT_USAGE
+    from src.posture.errors import PostureError
+    from src.posture.remediation import plans
+    from src.posture.service import ServiceContext
+
+    try:
+        document, _ = plans.load(ServiceContext.from_env().home, args.plan_id)
+    except PostureError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+    text = _scripts(document, args.script)
+    if not text:
+        print(f"Error: plan {args.plan_id} has no script for {args.script}", file=sys.stderr)
+        return EXIT_USAGE
+    print(text)
+    return EXIT_OK
+
+
+def _cmd_show(args: argparse.Namespace) -> int:
+    if args.script:
+        return _cmd_show_script(args)
+    from src.posture.cli import _run
+
+    return _run(args, "remediate_show", lambda _svc, ctx: _commands().show(ctx, args.plan_id), lambda data: True)
+
+
+def _confirm_at_terminal(plan_id: str, sha256: str) -> None:
+    """Without approver keys, approval needs a person at an interactive terminal who retypes the
+    start of the hash: a script, a pipe or an MCP server cannot answer this prompt."""
+    import sys
+
+    from src.posture.errors import PostureError
+
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        raise PostureError(
+            "approval needs an interactive terminal (or remediation.approver_keys and --key): nothing approved"
+        )
+    typed = input(f"Approve {plan_id}? Type the first 12 characters of its SHA-256 to confirm: ").strip().lower()
+    if typed != sha256.strip().lower()[:12]:
+        raise PostureError("confirmation did not match: nothing approved")
+
+
+def _cmd_approve(args: argparse.Namespace) -> int:
+    from pathlib import Path
+
+    from src.posture.cli import _actor, _run
+
+    actor = _actor()
+
+    def action(_svc: Any, ctx: Any) -> dict[str, Any]:
+        import sys
+
+        from src.posture.remediation import plans
+
+        commands = _commands()
+        document, _ = plans.load(ctx.home, args.plan_id)
+        if document.get("kind") == "config":  # the approver sees exactly what will run as root
+            print(_scripts(document), file=sys.stderr)
+        if not commands.needs_key(ctx):
+            _confirm_at_terminal(args.plan_id, args.sha256)
+        key = Path(args.key).expanduser() if args.key else None
+        return commands.approve(ctx, args.plan_id, args.sha256, actor, key)
+
+    return _run(args, "remediate_decision", action, lambda data: data["state"] == "approved")
+
+
+def status(ctx: Any, plan_id: str) -> dict[str, Any]:
+    """A plan's state and apply outcome (the CLI's `remediate status`, MCP's `remediate_status`)."""
+    from src.posture.remediation.apply import applied
+
+    row = _commands().show(ctx, plan_id)
+    return {k: row[k] for k in ("plan_id", "state", "sha256", "ready_hosts")} | {"apply": applied(ctx, plan_id)}
+
+
+def _cmd_status(args: argparse.Namespace) -> int:
+    from src.posture.cli import _run
+
+    return _run(args, "remediate_status", lambda _svc, ctx: status(ctx, args.plan_id), lambda _data: True)
+
+
+def _cmd_guidance(args: argparse.Namespace) -> int:
+    from src.posture.cli import _run
+    from src.posture.remediation.ad_guidance import guidance
+
+    action = lambda _svc, ctx: guidance(ctx, tuple(args.host), tuple(args.severity))  # noqa: E731
+    return _run(args, "remediate_guidance", action, lambda _data: True)
+
+
+def _cmd_reject(args: argparse.Namespace) -> int:
+    from src.posture.cli import _actor, _run
+
+    actor = _actor()
+    action = lambda _svc, ctx: _commands().reject(ctx, args.plan_id, args.reason, actor)  # noqa: E731
+    return _run(args, "remediate_decision", action, lambda data: data["state"] == "rejected")
+
+
+def _cmd_apply(args: argparse.Namespace) -> int:
+    from src.posture.cli import _actor, _run
+
+    actor = _actor()
+    action = lambda _svc, ctx: _commands().apply(ctx, args.plan_id, actor)  # noqa: E731
+    return _run(args, "remediate_apply", action, lambda data: all(h["status"] == "applied" for h in data["hosts"]))
+
+
+def _cmd_verify(args: argparse.Namespace) -> int:
+    from src.posture.cli import _actor, _run
+
+    actor = _actor()
+    action = lambda _svc, ctx: _commands().verify(ctx, args.plan_id, actor)  # noqa: E731
+    return _run(args, "remediate_verify", action, lambda data: data["status"] == "verified")
+
+
+def _cmd_rollback(args: argparse.Namespace) -> int:
+    from src.posture.cli import _actor, _run
+
+    actor = _actor()
+    action = lambda _svc, ctx: _commands().rollback(ctx, args.plan_id, actor)  # noqa: E731
+    return _run(args, "remediate_plan", action, _has_ready_host)

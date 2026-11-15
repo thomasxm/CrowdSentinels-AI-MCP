@@ -1,0 +1,62 @@
+---
+# Kernel hardening inputs (kernel-hardening-checker runs on the controller): read-only,
+# as the scan identity. The running kernel's release, command line and version, the sysctl values
+# this identity can read, and the kernel build configuration (/boot/config-<release>, else
+# /proc/config.gz), fetched size-capped. Nothing is written on the host.
+- name: Posture kernel hardening inputs (read-only)
+  hosts: all
+  gather_facts: false
+  pre_tasks:
+    - name: Posture scope pin
+      ansible.builtin.import_tasks: scope_pin.yml
+  tasks:
+    - name: "collect: release"
+      ansible.builtin.command:
+        argv: [uname, -r]
+      changed_when: false
+      register: posture_release
+
+    - name: "collect: cmdline"
+      ansible.builtin.slurp:
+        src: /proc/cmdline
+
+    - name: "collect: version"
+      ansible.builtin.slurp:
+        src: /proc/version
+
+    - name: "collect: sysctl"
+      timeout: 60
+      ansible.builtin.command:
+        argv: [sysctl, -a]
+      environment:
+        LC_ALL: C
+        PATH: /usr/sbin:/usr/bin:/sbin:/bin # sysctl is in sbin, off a non-root user's PATH on Debian
+      changed_when: false
+      failed_when: false
+
+    - name: Kernel build configuration
+      ansible.builtin.stat:
+        path: "{{ item }}"
+        get_checksum: false
+      loop:
+        - "/boot/config-{{ posture_release.stdout | trim | regex_replace('[^A-Za-z0-9._+-]', '') }}"
+        - /proc/config.gz
+      register: posture_configs
+
+    - name: "collect: kconfig"
+      ansible.builtin.debug:
+        msg: "{{ (posture_configs.results | map(attribute='stat') | selectattr('exists') | selectattr('isreg')
+                 | selectattr('size', 'le', posture_collect_max_bytes | int) | map(attribute='path') | list + [''])[0] }}"
+      register: posture_kconfig
+
+    # registered as `collect: fetch`: a failed fetch (a checksum mismatch leaves the file behind)
+    # is visible to the controller, which then never uses what arrived
+    - name: "collect: fetch"
+      when: posture_kconfig.msg | length > 0
+      timeout: 120
+      ansible.builtin.fetch:
+        src: "{{ posture_kconfig.msg }}"
+        dest: "{{ posture_run_dir }}/collected/{{ inventory_hostname }}/{{ 'kconfig.gz' if posture_kconfig.msg.endswith('.gz') else 'kconfig' }}"
+        flat: true
+        validate_checksum: true
+      ignore_errors: true  # noqa: ignore-errors (a failed fetch must stay visible: see above) # keeps `failed` (failed_when: false would clear it)

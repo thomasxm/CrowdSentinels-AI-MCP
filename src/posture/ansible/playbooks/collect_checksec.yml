@@ -1,0 +1,101 @@
+---
+# Binary hardening inputs (checksec runs on the controller): read-only, as the scan
+# identity. The executables of running services (systemd's ExecStart) and the setuid/setgid files
+# in the system's binary directories; each a regular file the scan identity can read, under
+# posture_collect_max_bytes, at most posture_collect_max_files of them and posture_collect_budget_bytes
+# in all, fetched as numbered files. The raw listings are returned too (`collect: units|exec|setid`):
+# the controller derives the candidates itself and calls the host complete only if every one arrived.
+# Nothing is written on the host; nothing fetched is ever run (checksec only parses ELF headers).
+- name: Posture binary hardening inputs (read-only)
+  hosts: all
+  gather_facts: false
+  pre_tasks:
+    - name: Posture scope pin
+      ansible.builtin.import_tasks: scope_pin.yml
+  vars:
+    posture_path: /usr/bin:/bin:/usr/sbin:/sbin
+    posture_dirs: [/usr/bin, /usr/sbin, /usr/local/bin, /usr/local/sbin, /usr/libexec, /usr/lib, /opt, /bin, /sbin]
+    posture_unit_re: '^[A-Za-z0-9:_.@\\-]{1,200}[.]service$'
+    posture_path_re: '^/[A-Za-z0-9._+/-]{1,400}$'
+  tasks:
+    - name: "collect: units"
+      ansible.builtin.command:
+        argv: [systemctl, list-units, --type=service, --state=running, --plain, --no-legend, --no-pager]
+      environment: {PATH: "{{ posture_path }}", SYSTEMD_COLORS: "0"}
+      changed_when: false
+      failed_when: false
+      register: posture_units
+
+    - name: "collect: exec"
+      ansible.builtin.command:
+        argv: "{{ ['systemctl', 'show', '-p', 'ExecStart', '--value', '--'] + posture_unit_names }}"
+      environment: {PATH: "{{ posture_path }}", SYSTEMD_COLORS: "0"}
+      vars:
+        posture_unit_names: "{{ (posture_units.stdout_lines | default([]) | map('split') | map('first')
+                                 | select('match', posture_unit_re) | list)[:500] }}"
+      when: posture_unit_names | length > 0
+      changed_when: false
+      failed_when: false
+      register: posture_exec
+
+    - name: "collect: setid"
+      ansible.builtin.command:
+        argv: "{{ ['find'] + posture_dirs + ['-xdev', '-type', 'f', '-perm', '/6000', '-print'] }}"
+      environment: {PATH: "{{ posture_path }}"}
+      changed_when: false
+      failed_when: false
+      register: posture_setid
+
+    - name: Candidate files
+      ansible.builtin.set_fact:
+        posture_setid_files: "{{ posture_setid.stdout_lines | default([]) | select('match', posture_path_re) | list }}"
+        posture_candidates: "{{ ((posture_exec.stdout | default('') | regex_findall('path=(/[A-Za-z0-9._+/-]{1,400})'))
+                                 + (posture_setid.stdout_lines | default([]) | select('match', posture_path_re) | list))
+                                | unique | reject('search', '/[.][.]?(/|$)') | list }}"
+
+    # follow: a service started through a link (/usr/bin/python3) is checked as the file it runs
+    - name: Candidate details
+      ansible.builtin.stat:
+        path: "{{ item }}"
+        follow: true
+        get_checksum: false
+        get_mime: false
+      loop: "{{ posture_candidates[: posture_collect_max_files | int] }}"
+      register: posture_stats
+
+    - name: Files to fetch (each and in all within the limits)
+      ansible.builtin.set_fact:
+        posture_files: >-
+          {%- set ns = namespace(total=0, kept=[]) -%}
+          {%- for s in posture_stats.results | selectattr('stat.exists') | selectattr('stat.isreg')
+                | selectattr('stat.readable') | selectattr('stat.size', 'le', posture_collect_max_bytes | int)
+                | map(attribute='stat') -%}
+          {%- if ns.total + s.size <= posture_collect_budget_bytes | int -%}
+          {%- set ns.total = ns.total + s.size -%}
+          {%- set ns.kept = ns.kept + [{'path': s.path, 'size': s.size}] -%}
+          {%- endif -%}
+          {%- endfor -%}
+          {{ ns.kept }}
+
+    - name: "collect: files"
+      ansible.builtin.debug:
+        msg: "{{ posture_index }}|{{ 'setid' if item.path in posture_setid_files else 'service' }}|{{ item.size }}|{{ item.path }}"
+      loop: "{{ posture_files }}"
+      loop_control:
+        index_var: posture_index
+        label: "{{ item.path }}"
+
+    # registered as `collect: fetched`; ignore_errors (not failed_when) keeps each item's `failed`,
+    # and the controller uses only files whose fetch succeeded (a checksum mismatch leaves a file)
+    - name: "collect: fetched"
+      timeout: 120
+      ansible.builtin.fetch:
+        src: "{{ item.path }}"
+        dest: "{{ posture_run_dir }}/collected/{{ inventory_hostname }}/files/{{ posture_index }}"
+        flat: true
+        validate_checksum: true
+      loop: "{{ posture_files }}"
+      loop_control:
+        index_var: posture_index
+        label: "{{ item.path }}"
+      ignore_errors: true  # noqa: ignore-errors (a failed fetch must stay visible: see above)

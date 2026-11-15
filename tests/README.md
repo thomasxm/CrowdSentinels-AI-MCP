@@ -92,3 +92,11 @@ lint/typecheck/SAST/secrets/CodeQL/DAST duties.
    permitted-protocol behaviour, using the deterministic seed data.
 4. **New user-facing workflow** → extend the journey in
    `tests/e2e/test_analyst_journey.py` (or add a sibling journey).
+
+## Posture tests
+
+`tests/posture/` needs the posture extra: `uv sync --extra posture` (CI installs it). Without it
+the posture tests are not collected; on Python 3.10 they are skipped (posture needs ansible-core,
+which needs 3.11). They never see the machine's podman or docker unless marked
+`container_runtime`, so they behave the same on a laptop and on CI runners.
+

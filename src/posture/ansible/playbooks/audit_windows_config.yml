@@ -1,0 +1,112 @@
+---
+# Administrator-only Windows settings for HardeningKitty's lists (src/posture/windows_config.py,
+# src/posture/scanners/hk_admin.py), read as the host's audit identity (audit_identity.yml: an
+# administrator account over PSRP, only on hosts that name one). Read-only on the host's settings:
+# `secedit /export` (security options, user rights) and `auditpol /backup` write into a private
+# directory under the account's temporary directory, read back and removed at once; `net accounts`,
+# Get-LocalUser (the built-in Administrator and Guest), Get-MpPreference (ASR rules), Get-Service
+# (start types of the services the lists name) and the registry values only an administrator may
+# open (the same read as collect_windows_config.yml) only read. secedit appends to Windows' own
+# security log as it always does. Without an elevated token nothing is read and the controller
+# reports it. Nothing third-party runs on the host.
+- name: Posture Windows administrator settings (read-only)
+  hosts: all
+  gather_facts: false
+  pre_tasks:
+    - name: Posture scope pin
+      ansible.builtin.import_tasks: scope_pin.yml
+    - name: Posture audit identity
+      ansible.builtin.import_tasks: audit_identity.yml
+  tasks:
+    - name: "collect: admin"
+      ansible.windows.win_powershell:
+        parameters:
+          Services: "{{ posture_collect_services }}"
+          Queries: "{{ posture_collect_registry_queries }}"
+        script: |
+          param([Parameter(Mandatory = $true)][string]$Services, [Parameter(Mandatory = $true)][string]$Queries)
+          $ErrorActionPreference = 'Stop'
+          $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+          $elevated = ([Security.Principal.WindowsPrincipal]$identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+          $secedit = $null; $auditpol = $null; $values = @()
+          if ($elevated) {
+              $work = Join-Path ([IO.Path]::GetTempPath()) ('posture-' + [guid]::NewGuid().ToString('N'))
+              New-Item -ItemType Directory -Path $work | Out-Null
+              try {
+                  $inf = Join-Path $work 'security.inf'
+                  & secedit.exe /export /cfg $inf /areas SECURITYPOLICY USER_RIGHTS /quiet | Out-Null
+                  # plain .NET strings: the cmdlet's carry PSPath/PSProvider, which ConvertTo-Json expands (MBs)
+                  if (Test-Path $inf) { $secedit = [IO.File]::ReadAllText($inf, [Text.Encoding]::Unicode) }
+                  $csv = Join-Path $work 'audit.csv'
+                  & auditpol.exe /backup /file:$csv | Out-Null
+                  if (Test-Path $csv) { $auditpol = [IO.File]::ReadAllText($csv) }
+              } finally {
+                  Remove-Item -Path $work -Recurse -Force -ErrorAction SilentlyContinue
+              }
+              $queryDoc = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($Queries)) | ConvertFrom-Json
+              $hklm = [Microsoft.Win32.Registry]::LocalMachine
+              $limit = 4096
+              $values = foreach ($q in $queryDoc.q) {
+                  $s = 'nokey'; $k = $null; $v = $null
+                  try {
+                      $key = $hklm.OpenSubKey([string]$q.p, $false)
+                      if ($null -ne $key) {
+                          $s = 'missing'
+                          try {
+                              $raw = $key.GetValue([string]$q.i)
+                              if ($null -ne $raw) {
+                                  $s = 'value'; $k = [string]$key.GetValueKind([string]$q.i)
+                                  if ($raw -is [byte[]]) {
+                                      if ($raw.Length -gt $limit) { $s = 'truncated' } else { $v = [Convert]::ToBase64String($raw) }
+                                  } elseif ($raw -is [string[]]) {
+                                      $long = @($raw | Where-Object { $_.Length -gt $limit }).Count
+                                      if ($raw.Count -gt 256 -or $long) { $s = 'truncated' } else { $v = @($raw) }
+                                  } elseif ($raw -is [string]) {
+                                      if ($raw.Length -gt $limit) { $s = 'truncated' } else { $v = $raw }
+                                  } else { $v = $raw }
+                              }
+                          } finally { $key.Close() }
+                      }
+                  } catch [System.Security.SecurityException], [System.UnauthorizedAccessException] {
+                      $s = 'denied'
+                  } catch {
+                      $s = 'error'
+                  }
+                  [ordered]@{ p = [string]$q.p; i = [string]$q.i; s = $s; k = $k; v = $v }
+              }
+          }
+          $accounts = $null
+          $machineSid = $null
+          try {
+              $accounts = [ordered]@{}
+              foreach ($user in Get-LocalUser) {
+                  if (-not $machineSid) { $machineSid = $user.SID.AccountDomainSid.Value }
+                  $rid = $user.SID.Value.Split('-')[-1]
+                  if ($rid -eq '500' -or $rid -eq '501') { $accounts[$rid] = [ordered]@{ enabled = [bool]$user.Enabled; name = [string]$user.Name } }
+              }
+          } catch { $accounts = $null }
+          $asr = $null
+          try {
+              $mp = Get-MpPreference
+              $asr = [ordered]@{ ids = @($mp.AttackSurfaceReductionRules_Ids | ForEach-Object { [string]$_ });
+                                 actions = @($mp.AttackSurfaceReductionRules_Actions | ForEach-Object { [int]$_ }) }
+          } catch { $asr = $null }
+          $serviceStates = [ordered]@{}  # PowerShell names ignore case: never $services (the parameter)
+          foreach ($name in ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($Services)) | ConvertFrom-Json).s) {
+              $service = Get-Service -Name ([string]$name) -ErrorAction SilentlyContinue
+              if ($service) { $serviceStates[[string]$name] = [ordered]@{ type = [int]$service.ServiceType.value__; start = [string]$service.StartType } }
+          }
+          [ordered]@{
+              user       = [string]$identity.Name
+              elevated   = $elevated
+              domain_sid = if ($identity.User.AccountDomainSid) { $identity.User.AccountDomainSid.Value } else { $null }
+              machine_sid = $machineSid
+              secedit    = $secedit
+              auditpol   = $auditpol
+              net        = @(& net.exe accounts)
+              accounts   = $accounts
+              asr        = $asr
+              services   = $serviceStates
+              values     = @($values)
+          } | ConvertTo-Json -Compress -Depth 5
+      changed_when: false

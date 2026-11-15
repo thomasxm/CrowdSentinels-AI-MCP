@@ -1,0 +1,121 @@
+---
+# OpenSCAP benchmark evaluation. Uses the host's own OpenSCAP and SCAP
+# Security Guide content (distribution packages): the datastream for exactly this distribution
+# and version, and the first profile from posture's preference list the content offers.
+#
+# Nothing is written on the host: `oscap xccdf eval --progress` prints one `rule:result` line per
+# selected rule and writes no results file. Checks read files only root can read, so the
+# evaluation runs under `sudo -n` when the scan identity has a sudoers rule for exactly this
+# command (specific commands, never privilege escalation by Ansible); otherwise
+# unprivileged, and posture treats the verdicts as partial. `timeout` (coreutils) bounds it on
+# the host. The datastream (titles, severities, CIS/NIST references) is fetched only when posture
+# has not indexed that exact content (by sha256) before.
+- name: Posture OpenSCAP benchmark (POSIX)
+  hosts: all
+  gather_facts: false
+  pre_tasks:
+    - name: Posture scope pin
+      ansible.builtin.import_tasks: scope_pin.yml
+  tasks:
+    - name: Distribution facts only
+      ansible.builtin.setup:
+        gather_subset: [distribution]
+
+    - name: Candidate datastreams for this distribution and version (digits only from the host)
+      ansible.builtin.stat:
+        path: "/usr/share/xml/scap/ssg/content/{{ item }}"
+        checksum_algorithm: sha256
+        get_mime: false
+        get_attributes: false
+      loop: >-
+        {{ posture_collect_oscap_datastreams.get(ansible_facts['distribution'] | string, [])
+           | map('replace', '{major}', ansible_facts['distribution_major_version'] | string | regex_replace('[^0-9]', ''))
+           | map('replace', '{version}', ansible_facts['distribution_version'] | string | regex_replace('[^0-9]', ''))
+           | select('match', '^ssg-[a-z0-9]{1,40}-ds[.]xml$')
+           | list }}
+      register: posture_ds
+
+    - name: "collect: datastream"
+      ansible.builtin.debug:
+        msg: "{{ chosen.path | default('') }} {{ chosen.checksum | default('-') }} {{ chosen.size | default(0) }}"
+      vars:
+        chosen: "{{ (posture_ds.results | map(attribute='stat') | selectattr('exists') | selectattr('isreg') | list + [{}])[0] }}"
+      register: posture_datastream
+
+    - name: OpenSCAP scanner
+      ansible.builtin.stat:
+        path: /usr/bin/oscap
+        get_checksum: false
+      register: posture_oscap
+
+    - name: "collect: uid"
+      ansible.builtin.debug:
+        msg: "uid={{ ansible_facts['user_uid'] | default('') }}"
+
+    - name: Evaluate
+      when:
+        - posture_datastream.msg.split(' ')[0] is match('^/usr/share/xml/scap/ssg/content/ssg-[a-z0-9]{1,40}-ds[.]xml$')
+        - posture_oscap.stat.executable | default(false)
+      vars:
+        posture_ds_path: "{{ posture_datastream.msg.split(' ')[0] }}"
+        posture_ds_sha256: "{{ posture_datastream.msg.split(' ')[1] }}"
+        posture_ds_size: "{{ posture_datastream.msg.split(' ')[2] | int }}"
+        # the one command evaluated, and the one the sudoers rule names
+        posture_oscap_argv: ['/usr/bin/oscap', 'xccdf', 'eval', '--progress', '--profile', '{{ posture_profile.msg }}', '{{ posture_ds_path }}']
+        posture_timeout_argv: ['/usr/bin/timeout', '-k', '30', "{{ (posture_collect_timeout | int) - 60 }}"]
+      block:
+        - name: "collect: profiles"
+          ansible.builtin.command:
+            argv: [/usr/bin/oscap, info, --profiles, "{{ posture_ds_path }}"]
+          register: posture_profiles
+          changed_when: false
+          failed_when: false
+
+        - name: "collect: profile"
+          ansible.builtin.debug:
+            msg: >-
+              {{ (posture_collect_oscap_profiles
+                  | map('regex_replace', '^', 'xccdf_org.ssgproject.content_profile_')
+                  | select('in', (posture_profiles.stdout_lines | default([]) | map('regex_replace', ':.*$', '') | list))
+                  | list + [''])[0] }}
+          register: posture_profile
+
+        - name: "collect: sudo"
+          ansible.builtin.command:
+            argv: "{{ ['sudo', '-n', '-l'] + posture_oscap_argv }}"
+          when: posture_profile.msg | length > 0 and (ansible_facts['user_uid'] | default(-1) | int) != 0
+          register: posture_sudo
+          changed_when: false
+          failed_when: false
+
+        - name: "collect: evaluate"
+          ansible.builtin.command:
+            argv: "{{ posture_timeout_argv + (['sudo', '-n'] if (posture_sudo.rc | default(1)) == 0 else []) + posture_oscap_argv }}"
+          when: posture_profile.msg | length > 0
+          register: posture_evaluate
+          changed_when: false
+          failed_when: false
+          timeout: "{{ posture_collect_timeout | int }}"
+
+        - name: "collect: evaluate_unprivileged"
+          ansible.builtin.command:
+            argv: "{{ posture_timeout_argv + posture_oscap_argv }}"
+          when:
+            - posture_profile.msg | length > 0
+            - (posture_sudo.rc | default(1)) == 0
+            - "'password is required' in (posture_evaluate.stderr | default(''))"
+          changed_when: false
+          failed_when: false
+          timeout: "{{ posture_collect_timeout | int }}"
+
+        - name: Fetch the datastream posture has not indexed yet (regular file, size-capped)
+          ansible.builtin.fetch:
+            src: "{{ posture_ds_path }}"
+            dest: "{{ posture_run_dir }}/collected/{{ inventory_hostname }}/datastream.xml"
+            flat: true
+            validate_checksum: true
+          when:
+            - posture_profile.msg | length > 0
+            - posture_ds_sha256 not in posture_collect_oscap_known
+            - (posture_ds_size | int) <= (posture_collect_max_bytes | int)
+          failed_when: false

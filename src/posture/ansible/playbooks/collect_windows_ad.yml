@@ -1,0 +1,77 @@
+---
+# Active Directory posture (plan P6, src/posture/ad.py, src/posture/scanners/ad.py): LDAP reads of
+# the host's domain, as the scan identity (a domain user: any authenticated user may read what is
+# asked here), through System.DirectoryServices on the host itself, so nothing new listens or is
+# reached from the controller. Read-only: searches and binds only; secrets (LAPS passwords, hashes)
+# are never asked for, only whether the LAPS schema exists. Every list is capped (SizeLimit) and
+# says when it was cut. Nothing third-party runs on the host and nothing is written.
+- name: Posture Active Directory read (read-only)
+  hosts: all
+  gather_facts: false
+  pre_tasks:
+    - name: Posture scope pin
+      ansible.builtin.import_tasks: scope_pin.yml
+  tasks:
+    - name: "collect: ad"
+      ansible.windows.win_powershell:
+        script: |
+          $ErrorActionPreference = 'Stop'
+          $limit = 5000
+          try {
+              $domain = [System.DirectoryServices.ActiveDirectory.Domain]::GetComputerDomain()
+          } catch {
+              [ordered]@{ joined = $false } | ConvertTo-Json -Compress
+              return
+          }
+          $rootDse = [adsi]'LDAP://RootDSE'
+          $base = [string]$rootDse.defaultNamingContext
+          $schemaContext = [string]$rootDse.schemaNamingContext
+          function Find-DirectoryEntry([string]$SearchRoot, [string]$Filter, [string[]]$Fields) {
+              $searcher = New-Object System.DirectoryServices.DirectorySearcher([adsi]"LDAP://$SearchRoot", $Filter)
+              $searcher.PageSize = 500
+              $searcher.SizeLimit = $limit + 1
+              foreach ($field in $Fields) { [void]$searcher.PropertiesToLoad.Add($field) }
+              $found = foreach ($entry in $searcher.FindAll()) {
+                  $item = [ordered]@{}
+                  foreach ($field in $Fields) {
+                      $values = $entry.Properties[$field.ToLowerInvariant()]
+                      $item[$field] = if ($values.Count -gt 1) { $values.Count } elseif ($values.Count -eq 1) { [string]$values[0] } else { $null }
+                  }
+                  $item
+              }
+              @($found)
+          }
+          $accountFields = 'sAMAccountName', 'userAccountControl', 'adminCount', 'servicePrincipalName', 'pwdLastSet', 'lastLogonTimestamp'
+          # users that any rule looks at: SPNs, the userAccountControl flags checked, or adminCount=1
+          $bit = 'userAccountControl:1.2.840.113556.1.4.803:='
+          # @(...): PowerShell unrolls a one-element array on output, and ConvertTo-Json would write an object
+          $users = @(Find-DirectoryEntry $base ("(&(objectCategory=person)(objectClass=user)(|(servicePrincipalName=*)(adminCount=1)" +
+              "($($bit)4194304)($($bit)32)($($bit)524288)($($bit)128)($($bit)2097152)))") $accountFields)
+          $computers = @(Find-DirectoryEntry $base "(&(objectCategory=computer)($($bit)524288))" @('sAMAccountName', 'userAccountControl'))
+          $krbtgt = @(Find-DirectoryEntry $base '(&(objectCategory=person)(sAMAccountName=krbtgt))' @('pwdLastSet'))
+          $domainEntry = [adsi]"LDAP://$base"
+          $domainSid = (New-Object System.Security.Principal.SecurityIdentifier($domainEntry.objectSid[0], 0)).Value
+          $groups = [ordered]@{}
+          foreach ($rid in 512, 518, 519, 525) {
+              try { $groups["$rid"] = ([adsi]"LDAP://<SID=$domainSid-$rid>").Properties['member'].Count } catch { $groups["$rid"] = $null }
+          }
+          $guest = $null
+          try { $guest = [string]([adsi]"LDAP://<SID=$domainSid-501>").userAccountControl[0] } catch { $guest = $null }
+          $laps = @(Find-DirectoryEntry $schemaContext '(|(lDAPDisplayName=ms-Mcs-AdmPwd)(lDAPDisplayName=msLAPS-Password))' @('lDAPDisplayName') |
+              ForEach-Object { $_['lDAPDisplayName'] })
+          [ordered]@{
+              joined                = $true
+              domain                = [string]$domain.Name
+              naming_context        = $base
+              functional_level      = [string]$domainEntry.'msDS-Behavior-Version'[0]
+              machine_account_quota = [string]$domainEntry.'ms-DS-MachineAccountQuota'[0]
+              krbtgt_pwd_last_set   = if ($krbtgt.Count -eq 1) { $krbtgt[0]['pwdLastSet'] } else { $null }
+              users                 = $users
+              users_truncated       = $users.Count -gt $limit
+              computers             = $computers
+              computers_truncated   = $computers.Count -gt $limit
+              groups                = $groups
+              guest_uac             = $guest
+              laps                  = $laps
+          } | ConvertTo-Json -Compress -Depth 4
+      changed_when: false

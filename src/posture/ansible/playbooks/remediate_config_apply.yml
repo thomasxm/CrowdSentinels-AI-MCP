@@ -1,0 +1,101 @@
+---
+# Configuration remediation apply for one batch of an approved `config` plan, as the
+# host's patch identity. The script is the one in the approved plan: posture writes it into the
+# run's inputs and `copy: src:` transfers it verbatim (never templated); its sha256 is checked on
+# the host before it runs, as root, from a private directory that is always removed. Health
+# checks run before (a failure leaves the host untouched) and after.
+- name: Posture configuration remediation apply
+  hosts: all
+  gather_facts: false
+  pre_tasks:
+    - name: Posture scope pin
+      ansible.builtin.import_tasks: scope_pin.yml
+    - name: Posture patch identity
+      ansible.builtin.import_tasks: patch_identity.yml
+  vars:
+    posture_checks: "{{ posture_remediate_health[inventory_hostname] | default([]) }}"
+  tasks:
+    - name: "collect: health_pre_tcp"
+      ansible.builtin.wait_for:
+        host: 127.0.0.1
+        port: "{{ item[1] | int }}"
+        timeout: 10
+      loop: "{{ posture_checks | selectattr(0, 'equalto', 'tcp') | list }}"
+
+    - name: "collect: health_pre_systemd"
+      ansible.builtin.command:
+        argv: [systemctl, is-active, --quiet, --, "{{ item[1] }}"]
+      changed_when: false
+      loop: "{{ posture_checks | selectattr(0, 'equalto', 'systemd') | list }}"
+
+    - name: "collect: health_pre_http"
+      ansible.builtin.uri:
+        url: "{{ item[1] }}"
+        method: GET
+        timeout: 10
+        validate_certs: true
+        follow_redirects: none
+      loop: "{{ posture_checks | selectattr(0, 'equalto', 'http') | list }}"
+
+    - name: Private working directory
+      ansible.builtin.tempfile:
+        state: directory
+        prefix: posture-fix-
+      register: posture_tmp
+
+    - name: Run the approved script
+      block:
+        - name: Copy the approved script (verbatim)
+          ansible.builtin.copy:
+            src: "{{ posture_run_dir }}/inputs/{{ inventory_hostname }}.sh"
+            dest: "{{ posture_tmp.path }}/fix.sh"
+            mode: "0700"
+
+        - name: Script as approved
+          ansible.builtin.stat:
+            path: "{{ posture_tmp.path }}/fix.sh"
+            checksum_algorithm: sha256
+          register: posture_script
+
+        - name: "collect: script_matches"
+          ansible.builtin.assert:
+            that:
+              - posture_script.stat.checksum == posture_remediate_script_sha256[inventory_hostname]
+            fail_msg: "posture: the script on the host is not the approved one; it was not run"
+            quiet: true
+
+        - name: "collect: fix"
+          ansible.builtin.command:
+            argv: [/bin/bash, "{{ posture_tmp.path }}/fix.sh"]
+            chdir: "{{ posture_tmp.path }}"
+          environment:
+            LC_ALL: C
+          timeout: "{{ posture_remediate_timeout | int }}"
+          changed_when: true  # the approved fix script changes the host (stated, as the command module assumes)
+      always:
+        - name: Remove the working directory
+          ansible.builtin.file:
+            path: "{{ posture_tmp.path }}"
+            state: absent
+
+    - name: "collect: health_post_tcp"
+      ansible.builtin.wait_for:
+        host: 127.0.0.1
+        port: "{{ item[1] | int }}"
+        timeout: 30
+      loop: "{{ posture_checks | selectattr(0, 'equalto', 'tcp') | list }}"
+
+    - name: "collect: health_post_systemd"
+      ansible.builtin.command:
+        argv: [systemctl, is-active, --quiet, --, "{{ item[1] }}"]
+      changed_when: false
+      loop: "{{ posture_checks | selectattr(0, 'equalto', 'systemd') | list }}"
+
+    - name: "collect: health_post_http"
+      ansible.builtin.uri:
+        url: "{{ item[1] }}"
+        method: GET
+        timeout: 30
+        validate_certs: true
+        follow_redirects: none
+      loop: "{{ posture_checks | selectattr(0, 'equalto', 'http') | list }}"

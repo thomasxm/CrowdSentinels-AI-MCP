@@ -1,0 +1,33 @@
+---
+# Imported right after the scope pin by every audit_* play. The runner's extra vars connect over
+# PSRP as the host's `posture_audit_user` with the password in `posture_audit_password_file`
+# (runner.py _identity_extravars), but the psrp plugin also reads other names for the user and the
+# password (`ansible_psrp_user`; `ansible_winrm_pass`, `ansible_winrm_password`), which win over
+# those when defined, and options that would hand the administrator's credential to the host or a
+# third party (CredSSP or delegation, certificate auth, a proxy, a JEA endpoint, no certificate
+# check). An inventory that sets any of them is refused here, on the controller, before any
+# connection; the runner also pins the safe values (runner.py). The collector then reports who it
+# ran as, and the controller compares that with posture_audit_user.
+- name: Posture audit identity (Windows over PSRP; no inventory alias may override it; no connection)
+  ansible.builtin.assert:
+    that:
+      - posture_audit_user is defined
+      - posture_audit_user is string
+      - posture_audit_user is match('^([A-Za-z0-9][A-Za-z0-9.-]{0,14}\\\\)?[A-Za-z0-9][A-Za-z0-9._-]{0,19}$')
+      - posture_audit_password_file is defined
+      - posture_audit_password_file is string
+      - ansible_connection == 'psrp'
+      - ansible_psrp_user is not defined
+      - ansible_winrm_pass is not defined
+      - ansible_winrm_password is not defined
+      - ansible_psrp_auth is not defined or ansible_psrp_auth in ['negotiate', 'kerberos', 'ntlm']
+      - ansible_psrp_certificate_pem is not defined
+      - ansible_psrp_certificate_key_pem is not defined
+      - ansible_psrp_proxy is not defined
+      - ansible_psrp_message_encryption is not defined or ansible_psrp_message_encryption != 'never'
+      - ansible_become is not defined or not ansible_become
+      - ansible_become_user is not defined
+      - ansible_become_pass is not defined
+      - ansible_become_password is not defined
+    fail_msg: "posture: no usable audit identity (PSRP, posture_audit_user, posture_audit_password_file, no override); host not contacted"
+    quiet: true

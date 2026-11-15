@@ -1,0 +1,130 @@
+"""The lynis layer (src/posture/lynis.py, src/posture/scanners/lynis.py, collect_lynis.yml)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from src.posture import lynis as layer
+from src.posture.errors import ToolStoreError
+from src.posture.scanners import lynis
+
+REPORT = b"""# Lynis Report
+report_version_major=1
+lynis_version=3.1.7
+warning[]=PKGS-7392|Found one or more vulnerable packages.|-|-|
+suggestion[]=AUTH-9230|Configure password hashing rounds in /etc/login.defs|-|-|
+suggestion[]=AUTH-9230|Configure password hashing rounds in /etc/login.defs|-|-|
+suggestion[]=KRNL-6000|One or more sysctl values differ from the scan profile|sysctl key fs.suid_dumpable|-|
+suggestion[]=KRNL-6000|Another kernel suggestion|-|-|
+suggestion[]=bad id|ignored|-|-|
+suggestion[]=FILE-6310|
+warning[]=../X-1|ignored|
+hardening_index=59
+hardening_index=900
+report_datetime_end=2026-11-14 19:10:00
+"""
+
+
+def test_parse_keeps_well_formed_items_and_the_end_marker():
+    report = lynis.parse(REPORT)
+    assert report["finished"] and report["version"] == "3.1.7" and report["hardening_index"] == 59
+    assert [(i["kind"], i["test"]) for i in report["items"]] == [
+        ("warning", "PKGS-7392"), ("suggestion", "AUTH-9230"), ("suggestion", "AUTH-9230"),
+        ("suggestion", "KRNL-6000"), ("suggestion", "KRNL-6000"),
+    ]  # fmt: skip
+    assert report["items"][3]["details"] == "sysctl key fs.suid_dumpable" and report["items"][0]["details"] == ""
+    assert not lynis.parse(REPORT.replace(b"report_datetime_end", b"x"))["finished"]
+    with pytest.raises(lynis.LynisError):
+        lynis.parse(b"x" * (lynis.MAX_REPORT_BYTES + 1))
+
+
+def test_findings_are_stable_distinct_and_deduplicated():
+    found = lynis.findings("h1", lynis.parse(REPORT)["items"])
+    ids = [f["rule"]["id"] for f in found]
+    assert len(ids) == 4 and len(set(ids)) == 4, "the repeated AUTH-9230 line is one finding; two KRNL-6000 are two"
+    assert all(i.startswith(("lynis.PKGS-7392:", "lynis.AUTH-9230:", "lynis.KRNL-6000:")) for i in ids)
+    assert found[0]["rule"]["severity"] == "medium" and {f["rule"]["severity"] for f in found[1:]} == {"low"}
+    assert ids == [f["rule"]["id"] for f in lynis.findings("h1", lynis.parse(REPORT)["items"])], "stable across runs"
+
+
+class TestLayer:
+    def _hosts(self, *names):
+        from src.posture.inventory.models import Host
+
+        return tuple(Host(name=n, host_id=n, fqdn=None, addresses=("192.0.2.1",), groups=(), asset_class="unknown",
+                          connection=None) for n in names)  # fmt: skip
+
+    def _run(self, monkeypatch, report: bytes | None, fetch: dict | None, installed=True, run: int = 1):
+        from src.posture.executors.runner import HostResult, RunOutcome
+        from src.posture.service import ServiceContext
+        from src.posture.toolstore.lockfile import ContentPack
+
+        ctx = ServiceContext.from_env()
+        run_id = f"20261114T00000{run}Z-0000abcd"
+        seen = {}
+        pack = ContentPack(version="3.1.7", license="GPL-3.0", url="https://example.invalid/3.1.7.tar.gz",
+                           sha256="a" * 64, root="lynis-3.1.7", pinned="lock-time")  # fmt: skip
+
+        class Store:
+            lock = type("Lock", (), {"content": {"lynis": pack}})()
+
+            def archive_bytes(self, content_id):
+                if not installed:
+                    raise ToolStoreError("lynis 3.1.7 is not installed (`posture tools install lynis`)")
+                return b"verified archive bytes"
+
+        def fake_run(context, selection, playbook, hosts, actor, extravars, inputs=None):
+            assert playbook == "collect_lynis.yml"
+            seen.update(extravars=extravars, inputs=inputs)
+            if report is not None:
+                folder = context.home.runs_dir / run_id / "collected" / "h1"
+                folder.mkdir(parents=True, exist_ok=True)
+                (folder / "report.dat").write_bytes(report)
+            outputs = {"h1": {"audit": {"rc": 0, "stderr": "lynis stopped"}, **({"fetch": fetch} if fetch else {})}}
+            return RunOutcome(run_id, playbook, "successful", 0, (HostResult("h1", "ok"),), (), outputs), None
+
+        monkeypatch.setattr(layer, "_recorded_run", fake_run)
+        monkeypatch.setattr(layer, "content_store", lambda c: Store())
+        _, warning, rows, ingested = layer.scan_lynis(ctx, None, self._hosts("h1"), "tester")
+        assert not (ctx.home.runs_dir / run_id / "collected").exists(), "the fetched report is removed"
+        return rows[0], ingested, seen
+
+    def test_a_finished_report_is_complete_and_retires(self, configured_home, monkeypatch):
+        row, ingested, seen = self._run(monkeypatch, REPORT, {"failed": False})
+        assert seen["inputs"] == {"lynis.tar.gz": b"verified archive bytes"}, "the verified bytes, as a run input"
+        assert seen["extravars"]["posture_collect_lynis_root"] == "lynis-3.1.7"
+        assert row["status"] == "scanned" and row["detail"] == "1 warnings, 3 suggestions, hardening index 59"
+        assert ingested["lynis"]["counts"]["new"] == 4
+        fewer = REPORT.replace(b"suggestion[]=KRNL-6000|Another kernel suggestion|-|-|\n", b"")
+        _, ingested, _ = self._run(monkeypatch, fewer, {"failed": False}, run=2)
+        assert ingested["lynis"]["counts"]["fixed"] == 1
+
+    def test_an_unfinished_report_is_partial(self, configured_home, monkeypatch):
+        row, _, _ = self._run(monkeypatch, REPORT.replace(b"report_datetime_end", b"x"), {"failed": False})
+        assert row["status"] == "partial" and "did not finish" in row["detail"]
+
+    @pytest.mark.parametrize("fetch", [{"failed": True}, None], ids=["failed-fetch-leftover", "no-fetch"])
+    def test_a_report_from_a_failed_fetch_is_never_used(self, configured_home, monkeypatch, fetch):
+        row, ingested, _ = self._run(monkeypatch, REPORT, fetch)
+        assert row["status"] == "failed" and ingested == {}
+
+    def test_not_installed_runs_nothing(self, configured_home, monkeypatch):
+        row, ingested, seen = self._run(monkeypatch, REPORT, {"failed": False}, installed=False)
+        assert row["status"] == "not_run" and "inputs" not in seen and ingested == {}
+
+
+def test_the_playbook_cleans_up_and_never_escalates():
+    import yaml
+
+    play = yaml.safe_load(
+        (Path(__file__).resolve().parents[2] / "src/posture/ansible/playbooks/collect_lynis.yml").read_text()
+    )[0]
+    assert play["pre_tasks"][0]["ansible.builtin.import_tasks"] == "scope_pin.yml"
+    (block,) = play["tasks"]
+    assert block["block"][0]["ansible.builtin.tempfile"]["state"] == "directory"
+    assert block["always"][0]["ansible.builtin.file"] == {"path": "{{ posture_tmp.path }}", "state": "absent"}
+    audit = next(t for t in block["block"] if t["name"] == "collect: audit")["ansible.builtin.command"]["argv"]
+    assert "--pentest" in audit and audit[:2] == ["sh", "./lynis"]
+    assert "become" not in str(play)

@@ -1,0 +1,92 @@
+---
+# Configuration remediation planning: asks the host's own OpenSCAP to generate the
+# bash remediation for the profile its config findings came from. Changes nothing. posture keeps
+# only the blocks of the failed rules (src/posture/remediation/config_plan.py) and puts the
+# resulting script into the plan, for a person to read and approve. Not `--fix-type ansible`: a
+# playbook from the host would be evaluated on the controller (lookups, templating).
+- name: Posture configuration remediation plan (generate fixes)
+  hosts: all
+  gather_facts: false
+  pre_tasks:
+    - name: Posture scope pin
+      ansible.builtin.import_tasks: scope_pin.yml
+    - name: Posture patch identity
+      ansible.builtin.import_tasks: patch_identity.yml
+  tasks:
+    - name: Distribution facts only
+      ansible.builtin.setup:
+        gather_subset: [distribution]
+
+    - name: Candidate datastreams for this distribution and version (digits only from the host)
+      ansible.builtin.stat:
+        path: "/usr/share/xml/scap/ssg/content/{{ item }}"
+        checksum_algorithm: sha256
+        get_mime: false
+        get_attributes: false
+      loop: >-
+        {{ posture_remediate_datastreams.get(ansible_facts['distribution'] | string, [])
+           | map('replace', '{major}', ansible_facts['distribution_major_version'] | string | regex_replace('[^0-9]', ''))
+           | map('replace', '{version}', ansible_facts['distribution_version'] | string | regex_replace('[^0-9]', ''))
+           | select('match', '^ssg-[a-z0-9]{1,40}-ds[.]xml$')
+           | list }}
+      register: posture_ds
+
+    - name: "collect: datastream"
+      ansible.builtin.debug:
+        msg: "{{ chosen.path | default('') }}"
+      vars:
+        chosen: "{{ (posture_ds.results | map(attribute='stat') | selectattr('exists') | selectattr('isreg') | list + [{}])[0] }}"
+      register: posture_datastream
+
+    - name: "collect: become"
+      ansible.builtin.command:
+        argv: [id, -u]
+      changed_when: false
+      failed_when: false
+
+    - name: Generate the remediation into a private directory, fetch it, remove it
+      when: posture_datastream.msg is match('^/usr/share/xml/scap/ssg/content/ssg-[a-z0-9]{1,40}-ds[.]xml$')
+      block:
+        - name: Private working directory
+          ansible.builtin.tempfile:
+            state: directory
+            prefix: posture-fixgen-
+          register: posture_tmp
+
+        - name: "collect: fix"
+          ansible.builtin.command:
+            argv:
+              - /usr/bin/oscap
+              - xccdf
+              - generate
+              - fix
+              - --fix-type
+              - bash
+              - --profile
+              - "{{ posture_remediate_profile[inventory_hostname] }}"
+              - --output
+              - "{{ posture_tmp.path }}/fix.sh"
+              - "{{ posture_datastream.msg }}"
+          changed_when: false
+          failed_when: false
+          timeout: "{{ posture_remediate_timeout | int }}"
+
+        - name: Size of the generated remediation
+          ansible.builtin.stat:
+            path: "{{ posture_tmp.path }}/fix.sh"
+            get_checksum: false
+          register: posture_fix
+
+        - name: Fetch it (regular file, size-capped)
+          when: posture_fix.stat.isreg | default(false) and posture_fix.stat.size <= (posture_remediate_max_bytes | int)
+          ansible.builtin.fetch:
+            src: "{{ posture_tmp.path }}/fix.sh"
+            dest: "{{ posture_run_dir }}/collected/{{ inventory_hostname }}/fix.sh"
+            flat: true
+            validate_checksum: true
+      always:
+        - name: Remove the working directory
+          ansible.builtin.file:
+            path: "{{ posture_tmp.path }}"
+            state: absent
+          when: posture_tmp.path is defined

@@ -1540,6 +1540,13 @@ def _build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--no-details", action="store_true", help="Omit connector detail metadata")
     sp.set_defaults(func=_cmd_doctor)
 
+    # --- posture (separate scanning/patching toolset in src/posture) -----
+    # The only IR -> posture import; src/posture/cli.py is stdlib-only at import time, so the IR
+    # CLI works without the posture extra (tests/posture/test_boundaries.py).
+    from src.posture.cli import register as register_posture
+
+    register_posture(subparsers, output_parent)
+
     return parser
 
 

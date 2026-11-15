@@ -1,0 +1,11 @@
+---
+# Read-only. Proves posture can reach and authenticate to each in-scope POSIX host. Changes nothing.
+- name: Posture access check (POSIX)
+  hosts: all
+  gather_facts: false
+  pre_tasks:
+    - name: Posture scope pin
+      ansible.builtin.import_tasks: scope_pin.yml
+  tasks:
+    - name: Reach and authenticate
+      ansible.builtin.ping:

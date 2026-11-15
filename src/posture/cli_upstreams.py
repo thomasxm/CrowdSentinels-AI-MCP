@@ -1,0 +1,60 @@
+"""`crowdsentinel posture upstream list | vuln | scan`: the upstream gateway (src/posture/upstreams.py)
+on the CLI, as MCP clients reach it (`<upstream>_<tool>`): only what posture.yaml `upstreams[].allow`
+lists, with the same argument policy (ids checked, paths only under `upstreams/<name>/artefacts/`),
+audited in the ledger. Output from the upstream is data from another service (`untrusted`)."""
+
+from __future__ import annotations
+
+import argparse
+from typing import Any
+
+
+def register(commands: Any, output_parent: argparse.ArgumentParser) -> None:
+    from src.posture.cli import _print_help
+
+    upstream = commands.add_parser("upstream", help="Allowlisted tools of upstream servers (OSV-Scanner, ...)")
+    upstream.set_defaults(func=_print_help(upstream))
+    sub = upstream.add_subparsers(dest="upstream_command", metavar="{list,vuln,scan}")
+    listing = sub.add_parser("list", parents=[output_parent], help="Configured upstreams and what each allows")
+    listing.set_defaults(func=_cmd_list)
+    vuln = sub.add_parser("vuln", parents=[output_parent], help="One vulnerability record (CVE, GHSA or OSV id)")
+    vuln.add_argument("vuln_id")
+    vuln.add_argument("--upstream", default="osv", help="the upstream's name in posture.yaml (default osv)")
+    vuln.set_defaults(func=_cmd_vuln)
+    scan = sub.add_parser("scan", parents=[output_parent], help="Vulnerable dependencies in staged artefacts")
+    scan.add_argument("paths", nargs="+", help="paths under <home>/upstreams/<name>/artefacts/")
+    scan.add_argument("--recursive", action="store_true")
+    scan.add_argument("--upstream", default="osv")
+    scan.set_defaults(func=_cmd_scan)
+
+
+def _cmd_list(args: argparse.Namespace) -> int:
+    from src.posture import upstreams
+    from src.posture.cli import _run
+
+    return _run(args, "upstreams", lambda _svc, ctx: {"upstreams": upstreams.status(ctx)}, lambda _data: True)
+
+
+def _cmd_vuln(args: argparse.Namespace) -> int:
+    from src.posture import upstreams
+    from src.posture.cli import _actor, _run
+
+    actor = _actor()
+    action = lambda _svc, ctx: upstreams.call(  # noqa: E731
+        ctx, args.upstream, "get_vulnerability_details", {"vuln_id": upstreams.check_vuln_id(args.vuln_id)}, actor
+    )
+    return _run(args, "upstream_call", action, lambda data: not data["truncated"])
+
+
+def _cmd_scan(args: argparse.Namespace) -> int:
+    from src.posture import upstreams
+    from src.posture.cli import _actor, _run
+
+    actor = _actor()
+
+    def action(_svc: Any, ctx: Any) -> dict[str, Any]:
+        checked = {"paths": upstreams.check_paths(ctx, args.upstream, args.paths), "recursive": args.recursive,
+                   "ignore_glob_patterns": []}  # fmt: skip
+        return upstreams.call(ctx, args.upstream, "scan_vulnerable_dependencies", checked, actor)
+
+    return _run(args, "upstream_call", action, lambda data: not data["truncated"])

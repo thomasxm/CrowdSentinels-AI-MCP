@@ -1,0 +1,843 @@
+{
+ "matches": [
+  {
+   "vulnerability": {
+    "id": "CVE-2026-45447",
+    "dataSource": "https://access.redhat.com/security/cve/CVE-2026-45447",
+    "namespace": "redhat:distro:redhat:9",
+    "severity": "High",
+    "urls": [],
+    "description": "A flaw was found in OpenSSL. When processing a specially crafted PKCS#7 or S/MIME (Secure/Multipurpose Internet Mail Extensions) signed message, a heap use-after-free vulnerability in the PKCS7_verify() function can be triggered. This occurs if the SignedData digestAlgorithms field is present as an empty ASN.1 SET, leading to incorrect memory deallocation. A remote attacker could exploit this to cause application crashes, memory corruption, or potentially achieve remote code execution.",
+    "cvss": [
+     {
+      "type": "Secondary",
+      "version": "3.1",
+      "vector": "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:H/I:H/A:H",
+      "metrics": {
+       "baseScore": 8.1,
+       "exploitabilityScore": 2.3,
+       "impactScore": 5.9
+      },
+      "vendorMetadata": {}
+     }
+    ],
+    "epss": [
+     {
+      "cve": "CVE-2026-45447",
+      "epss": 0.04002,
+      "percentile": 0.9068,
+      "date": "2026-11-12"
+     }
+    ],
+    "cwes": [
+     {
+      "cve": "CVE-2026-45447",
+      "cwe": "CWE-416",
+      "source": "openssl-security@openssl.org",
+      "type": "Secondary"
+     },
+     {
+      "cve": "CVE-2026-45447",
+      "cwe": "CWE-825",
+      "source": "0b0ca135-0b70-47e7-9f44-1890c2a1c46c",
+      "type": "Secondary"
+     }
+    ],
+    "fix": {
+     "versions": [
+      "1:3.5.5-4.el9_8"
+     ],
+     "state": "fixed",
+     "available": [
+      {
+       "version": "1:3.5.5-4.el9_8",
+       "date": "2026-06-12",
+       "kind": "first-observed"
+      }
+     ]
+    },
+    "advisories": [
+     {
+      "id": "RHSA-2026:25239",
+      "link": "https://access.redhat.com/errata/RHSA-2026:25239"
+     }
+    ],
+    "risk": 3.12156
+   },
+   "relatedVulnerabilities": [
+    {
+     "id": "CVE-2026-45447",
+     "dataSource": "https://nvd.nist.gov/vuln/detail/CVE-2026-45447",
+     "namespace": "nvd:cpe",
+     "severity": "High",
+     "urls": [
+      "https://github.com/openssl/openssl/commit/3aad5eb7af4de4ee0633c30a8541a54d9bbde63c",
+      "https://github.com/openssl/openssl/commit/7d4a980c62258c5910cc883936e0c8dbab4d75a8",
+      "https://github.com/openssl/openssl/commit/9dfd688ad2290fc5075cacbc9bf0c9a93eefed54",
+      "https://github.com/openssl/openssl/commit/a541ae8bfe849a30cc885e8780715c0f488e496c",
+      "https://github.com/openssl/openssl/commit/c505d7559da5d5f9f2c3913c6883a5562ce7273e",
+      "https://openssl-library.org/news/secadv/20260609.txt",
+      "https://access.redhat.com/errata/RHSA-2026:25237",
+      "https://access.redhat.com/errata/RHSA-2026:25239",
+      "https://access.redhat.com/errata/RHSA-2026:26275",
+      "https://access.redhat.com/errata/RHSA-2026:26319",
+      "https://access.redhat.com/errata/RHSA-2026:29197",
+      "https://access.redhat.com/errata/RHSA-2026:34102",
+      "https://access.redhat.com/errata/RHSA-2026:35869",
+      "https://access.redhat.com/errata/RHSA-2026:36215",
+      "https://access.redhat.com/errata/RHSA-2026:36217",
+      "https://access.redhat.com/errata/RHSA-2026:39009",
+      "https://access.redhat.com/errata/RHSA-2026:39012",
+      "https://access.redhat.com/errata/RHSA-2026:39981",
+      "https://access.redhat.com/errata/RHSA-2026:44438",
+      "https://access.redhat.com/errata/RHSA-2026:47735",
+      "https://access.redhat.com/errata/RHSA-2026:47737",
+      "https://access.redhat.com/errata/RHSA-2026:58563",
+      "https://access.redhat.com/errata/RHSA-2026:58981",
+      "https://access.redhat.com/errata/RHSA-2026:59831",
+      "https://access.redhat.com/errata/RHSA-2026:66524",
+      "https://access.redhat.com/security/cve/CVE-2026-45447",
+      "https://bugzilla.redhat.com/show_bug.cgi?id=2481898",
+      "https://security.access.redhat.com/data/csaf/v2/vex/2026/cve-2026-45447.json"
+     ],
+     "description": "Issue summary: A specially crafted PKCS#7 or S/MIME signed message could\ntrigger a use-after-free during PKCS#7 signature verification.\n\nImpact summary: A use-after-free may result in process crashes, heap\ncorruption, or potentially remote code execution.\n\nWhen processing a PKCS#7 or S/MIME signed message, if the SignedData\ndigestAlgorithms field is present as an empty ASN.1 SET, OpenSSL may\nincorrectly free a caller-owned BIO during PKCS7_verify(). A subsequent\nuse of the BIO by the calling application results in a use-after-free\ncondition.\n\nIn the common case this occurs when the application later calls\nBIO_free() on the BIO originally passed to PKCS7_verify(). Depending\non allocator behavior and application-specific BIO usage patterns, this\nmay result in a crash or other memory corruption. In some application\ncontexts this may potentially be exploitable for remote code execution.\n\nApplications that process PKCS#7 or S/MIME signed messages using OpenSSL\nPKCS#7 APIs may be affected. Applications using the CMS APIs for this\nprocessing are not affected.\n\nThe FIPS modules in 4.0, 3.6, 3.5, 3.4, and 3.0 are not affected by this\nissue, as the affected code is outside the OpenSSL FIPS module boundary.",
+     "cvss": [
+      {
+       "source": "0b0ca135-0b70-47e7-9f44-1890c2a1c46c",
+       "type": "Secondary",
+       "version": "3.1",
+       "vector": "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:H/I:H/A:H",
+       "metrics": {
+        "baseScore": 8.1,
+        "exploitabilityScore": 2.3,
+        "impactScore": 5.9
+       },
+       "vendorMetadata": {}
+      },
+      {
+       "source": "134c704f-9b21-4f2e-91b3-4a467353bcc0",
+       "type": "Secondary",
+       "version": "3.1",
+       "vector": "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:H",
+       "metrics": {
+        "baseScore": 8.8,
+        "exploitabilityScore": 2.9,
+        "impactScore": 5.9
+       },
+       "vendorMetadata": {}
+      }
+     ],
+     "epss": [
+      {
+       "cve": "CVE-2026-45447",
+       "epss": 0.04002,
+       "percentile": 0.9068,
+       "date": "2026-11-12"
+      }
+     ],
+     "cwes": [
+      {
+       "cve": "CVE-2026-45447",
+       "cwe": "CWE-416",
+       "source": "openssl-security@openssl.org",
+       "type": "Secondary"
+      },
+      {
+       "cve": "CVE-2026-45447",
+       "cwe": "CWE-825",
+       "source": "0b0ca135-0b70-47e7-9f44-1890c2a1c46c",
+       "type": "Secondary"
+      }
+     ]
+    }
+   ],
+   "matchDetails": [
+    {
+     "type": "exact-direct-match",
+     "matcher": "rpm-matcher",
+     "searchedBy": {
+      "distro": {
+       "type": "rockylinux",
+       "version": "9.8"
+      },
+      "package": {
+       "name": "openssl",
+       "version": "1:3.5.5-2.el9_8"
+      },
+      "namespace": "redhat:distro:redhat:9"
+     },
+     "found": {
+      "vulnerabilityID": "CVE-2026-45447",
+      "versionConstraint": "< 1:3.5.5-4.el9_8 (rpm)"
+     },
+     "fix": {
+      "suggestedVersion": "1:3.5.5-4.el9_8"
+     }
+    }
+   ],
+   "artifact": {
+    "id": "pkg:rpm/rocky/openssl@3.5.5-2.el9_8?arch=x86_64&distro=rocky-9.8&epoch=1",
+    "name": "openssl",
+    "version": "1:3.5.5-2.el9_8",
+    "type": "rpm",
+    "locations": null,
+    "language": "",
+    "licenses": [
+     "Apache-2.0"
+    ],
+    "cpes": [],
+    "purl": "pkg:rpm/rocky/openssl@3.5.5-2.el9_8?arch=x86_64&distro=rocky-9.8&epoch=1",
+    "upstreams": [],
+    "metadataType": "RpmMetadata",
+    "metadata": {
+     "epoch": null,
+     "modularityLabel": null,
+     "architecture": "x86_64"
+    }
+   }
+  },
+  {
+   "vulnerability": {
+    "id": "CVE-2026-33845",
+    "dataSource": "https://access.redhat.com/security/cve/CVE-2026-33845",
+    "namespace": "redhat:distro:redhat:9",
+    "severity": "High",
+    "urls": [],
+    "description": "A flaw in GnuTLS DTLS handshake parsing allows malformed fragments with zero length and non-zero offset, leading to an integer underflow during reassembly and resulting in an out-of-bounds read. This issue is remotely exploitable and may cause information disclosure or denial of service.",
+    "cvss": [
+     {
+      "type": "Secondary",
+      "version": "3.1",
+      "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H",
+      "metrics": {
+       "baseScore": 7.5,
+       "exploitabilityScore": 3.9,
+       "impactScore": 3.6
+      },
+      "vendorMetadata": {}
+     }
+    ],
+    "epss": [
+     {
+      "cve": "CVE-2026-33845",
+      "epss": 0.02073,
+      "percentile": 0.81735,
+      "date": "2026-11-12"
+     }
+    ],
+    "cwes": [
+     {
+      "cve": "CVE-2026-33845",
+      "cwe": "CWE-191",
+      "source": "secalert@redhat.com",
+      "type": "Secondary"
+     },
+     {
+      "cve": "CVE-2026-33845",
+      "cwe": "CWE-191",
+      "source": "0b0ca135-0b70-47e7-9f44-1890c2a1c46c",
+      "type": "Secondary"
+     }
+    ],
+    "fix": {
+     "versions": [
+      "0:3.8.10-4.el9_8"
+     ],
+     "state": "fixed",
+     "available": [
+      {
+       "version": "0:3.8.10-4.el9_8",
+       "date": "2026-06-03",
+       "kind": "first-observed"
+      }
+     ]
+    },
+    "advisories": [
+     {
+      "id": "RHSA-2026:20612",
+      "link": "https://access.redhat.com/errata/RHSA-2026:20612"
+     }
+    ],
+    "risk": 1.5547499999999999
+   },
+   "relatedVulnerabilities": [
+    {
+     "id": "CVE-2026-33845",
+     "dataSource": "https://nvd.nist.gov/vuln/detail/CVE-2026-33845",
+     "namespace": "nvd:cpe",
+     "severity": "Critical",
+     "urls": [
+      "https://access.redhat.com/errata/RHSA-2026:13274",
+      "https://access.redhat.com/errata/RHSA-2026:20611",
+      "https://access.redhat.com/errata/RHSA-2026:20612",
+      "https://access.redhat.com/errata/RHSA-2026:20613",
+      "https://access.redhat.com/errata/RHSA-2026:26319",
+      "https://access.redhat.com/errata/RHSA-2026:26409",
+      "https://access.redhat.com/errata/RHSA-2026:29197",
+      "https://access.redhat.com/errata/RHSA-2026:30004",
+      "https://access.redhat.com/errata/RHSA-2026:30849",
+      "https://access.redhat.com/errata/RHSA-2026:30850",
+      "https://access.redhat.com/errata/RHSA-2026:32962",
+      "https://access.redhat.com/errata/RHSA-2026:33125",
+      "https://access.redhat.com/errata/RHSA-2026:34372",
+      "https://access.redhat.com/errata/RHSA-2026:36004",
+      "https://access.redhat.com/errata/RHSA-2026:36005",
+      "https://access.redhat.com/errata/RHSA-2026:36006",
+      "https://access.redhat.com/errata/RHSA-2026:41921",
+      "https://access.redhat.com/errata/RHSA-2026:56786",
+      "https://access.redhat.com/errata/RHSA-2026:56853",
+      "https://access.redhat.com/errata/RHSA-2026:56911",
+      "https://access.redhat.com/errata/RHSA-2026:57402",
+      "https://access.redhat.com/errata/RHSA-2026:57483",
+      "https://access.redhat.com/errata/RHSA-2026:58981",
+      "https://access.redhat.com/errata/RHSA-2026:59831",
+      "https://access.redhat.com/errata/RHSA-2026:60019",
+      "https://access.redhat.com/errata/RHSA-2026:65839",
+      "https://access.redhat.com/errata/RHSA-2026:72502",
+      "https://access.redhat.com/errata/RHSA-2026:74674",
+      "https://access.redhat.com/errata/RHSA-2026:82304",
+      "https://access.redhat.com/errata/RHSA-2026:82322",
+      "https://access.redhat.com/errata/RHSA-2026:82347",
+      "https://access.redhat.com/errata/RHSA-2026:82354",
+      "https://access.redhat.com/errata/RHSA-2026:82372",
+      "https://access.redhat.com/errata/RHSA-2026:82857",
+      "https://access.redhat.com/errata/RHSA-2026:82888",
+      "https://access.redhat.com/security/cve/CVE-2026-33845",
+      "https://bugzilla.redhat.com/show_bug.cgi?id=2450624",
+      "https://security.access.redhat.com/data/csaf/v2/vex/2026/cve-2026-33845.json"
+     ],
+     "description": "A flaw in GnuTLS DTLS handshake parsing allows malformed fragments with zero length and non-zero offset, leading to an integer underflow during reassembly and resulting in an out-of-bounds read. This issue is remotely exploitable and may cause information disclosure or denial of service.",
+     "cvss": [
+      {
+       "source": "nvd@nist.gov",
+       "type": "Primary",
+       "version": "3.1",
+       "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:H",
+       "metrics": {
+        "baseScore": 9.1,
+        "exploitabilityScore": 3.9,
+        "impactScore": 5.2
+       },
+       "vendorMetadata": {}
+      },
+      {
+       "source": "0b0ca135-0b70-47e7-9f44-1890c2a1c46c",
+       "type": "Secondary",
+       "version": "3.1",
+       "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H",
+       "metrics": {
+        "baseScore": 7.5,
+        "exploitabilityScore": 3.9,
+        "impactScore": 3.6
+       },
+       "vendorMetadata": {}
+      },
+      {
+       "source": "secalert@redhat.com",
+       "type": "Secondary",
+       "version": "3.1",
+       "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H",
+       "metrics": {
+        "baseScore": 7.5,
+        "exploitabilityScore": 3.9,
+        "impactScore": 3.6
+       },
+       "vendorMetadata": {}
+      }
+     ],
+     "epss": [
+      {
+       "cve": "CVE-2026-33845",
+       "epss": 0.02073,
+       "percentile": 0.81735,
+       "date": "2026-11-12"
+      }
+     ],
+     "cwes": [
+      {
+       "cve": "CVE-2026-33845",
+       "cwe": "CWE-191",
+       "source": "secalert@redhat.com",
+       "type": "Secondary"
+      },
+      {
+       "cve": "CVE-2026-33845",
+       "cwe": "CWE-191",
+       "source": "0b0ca135-0b70-47e7-9f44-1890c2a1c46c",
+       "type": "Secondary"
+      }
+     ]
+    }
+   ],
+   "matchDetails": [
+    {
+     "type": "exact-direct-match",
+     "matcher": "rpm-matcher",
+     "searchedBy": {
+      "distro": {
+       "type": "rockylinux",
+       "version": "9.8"
+      },
+      "package": {
+       "name": "gnutls",
+       "version": "0:3.8.10-3.el9"
+      },
+      "namespace": "redhat:distro:redhat:9"
+     },
+     "found": {
+      "vulnerabilityID": "CVE-2026-33845",
+      "versionConstraint": "< 0:3.8.10-4.el9_8 (rpm)"
+     },
+     "fix": {
+      "suggestedVersion": "0:3.8.10-4.el9_8"
+     }
+    }
+   ],
+   "artifact": {
+    "id": "pkg:rpm/rocky/gnutls@3.8.10-3.el9?arch=x86_64&distro=rocky-9.8",
+    "name": "gnutls",
+    "version": "3.8.10-3.el9",
+    "type": "rpm",
+    "locations": null,
+    "language": "",
+    "licenses": [
+     "GPL-3.0-or-later AND LGPL-2.0-or-later"
+    ],
+    "cpes": [],
+    "purl": "pkg:rpm/rocky/gnutls@3.8.10-3.el9?arch=x86_64&distro=rocky-9.8",
+    "upstreams": [],
+    "metadataType": "RpmMetadata",
+    "metadata": {
+     "epoch": null,
+     "modularityLabel": null,
+     "architecture": "x86_64"
+    }
+   }
+  },
+  {
+   "vulnerability": {
+    "id": "CVE-2026-63382",
+    "dataSource": "https://access.redhat.com/security/cve/CVE-2026-63382",
+    "namespace": "redhat:distro:redhat:9",
+    "severity": "High",
+    "urls": [],
+    "description": "A flaw was found in libevent. The evhttp parser in libevent's http.c component inconsistently handles HTTP Transfer-Encoding headers and chunked framing. This inconsistency allows an unauthenticated remote attacker to desynchronize request boundaries when libevent is used behind a proxy. Successful exploitation could lead to request smuggling, potentially bypassing access controls or poisoning caches.",
+    "cvss": [
+     {
+      "type": "Secondary",
+      "version": "3.1",
+      "vector": "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:H/I:H/A:L",
+      "metrics": {
+       "baseScore": 7.7,
+       "exploitabilityScore": 2.3,
+       "impactScore": 5.5
+      },
+      "vendorMetadata": {}
+     }
+    ],
+    "epss": [
+     {
+      "cve": "CVE-2026-63382",
+      "epss": 0.01991,
+      "percentile": 0.80953,
+      "date": "2026-11-12"
+     }
+    ],
+    "cwes": [
+     {
+      "cve": "CVE-2026-63382",
+      "cwe": "CWE-444",
+      "source": "security-advisories@github.com",
+      "type": "Secondary"
+     }
+    ],
+    "fix": {
+     "versions": [
+      "0:2.1.13-1.el9_8"
+     ],
+     "state": "fixed",
+     "available": [
+      {
+       "version": "0:2.1.13-1.el9_8",
+       "date": "2026-09-17",
+       "kind": "first-observed"
+      }
+     ]
+    },
+    "advisories": [
+     {
+      "id": "RHSA-2026:67910",
+      "link": "https://access.redhat.com/errata/RHSA-2026:67910"
+     }
+    ],
+    "risk": 1.51316
+   },
+   "relatedVulnerabilities": [
+    {
+     "id": "CVE-2026-63382",
+     "dataSource": "https://nvd.nist.gov/vuln/detail/CVE-2026-63382",
+     "namespace": "nvd:cpe",
+     "severity": "Critical",
+     "urls": [
+      "https://github.com/libevent/libevent/commit/10abb34b8dc3e1184de315dd261ce4b77563cda6",
+      "https://github.com/libevent/libevent/commit/5119ceb00557bf007f9065709e852686f3c0bb6e",
+      "https://github.com/libevent/libevent/commit/83ba67373032334559b82409db035dd8c3cc1660",
+      "https://github.com/libevent/libevent/commit/ac38703b2d312200c4f967f02936af0118d384a0",
+      "https://github.com/libevent/libevent/releases/tag/release-2.1.13-stable",
+      "https://github.com/libevent/libevent/releases/tag/release-2.2.2-alpha",
+      "https://github.com/libevent/libevent/security/advisories/GHSA-q39v-w2g7-gr8j"
+     ],
+     "description": "Libevent is an event notification library. Prior to 2.1.13 and 2.2.2-alpha, the libevent evhttp parser in http.c inconsistently handles duplicate Transfer-Encoding headers, comma-separated Transfer-Encoding values, and bare line feeds in chunked framing. evhttp_find_header can select only the first header, evhttp_check_transfer_encoding_ was absent so the previous whole-string comparison fails to recognize valid lists ending in chunked, and evhttp_handle_chunked_read uses EVBUFFER_EOL_CRLF rather than EVBUFFER_EOL_CRLF_STRICT, accepting bare LF chunk terminators. When libevent is deployed behind a proxy that frames the same request differently, an unauthenticated remote attacker can desynchronize request boundaries and smuggle a second request, potentially bypassing access controls or poisoning caches. This issue is fixed in versions 2.1.13 and 2.2.2-alpha.",
+     "cvss": [
+      {
+       "source": "security-advisories@github.com",
+       "type": "Secondary",
+       "version": "4.0",
+       "vector": "CVSS:4.0/AV:N/AC:L/AT:P/PR:N/UI:N/VC:H/VI:H/VA:L/SC:L/SI:L/SA:N/E:X/CR:X/IR:X/AR:X/MAV:X/MAC:X/MAT:X/MPR:X/MUI:X/MVC:X/MVI:X/MVA:X/MSC:X/MSI:X/MSA:X/S:X/AU:X/R:X/V:X/RE:X/U:X",
+       "metrics": {
+        "baseScore": 9.2
+       },
+       "vendorMetadata": {}
+      }
+     ],
+     "epss": [
+      {
+       "cve": "CVE-2026-63382",
+       "epss": 0.01991,
+       "percentile": 0.80953,
+       "date": "2026-11-12"
+      }
+     ],
+     "cwes": [
+      {
+       "cve": "CVE-2026-63382",
+       "cwe": "CWE-444",
+       "source": "security-advisories@github.com",
+       "type": "Secondary"
+      }
+     ]
+    }
+   ],
+   "matchDetails": [
+    {
+     "type": "exact-direct-match",
+     "matcher": "rpm-matcher",
+     "searchedBy": {
+      "distro": {
+       "type": "rockylinux",
+       "version": "9.8"
+      },
+      "package": {
+       "name": "libevent",
+       "version": "0:2.1.12-8.el9_4"
+      },
+      "namespace": "redhat:distro:redhat:9"
+     },
+     "found": {
+      "vulnerabilityID": "CVE-2026-63382",
+      "versionConstraint": "< 0:2.1.13-1.el9_8 (rpm)"
+     },
+     "fix": {
+      "suggestedVersion": "0:2.1.13-1.el9_8"
+     }
+    }
+   ],
+   "artifact": {
+    "id": "pkg:rpm/rocky/libevent@2.1.12-8.el9_4?arch=x86_64&distro=rocky-9.8",
+    "name": "libevent",
+    "version": "2.1.12-8.el9_4",
+    "type": "rpm",
+    "locations": null,
+    "language": "",
+    "licenses": [
+     "BSD-3-Clause AND ISC"
+    ],
+    "cpes": [],
+    "purl": "pkg:rpm/rocky/libevent@2.1.12-8.el9_4?arch=x86_64&distro=rocky-9.8",
+    "upstreams": [],
+    "metadataType": "RpmMetadata",
+    "metadata": {
+     "epoch": null,
+     "modularityLabel": null,
+     "architecture": "x86_64"
+    }
+   }
+  },
+  {
+   "vulnerability": {
+    "id": "CVE-2005-2541",
+    "dataSource": "https://access.redhat.com/security/cve/CVE-2005-2541",
+    "namespace": "redhat:distro:redhat:9",
+    "severity": "Medium",
+    "urls": [],
+    "description": "A flaw was found in tar utility that can allow the root user to extract files with preserved setuid and setgid permissions without any warning. This behavior can lead to the creation of malicious setuid executables owned by root from a crafted tar file, posing significant security risks.",
+    "cvss": [
+     {
+      "type": "Secondary",
+      "version": "3.1",
+      "vector": "CVSS:3.1/AV:L/AC:H/PR:N/UI:R/S:U/C:H/I:H/A:H",
+      "metrics": {
+       "baseScore": 7,
+       "exploitabilityScore": 1.1,
+       "impactScore": 5.9
+      },
+      "vendorMetadata": {}
+     }
+    ],
+    "epss": [
+     {
+      "cve": "CVE-2005-2541",
+      "epss": 0.03992,
+      "percentile": 0.90659,
+      "date": "2026-11-12"
+     }
+    ],
+    "cwes": [
+     {
+      "cve": "CVE-2005-2541",
+      "cwe": "NVD-CWE-Other",
+      "source": "nvd@nist.gov",
+      "type": "Primary"
+     }
+    ],
+    "fix": {
+     "versions": [],
+     "state": "wont-fix"
+    },
+    "advisories": [],
+    "risk": 2.3951999999999996
+   },
+   "relatedVulnerabilities": [
+    {
+     "id": "CVE-2005-2541",
+     "dataSource": "https://nvd.nist.gov/vuln/detail/CVE-2005-2541",
+     "namespace": "nvd:cpe",
+     "severity": "High",
+     "urls": [
+      "http://marc.info/?l=bugtraq&m=112327628230258&w=2",
+      "https://lists.apache.org/thread.html/rc713534b10f9daeee2e0990239fa407e2118e4aa9e88a7041177497c%40%3Cissues.guacamole.apache.org%3E"
+     ],
+     "description": "Tar 1.15.1 does not properly warn the user when extracting setuid or setgid files, which may allow local users or remote attackers to gain privileges.",
+     "cvss": [
+      {
+       "source": "nvd@nist.gov",
+       "type": "Primary",
+       "version": "2.0",
+       "vector": "AV:N/AC:L/Au:N/C:C/I:C/A:C",
+       "metrics": {
+        "baseScore": 10,
+        "exploitabilityScore": 10,
+        "impactScore": 10.1
+       },
+       "vendorMetadata": {}
+      }
+     ],
+     "epss": [
+      {
+       "cve": "CVE-2005-2541",
+       "epss": 0.03992,
+       "percentile": 0.90659,
+       "date": "2026-11-12"
+      }
+     ],
+     "cwes": [
+      {
+       "cve": "CVE-2005-2541",
+       "cwe": "NVD-CWE-Other",
+       "source": "nvd@nist.gov",
+       "type": "Primary"
+      }
+     ]
+    }
+   ],
+   "matchDetails": [
+    {
+     "type": "exact-direct-match",
+     "matcher": "rpm-matcher",
+     "searchedBy": {
+      "distro": {
+       "type": "rockylinux",
+       "version": "9.8"
+      },
+      "package": {
+       "name": "tar",
+       "version": "2:1.34-11.el9"
+      },
+      "namespace": "redhat:distro:redhat:9"
+     },
+     "found": {
+      "vulnerabilityID": "CVE-2005-2541",
+      "versionConstraint": "none (unknown)"
+     }
+    }
+   ],
+   "artifact": {
+    "id": "pkg:rpm/rocky/tar@1.34-11.el9?arch=x86_64&distro=rocky-9.8&epoch=2",
+    "name": "tar",
+    "version": "2:1.34-11.el9",
+    "type": "rpm",
+    "locations": null,
+    "language": "",
+    "licenses": [
+     "GPL-3.0-or-later"
+    ],
+    "cpes": [],
+    "purl": "pkg:rpm/rocky/tar@1.34-11.el9?arch=x86_64&distro=rocky-9.8&epoch=2",
+    "upstreams": [],
+    "metadataType": "RpmMetadata",
+    "metadata": {
+     "epoch": null,
+     "modularityLabel": null,
+     "architecture": "x86_64"
+    }
+   }
+  },
+  {
+   "vulnerability": {
+    "id": "CVE-2025-9232",
+    "dataSource": "https://access.redhat.com/security/cve/CVE-2025-9232",
+    "namespace": "redhat:distro:redhat:9",
+    "severity": "Low",
+    "urls": [],
+    "description": "A flaw was found in the OpenSSL HTTP client API no_proxy handling. This vulnerability allows an application level denial of service (application crash) via an attacker-controlled IPv6 URL when the no_proxy environment variable is set.",
+    "cvss": [
+     {
+      "type": "Secondary",
+      "version": "3.1",
+      "vector": "CVSS:3.1/AV:N/AC:H/PR:N/UI:R/S:U/C:N/I:N/A:L",
+      "metrics": {
+       "baseScore": 3.1,
+       "exploitabilityScore": 1.7,
+       "impactScore": 1.5
+      },
+      "vendorMetadata": {}
+     }
+    ],
+    "epss": [
+     {
+      "cve": "CVE-2025-9232",
+      "epss": 0.02407,
+      "percentile": 0.84314,
+      "date": "2026-11-12"
+     }
+    ],
+    "cwes": [
+     {
+      "cve": "CVE-2025-9232",
+      "cwe": "CWE-125",
+      "source": "openssl-security@openssl.org",
+      "type": "Secondary"
+     }
+    ],
+    "fix": {
+     "versions": [],
+     "state": "not-fixed"
+    },
+    "advisories": [],
+    "risk": 0.734135
+   },
+   "relatedVulnerabilities": [
+    {
+     "id": "CVE-2025-9232",
+     "dataSource": "https://nvd.nist.gov/vuln/detail/CVE-2025-9232",
+     "namespace": "nvd:cpe",
+     "severity": "Medium",
+     "urls": [
+      "https://github.com/openssl/openssl/commit/2b4ec20e47959170422922eaff25346d362dcb35",
+      "https://github.com/openssl/openssl/commit/654dc11d23468a74fc8ea4672b702dd3feb7be4b",
+      "https://github.com/openssl/openssl/commit/7cf21a30513c9e43c4bc3836c237cf086e194af3",
+      "https://github.com/openssl/openssl/commit/89e790ac431125a4849992858490bed6b225eadf",
+      "https://github.com/openssl/openssl/commit/bbf38c034cdabd0a13330abcc4855c866f53d2e0",
+      "https://openssl-library.org/news/secadv/20250930.txt",
+      "http://www.openwall.com/lists/oss-security/2025/09/30/5",
+      "https://cert-portal.siemens.com/productcert/html/ssa-032379.html",
+      "https://cert-portal.siemens.com/productcert/html/ssa-082556.html",
+      "https://cert-portal.siemens.com/productcert/html/ssa-089022.html",
+      "https://cert-portal.siemens.com/productcert/html/ssa-253495.html",
+      "https://cert-portal.siemens.com/productcert/html/ssa-485750.html",
+      "https://cert-portal.siemens.com/productcert/html/ssa-585531.html"
+     ],
+     "description": "Issue summary: An application using the OpenSSL HTTP client API functions may\ntrigger an out-of-bounds read if the 'no_proxy' environment variable is set and\nthe host portion of the authority component of the HTTP URL is an IPv6 address.\n\nImpact summary: An out-of-bounds read can trigger a crash which leads to\nDenial of Service for an application.\n\nThe OpenSSL HTTP client API functions can be used directly by applications\nbut they are also used by the OCSP client functions and CMP (Certificate\nManagement Protocol) client implementation in OpenSSL. However the URLs used\nby these implementations are unlikely to be controlled by an attacker.\n\nIn this vulnerable code the out of bounds read can only trigger a crash.\nFurthermore the vulnerability requires an attacker-controlled URL to be\npassed from an application to the OpenSSL function and the user has to have\na 'no_proxy' environment variable set. For the aforementioned reasons the\nissue was assessed as Low severity.\n\nThe vulnerable code was introduced in the following patch releases:\n3.0.16, 3.1.8, 3.2.4, 3.3.3, 3.4.0 and 3.5.0.\n\nThe FIPS modules in 3.5, 3.4, 3.3, 3.2, 3.1 and 3.0 are not affected by this\nissue, as the HTTP client implementation is outside the OpenSSL FIPS module\nboundary.",
+     "cvss": [
+      {
+       "source": "134c704f-9b21-4f2e-91b3-4a467353bcc0",
+       "type": "Secondary",
+       "version": "3.1",
+       "vector": "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:N/I:N/A:H",
+       "metrics": {
+        "baseScore": 5.9,
+        "exploitabilityScore": 2.3,
+        "impactScore": 3.6
+       },
+       "vendorMetadata": {}
+      }
+     ],
+     "epss": [
+      {
+       "cve": "CVE-2025-9232",
+       "epss": 0.02407,
+       "percentile": 0.84314,
+       "date": "2026-11-12"
+      }
+     ],
+     "cwes": [
+      {
+       "cve": "CVE-2025-9232",
+       "cwe": "CWE-125",
+       "source": "openssl-security@openssl.org",
+       "type": "Secondary"
+      }
+     ]
+    }
+   ],
+   "matchDetails": [
+    {
+     "type": "exact-direct-match",
+     "matcher": "rpm-matcher",
+     "searchedBy": {
+      "distro": {
+       "type": "rockylinux",
+       "version": "9.8"
+      },
+      "package": {
+       "name": "openssl",
+       "version": "1:3.5.5-2.el9_8"
+      },
+      "namespace": "redhat:distro:redhat:9"
+     },
+     "found": {
+      "vulnerabilityID": "CVE-2025-9232",
+      "versionConstraint": "none (unknown)"
+     }
+    }
+   ],
+   "artifact": {
+    "id": "pkg:rpm/rocky/openssl@3.5.5-2.el9_8?arch=x86_64&distro=rocky-9.8&epoch=1",
+    "name": "openssl",
+    "version": "1:3.5.5-2.el9_8",
+    "type": "rpm",
+    "locations": null,
+    "language": "",
+    "licenses": [
+     "Apache-2.0"
+    ],
+    "cpes": [],
+    "purl": "pkg:rpm/rocky/openssl@3.5.5-2.el9_8?arch=x86_64&distro=rocky-9.8&epoch=1",
+    "upstreams": [],
+    "metadataType": "RpmMetadata",
+    "metadata": {
+     "epoch": null,
+     "modularityLabel": null,
+     "architecture": "x86_64"
+    }
+   }
+  }
+ ],
+ "distro": {
+  "name": "rockylinux",
+  "version": "9.8",
+  "idLike": [
+   "rockylinux"
+  ]
+ }
+}

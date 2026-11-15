@@ -1,0 +1,704 @@
+"""Configuration schemas.
+
+Unknown keys are errors: a typo must never silently widen what posture is allowed to do.
+Defaults are behaviour, never organisation-specific values.
+"""
+
+from __future__ import annotations
+
+import ipaddress
+import os
+import re
+from datetime import date
+from typing import Annotated, Any, Literal
+from urllib.parse import urlsplit, urlunsplit
+
+from pydantic import AfterValidator, AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from src.posture.net import canonical_ip, canonical_name, parse_dn
+
+# An include rule broader than this covers more than any single organisation's allocation, so it
+# is treated as a mistake, not as rules of engagement.
+MIN_INCLUDE_PREFIX = {4: 8, 6: 16}
+_LABEL = r"(?!-)[a-z0-9-]{1,63}(?<!-)"
+_MULTI_LABEL_SUFFIX = re.compile(rf"^{_LABEL}(?:\.{_LABEL})+$")
+_ANY_SUFFIX = re.compile(rf"^{_LABEL}(?:\.{_LABEL})*$")
+
+
+class _Strict(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+def _networks(values: tuple[str, ...], *, enforce_breadth: bool) -> tuple[str, ...]:
+    normalised = []
+    for raw in values:
+        try:
+            network = ipaddress.ip_network(str(raw).strip(), strict=True)
+        except ValueError as exc:
+            raise ValueError(f"invalid CIDR {raw!r} ({exc})") from exc
+        minimum = MIN_INCLUDE_PREFIX[network.version]
+        if enforce_breadth and network.prefixlen < minimum:
+            raise ValueError(f"CIDR {network} is broader than /{minimum}; name the real ranges in scope")
+        normalised.append(str(network))
+    return tuple(normalised)
+
+
+def _suffixes(values: tuple[str, ...], *, multi_label: bool) -> tuple[str, ...]:
+    pattern = _MULTI_LABEL_SUFFIX if multi_label else _ANY_SUFFIX
+    normalised = []
+    for raw in values:
+        suffix = str(raw).strip().strip(".").lower()
+        if not pattern.fullmatch(suffix):
+            need = "at least two DNS labels, e.g. ad.corp.example" if multi_label else "a DNS name"
+            raise ValueError(f"invalid fqdn suffix {raw!r}: needs {need}")
+        normalised.append(suffix)
+    return tuple(normalised)
+
+
+def _hosts(values: tuple[str, ...]) -> tuple[str, ...]:
+    normalised = []
+    for raw in values:
+        value = canonical_ip(raw) or canonical_name(raw)
+        if value is None:
+            raise ValueError(f"invalid host {raw!r}: use a hostname, FQDN or IP address")
+        normalised.append(value)
+    return tuple(normalised)
+
+
+def _organisational_units(values: tuple[str, ...]) -> tuple[str, ...]:
+    for raw in values:
+        try:
+            rdns = parse_dn(raw)
+        except ValueError as exc:
+            raise ValueError(f"invalid AD OU {raw!r} ({exc})") from exc
+        if not any(kind == "ou" for rdn in rdns for kind, _ in rdn):
+            raise ValueError(f"AD OU {raw!r} must name an OU=...; whole domains belong in fqdn_suffixes or cidrs")
+    return tuple(str(raw).strip() for raw in values)
+
+
+class CloudSelector(_Strict):
+    provider: Literal["aws", "azure", "gcp"]
+    account_ids: tuple[str, ...] = ()
+    regions: tuple[str, ...] = ()
+    tags: dict[str, str] = Field(default_factory=dict)
+
+
+class IncludeRules(_Strict):
+    cidrs: tuple[str, ...] = ()
+    fqdn_suffixes: tuple[str, ...] = ()
+    ad_ous: tuple[str, ...] = ()
+    cloud: tuple[CloudSelector, ...] = ()
+
+    @field_validator("cidrs")
+    @classmethod
+    def _valid_cidrs(cls, values: tuple[str, ...]) -> tuple[str, ...]:
+        return _networks(values, enforce_breadth=True)
+
+    @field_validator("fqdn_suffixes")
+    @classmethod
+    def _valid_suffixes(cls, values: tuple[str, ...]) -> tuple[str, ...]:
+        return _suffixes(values, multi_label=True)
+
+    @field_validator("ad_ous")
+    @classmethod
+    def _valid_ous(cls, values: tuple[str, ...]) -> tuple[str, ...]:
+        return _organisational_units(values)
+
+    @field_validator("cloud")
+    @classmethod
+    def _cloud_not_enforced_yet(cls, values: tuple[CloudSelector, ...]) -> tuple[CloudSelector, ...]:
+        if values:
+            raise ValueError("cloud selectors are not enforced yet (needs the cloud inventory adapter); remove them")
+        return values
+
+    def has_perimeter(self) -> bool:
+        """CIDRs or DNS suffixes: the only rules a connection target can be verified against."""
+        return bool(self.cidrs or self.fqdn_suffixes)
+
+
+class ExcludeRules(_Strict):
+    cidrs: tuple[str, ...] = ()
+    fqdn_suffixes: tuple[str, ...] = ()
+    hosts: tuple[str, ...] = ()
+    asset_classes: tuple[str, ...] = ()
+
+    @field_validator("cidrs")
+    @classmethod
+    def _valid_cidrs(cls, values: tuple[str, ...]) -> tuple[str, ...]:
+        return _networks(values, enforce_breadth=False)
+
+    @field_validator("fqdn_suffixes")
+    @classmethod
+    def _valid_suffixes(cls, values: tuple[str, ...]) -> tuple[str, ...]:
+        return _suffixes(values, multi_label=False)
+
+    @field_validator("hosts")
+    @classmethod
+    def _valid_hosts(cls, values: tuple[str, ...]) -> tuple[str, ...]:
+        return _hosts(values)
+
+
+class ScanWindow(_Strict):
+    selector: str
+    cron: str
+    duration: str
+
+
+class NetworkScanning(_Strict):
+    allowed: bool = False
+
+
+class ScopeFile(_Strict):
+    """`scope.yaml`: the rules of engagement. Mandatory before anything touches a host."""
+
+    version: Literal[1]
+    authorised_by: str
+    valid_from: AwareDatetime
+    valid_until: AwareDatetime
+    include: IncludeRules
+    exclude: ExcludeRules = Field(default_factory=ExcludeRules)
+    windows: tuple[ScanWindow, ...] = ()
+    network_scanning: NetworkScanning = Field(default_factory=NetworkScanning)
+
+    @field_validator("authorised_by")
+    @classmethod
+    def _names_an_authority(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("must name the approving authority")
+        return cleaned
+
+    @model_validator(mode="after")
+    def _coherent(self) -> ScopeFile:
+        if self.valid_until <= self.valid_from:
+            raise ValueError("valid_until must be after valid_from")
+        if not self.include.has_perimeter():
+            raise ValueError(
+                "include must name at least one cidr or fqdn suffix: every connection target must be "
+                "verifiable (ad_ous only narrow that perimeter)"
+            )
+        return self
+
+
+class InventoryConfig(_Strict):
+    sources: tuple[str, ...] = ()
+    timeout_seconds: int = Field(default=120, ge=5, le=3600)
+
+
+class EeConfig(_Strict):
+    """Run playbooks in the execution environment image (src/posture/ee.py). `auto`: whenever
+    rootless podman is installed; `on`: always (setup and runs fail without a runtime); `off`:
+    in-process, as before. Docker is used only when `runtime: docker` is named."""
+
+    mode: Literal["auto", "on", "off"] = "auto"
+    runtime: Literal["auto", "podman", "docker"] = "auto"
+    network: Literal["bridge", "host"] = "bridge"  # host: targets on the controller's loopback (labs)
+
+
+class AnsibleRunnerConfig(_Strict):
+    forks: int | None = Field(default=None, ge=1)  # None = Ansible's own default
+    ee: EeConfig = Field(default_factory=EeConfig)
+    job_timeout_seconds: int = Field(default=3600, ge=30, le=86400)  # whole run
+    idle_timeout_seconds: int = Field(default=600, ge=30, le=86400)  # no output for this long = hung
+
+
+class ExecutorConfig(_Strict):
+    default: Literal["ansible_runner"] = "ansible_runner"  # owner decision D1: the only v1 executor
+    ansible_runner: AnsibleRunnerConfig = Field(default_factory=AnsibleRunnerConfig)
+
+
+Weekday = Literal["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+_CLOCK = r"^([01][0-9]|2[0-3]):[0-5][0-9]$"
+
+
+class MaintenanceWindow(_Strict):
+    """When approved plans may be applied (UTC). `end` before `start` crosses midnight."""
+
+    days: tuple[Weekday, ...] = Field(default=("mon", "tue", "wed", "thu", "fri", "sat", "sun"), min_length=1)
+    start: Annotated[str, Field(pattern=_CLOCK)]
+    end: Annotated[str, Field(pattern=_CLOCK)]
+
+
+class FreezePeriod(_Strict):
+    """No apply between `start` and `end` (UTC dates, inclusive)."""
+
+    start: date
+    end: date
+    reason: Annotated[str, Field(min_length=1, max_length=200)]
+
+    @model_validator(mode="after")
+    def _ordered(self) -> FreezePeriod:
+        if self.end < self.start:
+            raise ValueError("freeze period ends before it starts")
+        return self
+
+
+class ApproverKey(_Strict):
+    """A person allowed to approve plans, and their SSH public key (one line, as in authorized_keys)."""
+
+    identity: Annotated[str, Field(pattern=r"^[A-Za-z0-9._@+-]{1,128}$")]
+    key: Annotated[
+        str,
+        Field(pattern=r"^(ssh-ed25519|sk-ssh-ed25519@openssh\.com|ecdsa-sha2-nistp(256|384|521)|"
+              r"sk-ecdsa-sha2-nistp256@openssh\.com|ssh-rsa) [A-Za-z0-9+/=]{16,4096}( [^\n\r]{0,200})?$"),
+    ]  # fmt: skip
+
+
+class RingPolicy(_Strict):
+    """A rollout ring: hosts whose inventory `posture_ring` names it, in policy order;
+    the next ring starts no sooner than `soak_hours` after this one finished."""
+
+    name: Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,31}$")]
+    soak_hours: int = Field(default=0, ge=0, le=24 * 30)
+
+
+class RemediationConfig(_Strict):
+    """Plan -> human approval -> apply. Remediation stays off until the org sets
+    `enabled` and `max_fail_percentage`."""
+
+    enabled: bool = False
+    approval_backend: Literal["local"] = "local"
+    plan_ttl_hours: int = Field(default=72, ge=1, le=720)  # a plan is re-made after this, not applied
+    approval_ttl_hours: int = Field(default=24, ge=1, le=720)  # an approval lapses after this
+    max_fail_percentage: int | None = Field(default=None, ge=0, le=100)  # must be set to plan or apply
+    batch_size: int = Field(default=1, ge=1, le=1000)  # hosts changed together before the halt check
+    # ordered rollout rings; hosts without a listed ring go in the last one; empty: one rollout
+    rings: tuple[RingPolicy, ...] = ()
+
+    @field_validator("rings")
+    @classmethod
+    def _unique_rings(cls, value: tuple[RingPolicy, ...]) -> tuple[RingPolicy, ...]:
+        names = [r.name for r in value]
+        if len(names) != len(set(names)):
+            raise ValueError("ring names must be unique")
+        return value
+
+    windows: tuple[MaintenanceWindow, ...] = ()  # empty: any time
+    freeze_periods: tuple[FreezePeriod, ...] = ()
+    reboot: Literal["never"] = "never"  # v1 reports reboot-required, never reboots
+    refresh_metadata: bool = True  # planning refreshes the package metadata (the only host change it makes)
+    # who may approve (src/posture/remediation/approvals.py); empty: an interactive terminal is required
+    approver_keys: tuple[ApproverKey, ...] = ()
+
+
+class ToolStoreConfig(_Strict):
+    """Where pinned tool artefacts come from. Integrity never depends on this: every artefact is
+    checked against the SHA-256 in the packaged lockfile, whichever server delivered it."""
+
+    mirror: str | None = None  # base URL laid out as <mirror>/<tool>/<version>/<file>; null = upstream
+    ca_bundle: str | None = None  # extra CA bundle for TLS-intercepting proxies or internal mirrors
+    max_download_mb: int = Field(default=512, ge=1, le=4096)
+    timeout_seconds: int = Field(default=300, ge=10, le=3600)
+
+    @field_validator("mirror")
+    @classmethod
+    def _http_mirror(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        parts = urlsplit(value)
+        if parts.scheme not in {"https", "http"} or not parts.hostname:
+            raise ValueError("mirror must be an http(s) URL")
+        if parts.username or parts.password:
+            raise ValueError("mirror URL must not embed credentials (they would be logged and recorded)")
+        if parts.query or parts.fragment:
+            raise ValueError("mirror URL must be a plain base URL (no query or fragment)")
+        return value.rstrip("/")
+
+
+class IrBridgeConfig(_Strict):
+    """Where IR records host holds. Posture only reads that file."""
+
+    holds_file: str | None = None  # null: no holds source; doctor warns that held hosts are unprotected
+    holds_required: bool = False  # true: a missing holds file is an error, not "no holds"
+    holds_owners: tuple[str, ...] = ()  # users besides root and the posture user trusted to own it (IR's account)
+
+    @field_validator("holds_file")
+    @classmethod
+    def _absolute(cls, value: str | None) -> str | None:
+        if value is not None and not (value.startswith("/") or value.startswith("~")):
+            raise ValueError("holds_file must be an absolute path (or start with ~)")
+        return value
+
+    @model_validator(mode="after")
+    def _required_needs_file(self) -> IrBridgeConfig:
+        if self.holds_required and self.holds_file is None:
+            raise ValueError("holds_required needs holds_file")
+        return self
+
+
+_ENV_NAME = r"^[A-Z][A-Z0-9_]{0,63}$"
+
+
+def _store_url(value: str) -> str:
+    """https, or http to a loopback address only (a local development cluster); no credentials,
+    query or fragment, because URLs end up in logs and reports. Returned rebuilt from its parts."""
+    if any(ch.isspace() or not ch.isprintable() for ch in value):
+        raise ValueError("store URLs must not contain whitespace or control characters")
+    parts = urlsplit(value)
+    if parts.scheme not in {"https", "http"} or not parts.hostname:
+        raise ValueError(f"{value!r} is not an http(s) URL")
+    if parts.username or parts.password or parts.query or parts.fragment:
+        raise ValueError("store URLs must not carry credentials, a query or a fragment")
+    if parts.scheme == "http" and not _loopback(parts.hostname):
+        raise ValueError(f"{value!r}: plain http is allowed only to a loopback address; use https")
+    try:
+        _ = parts.port  # raises ValueError for a port that is not a number in range
+    except ValueError as exc:
+        raise ValueError(f"{value!r}: invalid port") from exc
+    return urlunsplit((parts.scheme, parts.netloc, parts.path.rstrip("/"), "", ""))
+
+
+# Index prefixes that name other products' data: posture's roles must never cover them.
+RESERVED_INDEX_PREFIXES = frozenset(
+    {"logs", "metrics", "traces", "synthetics", "profiling", "security", "apm", "kibana", "elastic", "fleet"}
+    | {f"{beat}beat" for beat in ("file", "winlog", "audit", "packet", "metric", "heart", "function")}
+)
+
+
+def _loopback(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+class TrivyDbConfig(_Strict):
+    repository: str | None = Field(
+        default=None, pattern=r"^[a-z0-9.-]+(?::[0-9]+)?(?:/[a-z0-9._-]+)+(?::[A-Za-z0-9._-]+)?$"
+    )  # OCI mirror
+    max_age_hours: int = Field(default=24, ge=1, le=24 * 30)
+
+
+class GrypeDbConfig(_Strict):
+    url: str | None = None  # listing URL of a mirror (GRYPE_DB_UPDATE_URL); null = Anchore's
+    max_age_hours: int = Field(default=24, ge=1, le=24 * 30)
+
+    @field_validator("url")
+    @classmethod
+    def _https(cls, value: str | None) -> str | None:
+        return None if value is None else _store_url(value)
+
+
+class FeedConfig(_Strict):
+    """A prioritisation feed: its URL (or a mirror's) and how old it may be before
+    doctor warns. Findings show each feed's age; a missing feed leaves its fields empty."""
+
+    url: str
+    max_age_hours: int = Field(default=48, ge=1, le=24 * 60)  # 60 days: msrc data is monthly
+
+    @field_validator("url")
+    @classmethod
+    def _https(cls, value: str) -> str:
+        return _store_url(value)
+
+
+def _feed(url: str, hours: int) -> Any:
+    return Field(default_factory=lambda: FeedConfig(url=url, max_age_hours=hours))
+
+
+class FeedsConfig(_Strict):
+    ca_bundle: str | None = None  # PEM bundle for TLS-intercepting proxies; null = the system trust store
+    kev: FeedConfig = _feed("https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json", 48)
+    epss: FeedConfig = _feed("https://epss.empiricalsecurity.com/epss_scores-current.csv.gz", 72)
+    vulnrichment: FeedConfig = _feed(
+        "https://codeload.github.com/cisagov/vulnrichment/tar.gz/refs/heads/develop", 24 * 7
+    )
+    # "built" is the newest release date in the data, which lags the fetch: a month is still current
+    endoflife: FeedConfig = _feed("https://endoflife.date/api/", 24 * 30)  # one <product>.json per OS
+    # Windows OS vulnerabilities (src/posture/enrich/msrc.py): `updates` + `cvrf/<YYYY-Mon>` under
+    # this base. "built" is the newest release's revision date: monthly, so five weeks is current.
+    msrc: FeedConfig = _feed("https://api.msrc.microsoft.com/cvrf/v3.0/", 24 * 35)
+    msrc_months: int = Field(default=12, ge=3, le=60)  # monthly releases kept (~30 MB each to fetch)
+    # FreeBSD vulnerabilities (src/posture/enrich/vuxml.py): the VuXML document `pkg audit` uses.
+    # "built" is its newest entry date; entries arrive most days, so a week is still current.
+    vuxml: FeedConfig = _feed("https://vuxml.freebsd.org/freebsd/vuln.xml.xz", 24 * 7)
+
+
+class DataSourcesConfig(_Strict):
+    """Vulnerability data posture matches against. Scans refuse stale data."""
+
+    trivy_db: TrivyDbConfig = Field(default_factory=TrivyDbConfig)
+    grype_db: GrypeDbConfig = Field(default_factory=GrypeDbConfig)
+    # `sbom rematch` uses a host's stored inventory only while it is younger than this; older
+    # ones say more about the past than the host: scan it again
+    sbom_max_age_days: int = Field(default=30, ge=1, le=365)
+    feeds: FeedsConfig = Field(default_factory=FeedsConfig)
+
+
+_SCHEDULE = re.compile(r"off|daily|weekly|[A-Za-z0-9*:,./~ -]{1,64}")
+
+
+def _schedule(value: str) -> str:
+    """off | daily | weekly | a systemd OnCalendar expression (letters, digits and *:,./~ - only)."""
+    text = " ".join(str(value).split())
+    text = text.lower() if text.lower() in {"off", "daily", "weekly"} else text
+    if not _SCHEDULE.fullmatch(text):
+        raise ValueError(f"{value!r}: use off, daily, weekly or an OnCalendar expression")
+    return text
+
+
+class ScheduleConfig(_Strict):
+    """Scheduled jobs (setup/steps/timers.py): refresh the vulnerability data and
+    feeds, then re-match stored inventories. Separate from `service`, so changing a schedule never
+    restarts the HTTP server."""
+
+    feeds: Annotated[str, AfterValidator(_schedule)] = "daily"
+    sbom_rematch: Annotated[str, AfterValidator(_schedule)] = "daily"
+
+
+class NetworkConfig(_Strict):
+    """nmap for the network layer (src/posture/network.py); scanning also needs the scope's
+    `network_scanning: allowed: true`."""
+
+    max_rate: int = Field(default=100, ge=1, le=10_000)  # packets per second
+    top_ports: int = Field(default=1000, ge=1, le=65_535)
+    host_timeout_seconds: int = Field(default=300, ge=30, le=3600)
+    # Nuclei on the services nmap found (pinned binary and templates; see src/posture/scanners/nuclei.py)
+    nuclei: bool = False
+    nuclei_severities: tuple[Literal["info", "low", "medium", "high", "critical"], ...] = Field(
+        default=("low", "medium", "high", "critical"), min_length=1
+    )
+    # safe: also skips templates that prove a bug by sending its payload (rce, lfi, sqli, ...)
+    nuclei_profile: Literal["safe", "standard"] = "safe"
+    nuclei_rate_limit: int = Field(default=50, ge=1, le=1000)  # requests per second
+    nuclei_exclude_tags: tuple[
+        Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,63}$")], ...
+    ] = ()  # added to posture's
+    nuclei_timeout_seconds: int = Field(default=3600, ge=60, le=4 * 3600)
+    # `posture network discover`: networks swept for hosts in no inventory (inside the scope's include CIDRs)
+    discovery_cidrs: tuple[str, ...] = ()
+
+    @field_validator("discovery_cidrs")
+    @classmethod
+    def _cidrs(cls, values: tuple[str, ...]) -> tuple[str, ...]:
+        for value in values:
+            ipaddress.ip_network(value, strict=False)
+        return values
+
+
+class UpstreamConfig(_Strict):
+    """An upstream MCP server behind posture's gateway (src/posture/upstreams.py): a preset only,
+    and only the tools listed in `allow` are offered (default: none)."""
+
+    name: Annotated[str, Field(pattern=r"^[a-z][a-z0-9]{0,15}$")]
+    preset: Literal["osv"]
+    allow: tuple[Literal["get_vulnerability_details", "scan_vulnerable_dependencies"], ...] = ()
+
+
+class BenchmarkConfig(_Strict):
+    """The `config` layer. Linux, OpenSCAP (src/posture/benchmark.py): profiles in order of
+    preference, by the SCAP Security Guide's short id (`xccdf_org.ssgproject.content_profile_<id>`);
+    the first one the host's content offers is evaluated. Windows: HardeningKitty's lists."""
+
+    profiles: tuple[Annotated[str, Field(pattern=r"^[a-z0-9_]{1,50}$")], ...] = Field(
+        default=("cis_server_l1", "cis_level1_server", "cis", "standard"), min_length=1
+    )
+    # Windows (src/posture/windows_config.py): HardeningKitty's Microsoft security baselines (`msft`)
+    # or CIS benchmarks (`cis`); `windows_levels` picks the CIS rows (L1, L2, NG next-generation
+    # security, BL BitLocker); rows without a level are always checked.
+    windows_family: Literal["msft", "cis"] = "msft"
+    windows_levels: tuple[Literal["L1", "L2", "NG", "BL"], ...] = Field(default=("L1",), min_length=1)
+
+
+MissionImpact = Literal["low", "medium", "high"]
+
+
+class RiskConfig(_Strict):
+    """Prioritisation: CISA SSVC (coordinator tree 2.0.3) for the decision and
+    BOD 26-04 remediation timelines for due dates. SSVC's Mission and Well-Being Impact comes from
+    the host's `posture_mission_impact`, else its asset class here, else the default. BOD 26-04's
+    "publicly exposed" comes from the host's `posture_publicly_exposed`; when that is not set the
+    stricter timeline (exposed) applies and the finding says it was assumed."""
+
+    mission_impact_default: MissionImpact = "medium"
+    mission_impact_by_asset_class: dict[str, MissionImpact] = Field(default_factory=dict)
+    sla_policy: Literal["bod-26-04", "none"] = "bod-26-04"
+
+
+class StoreRetention(_Strict):
+    findings_days: int = Field(default=365, ge=1, le=3650)
+
+
+class ElasticsearchStoreConfig(_Strict):
+    """Findings in Elasticsearch data streams, next to the local store, which stays the
+    source of truth. Hosts are URLs (not secrets); the API key is read from a file at use."""
+
+    enabled: bool = False
+    hosts: tuple[str, ...] = ()
+    hosts_env: str | None = Field(default=None, pattern=_ENV_NAME)  # e.g. ELASTICSEARCH_HOSTS, comma-separated
+    ca_cert: str | None = None  # PEM bundle for the cluster's CA; null = the system trust store
+    api_key_file: str | None = None  # the writer key (encoded API key), 0600, owned by the posture user
+    index_prefix: str = Field(default="crowdsentinel-posture", pattern=r"^[a-z][a-z0-9-]{0,40}[a-z0-9]$")
+    timeout_seconds: int = Field(default=30, ge=1, le=600)
+    retention: StoreRetention = Field(default_factory=StoreRetention)
+    # a finding that is only seen again (same state, sources, fix) is re-sent at most this often,
+    # so daily re-matching does not add a document per finding per day
+    resend_unchanged_days: int = Field(default=7, ge=1, le=90)
+
+    @field_validator("hosts")
+    @classmethod
+    def _urls(cls, values: tuple[str, ...]) -> tuple[str, ...]:
+        return tuple(_store_url(value) for value in values)
+
+    @field_validator("index_prefix")
+    @classmethod
+    def _own_prefix(cls, value: str) -> str:
+        if value.split("-")[0] in RESERVED_INDEX_PREFIXES:
+            raise ValueError(f"index_prefix {value!r} would overlap another product's indices")
+        return value
+
+    @field_validator("ca_cert", "api_key_file")
+    @classmethod
+    def _absolute(cls, value: str | None) -> str | None:
+        if value is not None and not (value.startswith("/") or value.startswith("~")):
+            raise ValueError("must be an absolute path (or start with ~)")
+        return value
+
+    @model_validator(mode="after")
+    def _reachable(self) -> ElasticsearchStoreConfig:
+        if self.enabled and not (self.hosts or self.hosts_env):
+            raise ValueError("an enabled store needs hosts or hosts_env")
+        if self.enabled and self.api_key_file is None:
+            raise ValueError("an enabled store needs api_key_file (the writer key)")
+        return self
+
+
+class StoresConfig(_Strict):
+    elasticsearch: ElasticsearchStoreConfig = Field(default_factory=ElasticsearchStoreConfig)
+
+
+_SCOPE = r"^[a-z][a-z0-9:_.-]{0,63}$"
+
+
+class ServiceAuthConfig(_Strict):
+    """JWT bearer tokens for the HTTP transport (RS256 only). Tokens come from the organisation's
+    identity provider (`jwks_uri` or `public_key_file`), or, when neither is set, from
+    `crowdsentinel posture token create`, signed with a key setup keeps in `<home>/secrets`."""
+
+    issuer: str = Field(default="crowdsentinel-posture", min_length=1, max_length=512)
+    audience: str = Field(default="crowdsentinel-posture", min_length=1, max_length=512)
+    jwks_uri: str | None = None
+    public_key_file: str | None = None  # PEM public key of the token issuer
+    required_scopes: tuple[Annotated[str, Field(pattern=_SCOPE)], ...] = Field(default=("posture:read",), min_length=1)
+    max_token_lifetime_hours: int = Field(default=24, ge=1, le=720)  # tokens valid for longer are refused
+
+    @field_validator("jwks_uri")
+    @classmethod
+    def _https_jwks(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        parts = urlsplit(_store_url(value))
+        if parts.scheme != "https":
+            raise ValueError("jwks_uri must be https")
+        return value
+
+    @field_validator("public_key_file")
+    @classmethod
+    def _absolute_key(cls, value: str | None) -> str | None:
+        if value is not None and not (value.startswith("/") or value.startswith("~")):
+            raise ValueError("must be an absolute path (or start with ~)")
+        return value
+
+    @model_validator(mode="after")
+    def _one_source(self) -> ServiceAuthConfig:
+        if self.jwks_uri and self.public_key_file:
+            raise ValueError("give jwks_uri or public_key_file, not both")
+        return self
+
+    @property
+    def local_issuer(self) -> bool:
+        """Tokens are issued by `posture token create` with setup's signing key."""
+        return self.jwks_uri is None and self.public_key_file is None
+
+
+class ServiceConfig(_Strict):
+    """How the posture MCP server is reached. stdio: MCP clients start it, no
+    listener. streamable-http: a long-running service; it never starts without token auth, and
+    off loopback it never starts without TLS."""
+
+    transport: Literal["stdio", "streamable-http"] = "stdio"
+    host: str = "127.0.0.1"
+    port: int = Field(default=8001, ge=1, le=65535)  # the IR server defaults to 8000
+    path: str = Field(default="/mcp/", pattern=r"^/[a-z0-9/_-]{0,63}$")
+    tls_cert_file: str | None = None
+    tls_key_file: str | None = None
+    allowed_origins: tuple[str, ...] = ()  # browser origins allowed besides loopback (e.g. https://soc.corp.example)
+    auth: ServiceAuthConfig = Field(default_factory=ServiceAuthConfig)
+
+    @field_validator("host")
+    @classmethod
+    def _bind(cls, value: str) -> str:
+        normalised = canonical_ip(value) or canonical_name(value)
+        if normalised is None:
+            raise ValueError(f"invalid bind address {value!r}")
+        return normalised
+
+    @field_validator("allowed_origins")
+    @classmethod
+    def _origins(cls, values: tuple[str, ...]) -> tuple[str, ...]:
+        for value in values:
+            parts = urlsplit(value)
+            plain = not (parts.username or parts.password or parts.query or parts.fragment)
+            printable = all(ch.isprintable() and not ch.isspace() for ch in value)
+            if (
+                parts.scheme not in {"https", "http"}
+                or not parts.hostname
+                or parts.path not in {"", "/"}
+                or not (plain and printable)
+            ):
+                raise ValueError(f"{value!r} is not an origin (scheme://host[:port])")
+        return values
+
+    @field_validator("tls_cert_file", "tls_key_file")
+    @classmethod
+    def _absolute_tls(cls, value: str | None) -> str | None:
+        if value is not None and not (value.startswith("/") or value.startswith("~")):
+            raise ValueError("must be an absolute path (or start with ~)")
+        return value
+
+    @model_validator(mode="after")
+    def _tls_off_loopback(self) -> ServiceConfig:
+        if (self.tls_cert_file is None) != (self.tls_key_file is None):
+            raise ValueError("give both tls_cert_file and tls_key_file, or neither")
+        if self.transport != "stdio" and not _loopback(self.host) and self.tls_cert_file is None:
+            raise ValueError("an HTTP listener off loopback needs tls_cert_file and tls_key_file")
+        return self
+
+    @property
+    def tls(self) -> bool:
+        return self.tls_cert_file is not None
+
+    def hidden_from_system_sandbox(self) -> list[str]:
+        """Files the system unit must read that its ProtectHome=yes sandbox hides."""
+        wanted = (self.tls_cert_file, self.tls_key_file, self.auth.public_key_file)
+        hidden = ("/home/", "/root/", "/run/user/")
+        return [name for name in wanted if name and os.path.expanduser(name).startswith(hidden)]
+
+
+class PostureConfig(_Strict):
+    """`posture.yaml`. Later phases extend this model; unknown sections are rejected until then."""
+
+    config_version: Literal[1] = 1
+    tenant: str = Field(default="default", pattern=r"^[a-z0-9][a-z0-9_-]{0,62}$")
+    inventory: InventoryConfig = Field(default_factory=InventoryConfig)
+    executor: ExecutorConfig = Field(default_factory=ExecutorConfig)
+    remediation: RemediationConfig = Field(default_factory=RemediationConfig)
+    tool_store: ToolStoreConfig = Field(default_factory=ToolStoreConfig)
+    ir_bridge: IrBridgeConfig = Field(default_factory=IrBridgeConfig)
+    stores: StoresConfig = Field(default_factory=StoresConfig)
+    service: ServiceConfig = Field(default_factory=ServiceConfig)
+    data_sources: DataSourcesConfig = Field(default_factory=DataSourcesConfig)
+    risk: RiskConfig = Field(default_factory=RiskConfig)
+    schedule: ScheduleConfig = Field(default_factory=ScheduleConfig)
+    benchmarks: BenchmarkConfig = Field(default_factory=BenchmarkConfig)
+    network: NetworkConfig = Field(default_factory=NetworkConfig)
+    upstreams: tuple[UpstreamConfig, ...] = ()
+
+    @field_validator("upstreams")
+    @classmethod
+    def _unique_upstreams(cls, value: tuple[UpstreamConfig, ...]) -> tuple[UpstreamConfig, ...]:
+        if len({u.name for u in value}) != len(value):
+            raise ValueError("upstream names must be unique")
+        return value

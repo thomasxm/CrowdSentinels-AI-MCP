@@ -1,0 +1,207 @@
+# Posture: scan and patch hosts
+
+`crowdsentinel posture` finds what is wrong with hosts (missing security updates, weak
+configuration, Active Directory exposures) and fixes it, driven by an AI over MCP or by a person on
+the CLI. Every feature is available in both. It is built to be pointed at real networks, so it
+refuses more than it allows.
+
+> Status: for security testing, research and education, like the rest of CrowdSentinel. Read the
+> safety model below before you use it anywhere that matters.
+
+## Safety model
+
+- **A scope file comes first.** Posture contacts no host until a person imports the rules of
+  engagement: who authorised the work, a validity window, and which networks and names are in or
+  out. OT/ICS assets are always excluded. Hosts outside the scope are refused, whatever an
+  inventory says.
+- **A person approves what matters.** The AI can request and drive everything, but when it asks,
+  these actions complete only with a person's SSH signature over exactly what will happen:
+  approving a remediation (patch) plan, importing a scope, acknowledging an IR hold, creating an
+  access token, and applying setup. On the controller's CLI, `scope import`, `token create` and
+  `setup` remain administrator commands (in system mode, root's), and plan approval needs the
+  approver key or a person at the terminal. Use a FIDO key (`ssh-keygen -t ed25519-sk`): it needs a touch for every
+  signature. Each request is good for one use, expires after 30 minutes, names its own id, and is
+  carried out only by the caller that asked for it.
+- **Incident response comes first.** Hosts on an IR hold are never scanned or changed without a
+  person's acknowledgement: with approver keys set, a signed grant for that selector that expires;
+  without them, the investigation ids typed again at a terminal (see below).
+- **Scans read; plans are checked first.** Scans only read. A remediation plan is a check-mode
+  run, its SHA-256 is pinned when it is approved, and apply re-checks it. Rollout can go ring by
+  ring with a soak period, and rollback plans need approval too.
+- **Host output is untrusted.** What hosts return is bounded, parsed defensively and escaped before
+  anyone sees it.
+
+### Where the boundary is: user mode and system mode
+
+The approval gate is only as strong as the account separation behind it.
+
+- **System mode** (`--mode system`, set up by root): posture runs as a dedicated service account
+  that owns `posture.yaml` (including the approver keys) and all state. Operators, and an AI using
+  an operator's shell, reach administrator actions only through the signed gate.
+- **User mode** (the default): posture runs as your own account. An AI that has a shell as that
+  account can edit `posture.yaml`, approver keys included. In user mode the gate therefore binds an
+  AI client that has MCP and no shell.
+
+Without approver keys, the CLI asks for a typed confirmation at an interactive terminal (a plan's
+hash, an IR hold's ids). That stops slips and plain scripts, not a program that fakes a terminal.
+For anything that matters, configure approver keys.
+
+## Requirements
+
+- A Linux controller with Python 3.11 or later: ansible-core needs it. On 3.10 the extra installs
+  without Ansible, and `crowdsentinel posture doctor` says why.
+- Targets:
+  - Linux (Debian, Ubuntu LTS, RHEL-family 8–10) and FreeBSD over SSH, with host keys verified;
+    posture never accepts an unknown key.
+  - Windows Server 2016–2025 over PowerShell remoting (PSRP) with certificate validation.
+  - Active Directory, read through a domain-joined Windows host.
+
+## Install
+
+From a CrowdSentinel checkout:
+
+```bash
+./setup.sh --with posture      # the IR setup, then posture
+./setup.sh --only posture      # posture only
+./setup.sh --only posture --non-interactive --answers setup.answers.yaml
+```
+
+Or from PyPI:
+
+```bash
+pip install 'crowdsentinel-mcp-server[posture]'
+crowdsentinel posture setup                # user mode, no root
+sudo crowdsentinel posture setup --mode system --answers setup.answers.yaml   # system mode
+```
+
+`setup` converges and is safe to re-run. `--check` shows pending changes without making them,
+`--rollback` and `--upgrade` move between tool generations, and `--uninstall` removes what setup
+created. Kerberos support for Windows targets is a separate extra (`posture-kerberos`): its
+dependencies build from source and need `libkrb5-dev` and a compiler.
+
+Posture keeps its state in `~/.crowdsentinel/posture` (or `$CROWDSENTINEL_POSTURE_HOME`) in user
+mode, and under `/var/lib/crowdsentinel/posture` in system mode.
+
+## A first run
+
+```bash
+# 1. The scope: copy the example, fill it in, import it
+cp src/posture/setup/templates/scope.yaml.example my-scope.yaml
+crowdsentinel posture scope import my-scope.yaml
+
+# 2. The inventory: Ansible inventory files named in posture.yaml (inventory.sources); see what
+#    the scope admits
+crowdsentinel posture inventory resolve all
+
+# 3. Readiness, the pinned scanners and the vulnerability data
+crowdsentinel posture doctor
+crowdsentinel posture tools install
+crowdsentinel posture data refresh
+
+# 4. Reach the hosts (read-only), then scan them
+crowdsentinel posture check-access group:linux
+crowdsentinel posture scan group:linux --layer os_packages --layer config
+
+# 5. Findings, with KEV, EPSS and SSVC prioritisation and BOD 26-04 due dates
+crowdsentinel posture findings list -o table
+
+# 6. Remediation: plan (check mode), approve, apply, verify; roll back if needed
+crowdsentinel posture remediate plan group:linux --kev
+crowdsentinel posture remediate show <plan-id>
+crowdsentinel posture remediate approve <plan-id> --sha256 <sha256> --key ~/.ssh/approver_ed25519_sk
+crowdsentinel posture remediate apply <plan-id>
+crowdsentinel posture remediate verify <plan-id>
+```
+
+Every command takes `-o json|table|summary`.
+
+**Scan layers** (`--layer`, repeatable):
+- `os_packages`: missing security updates. Trivy and Grype on Linux, Microsoft's security updates on
+  Windows, VuXML on FreeBSD.
+- `integrity`: package files whose content changed, and SUID/SGID files no package owns (leads for IR),
+  plus host hardening checks.
+- `config`: OpenSCAP on Linux; HardeningKitty's Microsoft baselines or CIS lists on Windows.
+- `network`: nmap, only if the scope allows network scanning.
+- `kernel`: kernel-hardening-checker on the host's kernel configuration and settings.
+- `systemd`: `systemd-analyze security` for running services with little sandboxing.
+- `binaries`: checksec on service executables and setuid/setgid files.
+- `lynis`: posture's pinned Lynis, run unprivileged from a temporary directory.
+- `ad`: Active Directory (see below).
+
+## Approver keys and the approval gate
+
+Name the people who may approve in `posture.yaml`:
+
+```yaml
+remediation:
+  enabled: true
+  max_fail_percentage: 0
+  approver_keys:
+    - identity: alice@corp.example
+      key: "sk-ssh-ed25519@openssh.com AAAA... alice"
+```
+
+With keys set, an AI client (or a script) makes a request and a person signs it:
+
+```bash
+crowdsentinel posture approvals list -o table
+crowdsentinel posture approvals sign <request-id> --key ~/.ssh/approver_ed25519_sk
+crowdsentinel posture approvals confirm <request-id>      # by whoever asked: an MCP client uses its tool
+crowdsentinel posture approvals cancel <request-id>       # withdraw your own request
+```
+
+`approvals sign` shows the following before it signs, with anything a terminal could act on
+escaped:
+- the exact record being signed;
+- for a plan: its hash, expiry and the packages each host will get;
+- for a scope: its text;
+- for setup: the answers, every file they import, and the files `posture.yaml` will point at.
+
+It then asks you to type part of the request id. To sign elsewhere, use the `sign_anywhere`
+command that came with the request (`ssh-keygen -Y sign -n crowdsentinel-posture-approval`).
+
+What setup's signature covers:
+- the answers;
+- the content of the files they import (scope, known_hosts or host CA), which are used as signed;
+- the SHA-256 of the files `posture.yaml` will point at (JWT key, TLS, CA bundles, inventories),
+  checked again just before setup runs. Posture reads those files whenever it runs, so whoever can
+  write them later still can. A directory or a file over 1 MiB is listed as "unreadable" rather
+  than hashed: the signer sees that, and it is not pinned;
+- where setup writes.
+
+Setup over the gate is user mode only.
+
+## The MCP server
+
+`crowdsentinel-posture-mcp-server` is a separate server from CrowdSentinel's IR server. It uses
+stdio by default, or streamable HTTP with bearer tokens (`crowdsentinel posture token create`, an
+administrator action). Over HTTP, the scopes and the caller come from the token. Setup can register
+it with Claude Code for you (`mcp_clients` in the answers).
+
+## Windows and Active Directory
+
+- The scan identity is a non-administrator account in Remote Management Users; PSRP certificates
+  are validated.
+- Settings that only an administrator can read (audit policy, user rights, security options, ASR)
+  need an opt-in audit identity per host: `posture_audit_user` and `posture_audit_password_file` in
+  the inventory. A domain account is used, because UAC filters local administrators over the
+  network. It is used read-only.
+- `--layer ad` reads the domain over LDAP as the scan identity, from a host whose inventory names
+  the domain it may speak for (`posture_ad_domain`). It finds Kerberoastable and
+  AS-REP-roastable accounts, unconstrained delegation, the krbtgt password age, the machine
+  account quota and missing LAPS.
+- AD remediation is guidance only (`crowdsentinel posture remediate guidance`). Posture never
+  writes to the directory.
+
+## What is pinned, and what is not
+
+- **Scanner binaries and content** (the tool store) are pinned by SHA-256. The values come from
+  each upstream release's own checksum file when the lockfile is generated, and are checked again
+  on every install. Sources that publish no checksum (kernel-hardening-checker, Lynis,
+  HardeningKitty) are pinned to the hash of their release archive. Sigstore bundles are recorded
+  but not yet verified.
+- **Ansible collections and the execution-environment image** follow the same lockfile.
+- **Vulnerability and prioritisation data** (KEV, EPSS, CISA Vulnrichment, endoflife.date, MSRC,
+  VuXML, scanner databases) changes daily and is not pinned. It is fetched over TLS, checked for
+  size, age and plausibility, and refused when it is dated in the future or older than what is
+  installed.

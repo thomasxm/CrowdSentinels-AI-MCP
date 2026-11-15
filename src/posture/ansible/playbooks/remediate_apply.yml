@@ -1,0 +1,176 @@
+---
+# Remediation apply for one batch of an approved plan's hosts, as the
+# host's patch identity (the runner sets it). posture decides the batches and the halt; within a
+# batch every host finishes its own tasks, so each patched host is also health-checked after.
+#
+# Per host: the planned package manager must still be the host's; health checks must pass before
+# anything changes (a failing host is left untouched); package metadata is refreshed; exactly the
+# planned versions are installed (no downgrade); the installed versions and health checks are read
+# back; reboot need is reported (posture never reboots: remediation.reboot is `never`).
+- name: Posture remediation apply
+  hosts: all
+  gather_facts: false
+  pre_tasks:
+    - name: Posture scope pin
+      ansible.builtin.import_tasks: scope_pin.yml
+    - name: Posture patch identity
+      ansible.builtin.import_tasks: patch_identity.yml
+  vars:
+    posture_specs: "{{ posture_remediate_apply[inventory_hostname] }}"
+    posture_names: "{{ posture_remediate_names[inventory_hostname] }}"
+    posture_planned_mgr: "{{ posture_remediate_pkg_mgr[inventory_hostname] }}"
+    posture_checks: "{{ posture_remediate_health[inventory_hostname] | default([]) }}"
+    posture_apt: "{{ posture_planned_mgr == 'apt' }}"
+  tasks:
+    - name: Package manager facts
+      ansible.builtin.setup:
+        gather_subset: [pkg_mgr]
+
+    - name: "collect: same_pkg_mgr"
+      ansible.builtin.assert:
+        that:
+          - ansible_facts['pkg_mgr'] == posture_planned_mgr
+          - posture_planned_mgr in ['apt', 'dnf', 'dnf5']
+        fail_msg: "posture: the host's package manager is not the planned one; nothing was changed"
+        quiet: true
+
+    - name: "collect: health_pre_tcp"
+      ansible.builtin.wait_for:
+        host: 127.0.0.1
+        port: "{{ item[1] | int }}"
+        timeout: 10
+      loop: "{{ posture_checks | selectattr(0, 'equalto', 'tcp') | list }}"
+
+    - name: "collect: health_pre_systemd"
+      ansible.builtin.command:
+        argv: [systemctl, is-active, --quiet, --, "{{ item[1] }}"]
+      changed_when: false
+      loop: "{{ posture_checks | selectattr(0, 'equalto', 'systemd') | list }}"
+
+    - name: "collect: health_pre_http"
+      ansible.builtin.uri:
+        url: "{{ item[1] }}"
+        method: GET
+        timeout: 10
+        validate_certs: true
+        follow_redirects: none
+      loop: "{{ posture_checks | selectattr(0, 'equalto', 'http') | list }}"
+
+    - name: "collect: refresh"
+      ansible.builtin.command:
+        argv: "{{ ['apt-get', '-q', 'update'] if posture_apt | bool else ['dnf', '-q', 'makecache'] }}"
+      environment:
+        LC_ALL: C
+      changed_when: false
+      timeout: "{{ posture_remediate_timeout | int }}"
+
+    - name: "collect: preflight"
+      check_mode: true
+      ansible.builtin.apt:
+        name: "{{ posture_specs }}"
+        state: present
+        allow_downgrade: "{{ posture_remediate_downgrade | default(false) | bool }}"
+        install_recommends: false
+      when: posture_apt | bool
+      environment:
+        LC_ALL: C
+      register: posture_preflight_apt
+      timeout: "{{ posture_remediate_timeout | int }}"
+
+    - name: "collect: preflight_dnf"
+      check_mode: true
+      ansible.builtin.dnf:
+        name: "{{ posture_specs }}"
+        state: present
+        allow_downgrade: "{{ posture_remediate_downgrade | default(false) | bool }}"
+        install_weak_deps: false
+      when: not posture_apt | bool
+      register: posture_preflight_dnf
+      timeout: "{{ posture_remediate_timeout | int }}"
+
+    - name: "collect: preflight_matches"
+      when: posture_apt | bool
+      ansible.builtin.assert:
+        that:
+          - "(posture_preflight_apt.stdout_lines | default([]) | select('match', '^Inst ') | list | length) == (posture_remediate_count[inventory_hostname] | int)"
+          - "(posture_preflight_apt.stdout_lines | default([]) | select('match', '^Remv ') | list | length) == 0"
+        fail_msg: "posture: the transaction today differs from the approved plan (other packages, or removals); nothing was installed"
+        quiet: true
+
+    - name: "collect: preflight_matches"
+      when: not posture_apt | bool
+      ansible.builtin.assert:
+        that:
+          - "(posture_preflight_dnf.results | default([]) | select('match', '^Installed: ') | list | length) == (posture_remediate_count[inventory_hostname] | int)"
+        fail_msg: "posture: the transaction today differs from the approved plan (other packages); nothing was installed"
+        quiet: true
+
+    - name: "collect: install_apt"
+      when: posture_apt | bool
+      ansible.builtin.apt:
+        name: "{{ posture_specs }}"
+        state: present
+        allow_downgrade: "{{ posture_remediate_downgrade | default(false) | bool }}"
+        install_recommends: false
+        autoremove: false
+      environment:
+        DEBIAN_FRONTEND: noninteractive
+        LC_ALL: C
+      timeout: "{{ posture_remediate_timeout | int }}"
+
+    - name: "collect: install_dnf"
+      when: not posture_apt | bool
+      ansible.builtin.dnf:
+        name: "{{ posture_specs }}"
+        state: present
+        allow_downgrade: "{{ posture_remediate_downgrade | default(false) | bool }}"
+        install_weak_deps: false
+      timeout: "{{ posture_remediate_timeout | int }}"
+
+    - name: "collect: installed"
+      ansible.builtin.command:
+        argv: >-
+          {{ ['dpkg-query', '-W', '-f', '${db:Status-Abbrev} ${Package}:${Architecture} ${Version}\n'] + posture_names
+             if posture_apt | bool else
+             ['rpm', '-q', '--qf', '%{NAME}:%{ARCH} %{EPOCHNUM}:%{VERSION}-%{RELEASE}\n'] + posture_names }}
+      changed_when: false
+      failed_when: false
+
+    - name: "collect: health_post_tcp"
+      ansible.builtin.wait_for:
+        host: 127.0.0.1
+        port: "{{ item[1] | int }}"
+        timeout: 30
+      loop: "{{ posture_checks | selectattr(0, 'equalto', 'tcp') | list }}"
+
+    - name: "collect: health_post_systemd"
+      ansible.builtin.command:
+        argv: [systemctl, is-active, --quiet, --, "{{ item[1] }}"]
+      changed_when: false
+      loop: "{{ posture_checks | selectattr(0, 'equalto', 'systemd') | list }}"
+
+    - name: "collect: health_post_http"
+      ansible.builtin.uri:
+        url: "{{ item[1] }}"
+        method: GET
+        timeout: 30
+        validate_certs: true
+        follow_redirects: none
+      loop: "{{ posture_checks | selectattr(0, 'equalto', 'http') | list }}"
+
+    - name: Reboot marker (Debian family)
+      ansible.builtin.stat:
+        path: /var/run/reboot-required
+        get_checksum: false
+      register: posture_reboot_file
+
+    - name: "collect: reboot_file"
+      ansible.builtin.debug:
+        msg: "{{ posture_reboot_file.stat.exists | default(false) }}"
+
+    - name: "collect: needs_restarting"
+      when: not posture_apt | bool
+      ansible.builtin.command:
+        argv: [needs-restarting, -r]
+      changed_when: false
+      failed_when: false

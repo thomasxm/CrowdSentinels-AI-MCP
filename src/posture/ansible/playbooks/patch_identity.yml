@@ -1,0 +1,45 @@
+---
+# Imported right after the scope pin by every remediate_* play. The runner's extra vars connect
+# as the host's `posture_patch_user` with its key and escalate with `sudo -n` (runner.py
+# _identity_extravars), but Ansible honours other names for the user and the key before those
+# (`ansible_ssh_user`, `ansible_private_key`, ...). An inventory that sets any of them could put
+# another identity behind a patch run, so the host is refused here, on the controller, before any
+# connection; then the host itself confirms who connected.
+- name: Posture patch identity (no inventory alias may override it; makes no connection)
+  ansible.builtin.assert:
+    that:
+      - posture_patch_user is defined
+      - posture_patch_user is string
+      - posture_patch_user is match('^[a-z_][a-z0-9_.-]{0,31}$')
+      - posture_patch_private_key_file is defined
+      # Ansible mirrors the extra vars into these aliases: defined is fine, another value is not
+      - ansible_ssh_user is not defined or ansible_ssh_user == posture_patch_user
+      - ansible_remote_user is not defined or ansible_remote_user == posture_patch_user
+      - ansible_private_key_file is not defined or ansible_private_key_file == posture_patch_private_key_file
+      - ansible_private_key is not defined
+      - ansible_ssh_private_key is not defined
+      - ansible_ssh_private_key_passphrase is not defined
+      - ansible_password is not defined
+      - ansible_ssh_pass is not defined
+      - ansible_ssh_password is not defined
+      - ansible_become_exe is not defined
+      - ansible_become_pass is not defined
+      - ansible_sudo_exe is not defined
+      - ansible_sudo_flags is not defined
+      - ansible_sudo_pass is not defined
+      - ansible_sudo_user is not defined
+    fail_msg: "posture: the inventory sets a connection or privilege variable that would override the patch identity; host not contacted"
+    quiet: true
+
+- name: "collect: patch_identity"
+  ansible.builtin.command:
+    argv: [printenv, SUDO_USER]
+  changed_when: false
+  register: posture_connected_as
+
+- name: Posture patch identity (the host saw the patch user, escalated with sudo)
+  ansible.builtin.assert:
+    that:
+      - posture_connected_as.stdout | trim == posture_patch_user
+    fail_msg: "posture: the host was not reached as the patch identity; nothing was changed"
+    quiet: true
