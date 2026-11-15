@@ -235,7 +235,7 @@ def _enable(home) -> None:
 
 
 @pytest.mark.asyncio
-async def test_mcp_remediation_tools_exist_only_when_enabled_and_never_approve(configured_home, monkeypatch):
+async def test_mcp_remediation_tools_exist_only_when_enabled_and_approve_only_signed(configured_home, monkeypatch):
     from src.posture import jobs
     from src.posture.server import build_server
 
@@ -246,9 +246,14 @@ async def test_mcp_remediation_tools_exist_only_when_enabled_and_never_approve(c
     async with Client(build_server()) as client:
         tools = {t.name: t for t in await client.list_tools()}
         remediation = sorted(n for n in tools if n.startswith("remediate_"))
-        assert remediation == ["remediate_apply", "remediate_list", "remediate_plan", "remediate_plan_show",
-                               "remediate_rollback", "remediate_status", "remediate_verify"]  # fmt: skip
-        assert not any("approve" in n for n in tools)
+        assert remediation == ["remediate_apply", "remediate_approval_request", "remediate_approve", "remediate_list",
+                               "remediate_plan", "remediate_plan_show", "remediate_reject", "remediate_rollback",
+                               "remediate_status", "remediate_verify"]  # fmt: skip
+        with pytest.raises(ToolError, match="needs remediation.approver_keys"):  # no keys: a person approves at a terminal
+            await client.call_tool("remediate_approval_request", {"plan_id": "plan-20261114T140000Z-0000abcd",
+                                                                  "sha256": "ab" * 32})  # fmt: skip
+        with pytest.raises(ToolError, match="approver_keys is not set"):
+            await client.call_tool("remediate_approve", {"request_id": "apr-0123456789abcdef"})
         assert tools["remediate_apply"].annotations.destructiveHint is True
         assert tools["remediate_plan_show"].annotations.readOnlyHint is True
         with pytest.raises(ToolError, match="confirm_all"):

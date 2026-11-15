@@ -23,10 +23,19 @@ READ_ONLY_TOOLS = {
     "posture_findings_query",
     "posture_run_status",
     "posture_runs",
+    "posture_holds_list",
+    "posture_tools_list",
+    "posture_data_status",
+    "posture_sbom_list",
+    "posture_setup_check",
+    "posture_approval_requests",
 }
 # posture-local state only (a token, a queued job, the ledger); the scans they start read hosts
 SCAN_TOOLS = {"posture_scan_prepare", "posture_scan_start", "posture_run_cancel", "posture_leads_export"}
-EXPECTED_TOOLS = READ_ONLY_TOOLS | SCAN_TOOLS
+# operations the CLI has, queued as jobs (src/posture/operations.py); none changes a host
+OPERATION_TOOLS = {"posture_check_access", "posture_tools_install", "posture_data_refresh", "posture_sbom_rematch",
+                   "posture_network_discover", "posture_findings_sync"}  # fmt: skip
+EXPECTED_TOOLS = READ_ONLY_TOOLS | SCAN_TOOLS | OPERATION_TOOLS
 
 
 def _payload(content) -> dict:

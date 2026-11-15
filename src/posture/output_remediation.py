@@ -157,6 +157,25 @@ def _verify_summary(data: dict[str, Any]) -> str:
     return f"{data['plan_id']}: {data['status']}, {data['fixed']} of {data['addressed']} addressed findings fixed"
 
 
+def _requests_table(data: dict[str, Any]) -> str:
+    rows = [(r["request_id"], r["action"], r["subject"], r["requested_by"], r["valid_until"],
+             "yes" if r["signed"] else "no") for r in data["requests"]]  # fmt: skip
+    if not rows:
+        return "No approval requests waiting."
+    table, _ = _helpers()
+    return table(("REQUEST", "ACTION", "SUBJECT", "REQUESTED BY", "VALID UNTIL", "SIGNED"), rows)
+
+
+def _requests_summary(data: dict[str, Any]) -> str:
+    waiting = [r for r in data["requests"] if not r["signed"]]
+    return f"{len(data['requests'])} approval requests ({len(waiting)} waiting for a signature)"
+
+
+def _signed(data: dict[str, Any]) -> str:
+    return (f"signed {data['request_id']} ({data['action']} {data['subject']}) as {data['signer']}: "
+            "the client can now approve it")  # fmt: skip
+
+
 RENDERERS = {
     "remediate_apply": {"table": _apply_table, "summary": _apply_summary},
     "remediate_verify": {"table": _verify_table, "summary": _verify_summary},
@@ -164,4 +183,6 @@ RENDERERS = {
     "remediate_list": {"table": _list_table, "summary": _list_summary},
     "remediate_show": {"table": _show_table, "summary": _show_summary},
     "remediate_decision": {"table": _decision, "summary": _decision},
+    "remediate_requests": {"table": _requests_table, "summary": _requests_summary},
+    "remediate_signed": {"table": _signed, "summary": _signed},
 }

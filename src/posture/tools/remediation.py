@@ -1,10 +1,12 @@
 """Remediation tools (plan §11): registered only when posture.yaml enables remediation.
 
-An MCP client can plan, read plans, apply an approved plan, follow it and verify it. It cannot
-approve: approval is a person on the controller's CLI (with an approver key when configured,
-src/posture/remediation/approvals.py), so the LLM never decides what changes on a host. Steps
-that contact hosts run as jobs (follow them with `posture_run_status`), each in the ledger with
-the caller.
+An MCP client drives the whole flow: plan, read plans, request approval, approve with the
+approver's signature, apply, follow and verify, reject. Approval itself stays a person's: the
+client asks (`remediate_approval_request`), the person holding an approver key signs exactly that
+plan and hash, and `remediate_approve` records it only when the signature verifies against
+`remediation.approver_keys` (src/posture/approval_gate.py), so the LLM never decides what changes
+on a host. Steps that contact hosts run as jobs (follow them with `posture_run_status`), each in
+the ledger with the caller.
 
 No `from __future__ import annotations` (FastMCP builds schemas from the hints).
 """
@@ -66,9 +68,9 @@ def register_remediation_tools(mcp: FastMCP, ctx: ServiceContext) -> None:
         host's own OpenSCAP generates, failed rules only; the plan holds the exact script). Package plans: findings that have a fix (narrow with KEV,
         SSVC decisions, a due date, severities or finding fingerprints). Runs as a job: a check-mode
         run per host (only package metadata is refreshed; nothing is installed). The result has a
-        `plan_id` and `sha256`: show the user the plan (`remediate_plan_show`). A person must approve
-        it on the controller (`crowdsentinel posture remediate approve <plan_id> --sha256 <sha256>`);
-        this server cannot. `all` needs `confirm_all=true`."""
+        `plan_id` and `sha256`: show the user the plan (`remediate_plan_show`), then ask for approval
+        (`remediate_approval_request`): a person signs it, this server never approves on its own.
+        `all` needs `confirm_all=true`."""
 
         def queue() -> dict[str, Any]:
             from src.posture.remediation.planner import Criteria
@@ -133,6 +135,41 @@ def register_remediation_tools(mcp: FastMCP, ctx: ServiceContext) -> None:
     @mcp.tool(name="remediate_rollback", annotations=LOCAL_STATE, tags=TAGS)
     def remediate_rollback(plan_id: str) -> dict[str, Any]:
         """Plan putting back the package versions an applied plan replaced (check mode only). The
-        result is a new plan of kind `rollback`; like any plan, a person must approve it on the
-        controller before `remediate_apply` can run it. Runs as a job."""
+        result is a new plan of kind `rollback`; like any plan, a person must approve it
+        (`remediate_approval_request`) before `remediate_apply` can run it. Runs as a job."""
         return _guarded(lambda: jobs.queue_remediation(ctx, "remediate_rollback", mcp_actor(), plan_id=plan_id))
+
+    @mcp.tool(name="remediate_approval_request", annotations=LOCAL_STATE, tags=TAGS)
+    def remediate_approval_request(plan_id: str, sha256: str) -> dict[str, Any]:
+        """Ask a person to approve exactly this plan (`sha256` from `remediate_plan_show`). Returns a
+        one-use `request_id` (valid 30 minutes) and the exact record to sign: show the user the
+        plan, its hosts and changes, and the two ways to sign (`sign_on_controller`:
+        `crowdsentinel posture remediate sign <request_id> --key <their approver key>`;
+        `sign_anywhere`: `ssh-keygen -Y sign` on the record). Then call `remediate_approve`. Nothing
+        is approved here. For a configuration plan the approver reads the script on the controller
+        first (`crowdsentinel posture remediate show <plan_id> --script <host>`). Needs
+        `remediation.approver_keys`."""
+
+        def ask() -> dict[str, Any]:
+            row = commands.approval_request(ctx, plan_id, sha256, mcp_actor())
+            document = commands.show(ctx, plan_id)["plan"]
+            note = ("configuration plan: the approver reviews each host's script on the controller before signing"
+                    if document.get("kind") == "config" else None)  # fmt: skip
+            return {**row, "review": note}
+
+        return _guarded(ask)
+
+    @mcp.tool(name="remediate_approve", annotations=LOCAL_STATE, tags=TAGS)
+    def remediate_approve(request_id: str, signature: str | None = None) -> dict[str, Any]:
+        """Approve the plan an approval request names, with the approver's SSH signature over its
+        record: `signature` (the armoured text `ssh-keygen -Y sign` printed, if the person gave it to
+        you), or none when they signed on the controller with `posture remediate sign`. Recorded only
+        if the signature verifies against remediation.approver_keys and the plan is unchanged; the
+        request is then used up. After this, `remediate_apply` can run the plan."""
+        return _guarded(lambda: commands.approve_requested(ctx, request_id, signature, mcp_actor()))
+
+    @mcp.tool(name="remediate_reject", annotations=LOCAL_STATE, tags=TAGS)
+    def remediate_reject(plan_id: str, reason: str) -> dict[str, Any]:
+        """Reject a pending plan (it can never be approved or applied afterwards). `reason` is
+        recorded in the ledger."""
+        return _guarded(lambda: commands.reject(ctx, plan_id, reason, mcp_actor()))

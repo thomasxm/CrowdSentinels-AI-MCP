@@ -1,4 +1,4 @@
-"""What the `posture remediate` CLI (and, later, the remediate_* MCP tools) call."""
+"""What the `posture remediate` CLI and the remediate_* MCP tools call."""
 
 from __future__ import annotations
 
@@ -68,6 +68,38 @@ def show(ctx: ServiceContext, plan_id: str) -> dict[str, Any]:
 def approve(ctx: ServiceContext, plan_id: str, sha256: str, actor: str, key_file: Path | None) -> dict[str, Any]:
     record = plans.approve(ctx.home, plan_id, sha256, actor, ctx.now(), _policy(ctx), key_file)
     return {**_row(ctx, plan_id), "approval": record}
+
+
+def approval_request(ctx: ServiceContext, plan_id: str, sha256: str, actor: str) -> dict[str, Any]:
+    """Over MCP: fix the approval record for exactly this plan and hash and ask the approver to sign
+    it (src/posture/approval_gate.py). Nothing is approved here."""
+    from src.posture import approval_gate
+
+    policy = _policy(ctx)
+    if not policy.approver_keys:
+        raise plans.PlanError(
+            "approval over MCP needs remediation.approver_keys (a person's signing key): without one, a "
+            "person approves at the controller's terminal with `crowdsentinel posture remediate approve`"
+        )
+    core = plans.approval_core(ctx.home, plan_id, sha256, actor, ctx.now(), policy)
+    shown = approval_gate.request(ctx.home, "remediate_approve", plan_id, plans.canonical(core), actor, ctx.now())
+    return {**_row(ctx, plan_id), "approval_request": shown}
+
+
+def approve_requested(ctx: ServiceContext, request_id: str, signature: str | None, actor: str) -> dict[str, Any]:
+    """Over MCP: approve with the approver's signature over a request (given, or stored by
+    `posture remediate sign`); verified against remediation.approver_keys before anything is recorded."""
+    import json
+
+    from src.posture import approval_gate
+
+    policy = _policy(ctx)
+    _, message, signed, signer = approval_gate.take(
+        ctx.home, request_id, "remediate_approve", signature, policy.approver_keys, ctx.now()
+    )
+    core = json.loads(message)
+    approval = plans.approve_signed(ctx.home, core, signed, signer, actor, ctx.now(), policy)
+    return {**_row(ctx, core["plan_id"]), "approval": approval}
 
 
 def needs_key(ctx: ServiceContext) -> bool:

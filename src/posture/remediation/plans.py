@@ -191,6 +191,38 @@ def status(home: PostureHome, plan_id: str, now: datetime, policy: Any) -> dict[
     return {"state": state, "sha256": digest, "approval": approval, "rejection": rejection, "problem": problem}
 
 
+def approval_core(
+    home: PostureHome, plan_id: str, sha256: str, actor: str, now: datetime, policy: Any
+) -> dict[str, Any]:
+    """The approval record for exactly the plan whose hash the approver gave (never "the latest
+    plan"): what an approver key signs. Refuses a plan that is not pending or has another hash."""
+    wanted = sha256.strip().lower()
+    if not SHA256.fullmatch(wanted):
+        raise PlanError("--sha256 takes the plan's 64-character SHA-256 (from `posture remediate show`)")
+    current = status(home, plan_id, now, policy)
+    if current["state"] != "pending_approval":
+        raise PlanError(f"plan {plan_id} is {current['state']}: only a pending plan can be approved")
+    if current["sha256"] != wanted:
+        raise PlanError(f"plan {plan_id} has SHA-256 {current['sha256']}, not the one given: nothing approved")
+    plan, _ = load(home, plan_id)
+    expires = min(now + timedelta(hours=policy.approval_ttl_hours), datetime.fromisoformat(plan["expires_at"]))
+    return {"plan_id": plan_id, "sha256": wanted, "approver": actor, "approved_at": now.isoformat(),
+            "expires_at": expires.isoformat(), "method": "signature" if policy.approver_keys else "terminal"}  # fmt: skip
+
+
+def _store_approval(
+    home: PostureHome, plan_id: str, core: dict[str, Any], signature: bytes | None, signer: str | None, actor: str
+) -> dict[str, Any]:
+    record: dict[str, Any] = {**core, **({"signer": signer} if signer else {})}
+    detail = {"sha256": core["sha256"], "expires_at": core["expires_at"], "method": core["method"], "signer": signer}
+    append_entry(home.ledger_file, actor=actor, action="plan_approved", subject=plan_id, detail=detail)
+    folder = _dir(home, plan_id)
+    if signature is not None:
+        _write_once(folder / "approval.sig", signature)
+    _write_once(folder / "approval.json", canonical(record))
+    return record
+
+
 def approve(
     home: PostureHome,
     plan_id: str,
@@ -200,42 +232,43 @@ def approve(
     policy: Any,
     key_file: Path | None = None,
 ) -> dict[str, Any]:
-    """Approve exactly the plan whose hash the approver gave (never "the latest plan"). With
-    approver keys, `key_file` signs the approval; without, the caller has confirmed at a terminal."""
-    wanted = sha256.strip().lower()
-    if not SHA256.fullmatch(wanted):
-        raise PlanError("--sha256 takes the plan's 64-character SHA-256 (from `posture remediate show`)")
-    current = status(home, plan_id, now, policy)
-    if current["state"] != "pending_approval":
-        raise PlanError(f"plan {plan_id} is {current['state']}: only a pending plan can be approved")
-    if current["sha256"] != wanted:
-        raise PlanError(f"plan {plan_id} has SHA-256 {current['sha256']}, not the one given: nothing approved")
+    """Approve on the CLI. With approver keys, `key_file` signs the approval; without, the caller
+    has confirmed at a terminal."""
     if policy.approver_keys and key_file is None:
+        approval_core(home, plan_id, sha256, actor, now, policy)  # the plan's own refusals first
         raise PlanError("remediation.approver_keys is set: approve with --key <your approver key>")
-    plan, _ = load(home, plan_id)
-    expires = min(now + timedelta(hours=policy.approval_ttl_hours), datetime.fromisoformat(plan["expires_at"]))
-    core = {"plan_id": plan_id, "sha256": wanted, "approver": actor, "approved_at": now.isoformat(),
-            "expires_at": expires.isoformat(), "method": "signature" if policy.approver_keys else "terminal"}  # fmt: skip
-    record: dict[str, Any] = dict(core)
-    signature = None
+    core = approval_core(home, plan_id, sha256, actor, now, policy)
+    signature = signer = None
     if policy.approver_keys and key_file is not None:
         signature = approvals.sign(key_file, canonical(core))
         signer = approvals.signer_of(policy.approver_keys, signature, canonical(core))
         if signer is None:
             raise PlanError("the key that signed is not one of remediation.approver_keys: nothing approved")
-        record["signer"] = signer
-    detail = {
-        "sha256": wanted,
-        "expires_at": record["expires_at"],
-        "method": core["method"],
-        "signer": record.get("signer"),
-    }
-    append_entry(home.ledger_file, actor=actor, action="plan_approved", subject=plan_id, detail=detail)
-    folder = _dir(home, plan_id)
-    if signature is not None:
-        _write_once(folder / "approval.sig", signature)
-    _write_once(folder / "approval.json", canonical(record))
-    return record
+    return _store_approval(home, plan_id, core, signature, signer, actor)
+
+
+def approve_signed(
+    home: PostureHome,
+    core: dict[str, Any],
+    signature: bytes,
+    signer: str,
+    actor: str,
+    now: datetime,
+    policy: Any,
+) -> dict[str, Any]:
+    """Record an approval an approver key signed outside posture (src/posture/approval_gate.py)
+    over the record `approval_core` fixed when it was requested; the caller verified `signer`."""
+    plan_id = str(core.get("plan_id"))
+    if set(core) != set(APPROVAL_FIELDS) or core.get("method") != "signature" or not PLAN_ID.fullmatch(plan_id):
+        raise PlanError("the signed approval record is not one posture made")
+    current = status(home, plan_id, now, policy)
+    if current["state"] != "pending_approval":
+        raise PlanError(f"plan {plan_id} is {current['state']}: only a pending plan can be approved")
+    if current["sha256"] != core["sha256"]:
+        raise PlanError(f"plan {plan_id} changed since the approval was requested: nothing approved")
+    if now >= datetime.fromisoformat(core["expires_at"]):
+        raise PlanError(f"the approval requested for {plan_id} would already have expired: request it again")
+    return _store_approval(home, plan_id, core, signature, signer, actor)
 
 
 def reject(home: PostureHome, plan_id: str, reason: str, actor: str, now: datetime, policy: Any) -> dict:

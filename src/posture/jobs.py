@@ -267,6 +267,23 @@ def queue_remediation(ctx: ServiceContext, kind: str, actor: str, **request: Any
     return {**_public(job), "runner": kick(ctx)}
 
 
+def queue_operation(ctx: ServiceContext, kind: str, actor: str, request: dict[str, Any]) -> dict[str, Any]:
+    """Queue a posture operation (src/posture/operations.py: check-access, tool install, data
+    refresh, SBOM re-match, network discovery, findings sync) for the job runner."""
+    from src.posture import operations
+
+    checked = operations.validate(kind, request)
+    if kind == "check_access":
+        _check_selector(checked["selector"], bool(request.get("confirm_all")))
+    job_id = _new_run_id(ctx)
+    job: dict[str, Any] = {"job_id": job_id, "kind": kind, "status": QUEUED, "actor": actor, "queued_at": ctx.now().isoformat(),
+           "request": checked, "hosts": [], "selector": checked.get("selector")}  # fmt: skip
+    _write(_dir(ctx) / f"{job_id}.json", job)
+    (_dir(ctx, "queued") / job_id).touch(mode=0o600)
+    append_entry(ctx.home.ledger_file, actor=actor, action=f"{kind}_queued", subject=job_id, detail=checked)
+    return {**_public(job), "runner": kick(ctx)}
+
+
 def _run_remediation(ctx: ServiceContext, job: dict[str, Any], actor: str) -> dict[str, Any]:
     from src.posture.remediation import commands
     from src.posture.remediation.planner import Criteria
@@ -328,7 +345,10 @@ def list_jobs(ctx: ServiceContext, limit: int = 20) -> dict[str, Any]:
             job = _read(path)
         except (JobError, ValueError, OSError):
             continue
-        jobs.append({k: job.get(k) for k in ("job_id", "status", "selector", "actor", "queued_at", "finished_at")})
+        jobs.append(
+            {k: job.get(k) for k in ("job_id", "status", "selector", "actor", "queued_at", "finished_at")}
+            | {"kind": job.get("kind") or "scan"}
+        )
     return {"jobs": jobs}
 
 
@@ -528,6 +548,20 @@ def _run_child(ctx: ServiceContext, job_id: str) -> dict[str, Any]:
     return {"job_id": job_id, "exit": code}
 
 
+def _operation_kinds() -> tuple[str, ...]:
+    from src.posture import operations
+
+    return operations.KINDS
+
+
+def _run_job(ctx: ServiceContext, job: dict[str, Any], actor: str) -> dict[str, Any]:
+    if job["kind"] in REMEDIATION_KINDS:
+        return _run_remediation(ctx, job, actor)
+    from src.posture import operations
+
+    return operations.run(ctx, job["kind"], job["request"], actor)
+
+
 def run_one(ctx: ServiceContext, job_id: str) -> dict[str, Any]:
     """Run one job (in its own process, started by run_queue) and record how it ended."""
     from src.posture.scanning import scan
@@ -539,9 +573,9 @@ def run_one(ctx: ServiceContext, job_id: str) -> dict[str, Any]:
         return _public(job)
     actor = f"{job['actor']} (job {job_id})"
     try:
-        if job.get("kind") in REMEDIATION_KINDS:
+        if job.get("kind") in REMEDIATION_KINDS or job.get("kind") in _operation_kinds():
             try:
-                outcome = {"status": FINISHED, "result": _run_remediation(ctx, job, actor)}
+                outcome = {"status": FINISHED, "result": _run_job(ctx, job, actor)}
             except (KeyError, TypeError, ValueError, OSError) as exc:  # a malformed job never dies unrecorded
                 raise PostureError(f"{type(exc).__name__}: {str(exc)[:200]}") from exc
         else:

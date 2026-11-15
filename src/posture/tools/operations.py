@@ -1,0 +1,138 @@
+"""Posture operations as MCP tools (owner, 2026-11-15: "everything should be known by AI via
+MCP"): check-access, IR holds, tools, vulnerability data, SBOMs, network discovery, findings
+sync, setup checks and approval requests, so an AI client drives what the CLI does. Steps that
+contact hosts or the network run as jobs (src/posture/operations.py; follow them with
+`posture_run_status`). Changing hosts (remediation) needs a person's signed approval
+(src/posture/tools/remediation.py); nothing here changes a host.
+
+No `from __future__ import annotations` (FastMCP builds schemas from the hints).
+"""
+
+from pathlib import Path
+from typing import Any
+
+from fastmcp import FastMCP
+
+from src.posture import jobs
+from src.posture.service import ServiceContext
+from src.posture.tools.readonly import LOCAL_READ, _guarded
+from src.posture.tools.scan import LOCAL_STATE, mcp_actor
+
+TAGS = {"posture", "operations"}
+
+
+def _queue(ctx: ServiceContext, kind: str, **request: Any) -> dict[str, Any]:
+    return jobs.queue_operation(ctx, kind, mcp_actor(), request)
+
+
+def _setup_check(answers_path: str | None, steps: list[str] | None) -> dict[str, Any]:
+    from src.posture.setup import engine
+    from src.posture.setup.answers import load_answers, resolve_settings
+    from src.posture.setup.steps import catalogue
+
+    answers_file = Path(answers_path).expanduser() if answers_path else None
+    answers = load_answers(answers_file, None) if answers_file else None
+    settings = resolve_settings(answers, answers_dir=answers_file.resolve().parent if answers_file else None,
+                                mode_flag=None, purge=False)  # fmt: skip
+    setup = engine.SetupContext.create(settings, check=True, actor=mcp_actor(), uninstall=False, lock_request=None)
+    report = engine.run_setup(setup, catalogue(system=settings.mode == "system", uninstall=False),
+                              only=frozenset(steps) if steps else None, skip=frozenset(), uninstall=False)  # fmt: skip
+    return report
+
+
+def register_operation_tools(mcp: FastMCP, ctx: ServiceContext) -> None:  # noqa: C901 - one closure per tool
+    from src.posture import service
+
+    @mcp.tool(name="posture_check_access", annotations=LOCAL_STATE, tags=TAGS)
+    def posture_check_access(selector: str, confirm_all: bool = False) -> dict[str, Any]:
+        """Prove posture can reach and authenticate to the selected in-scope hosts (read-only ping
+        playbooks with host-key and certificate checks; nothing changes). Hosts on an IR hold are
+        not contacted. `all` needs `confirm_all=true`. Runs as a job: follow it with
+        `posture_run_status` (the result lists each host: ok, unreachable, auth failed, refused)."""
+        return _guarded(lambda: _queue(ctx, "check_access", selector=selector, confirm_all=confirm_all))
+
+    @mcp.tool(name="posture_holds_list", annotations=LOCAL_READ, tags=TAGS)
+    def posture_holds_list() -> dict[str, Any]:
+        """IR host holds: hosts incident response has put under investigation (posture does not
+        scan or change them without an acknowledgement)."""
+        return _guarded(lambda: service.holds_list(ctx))
+
+    @mcp.tool(name="posture_tools_list", annotations=LOCAL_READ, tags=TAGS)
+    def posture_tools_list() -> dict[str, Any]:
+        """The pinned scanners and content packs (Trivy, Grype, OSV-Scanner, Nuclei, checksec,
+        HardeningKitty lists, Lynis, ...): version, licence, and installed, missing or tampered."""
+        return _guarded(lambda: service.tools_status(ctx))
+
+    @mcp.tool(name="posture_tools_install", annotations=LOCAL_STATE, tags=TAGS)
+    def posture_tools_install(tools: list[str]) -> dict[str, Any]:
+        """Install pinned tools or content packs by name (from `posture_tools_list`): downloaded
+        from upstream or the configured mirror and kept only if the SHA-256 matches the lockfile.
+        Runs as a job."""
+        return _guarded(lambda: _queue(ctx, "tools_install", tools=tools))
+
+    @mcp.tool(name="posture_data_status", annotations=LOCAL_READ, tags=TAGS)
+    def posture_data_status() -> dict[str, Any]:
+        """Vulnerability data: the scanners' databases and the feeds (KEV, EPSS, Vulnrichment,
+        end-of-life, Microsoft, FreeBSD VuXML), when each was built and whether it is fresh."""
+
+        def read() -> dict[str, Any]:
+            from src.posture.data.commands import data_status
+
+            return data_status(ctx)
+
+        return _guarded(read)
+
+    @mcp.tool(name="posture_data_refresh", annotations=LOCAL_STATE, tags=TAGS)
+    def posture_data_refresh(parts: list[str] | None = None, feeds: list[str] | None = None) -> dict[str, Any]:
+        """Refresh vulnerability data: `parts` `databases` and/or `feeds` (default both), or only
+        the named `feeds` (e.g. `msrc`, `vuxml`, which are opt-in). Can take minutes. Runs as a job."""
+        return _guarded(lambda: _queue(ctx, "data_refresh", parts=parts, feeds=feeds))
+
+    @mcp.tool(name="posture_sbom_list", annotations=LOCAL_READ, tags=TAGS)
+    def posture_sbom_list() -> dict[str, Any]:
+        """Stored host inventories (SBOMs) from earlier scans, per host and scanner."""
+
+        def read() -> dict[str, Any]:
+            from src.posture import rematch
+
+            return rematch.sbom_list(ctx)
+
+        return _guarded(read)
+
+    @mcp.tool(name="posture_sbom_rematch", annotations=LOCAL_STATE, tags=TAGS)
+    def posture_sbom_rematch(hosts: list[str] | None = None, scanners: list[str] | None = None) -> dict[str, Any]:
+        """Re-match stored SBOMs against today's vulnerability data without contacting any host
+        (`hosts`: names, default every stored one; `scanners`: trivy and/or grype). Runs as a job."""
+        return _guarded(lambda: _queue(ctx, "sbom_rematch", hosts=hosts, scanners=scanners))
+
+    @mcp.tool(name="posture_network_discover", annotations=LOCAL_STATE, tags=TAGS)
+    def posture_network_discover() -> dict[str, Any]:
+        """Ping-sweep posture.yaml's `network.discovery_cidrs` (inside the scope, only when the
+        scope allows network scanning) and report addresses in no inventory as findings. Runs as
+        a job."""
+        return _guarded(lambda: _queue(ctx, "network_discover"))
+
+    @mcp.tool(name="posture_findings_sync", annotations=LOCAL_STATE, tags=TAGS)
+    def posture_findings_sync(full: bool = False) -> dict[str, Any]:
+        """Send findings to the configured Elasticsearch store (changed ones; `full` resends all).
+        Runs as a job."""
+        return _guarded(lambda: _queue(ctx, "findings_sync", full=full))
+
+    @mcp.tool(name="posture_setup_check", annotations=LOCAL_READ, tags=TAGS)
+    def posture_setup_check(answers_path: str | None = None, steps: list[str] | None = None) -> dict[str, Any]:
+        """What `crowdsentinel posture setup` would change, in check mode (nothing is written):
+        each step's state and pending changes, optionally against an answers file. Applying setup
+        changes posture's own configuration, approval keys included, so it is not a tool here."""
+        return _guarded(lambda: _setup_check(answers_path, steps))
+
+    @mcp.tool(name="posture_approval_requests", annotations=LOCAL_READ, tags=TAGS)
+    def posture_approval_requests() -> dict[str, Any]:
+        """Approval requests waiting for a person's signature (from `remediate_approval_request`),
+        and whether each is signed yet (then `remediate_approve` records it)."""
+
+        def read() -> dict[str, Any]:
+            from src.posture import approval_gate
+
+            return {"requests": approval_gate.pending(ctx.home, ctx.now())}
+
+        return _guarded(read)
