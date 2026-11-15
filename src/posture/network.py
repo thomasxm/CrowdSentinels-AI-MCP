@@ -1,4 +1,4 @@
-"""The `network` layer of `posture scan`: the unauthenticated view of in-scope hosts (plan §6.8).
+"""The `network` layer of `posture scan`: the unauthenticated view of in-scope hosts.
 
 nmap runs on the controller (`-sV --version-light`, TCP connect when not root, `--max-rate` and
 `--top-ports` from posture.yaml `network`) against exactly the addresses the scope guard admitted

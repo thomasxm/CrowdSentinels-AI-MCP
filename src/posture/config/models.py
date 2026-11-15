@@ -1,4 +1,4 @@
-"""Configuration schemas (plan §7).
+"""Configuration schemas.
 
 Unknown keys are errors: a typo must never silently widen what posture is allowed to do.
 Defaults are behaviour, never organisation-specific values.
@@ -245,7 +245,7 @@ class ApproverKey(_Strict):
 
 
 class RingPolicy(_Strict):
-    """A rollout ring (plan §7.7): hosts whose inventory `posture_ring` names it, in policy order;
+    """A rollout ring: hosts whose inventory `posture_ring` names it, in policy order;
     the next ring starts no sooner than `soak_hours` after this one finished."""
 
     name: Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,31}$")]
@@ -253,7 +253,7 @@ class RingPolicy(_Strict):
 
 
 class RemediationConfig(_Strict):
-    """Plan -> human approval -> apply (plan §7.7, §10). Remediation stays off until the org sets
+    """Plan -> human approval -> apply. Remediation stays off until the org sets
     `enabled` and `max_fail_percentage`."""
 
     enabled: bool = False
@@ -306,7 +306,7 @@ class ToolStoreConfig(_Strict):
 
 
 class IrBridgeConfig(_Strict):
-    """Where IR records host holds (plan §15.2). Posture only reads that file."""
+    """Where IR records host holds. Posture only reads that file."""
 
     holds_file: str | None = None  # null: no holds source; doctor warns that held hosts are unprotected
     holds_required: bool = False  # true: a missing holds file is an error, not "no holds"
@@ -382,7 +382,7 @@ class GrypeDbConfig(_Strict):
 
 
 class FeedConfig(_Strict):
-    """A prioritisation feed (plan §9.1): its URL (or a mirror's) and how old it may be before
+    """A prioritisation feed: its URL (or a mirror's) and how old it may be before
     doctor warns. Findings show each feed's age; a missing feed leaves its fields empty."""
 
     url: str
@@ -417,7 +417,7 @@ class FeedsConfig(_Strict):
 
 
 class DataSourcesConfig(_Strict):
-    """Vulnerability data posture matches against (plan §7.1, §13.5). Scans refuse stale data."""
+    """Vulnerability data posture matches against. Scans refuse stale data."""
 
     trivy_db: TrivyDbConfig = Field(default_factory=TrivyDbConfig)
     grype_db: GrypeDbConfig = Field(default_factory=GrypeDbConfig)
@@ -440,7 +440,7 @@ def _schedule(value: str) -> str:
 
 
 class ScheduleConfig(_Strict):
-    """Scheduled jobs (plan §17.7; setup/steps/timers.py): refresh the vulnerability data and
+    """Scheduled jobs (setup/steps/timers.py): refresh the vulnerability data and
     feeds, then re-match stored inventories. Separate from `service`, so changing a schedule never
     restarts the HTTP server."""
 
@@ -506,7 +506,7 @@ MissionImpact = Literal["low", "medium", "high"]
 
 
 class RiskConfig(_Strict):
-    """Prioritisation (plan §9.2-9.3): CISA SSVC (coordinator tree 2.0.3) for the decision and
+    """Prioritisation: CISA SSVC (coordinator tree 2.0.3) for the decision and
     BOD 26-04 remediation timelines for due dates. SSVC's Mission and Well-Being Impact comes from
     the host's `posture_mission_impact`, else its asset class here, else the default. BOD 26-04's
     "publicly exposed" comes from the host's `posture_publicly_exposed`; when that is not set the
@@ -522,7 +522,7 @@ class StoreRetention(_Strict):
 
 
 class ElasticsearchStoreConfig(_Strict):
-    """Findings in Elasticsearch data streams (plan §8.5), next to the local store, which stays the
+    """Findings in Elasticsearch data streams, next to the local store, which stays the
     source of truth. Hosts are URLs (not secrets); the API key is read from a file at use."""
 
     enabled: bool = False
@@ -614,7 +614,7 @@ class ServiceAuthConfig(_Strict):
 
 
 class ServiceConfig(_Strict):
-    """How the posture MCP server is reached (plan §12.1, §17.7). stdio: MCP clients start it, no
+    """How the posture MCP server is reached. stdio: MCP clients start it, no
     listener. streamable-http: a long-running service; it never starts without token auth, and
     off loopback it never starts without TLS."""
 

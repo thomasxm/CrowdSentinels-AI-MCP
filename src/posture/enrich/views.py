@@ -1,4 +1,4 @@
-"""Findings as people read them: with `posture.risk`, and filterable by it (plan §9, §11).
+"""Findings as people read them: with `posture.risk`, and filterable by it.
 
 Risk is not stored (it changes with the feeds), so risk filters cannot run in SQL: with any of
 them, the findings matching the other filters are read most severe first (at most

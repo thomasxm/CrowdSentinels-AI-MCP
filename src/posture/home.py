@@ -1,4 +1,4 @@
-"""Where posture keeps its own state: separate from the IR investigation state (plan §3)."""
+"""Where posture keeps its own state: separate from the IR investigation state."""
 
 from __future__ import annotations
 
@@ -60,7 +60,7 @@ class PostureHome:
 
     @property
     def ansible_config(self) -> Path:
-        """Posture-managed ansible.cfg (rendered by the setup engine, plan §17.6 step 7)."""
+        """Posture-managed ansible.cfg (rendered by the setup engine)."""
         return self.root / "ansible" / "ansible.cfg"
 
 

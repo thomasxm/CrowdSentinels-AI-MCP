@@ -1,6 +1,6 @@
 ---
 # Read-only. Fetches the OS identity files and the package database (dpkg, rpm or apk) of each
-# in-scope POSIX host, so vulnerabilities are matched on the controller (plan §4.3 pattern 3).
+# in-scope POSIX host, so vulnerabilities are matched on the controller.
 # Nothing is installed or run on the host; the paths come only from posture (extra vars).
 - name: Posture OS package collection (POSIX)
   hosts: all

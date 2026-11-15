@@ -1,4 +1,4 @@
-"""Active Directory remediation guidance (plan §10.7): for each open `active_directory` finding,
+"""Active Directory remediation guidance: for each open `active_directory` finding,
 what to change and an example command for an administrator to review and run. Guidance only:
 posture never writes to the directory, and nothing here contacts a host. Account names come from
 the findings store (only findings of posture's own AD scanner) and are quoted for PowerShell's

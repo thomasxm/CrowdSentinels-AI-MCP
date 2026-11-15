@@ -1,4 +1,4 @@
-"""Approval signatures (plan §10.2 "approver identity: OS user + optional signing key").
+"""Approval signatures ("approver identity: OS user + optional signing key").
 
 With `remediation.approver_keys` set, an approval is valid only with an SSH signature
 (`ssh-keygen -Y sign`, namespace NAMESPACE) by one of those keys over the approval record, so

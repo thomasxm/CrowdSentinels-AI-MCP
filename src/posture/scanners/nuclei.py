@@ -1,4 +1,4 @@
-"""Nuclei against the services nmap found (plan §6.8), and its JSONL read as untrusted data.
+"""Nuclei against the services nmap found, and its JSONL read as untrusted data.
 
 Safety, fixed here rather than in configuration a client could reach:
 - templates: posture's pinned, hash-verified release only, extracted fresh for the run (`-t`);

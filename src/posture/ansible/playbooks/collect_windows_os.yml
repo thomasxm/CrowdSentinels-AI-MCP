@@ -1,5 +1,5 @@
 ---
-# Windows OS identity and installed software (plan §7.2): read-only, as the scan identity, from
+# Windows OS identity and installed software: read-only, as the scan identity, from
 # the registry only. A non-administrator network logon (WinRM, OpenSSH) is denied WMI
 # (Get-HotFix, Win32_OperatingSystem) but reads these keys. The OS build and update revision
 # (UBR) are what Windows OS vulnerability matching needs (src/posture/scanners/windows_os.py);

@@ -1,5 +1,5 @@
 ---
-# Lynis audit (plan §6.3), as the scan identity, unprivileged (`--pentest`). Posture's pinned,
+# Lynis audit, as the scan identity, unprivileged (`--pentest`). Posture's pinned,
 # hash-verified Lynis archive (a run input, never an extra var) is copied into a private temporary
 # directory on the host, unpacked and run there with its report and log in that directory; the
 # report is fetched and the directory removed whatever happens. That directory, for the length of

@@ -1,4 +1,4 @@
-"""Windows OS vulnerabilities (plan §7.2): a host's registry identity matched against Microsoft's
+"""Windows OS vulnerabilities: a host's registry identity matched against Microsoft's
 security updates (src/posture/enrich/msrc.py), on the controller.
 
 The host reports its product, installation type, build, update revision (UBR), display version

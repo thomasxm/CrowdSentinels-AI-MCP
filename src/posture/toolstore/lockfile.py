@@ -1,7 +1,7 @@
-"""The packaged lockfile (plan §17.13): every tool posture installs, pinned to exact upstream
+"""The packaged lockfile: every tool posture installs, pinned to exact upstream
 artefacts by SHA-256. It is generated from upstream checksum files by
 scripts/posture/update_lock.py and changes only through review. Signature verification of the
-checksum files (Sigstore bundles are recorded under `provenance`) arrives with spike S14.
+checksum files (Sigstore bundles are recorded under `provenance`) is future work.
 """
 
 from __future__ import annotations
@@ -168,7 +168,7 @@ class Collection(_Strict):
 
 
 class ExecutionEnvironment(_Strict):
-    """The execution environment's base image, pinned by digest (plan §17.6 step 10). The tag is
+    """The execution environment's base image, pinned by digest. The tag is
     documentation only: images are always pulled and checked by digest, never by tag."""
 
     base_image: str = Field(pattern=r"^[a-z0-9.-]+(?::[0-9]+)?(?:/[a-z0-9._-]+)+$")

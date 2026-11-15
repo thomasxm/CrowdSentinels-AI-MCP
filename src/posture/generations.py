@@ -1,4 +1,4 @@
-"""Generations and rollback (plan §17.8).
+"""Generations and rollback.
 
 Every setup run that converges records a generation when what it converged to differs from the
 newest one: the lockfile it installed tools and collections from, and the package version.

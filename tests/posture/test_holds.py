@@ -1,4 +1,4 @@
-"""IR host holds (plan §15.2): schema, safe reading, matching, and enforcement in host selection."""
+"""IR host holds: schema, safe reading, matching, and enforcement in host selection."""
 
 from __future__ import annotations
 

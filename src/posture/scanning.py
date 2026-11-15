@@ -1,4 +1,4 @@
-"""`posture scan`: OS package vulnerabilities for in-scope POSIX hosts (plan §6.3, P2).
+"""`posture scan`: OS package vulnerabilities for in-scope POSIX hosts.
 
 1. The vulnerability databases must be fresh before any host is touched (scans never download).
 2. Hosts are selected exactly as for check-access: fresh inventory, scope, DNS and IR holds,

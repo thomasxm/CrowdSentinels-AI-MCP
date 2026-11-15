@@ -1,4 +1,4 @@
-"""Scan tools (plan §11, §12.7): an MCP client can prepare and start read-only scans of in-scope
+"""Scan tools: an MCP client can prepare and start read-only scans of in-scope
 hosts, follow and cancel them. Nothing here widens the scope, acknowledges an IR hold or changes a
 host: prepare shows exactly which hosts would be contacted, start runs only those (re-checked),
 and every call is in the ledger with the caller (`mcp:<token subject>` over HTTP).

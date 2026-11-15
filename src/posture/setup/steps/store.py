@@ -1,4 +1,4 @@
-"""Step 12 (plan §17.6): Elasticsearch templates, ILM policy and roles for posture's data streams.
+"""Step 12: Elasticsearch templates, ILM policy and roles for posture's data streams.
 
 Probes use the writer key (it can read templates and ILM policies and check its own privileges),
 so a re-run converges without the admin key. The admin key, named only in the answers file, is

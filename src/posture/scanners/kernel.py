@@ -1,4 +1,4 @@
-"""kernel-hardening-checker on the controller (plan §6.3), on what collect_kernel.yml read.
+"""kernel-hardening-checker on the controller, on what collect_kernel.yml read.
 
 The checker is posture's pinned, hash-verified copy (content pack `kernel-hardening-checker`),
 run in a separate interpreter (`-I`, minimal environment, timeout) with the host's files as

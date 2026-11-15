@@ -1,4 +1,4 @@
-"""Step 11 (plan §17.6): the vulnerability databases scans match against (src/posture/data) and
+"""Step 11: the vulnerability databases scans match against (src/posture/data) and
 the prioritisation feeds (src/posture/enrich/feeds.py).
 
 Probe: each database's build time against `data_sources.<db>.max_age_hours`, each feed's against

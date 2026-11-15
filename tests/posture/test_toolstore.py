@@ -1,6 +1,6 @@
 """Tool store: pinned, hash-verified scanner binaries, installed atomically and checked for tampering.
 
-Artefacts are served by a real local HTTP server acting as an air-gapped mirror (plan §13.5), so
+Artefacts are served by a real local HTTP server acting as an air-gapped mirror, so
 downloads, hashing and extraction are exercised for real without depending on the internet.
 """
 

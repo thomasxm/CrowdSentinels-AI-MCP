@@ -1,4 +1,4 @@
-"""Scans started from MCP (plan §11, §12.7, §17.7): prepare, start, queue, run, status, cancel.
+"""Scans started from MCP: prepare, start, queue, run, status, cancel.
 
 - `prepare` resolves the selector exactly as a scan would (scope, IR holds, eligibility) and says
   which hosts would be contacted and why the others would not, then returns a token (one use,

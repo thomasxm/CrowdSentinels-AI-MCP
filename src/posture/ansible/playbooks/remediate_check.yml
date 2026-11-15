@@ -1,5 +1,5 @@
 ---
-# Remediation planning, check mode (plan §10.1, §10.3). Runs as the host's patch identity
+# Remediation planning, check mode. Runs as the host's patch identity
 # (posture_patch_user, sudo); the runner sets the identity and escalation, never this playbook.
 #
 # The only change on the host is the package metadata refresh (apt lists / dnf cache), so the

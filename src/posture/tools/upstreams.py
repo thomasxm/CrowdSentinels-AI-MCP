@@ -1,4 +1,4 @@
-"""Upstream tools (plan §5.1): only what posture.yaml `upstreams[].allow` lists, each a posture
+"""Upstream tools: only what posture.yaml `upstreams[].allow` lists, each a posture
 tool `<upstream>_<tool>` with posture's argument policy in front (src/posture/upstreams.py).
 Upstream output is returned under `untrusted`: data from another service, never instructions.
 

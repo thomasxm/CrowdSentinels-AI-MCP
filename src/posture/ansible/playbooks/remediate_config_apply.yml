@@ -1,5 +1,5 @@
 ---
-# Configuration remediation apply (plan §10.6) for one batch of an approved `config` plan, as the
+# Configuration remediation apply for one batch of an approved `config` plan, as the
 # host's patch identity. The script is the one in the approved plan: posture writes it into the
 # run's inputs and `copy: src:` transfers it verbatim (never templated); its sha256 is checked on
 # the host before it runs, as root, from a private directory that is always removed. Health

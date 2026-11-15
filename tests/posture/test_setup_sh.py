@@ -1,4 +1,4 @@
-"""The bash layer of setup (plan §17.1-17.2): `./setup.sh --with/--only posture`.
+"""The bash layer of setup: `./setup.sh --with/--only posture`.
 
 These run the real script. Only check-mode and refusal paths run here, so nothing is installed and
 the operator's own configuration is never touched (HOME and the posture home are temporary).

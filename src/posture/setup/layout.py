@@ -1,4 +1,4 @@
-"""Where a system-mode install lives (plan §17.1, §17.7).
+"""Where a system-mode install lives.
 
 - `/opt/crowdsentinel/posture`: root-owned, hash-pinned venv, its Python, and the two libexec
   entry points that run posture as the service account.

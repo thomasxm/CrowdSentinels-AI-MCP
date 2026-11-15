@@ -1,4 +1,4 @@
-"""System mode, operator access and the posture home (plan §17.6), plus system uninstall (§17.8).
+"""System mode, operator access and the posture home, plus system uninstall.
 
 - `access`: the libexec entry points, the operator and administrator wrappers, and a sudoers
   drop-in validated with `visudo -cf` before it is installed (contents: setup/scripts.py).

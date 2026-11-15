@@ -5,7 +5,7 @@
  },
  "ReportID": "01a1d7ac-7c99-7a4b-9006-b4abe9518a68",
  "CreatedAt": "2026-11-14T01:29:27.961677654Z",
- "ArtifactName": "/home/kali/.claude/tmp/claude-1000/-home-kali-siem/48baa031-1be5-4fb7-a3e1-a4c95c4a0e8f/scratchpad/p2e2e/ph/state/sboms/rocky9.cdx.json",
+ "ArtifactName": "/var/lib/crowdsentinel/posture/state/sboms/rocky9.cdx.json",
  "ArtifactType": "cyclonedx",
  "Metadata": {
   "OS": {
@@ -15,7 +15,7 @@
  },
  "Results": [
   {
-   "Target": "/home/kali/.claude/tmp/claude-1000/-home-kali-siem/48baa031-1be5-4fb7-a3e1-a4c95c4a0e8f/scratchpad/p2e2e/ph/state/sboms/rocky9.cdx.json (rocky 9.8)",
+   "Target": "/var/lib/crowdsentinel/posture/state/sboms/rocky9.cdx.json (rocky 9.8)",
    "Class": "os-pkgs",
    "Type": "rocky",
    "Vulnerabilities": [

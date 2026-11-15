@@ -1,4 +1,4 @@
-"""The `kernel` layer of `posture scan`: kernel hardening (plan §6.3), read-only on the host.
+"""The `kernel` layer of `posture scan`: kernel hardening, read-only on the host.
 
 collect_kernel.yml (scan identity) reads the kernel's release, command line, version, the sysctl
 values that identity can read and the build configuration; the pinned kernel-hardening-checker

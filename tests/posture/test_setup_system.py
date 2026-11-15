@@ -1,4 +1,4 @@
-"""System mode (plan §17.1, §17.6-17.8) with the layout relocated into a temporary directory.
+"""System mode with the layout relocated into a temporary directory.
 
 Account management, visudo, uv and runuser are stand-ins here, so these run unprivileged; the real
 thing runs as root in a container (see the E2E notes in the slice report).

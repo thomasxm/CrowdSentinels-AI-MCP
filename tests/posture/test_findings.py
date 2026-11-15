@@ -1,4 +1,4 @@
-"""Findings model, store lifecycle (plan §8.3), correlation (§8.4), query, CLI and MCP."""
+"""Findings model, store lifecycle, correlation, query, CLI and MCP."""
 
 from __future__ import annotations
 

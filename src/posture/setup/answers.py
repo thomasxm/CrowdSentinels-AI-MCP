@@ -1,4 +1,4 @@
-"""The answers file (`setup.answers.yaml`, plan §17.4) and how desired state is resolved (§17.3).
+"""The answers file (`setup.answers.yaml`) and how desired state is resolved.
 
 Precedence: command-line flags > environment > answers file > values already installed >
 documented defaults. "Values already installed" is handled by the steps themselves: an answer left

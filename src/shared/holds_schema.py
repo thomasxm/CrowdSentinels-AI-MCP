@@ -1,4 +1,4 @@
-"""IR host holds (plan §15.2): the contract between the IR toolset (writer) and posture (reader).
+"""IR host holds: the contract between the IR toolset (writer) and posture (reader).
 
 IR records a hold when a host is under investigation, so posture does not change the host before
 evidence is collected. Posture only reads this file: scans of a held host need an operator's

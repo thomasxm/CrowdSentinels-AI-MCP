@@ -1,5 +1,5 @@
 """`posture network discover`: hosts that answer on in-scope networks but are in no inventory
-(plan §6.8 "discovery cross-check vs inventory: unknown hosts => inventory gap finding, not
+("discovery cross-check vs inventory: unknown hosts => inventory gap finding, not
 auto-scan").
 
 An nmap ping sweep (`-sn`, `--max-rate`) of `network.discovery_cidrs`, each of which must lie

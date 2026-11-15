@@ -1,4 +1,4 @@
-"""`posture remediate apply <plan>`: execute exactly an approved plan (plan §10.1, §10.2, §10.8).
+"""`posture remediate apply <plan>`: execute exactly an approved plan.
 
 Refused, with nothing contacted, unless: remediation is enabled with max_fail_percentage; the
 plan is `approved` (ledger and signature checked, src/posture/remediation/plans.py) and has never
@@ -40,7 +40,7 @@ from src.posture.service import PostureError, ServiceContext, _recorded_run, _sh
 PLAYBOOK = "remediate_apply.yml"
 CONFIG_PLAYBOOK = "remediate_config_apply.yml"
 APPLY_TIMEOUT = 540  # per task (an install), under the run's idle timeout
-STRICT_CRITICALITY = ("high", "critical")  # these need health checks (plan §10.8)
+STRICT_CRITICALITY = ("high", "critical")  # these need health checks
 PRE_CHECKS = ("same_pkg_mgr", "health_pre_tcp", "health_pre_systemd", "health_pre_http", "refresh", "preflight",
               "script_matches",
               "preflight_dnf", "preflight_matches")  # fmt: skip
@@ -114,7 +114,7 @@ def _host_problem(entry: dict[str, Any], host: Host | None) -> str | None:
     if host.health_problem:
         return host.health_problem
     if host.criticality in STRICT_CRITICALITY and not host.health_checks:
-        return f"criticality {host.criticality} needs posture_health_checks (plan §10.8)"
+        return f"criticality {host.criticality} needs posture_health_checks"
     return None
 
 

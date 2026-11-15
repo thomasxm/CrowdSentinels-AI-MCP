@@ -1,4 +1,4 @@
-"""System mode, root steps (plan §17.6 steps 1-3): preflight, the service account, and the
+"""System mode, root steps: preflight, the service account, and the
 root-owned, hash-pinned venv under /opt (see setup/layout.py for the whole layout).
 
 The venv is installed from the checkout: dependencies with `uv pip install --require-hashes` from

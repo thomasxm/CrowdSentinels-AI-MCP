@@ -1,10 +1,10 @@
-"""The setup step catalogue (plan §17.6), in run order.
+"""The setup step catalogue, in run order.
 
 Not here yet: upstreams (P5). `store` installs
 what the Elasticsearch findings sink needs (src/posture/store), `ee_image` the execution
 environment (src/posture/ee.py), `service` the HTTP unit, and `generation` records what a run
-converged to and holds the rollback pin (plan §17.8). UNINSTALL_STEPS undo what setup created
-(plan §17.8). System mode has its own catalogues: root prepares the account, the venv and
+converged to and holds the rollback pin. UNINSTALL_STEPS undo what setup created.
+System mode has its own catalogues: root prepares the account, the venv and
 operator access, then the home's steps run as the service account (setup/layout.py).
 """
 

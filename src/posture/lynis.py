@@ -1,4 +1,4 @@
-"""The `lynis` layer of `posture scan`: a Lynis audit (plan §6.3), unprivileged on the host.
+"""The `lynis` layer of `posture scan`: a Lynis audit, unprivileged on the host.
 
 collect_lynis.yml runs posture's pinned Lynis from a private temporary directory on the host
 (removed afterwards) as the scan identity with `--pentest` (no root), and fetches its report;

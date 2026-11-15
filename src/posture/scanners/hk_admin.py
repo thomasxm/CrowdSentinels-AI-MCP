@@ -11,7 +11,7 @@ src/posture/scanners/pscompare.py, except where HardeningKitty's own parsing is 
   also matches SeDenyNetworkLogonRight, and two matching lines break the read) and sorts only the
   recommendation; posture reads the privilege's own line and sorts both sides.
 
-Everything from the host is untrusted (plan §12.6) and validated here; a check whose data is not
+Everything from the host is untrusted and validated here; a check whose data is not
 there is unread (the host is then partial), never guessed.
 """
 

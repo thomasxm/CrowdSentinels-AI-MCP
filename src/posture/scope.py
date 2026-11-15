@@ -1,10 +1,10 @@
-"""Rules-of-engagement guard (plan §7.2). Every target passes through `ScopeGuard.check`.
+"""Rules-of-engagement guard. Every target passes through `ScopeGuard.check`.
 
 Fails closed, in this order, each refusal carrying a machine-readable reason:
 1. The scope must be present and inside its validity window.
 2. Asset class: `ot_ics` is always excluded. `under_investigation` set in the inventory is
-   refused too: it names no investigation an operator could acknowledge. IR holds (plan §15.2,
-   src/posture/holds.py) are the acknowledgeable form, applied after this guard.
+   refused too: it names no investigation an operator could acknowledge. IR holds
+   (src/posture/holds.py) are the acknowledgeable form, applied after this guard.
 3. The connection target must be known, and no address may be ambiguous (zone index, 6to4,
    Teredo, NAT64). IPv4-mapped IPv6 counts as the IPv4 address it maps.
 4. Exclusions beat everything: excluded hosts, CIDRs and DNS suffixes.

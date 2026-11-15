@@ -1,5 +1,5 @@
-"""OpenSCAP benchmark output, parsed on the controller (plan §6.1). Everything here comes from
-the host, so it is untrusted (plan §12.6):
+"""OpenSCAP benchmark output, parsed on the controller. Everything here comes from
+the host, so it is untrusted:
 
 - verdicts: `oscap xccdf eval --progress` lines, `<rule id>:<result>`; only lines matching the
   SCAP Security Guide's rule id form and a known result are taken;

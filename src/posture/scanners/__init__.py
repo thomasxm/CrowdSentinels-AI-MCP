@@ -1,1 +1,1 @@
-"""Scanners: collected host data in, findings batches out (plan §6)."""
+"""Scanners: collected host data in, findings batches out."""

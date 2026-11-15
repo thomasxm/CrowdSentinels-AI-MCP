@@ -1,5 +1,5 @@
 ---
-# Kernel hardening inputs (plan §6.3, kernel-hardening-checker run on the controller): read-only,
+# Kernel hardening inputs (kernel-hardening-checker runs on the controller): read-only,
 # as the scan identity. The running kernel's release, command line and version, the sysctl values
 # this identity can read, and the kernel build configuration (/boot/config-<release>, else
 # /proc/config.gz), fetched size-capped. Nothing is written on the host.

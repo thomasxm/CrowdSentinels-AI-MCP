@@ -1,4 +1,4 @@
-"""Execution environment (plan §4.2, §17.6 step 10): Ansible runs in a pinned container image.
+"""Execution environment: Ansible runs in a pinned container image.
 
 The image is built locally from parts that are all pinned:
 - the base image, by digest (lockfile `ee`);
@@ -217,7 +217,7 @@ Runner = Callable[..., Any]
 
 # Rootless podman under a service account has no systemd user session, so cgroups through D-Bus
 # fail ("sd-bus call: Permission denied"): posture's podman calls use cgroupfs and file events
-# instead (spike S16). Docker is configured by its daemon and needs nothing here.
+# instead (found when testing rootless podman). Docker is configured by its daemon and needs nothing here.
 CONTAINERS_CONF_TEXT = '[engine]\ncgroup_manager = "cgroupfs"\nevents_logger = "file"\n'
 
 

@@ -1,11 +1,11 @@
-"""OS package vulnerabilities, matched on the controller (plan §6.3, pattern 3).
+"""OS package vulnerabilities, matched on the controller.
 
 Each host's identity files and package database are fetched read-only (collect_os_packages.yml)
 into `<run>/collected/<host>/` at their own paths, which makes a minimal root filesystem. Trivy
 (`rootfs`) and Grype (`dir:`) then match it against posture's own databases: the binaries are
 the tool store's verified copies, the data is never updated by a scan, and nothing runs on the
 host. Trivy also writes the host's CycloneDX SBOM, kept for re-matching without a new login
-(§13.4).
+.
 
 Trivy reads the host's files once, to make the SBOM; its report comes from that SBOM (the same
 matches as a rootfs scan, checked on Debian 12: 220 = 220). The SBOM is also the inventory gate:
@@ -15,7 +15,7 @@ an OS was recognised and its package list is not empty. Grype matches the root f
 
 Both scanners' results become findings batches (src/posture/findings), one per scanner, so the
 store correlates them: the same issue reported by both is one finding with two sources, and a
-disagreement is visible (§8.4). Text from scanner databases or hosts (titles, descriptions) is
+disagreement is visible. Text from scanner databases or hosts (titles, descriptions) is
 truncated and stored as untrusted. Scanners run with a minimal environment (`scanner_env`).
 
 Known limit: a scan taken during an rpm transaction can read the database without the

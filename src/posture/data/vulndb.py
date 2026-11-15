@@ -1,4 +1,4 @@
-"""The Trivy and Grype vulnerability databases (plan §17.6 step 11, §13.5).
+"""The Trivy and Grype vulnerability databases.
 
 Both live in the posture home (`cache/trivy`, `cache/grype`), are refreshed only by setup's
 `data` step or `crowdsentinel posture data refresh` (scans never download), and must be younger

@@ -1,4 +1,4 @@
-"""Setup steps (plan §17.6) against a real posture home: real files and modes, a real local HTTP
+"""Setup steps against a real posture home: real files and modes, a real local HTTP
 mirror for the pinned tools, the real ssh-keygen. Only the Claude Code CLI is a stand-in, so the
 operator's own client configuration is never touched by the tests.
 """

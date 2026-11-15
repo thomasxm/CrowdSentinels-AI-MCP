@@ -1,4 +1,4 @@
-"""The Windows half of `posture scan --layer os_packages` (plan §7.2), read-only on the host.
+"""The Windows half of `posture scan --layer os_packages`, read-only on the host.
 
 collect_windows_os.yml (scan identity, PSRP or OpenSSH) reads the OS identity and installed
 software from the registry; src/posture/scanners/windows_os.py maps the identity to a Microsoft

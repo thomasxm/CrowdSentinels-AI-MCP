@@ -211,9 +211,9 @@ _HEALTH = {
 
 
 def _health_checks(value: Any) -> dict[str, Any]:
-    """posture_health_checks: a list of {tcp: <port>} / {systemd: <unit>} / {http: <local URL>}
-    (plan §10.8), checked on the host before and after a change. Anything else is a problem the
-    apply step refuses on, never a check silently dropped."""
+    """posture_health_checks: a list of {tcp: <port>} / {systemd: <unit>} / {http: <local URL>},
+    checked on the host before and after a change. Anything else is a problem the apply step
+    refuses on, never a check silently dropped."""
     if value is None:
         return {}
     if not isinstance(value, list) or len(value) > MAX_HEALTH_CHECKS:

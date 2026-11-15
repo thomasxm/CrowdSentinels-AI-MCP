@@ -1,5 +1,5 @@
 ---
-# Binary hardening inputs (plan §6.3, checksec run on the controller): read-only, as the scan
+# Binary hardening inputs (checksec runs on the controller): read-only, as the scan
 # identity. The executables of running services (systemd's ExecStart) and the setuid/setgid files
 # in the system's binary directories; each a regular file the scan identity can read, under
 # posture_collect_max_bytes, at most posture_collect_max_files of them and posture_collect_budget_bytes

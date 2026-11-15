@@ -1,5 +1,5 @@
 """`posture remediate verify <plan>`: rescan what an apply changed and report, finding by finding,
-whether the plan fixed what it addressed (plan §10.1: "remediate_verify rescans the affected
+whether the plan fixed what it addressed ("remediate_verify rescans the affected
 checks -> findings lifecycle updated"). The rescan is an ordinary read-only `posture scan` of the
 OS-package layer, so the findings store retires what is gone; verify only reads the result."""
 

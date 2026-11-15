@@ -1,4 +1,4 @@
-"""Read-only posture tools (plan §11). Nothing here can change a host or posture state.
+"""Read-only posture tools. Nothing here can change a host or posture state.
 
 Scope import widens what posture may touch, so over MCP it needs a person's signature
 (src/posture/tools/gated.py): an LLM can propose its rules of engagement, never grant them itself.

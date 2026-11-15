@@ -1,12 +1,12 @@
 ---
-# OpenSCAP benchmark evaluation (plan §6.1, pattern 1). Uses the host's own OpenSCAP and SCAP
+# OpenSCAP benchmark evaluation. Uses the host's own OpenSCAP and SCAP
 # Security Guide content (distribution packages): the datastream for exactly this distribution
 # and version, and the first profile from posture's preference list the content offers.
 #
 # Nothing is written on the host: `oscap xccdf eval --progress` prints one `rule:result` line per
 # selected rule and writes no results file. Checks read files only root can read, so the
 # evaluation runs under `sudo -n` when the scan identity has a sudoers rule for exactly this
-# command (plan §12.2: specific commands, never privilege escalation by Ansible); otherwise
+# command (specific commands, never privilege escalation by Ansible); otherwise
 # unprivileged, and posture treats the verdicts as partial. `timeout` (coreutils) bounds it on
 # the host. The datastream (titles, severities, CIS/NIST references) is fetched only when posture
 # has not indexed that exact content (by sha256) before.

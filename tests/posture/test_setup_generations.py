@@ -1,5 +1,5 @@
 # ruff: noqa: F811 - the env and mirror fixtures are imported, then injected by pytest
-"""Generations, rollback and upgrade (plan §17.8, §16.9 scenario 7) against a real posture home:
+"""Generations, rollback and upgrade against a real posture home:
 a real HTTP mirror serving two versions of one tool, the real tool store and the real doctor.
 """
 

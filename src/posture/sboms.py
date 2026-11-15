@@ -1,4 +1,4 @@
-"""Stored host inventories: each scanner's CycloneDX SBOM of a host plus a record (plan §13.4).
+"""Stored host inventories: each scanner's CycloneDX SBOM of a host plus a record.
 
 `state/sboms/<host id>/`:
 - `trivy.cdx.json`: Trivy's SBOM; the inventory gate, and what `trivy sbom` re-matches.

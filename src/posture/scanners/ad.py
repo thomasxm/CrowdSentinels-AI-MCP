@@ -4,7 +4,7 @@ host that asked: host id `ad:<domain>`, layer `active_directory`, one finding pe
 (the account is the finding's package) or per domain setting. Rule texts are posture's own (no
 third-party rule text is reproduced); references are MITRE ATT&CK techniques.
 
-Everything from the host is untrusted (plan §12.6): names and numbers are validated, lists are
+Everything from the host is untrusted: names and numbers are validated, lists are
 capped, and a list the host says it cut short makes the domain partial (nothing then retires).
 """
 

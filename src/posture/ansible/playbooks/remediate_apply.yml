@@ -1,5 +1,5 @@
 ---
-# Remediation apply (plan §10.1, §10.4, §10.8) for one batch of an approved plan's hosts, as the
+# Remediation apply for one batch of an approved plan's hosts, as the
 # host's patch identity (the runner sets it). posture decides the batches and the halt; within a
 # batch every host finishes its own tasks, so each patched host is also health-checked after.
 #

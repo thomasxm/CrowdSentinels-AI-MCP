@@ -1,5 +1,5 @@
-"""`posture remediate rollback <plan>`: a rollback plan for an applied plan (plan §10.1:
-"remediate_rollback(plan_id) is itself a plan requiring approval").
+"""`posture remediate rollback <plan>`: a rollback plan for an applied plan
+("remediate_rollback(plan_id) is itself a plan requiring approval").
 
 For each host the apply may have changed (applied, failed, unknown), the packages it upgraded go
 back to the versions they had (`from` in the plan's transaction), simulated in check mode with
@@ -7,7 +7,7 @@ downgrades allowed (remediate_check.yml, patch identity). The result is an ordin
 `rollback` (exact versions, its own SHA-256, approved by a person, applied by `remediate apply`,
 where only a rollback plan may downgrade). Packages the apply newly installed are kept (noted).
 An earlier version the repositories no longer carry makes the host refused: apt has no
-transactional rollback, so a snapshot restore is the reliable path there (plan §10.4).
+transactional rollback, so a snapshot restore is the reliable path there.
 """
 
 from __future__ import annotations
@@ -57,7 +57,7 @@ def make_rollback(ctx: ServiceContext, plan_id: str, actor: str) -> dict[str, An
     require_policy(config)
     original, digest = plans.load(ctx.home, plan_id)
     if original.get("kind") == "config":
-        raise PostureError("configuration fixes have no automatic rollback: restore from a snapshot (plan §10.4)")
+        raise PostureError("configuration fixes have no automatic rollback: restore from a snapshot")
     outcome = applied(ctx, plan_id)
     if outcome is None:
         raise PostureError(f"plan {plan_id} was never applied: nothing to roll back")

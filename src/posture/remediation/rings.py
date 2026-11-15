@@ -1,4 +1,4 @@
-"""Ring-by-ring rollout of an approved plan (plan §7.7, §10.1: "health checks -> soak -> next ring").
+"""Ring-by-ring rollout of an approved plan ("health checks, then soak, then the next ring").
 
 With `remediation.rings` set, each `remediate apply <plan>` runs one ring: the hosts the plan
 recorded with that `posture_ring` (hosts with no listed ring go last), in batches as usual. The

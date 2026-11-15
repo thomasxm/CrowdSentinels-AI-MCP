@@ -1,4 +1,4 @@
-"""`systemd-analyze security` output (plan §6.3) as findings, read as untrusted host data.
+"""`systemd-analyze security` output as findings, read as untrusted host data.
 
 systemd scores each service unit's sandboxing 0.0 (fully confined) to 10.0 (none) and names the
 band: PERFECT, SAFE, OK, MEDIUM, EXPOSED, UNSAFE, DANGEROUS. Only running services are attack

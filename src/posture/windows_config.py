@@ -1,4 +1,4 @@
-"""The Windows half of `posture scan --layer config` (plan §7.3, P4): HardeningKitty's finding
+"""The Windows half of `posture scan --layer config`: HardeningKitty's finding
 lists, evaluated on the controller from registry values the scan identity reads.
 
 The lists come from the pinned content pack `hardeningkitty` (src/posture/toolstore/content.py),

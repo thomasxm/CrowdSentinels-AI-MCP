@@ -1,4 +1,4 @@
-"""The integrity and hardening layers of `posture scan` (plan §6.2, §6.3, §15.4).
+"""The integrity and hardening layers of `posture scan`.
 
 collect_integrity.yml runs fixed read-only commands on the hosts a scan selected (same selection,
 scope pin, ledger and run record as the OS package layer); src/posture/scanners/integrity.py turns

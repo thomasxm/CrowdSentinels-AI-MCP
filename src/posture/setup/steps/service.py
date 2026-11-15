@@ -1,4 +1,4 @@
-"""Step 16 (plan §17.6, §17.7): the HTTP service, only when posture.yaml says streamable-http.
+"""Step 16: the HTTP service, only when posture.yaml says streamable-http.
 
 - Token signing key (local issuer only): an RS256 key pair in `<home>/secrets`, generated once,
   never overwritten; the public half is re-derived if missing. `posture token create` signs with
@@ -8,7 +8,7 @@
   step reports the command to run instead. Without lingering the service stops at logout,
   which is reported as a manual action (enabling it needs root).
 - System mode: root installs `/etc/systemd/system/crowdsentinel-posture.service`, run as the
-  service account under the sandbox of plan §17.7 (SystemServiceStep). The service account's
+  service account under its systemd sandbox (SystemServiceStep). The service account's
   own run only makes the signing key.
 
 stdio needs no unit: MCP clients start the server themselves.

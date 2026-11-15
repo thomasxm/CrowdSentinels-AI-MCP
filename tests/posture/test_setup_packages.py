@@ -1,4 +1,4 @@
-"""Setup steps for packages and removal (plan §17.6 steps 3 and 8, §17.8).
+"""Setup steps for packages and removal.
 
 Collections are real: a small collection is built with `ansible-galaxy collection build`, served by
 the local mirror and installed offline by the real ansible-galaxy. Nothing here reaches the internet.

@@ -1,4 +1,4 @@
-"""Generations, rollback and upgrade (plan §17.8): the last step of a user-mode run.
+"""Generations, rollback and upgrade: the last step of a user-mode run.
 
 Once tools, collections and doctor have converged, this step records a generation if what the run
 converged to differs from the newest one, and sets or clears the rollback pin (see

@@ -1,4 +1,4 @@
-"""Steps 9, 13 and 14 (plan §17.6): pinned tools, secret-file hygiene and SSH identities."""
+"""Steps 9, 13 and 14: pinned tools, secret-file hygiene and SSH identities."""
 
 from __future__ import annotations
 

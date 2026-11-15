@@ -1,4 +1,4 @@
-"""Uninstall (plan §17.8): undo what setup created, idempotently.
+"""Uninstall: undo what setup created, idempotently.
 
 - The `crowdsentinel-posture` entries are removed from the MCP clients. No other entry is touched.
 - `<home>` (config, scope, ledger, findings, logs, tool store, keys) stays unless `--purge` is given.

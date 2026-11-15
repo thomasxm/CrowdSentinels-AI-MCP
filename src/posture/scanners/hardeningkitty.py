@@ -1,4 +1,4 @@
-"""Windows configuration checks from HardeningKitty's finding lists (plan §7.3, P4), evaluated on
+"""Windows configuration checks from HardeningKitty's finding lists, evaluated on
 the controller.
 
 HardeningKitty (scipag, MIT) ships finding lists, Microsoft security baselines and CIS benchmarks
@@ -12,7 +12,7 @@ as the list's DefaultValue; one the scan identity cannot read is never guessed.
 
 Only `Registry` checks are evaluated (about 80% of every list); the others (auditpol, secedit,
 user rights, Defender ASR, services, ...) need an administrator and are counted as not assessed.
-Everything from the host is untrusted (plan §12.6) and validated here.
+Everything from the host is untrusted and validated here.
 """
 
 from __future__ import annotations

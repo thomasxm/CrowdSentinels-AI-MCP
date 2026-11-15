@@ -1,4 +1,4 @@
-"""Lynis `report.dat` (plan §6.3) as findings, read as untrusted host data.
+"""Lynis `report.dat` as findings, read as untrusted host data.
 
 Lines are `key=value`; findings come from `warning[]=TEST-ID|message|details|solution|` (medium)
 and `suggestion[]=...` (low). A test can report several suggestions, so the rule id is the test id

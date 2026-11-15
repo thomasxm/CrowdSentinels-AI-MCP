@@ -1,4 +1,4 @@
-"""`posture remediate plan --layer config`: a plan that fixes failed OpenSCAP rules (plan §10.6).
+"""`posture remediate plan --layer config`: a plan that fixes failed OpenSCAP rules.
 
 Per host: the active `config` findings (scanner openscap) give the profile and the failed rules.
 remediate_config_check.yml (patch identity, changes nothing) has the host's OpenSCAP generate the

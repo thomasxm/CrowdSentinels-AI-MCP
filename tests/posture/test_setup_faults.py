@@ -1,4 +1,4 @@
-"""§16.9 scenarios 4 and 11 against the real CLI in a child process.
+"""Setup fault scenarios 4 and 11 against the real CLI in a child process.
 
 - Scenario 4: the child is SIGKILLed at the exact moment setup is about to rename a fully written
   temp file over one of its files (config, state, ansible.cfg, known_hosts, the home marker, a

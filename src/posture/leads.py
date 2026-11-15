@@ -1,4 +1,4 @@
-"""Integrity leads for IR (plan §15.4): `posture leads export`.
+"""Integrity leads for IR: `posture leads export`.
 
 Active findings in the integrity layer (unowned SUID files, package files that differ from the
 package database, and later unexpected accounts, keys and services) are written to a handoff file

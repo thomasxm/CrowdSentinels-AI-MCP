@@ -1,5 +1,5 @@
 ---
-# Health re-check between rollout rings (plan §10.1 "health checks -> soak -> next ring"): the
+# Health re-check between rollout rings ("health checks, then soak, then the next ring"): the
 # hosts of finished rings, read-only, as the scan identity. Same checks as remediate_apply.yml
 # (posture_health_checks: tcp port, systemd unit, local http URL); a failure fails the host.
 - name: Posture health re-check (read-only)

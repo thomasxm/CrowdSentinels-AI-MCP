@@ -1,4 +1,4 @@
-"""Settings posture enforces on every Ansible run (plan §12): whatever the inventory says, target
+"""Settings posture enforces on every Ansible run: whatever the inventory says, target
 identity is verified and nothing is forwarded to targets.
 
 Extra vars have the highest precedence in Ansible, so inventory variables cannot override these.

@@ -1,4 +1,4 @@
-"""P2 slice 1: OS package vulnerabilities (plan §6.3): parsers on real scanner output, the
+"""P2 slice 1: OS package vulnerabilities: parsers on real scanner output, the
 vulnerability databases, the analysis with stand-in scanner binaries (including the inventory
 gate that keeps an empty or shrunken package list from retiring findings), the scan's refusals,
 the `data` setup step, doctor and the CLI.

@@ -32,7 +32,7 @@ class Host:
     patch_user: str | None = None  # posture_patch_user: the patch identity (remediation only)
     patch_key: bool = False  # whether posture_patch_private_key_file is set (the path is not kept)
     criticality: str | None = None  # posture_criticality: low | medium | high | critical
-    health_checks: tuple[tuple[str, str], ...] = ()  # posture_health_checks: (type, target), plan §10.8
+    health_checks: tuple[tuple[str, str], ...] = ()  # posture_health_checks: (type, target)
     health_problem: str | None = None  # why posture_health_checks could not be used (apply refuses the host)
     ring: str | None = None  # posture_ring: the rollout ring (remediation.rings), recorded in plans
     platform: str | None = None  # posture_platform: freebsd (no Python: posture's raw-command collector)

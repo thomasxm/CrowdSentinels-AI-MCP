@@ -1,4 +1,4 @@
-"""HTTP transport with JWT auth (plan §12.1) and the `service` setup step (§17.6 step 16, §17.7).
+"""HTTP transport with JWT auth and the `service` setup step.
 
 The server tests start the real `crowdsentinel-posture-mcp-server` and talk to it over real HTTP
 (and HTTPS with a generated certificate), including a full MCP client session. Only systemctl

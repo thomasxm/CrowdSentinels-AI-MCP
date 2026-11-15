@@ -1,10 +1,10 @@
-"""Integrity and host hardening checks, analysed on the controller (plan §6.2, §6.3, §15.4).
+"""Integrity and host hardening checks, analysed on the controller.
 
 Input: the `collect: <name>` outputs of collect_integrity.yml (src/posture/executors/runner.py
 `RunOutcome.outputs`). Every byte comes from the host and is treated as data.
 
 Findings (`rule` observations, ruleset `posture`):
-- integrity layer, each an IR lead (§15.4):
+- integrity layer, each an IR lead:
   - `integrity.unowned_suid`: a SUID/SGID file no package owns. Ownership is one lookup per path
     (and its merged-/usr alias on dpkg hosts), its exit code the answer; a path with glob
     characters or under a dpkg diversion counts as unowned;

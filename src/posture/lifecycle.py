@@ -1,4 +1,4 @@
-"""OS end-of-life status (plan §6.3 "EOL status", pattern 3): no host contact, run after a scan
+"""OS end-of-life status: no host contact, run after a scan
 and after every re-match, so a host crosses its OS's end of support without a new login.
 
 The OS comes from the host's stored inventory (src/posture/sboms.py, Trivy's OS component, e.g.

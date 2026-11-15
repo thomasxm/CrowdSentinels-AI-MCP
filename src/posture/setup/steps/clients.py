@@ -1,7 +1,7 @@
-"""Steps 17 and 18 (plan §17.6): MCP client registration, then doctor.
+"""Steps 17 and 18: MCP client registration, then doctor.
 
 Only the `crowdsentinel-posture` entry is ever added or replaced. The IR server's entry and every
-other entry are left exactly as they are (plan §3).
+other entry are left exactly as they are.
 """
 
 from __future__ import annotations

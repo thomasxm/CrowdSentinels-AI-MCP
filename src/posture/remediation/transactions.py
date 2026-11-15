@@ -1,5 +1,5 @@
 """The package transaction a check-mode run simulated, parsed on the controller. Host output is
-untrusted (plan §12.6): only lines in the package managers' exact forms are taken, and every
+untrusted: only lines in the package managers' exact forms are taken, and every
 name and version must match the forms the apply step will pass back to apt/dnf.
 
 - apt (`ansible.builtin.apt`, check mode): `apt-get -s` stdout,

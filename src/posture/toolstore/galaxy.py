@@ -1,4 +1,4 @@
-"""Pinned Ansible collections (plan §17.6 step 8): fetch the lockfile artefact, install it offline
+"""Pinned Ansible collections: fetch the lockfile artefact, install it offline
 under `<home>/ansible/collections`, and verify the installed copy.
 
 Verification needs no network and no tarball. The installed MANIFEST.json must have the digest the

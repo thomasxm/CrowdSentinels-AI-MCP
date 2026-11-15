@@ -1,4 +1,4 @@
-"""The `config` layer of `posture scan`: OpenSCAP benchmark verdicts (plan §6.1).
+"""The `config` layer of `posture scan`: OpenSCAP benchmark verdicts.
 
 collect_openscap.yml evaluates, on each selected host, the first profile from
 `benchmarks.profiles` that the host's own SCAP Security Guide content offers for exactly its
@@ -16,7 +16,7 @@ recorded with low confidence and nothing is retired. The row says which sudoers 
 
 A host without matching content is not run, with the reason: distribution packages often lag
 (Debian 12 ships content for Debian 10 and 11 only); pushing posture's pinned SSG release is a
-follow-up (plan §22.8).
+follow-up.
 """
 
 from __future__ import annotations

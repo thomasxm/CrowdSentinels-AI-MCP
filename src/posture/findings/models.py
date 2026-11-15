@@ -1,4 +1,4 @@
-"""Findings batches, fingerprints and the stored finding (plan §8).
+"""Findings batches, fingerprints and the stored finding.
 
 A *batch* is what one scanner reports for one run: the hosts × layers it covered (and whether
 that coverage was complete) plus one *observation* per issue it saw. Scanner parsers (P2+) emit
@@ -6,7 +6,7 @@ batches; `posture findings import` accepts the same format from elsewhere. The s
 batches into findings with a lifecycle (store.py).
 
 Host-derived and scanner free text (titles, descriptions, package paths) can carry
-prompt-injection text (plan §12.6): control characters are removed, every string is bounded, and
+prompt-injection text: control characters are removed, every string is bounded, and
 free text is kept apart under `posture.untrusted` when findings are rendered.
 """
 
@@ -203,7 +203,7 @@ def _norm(value: str | None) -> str:
 
 def fingerprint(tenant: str, observation: Observation) -> str:
     """sha256(tenant | host.id | layer | kind | check_id or vulnerability.id | package.name |
-    package.version | path) (plan §8.2, plus the kind so a check id can never collide with an
+    package.version | path) (plus the kind so a check id can never collide with an
     advisory id), as a JSON array so no field can bleed into the next. Host ids and vulnerability
     ids are case-insensitive; rule ids and packages are not."""
     package = observation.package

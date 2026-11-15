@@ -1,4 +1,4 @@
-"""Elasticsearch store (plan §8.5, §17.6 step 12): config, the client, the setup step, the findings
+"""Elasticsearch store: config, the client, the setup step, the findings
 sync and doctor.
 
 The cluster is a local HTTP server that answers like Elasticsearch 9.2 did when this was built

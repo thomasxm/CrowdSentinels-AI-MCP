@@ -1,4 +1,4 @@
-"""nmap XML (`-oX -`), parsed on the controller (plan §6.8). Banners and service names come from
+"""nmap XML (`-oX -`), parsed on the controller. Banners and service names come from
 the network, so they are untrusted text: only known element shapes are read, the one DTD nmap
 writes (`<!DOCTYPE nmaprun>`) is allowed and any other refused, sizes are capped, and free text
 stays in `title` (stored as untrusted)."""

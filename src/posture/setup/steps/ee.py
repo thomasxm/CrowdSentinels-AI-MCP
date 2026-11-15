@@ -1,4 +1,4 @@
-"""Step 10 (plan §17.6): the execution environment image (src/posture/ee.py).
+"""Step 10: the execution environment image (src/posture/ee.py).
 
 Probe: the image named for the lockfile's EE digest carries that digest in its label, and its id
 is the one setup recorded in the ledger when it built it (a retagged image never passes).

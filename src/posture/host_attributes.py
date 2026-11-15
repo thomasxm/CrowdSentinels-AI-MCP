@@ -1,4 +1,4 @@
-"""What prioritisation needs to know about a host, as of its last scan (plan §9.1).
+"""What prioritisation needs to know about a host, as of its last scan.
 
 `state/host-attributes.json`: host id -> asset class, publicly exposed (None = not stated) and
 SSVC mission impact (None = not stated), from the inventory when the host was last scanned. A

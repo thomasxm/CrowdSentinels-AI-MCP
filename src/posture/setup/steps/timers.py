@@ -1,4 +1,4 @@
-"""Scheduled jobs (plan §17.7): refresh the vulnerability data, then re-match stored inventories.
+"""Scheduled jobs: refresh the vulnerability data, then re-match stored inventories.
 
 Two systemd timers, each with a oneshot service:
 - `crowdsentinel-posture-feeds`: `posture data refresh` (scanner databases and the KEV, EPSS and
@@ -44,7 +44,7 @@ JOBS = (
     Job("feeds", "crowdsentinel-posture-feeds", ("data", "refresh"), 1, "refresh vulnerability data and feeds"),
     Job("sbom_rematch", "crowdsentinel-posture-rematch", ("sbom", "rematch"), 4, "re-match stored inventories"),
 )
-# The scan worker (plan §17.7): with the HTTP service, scans queued over MCP run here, not in the
+# The scan worker: with the HTTP service, scans queued over MCP run here, not in the
 # server's sandbox. A path unit starts it whenever the queue directory has an entry.
 WORKER = Job("worker", "crowdsentinel-posture-worker", ("jobs", "run-queue"), 0, "run queued scans", "path")
 JOB_COMMANDS = (*(" ".join(job.command) for job in JOBS), " ".join(WORKER.command))  # what posture-jobs may run
@@ -115,9 +115,9 @@ def user_service_unit(job: Job, home: Path) -> str:
 
 
 # The worker keeps the full sandbox. Execution-environment playbooks under it (rootless podman needs
-# the setuid newuidmap, which NoNewPrivileges and an empty capability set both stop: spike S16) are
+# the setuid newuidmap, which NoNewPrivileges and an empty capability set both stop) are
 # not yet verified, so nothing is relaxed on a guess; with the HTTP service, set ee.mode off until
-# that check (plan §22.5).
+# that check.
 WORKER_SANDBOX = SANDBOX
 
 

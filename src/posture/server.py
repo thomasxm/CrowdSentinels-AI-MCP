@@ -1,4 +1,4 @@
-"""`crowdsentinel-posture-mcp-server`: the posture MCP server, separate from the IR server (plan §3).
+"""`crowdsentinel-posture-mcp-server`: the posture MCP server, separate from the IR server.
 
 stdio (default): an MCP client starts it; there is no listener. streamable-http: a service
 (setup installs its systemd unit). It never starts without JWT bearer auth (src/posture/auth.py),
@@ -72,7 +72,7 @@ def build_server(ctx: ServiceContext | None = None) -> FastMCP:
 
 
 def _register_upstreams(mcp: FastMCP, ctx: ServiceContext) -> None:
-    """Allowlisted upstream tools (plan §5.1), read when the server starts."""
+    """Allowlisted upstream tools, read when the server starts."""
     from src.posture.errors import PostureError
     from src.posture.tools.upstreams import register_upstream_tools
 
@@ -84,7 +84,7 @@ def _register_upstreams(mcp: FastMCP, ctx: ServiceContext) -> None:
 
 
 def _remediation_enabled(ctx: ServiceContext) -> bool:
-    """remediate_* tools exist only when posture.yaml enables remediation (plan §11), read when the
+    """remediate_* tools exist only when posture.yaml enables remediation, read when the
     server starts: enabling it later needs a server restart (disabling it later refuses every
     plan and apply at once). A config that cannot be read registers none."""
     from src.posture.config.loader import load_posture_config
@@ -103,7 +103,7 @@ def posture_log_file(home: PostureHome, env: Mapping[str, str]) -> Path:
     """`$CROWDSENTINEL_POSTURE_LOG_FILE`, else `<posture home>/logs/mcp-server.log`.
 
     The IR server's `CROWDSENTINEL_LOG_FILE` is deliberately ignored: posture never logs into the
-    IR log (plan §3).
+    IR log.
     """
     explicit = env.get(POSTURE_LOG_ENV, "").strip()
     return Path(explicit).expanduser() if explicit else home.logs_dir / "mcp-server.log"

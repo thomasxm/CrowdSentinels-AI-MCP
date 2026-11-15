@@ -1,4 +1,4 @@
-"""Remediation tools (plan §11): registered only when posture.yaml enables remediation.
+"""Remediation tools: registered only when posture.yaml enables remediation.
 
 An MCP client drives the whole flow: plan, read plans, request approval, approve with the
 approver's signature, apply, follow and verify, reject. Approval itself stays a person's: the

@@ -1,1 +1,1 @@
-"""Findings model and local store (plan §8)."""
+"""Findings model and local store."""

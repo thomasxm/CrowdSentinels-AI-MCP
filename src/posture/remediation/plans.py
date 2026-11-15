@@ -1,4 +1,4 @@
-"""Remediation plans on disk (plan §10.1, §10.2): state/plans/<plan_id>/.
+"""Remediation plans on disk: state/plans/<plan_id>/.
 
 - `plan.json`: the plan as canonical JSON, written once; its SHA-256 is the plan hash a human
   approves and apply re-checks. The ledger entry `plan_created` records it too.

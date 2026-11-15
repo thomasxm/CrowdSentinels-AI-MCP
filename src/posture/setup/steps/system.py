@@ -1,4 +1,4 @@
-"""Steps 1 and 4 (plan §17.6): preflight (read-only) and the posture home layout."""
+"""Steps 1 and 4: preflight (read-only) and the posture home layout."""
 
 from __future__ import annotations
 

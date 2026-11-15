@@ -1,4 +1,4 @@
-"""The `systemd` layer of `posture scan`: service sandboxing (plan §6.3), read-only on the host.
+"""The `systemd` layer of `posture scan`: service sandboxing, read-only on the host.
 
 collect_systemd.yml (scan identity) runs the host's own `systemd-analyze security --json=short`
 and lists running services; src/posture/scanners/systemd.py turns running units at UNSAFE or

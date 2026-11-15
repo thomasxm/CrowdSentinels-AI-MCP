@@ -1,4 +1,4 @@
-"""A finding's risk: KEV, EPSS, the CISA SSVC decision and its BOD 26-04 due date (plan §9).
+"""A finding's risk: KEV, EPSS, the CISA SSVC decision and its BOD 26-04 due date.
 
 Computed when findings are read or sent, from the installed feeds and the host's attributes, so
 a KEV addition or a new Vulnrichment assessment changes the next listing without a rescan.

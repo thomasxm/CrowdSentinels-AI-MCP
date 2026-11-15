@@ -1,4 +1,4 @@
-"""CISA's decision tables, as data (plan §9.2-9.3).
+"""CISA's decision tables, as data.
 
 - `CISA_COORDINATOR`: SSVC "CISA Coordinator" tree 2.0.3 (Exploitation, Automatable, Technical
   Impact, Mission and Well-Being Impact -> track | track* | attend | act).

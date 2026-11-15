@@ -1,4 +1,4 @@
-"""Steps 3 and 8 (plan §17.6): the Python environment matches the release lock, and the pinned
+"""Steps 3 and 8: the Python environment matches the release lock, and the pinned
 Ansible collections are installed and intact.
 
 `requirements-posture.lock.txt` is exported from uv.lock (`uv export --frozen --no-dev --extra

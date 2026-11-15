@@ -1,4 +1,4 @@
-"""Prioritisation feeds (plan §9.1, §13.5): CISA KEV, FIRST EPSS, CISA Vulnrichment (SSVC points).
+"""Prioritisation feeds: CISA KEV, FIRST EPSS, CISA Vulnrichment (SSVC points).
 
 Each feed is downloaded (from `data_sources.feeds.<feed>.url`, a mirror when set) with the
 hardened downloader (size and time capped), validated, and compiled into its own SQLite file

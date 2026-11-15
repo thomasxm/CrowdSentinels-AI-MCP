@@ -1,5 +1,5 @@
 """`posture sbom list|rematch`: findings from stored host inventories against today's
-vulnerability data, without logging in to any host (plan §13.4, §17.7 rematch timer).
+vulnerability data, without logging in to any host (the rematch timer).
 
 Each scanner re-matches its own SBOM (src/posture/sboms.py): Trivy's report is made from its SBOM
 during the scan, and Grype's is checked once per OS per scan (`exact`), so a re-match finds what

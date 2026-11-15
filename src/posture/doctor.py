@@ -1,4 +1,4 @@
-"""Readiness checks (plan §11 `posture_doctor`). Later phases add checks for their components."""
+"""Readiness checks (`posture_doctor`). Later phases add checks for their components."""
 
 from __future__ import annotations
 

@@ -1,4 +1,4 @@
-"""checksec on the controller (plan §6.3) over binaries collect_checksec.yml fetched.
+"""checksec on the controller over binaries collect_checksec.yml fetched.
 
 checksec 3.x (posture's pinned binary) parses each ELF file's headers; nothing fetched is ever
 run. It runs with a minimal environment and a timeout over a private directory of numbered files;

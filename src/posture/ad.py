@@ -7,7 +7,7 @@ a host cannot file findings under, or retire findings of, a domain the inventory
 Several hosts of one domain: the first complete answer counts (a partial one only when no complete
 one came), the others say so. The scan identity must be a domain account (a local account cannot
 read the directory).
-Remediation for AD is guidance only (plan §10.7): posture never writes to the directory.
+Remediation for AD is guidance only: posture never writes to the directory.
 """
 
 from __future__ import annotations

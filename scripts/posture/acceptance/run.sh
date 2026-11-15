@@ -1,5 +1,5 @@
 #!/bin/bash
-# Plan §16.9 setup scenarios 1, 2, 3, 5, 6 and 10 (user mode, a non-root operator) on controller
+# Setup acceptance scenarios 1, 2, 3, 5, 6 and 10 (user mode, a non-root operator) on controller
 # platforms, each in a fresh container. Scenarios 4 (SIGKILL) and 11 (no secrets) run in the
 # test suite (tests/posture/test_setup_faults.py); system mode has its own container run.
 #

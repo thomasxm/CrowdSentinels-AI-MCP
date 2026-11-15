@@ -1,4 +1,4 @@
-"""Separation guards (plan §3, §16.6).
+"""Separation guards.
 
 1. Posture code imports only posture modules, the allowed shared modules, stdlib and third-party.
 2. IR code never imports posture, except the single CLI mount point.

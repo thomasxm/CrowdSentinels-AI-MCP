@@ -1,4 +1,4 @@
-"""IR host holds, read side (plan §15.2). Schema: src/shared/holds_schema.py.
+"""IR host holds, read side. Schema: src/shared/holds_schema.py.
 
 - The holds file is IR's state. Posture reads it and never writes it.
 - Fail closed: a configured holds file that is unreadable, invalid, a symlink, owned by an

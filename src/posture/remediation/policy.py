@@ -1,4 +1,4 @@
-"""When an approved plan may be applied (plan §7.7, §10.2): maintenance windows and freezes (UTC)."""
+"""When an approved plan may be applied: maintenance windows and freezes (UTC)."""
 
 from __future__ import annotations
 

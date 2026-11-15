@@ -1,4 +1,4 @@
-"""The `binaries` layer of `posture scan`: binary hardening (plan §6.3), read-only on the host.
+"""The `binaries` layer of `posture scan`: binary hardening, read-only on the host.
 
 collect_checksec.yml (scan identity) fetches the executables of running services and the
 setuid/setgid files (numbered, size-capped, at most MAX_FILES and MAX_HOST_BYTES in all); posture's

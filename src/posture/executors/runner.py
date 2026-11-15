@@ -1,4 +1,4 @@
-"""Run a built-in posture playbook through ansible-runner (plan §4.2; embedded executor, D1).
+"""Run a built-in posture playbook through ansible-runner (the embedded executor).
 
 Inventory comes from the operator's own sources, so connection variables and secrets are resolved
 by Ansible and never copied into posture files. Three layers keep the run inside what the scope
@@ -224,8 +224,7 @@ INPUT_PREFIXES = ("posture_collect", "posture_remediate")  # playbook inputs a r
 
 
 def _identity_extravars(identity: str) -> dict[str, Any]:
-    """Scan runs never escalate: scan identities use exact `sudo -n` commands instead (plan
-    §12.2). Patch runs connect as the host's own `posture_patch_user` with its key and escalate
+    """Scan runs never escalate: scan identities use exact `sudo -n` commands instead. Patch runs connect as the host's own `posture_patch_user` with its key and escalate
     with sudo (NOPASSWD: posture never handles a become password). Extra vars outrank inventory
     and play vars, so neither a host's vars nor a playbook can change this."""
     if identity == "scan":

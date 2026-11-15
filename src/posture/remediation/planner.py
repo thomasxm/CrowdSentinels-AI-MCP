@@ -1,4 +1,4 @@
-"""`posture remediate plan`: from findings to a stored, hash-pinned package plan (plan §10.1).
+"""`posture remediate plan`: from findings to a stored, hash-pinned package plan.
 
 1. Hosts: the selector's in-scope, runnable POSIX hosts (scope, IR holds and identity checks as
    for a scan), that have a patch identity (`posture_patch_user`, `posture_patch_private_key_file`).
@@ -72,7 +72,7 @@ def require_policy(config: Any) -> None:
     if not policy.enabled:
         raise PostureError("remediation is disabled (posture.yaml remediation.enabled)")
     if policy.max_fail_percentage is None:
-        raise PostureError("remediation.max_fail_percentage is not set: the org must choose it (plan §7.7)")
+        raise PostureError("remediation.max_fail_percentage is not set: the org must choose it")
 
 
 def _wanted_fingerprint(fingerprint: str, criteria: Criteria) -> bool:
@@ -131,7 +131,7 @@ def _transaction(outputs: dict[str, Any], pkg_mgr: str) -> tuple[transactions.Tr
     if simulated.get("failed") or (simulated.get("rc") not in (None, 0)):
         return failed
     if pkg_mgr == "apt" and str(simulated.get("msg") or "").startswith(APT_NEEDS_BINDINGS):
-        # a fixed reason: the module's message is host output (plan §12.6) and is not echoed
+        # a fixed reason: the module's message is host output and is not echoed
         return None, "python3-apt is not installed on the host (Ansible's apt module needs it to simulate)"
     if pkg_mgr == "apt":
         stdout = str(simulated.get("stdout") or "")

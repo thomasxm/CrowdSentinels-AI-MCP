@@ -1,5 +1,5 @@
 ---
-# Configuration remediation planning (plan §10.6): asks the host's own OpenSCAP to generate the
+# Configuration remediation planning: asks the host's own OpenSCAP to generate the
 # bash remediation for the profile its config findings came from. Changes nothing. posture keeps
 # only the blocks of the failed rules (src/posture/remediation/config_plan.py) and puts the
 # resulting script into the plan, for a person to read and approve. Not `--fix-type ansible`: a

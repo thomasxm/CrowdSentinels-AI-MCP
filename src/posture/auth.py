@@ -1,4 +1,4 @@
-"""JWT bearer authentication for the posture MCP server's HTTP transport (plan §12.1).
+"""JWT bearer authentication for the posture MCP server's HTTP transport.
 
 Tokens are RS256 JWTs. They come from the organisation's identity provider (posture.yaml
 `service.auth.jwks_uri` or `public_key_file`), or, by default, from
