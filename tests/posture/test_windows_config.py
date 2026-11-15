@@ -505,8 +505,9 @@ def test_judge_turns_any_unexpected_answer_error_into_a_failed_row(monkeypatch):
 
     (host,) = TestLayer()._hosts("h1")
     monkeypatch.setattr(hk, "parse_collected", lambda s: (_ for _ in ()).throw(TypeError("unhashable")))
-    row, found, coverage = layer._judge(None, host, {"registry": {"stdout": "{}"}})
+    row, found, coverage, flist = layer._judge(None, host, {"registry": {"stdout": "{}"}})
     assert row["status"] == "failed" and "TypeError" in row["detail"] and found == [] and coverage is None
+    assert flist is None
 
 
 def test_a_windows_only_package_scan_needs_no_trivy_or_grype_data(windows_inventory, monkeypatch):

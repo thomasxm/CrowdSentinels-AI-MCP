@@ -31,7 +31,7 @@ from src.posture.toolstore.galaxy import ansible_env
 
 PLAYBOOK_DIR = Path(__file__).resolve().parent.parent / "ansible" / "playbooks"
 PIN_TASKS = "scope_pin.yml"
-TASK_FILES = frozenset({PIN_TASKS, "patch_identity.yml"})  # imported by plays, never run on their own
+TASK_FILES = frozenset({PIN_TASKS, "patch_identity.yml", "audit_identity.yml"})  # imported by plays, never run alone
 BUILTIN_PLAYBOOKS = frozenset(p.name for p in PLAYBOOK_DIR.glob("*.yml")) - TASK_FILES
 RUN_ID = re.compile(r"[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}")
 MAX_DETAIL_CHARS = 300  # enough to explain a failure; full output stays in the run artefacts
@@ -49,7 +49,7 @@ class RunRequest:
     forks: int | None = None
     pins: Mapping[str, Mapping[str, str]] = field(default_factory=dict)  # name -> {target, connection}
     extravars: Mapping[str, Any] = field(default_factory=dict)  # playbook inputs (fixed by posture, never inventory)
-    identity: str = "scan"  # "patch" only for remediate_* playbooks (plan §12.2), see _identity_extravars
+    identity: str = "scan"  # "patch" only for remediate_*, "audit" only for audit_* playbooks: _identity_extravars
     # files a play copies verbatim (`copy: src: {{ posture_run_dir }}/inputs/<name>`): content that must
     # never pass through extra vars, where Ansible would template it on the controller
     inputs: Mapping[str, bytes] = field(default_factory=dict)
@@ -212,9 +212,12 @@ def _validate(request: RunRequest) -> None:
         raise ValueError("input file names: letters, digits, `._-`, no path")
     if (request.identity == "patch") != request.playbook.startswith(PATCH_PLAYBOOK_PREFIX):
         raise ValueError("the patch identity runs remediate_* playbooks only, and only it runs them")
+    if (request.identity == "audit") != request.playbook.startswith(AUDIT_PLAYBOOK_PREFIX):
+        raise ValueError("the audit identity runs audit_* playbooks only, and only it runs them")
 
 
-IDENTITIES = ("scan", "patch")
+IDENTITIES = ("scan", "patch", "audit")
+AUDIT_PLAYBOOK_PREFIX = "audit_"
 INPUT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 PATCH_PLAYBOOK_PREFIX = "remediate_"
 INPUT_PREFIXES = ("posture_collect", "posture_remediate")  # playbook inputs a request may pass
@@ -227,6 +230,12 @@ def _identity_extravars(identity: str) -> dict[str, Any]:
     and play vars, so neither a host's vars nor a playbook can change this."""
     if identity == "scan":
         return {"ansible_become": False}
+    if identity == "audit":  # Windows over PSRP as the host's posture_audit_user (audit_identity.yml checks it)
+        return {
+            "ansible_user": "{{ posture_audit_user }}",
+            "ansible_password": "{{ lookup('ansible.builtin.file', posture_audit_password_file) }}",
+            "ansible_become": False,
+        }
     return {
         "ansible_user": "{{ posture_patch_user }}",
         "ansible_ssh_private_key_file": "{{ posture_patch_private_key_file }}",

@@ -112,9 +112,13 @@ class Check:
     operator: str
     severity: str
     variant: str = ""  # set only for a later row with the same id and value but another test
+    method: str = "Registry"  # or an administrator method (src/posture/scanners/hk_admin.py)
+    argument: str = ""  # the list's MethodArgument (an audit subcategory, a privilege, a service)
 
     @property
     def key(self) -> tuple[str, str]:
+        if self.method != "Registry":
+            return self.method.lower(), self.argument.lower()
         return self.path.lower(), self.item.lower()
 
     @property
@@ -135,8 +139,10 @@ class FindingList:
     name: str  # the file's stem: finding_list_..._machine
     family: str
     checks: tuple[Check, ...]
-    not_assessed: int  # checks that need an administrator
+    not_assessed: int  # checks that need an administrator (the admin_checks among them can be read by one)
     dropped: int  # malformed rows
+    admin_checks: tuple[Check, ...] = ()  # read by the Windows audit identity, when the host has one
+    admin_registry: tuple[Check, ...] = ()  # Registry checks under ADMIN_KEYS: that identity reads them too
 
 
 @dataclass(frozen=True)
@@ -216,6 +222,27 @@ def _clean(row: dict[str, Any], column: str, limit: int = MAX_TEXT) -> str | Non
     return value
 
 
+def _admin_check(row: dict[str, Any]) -> Check | None:
+    """An administrator-only row posture can read (hk_admin.METHODS), or None."""
+    from src.posture.scanners.hk_admin import METHODS
+
+    columns = ("ID", "Category", "Name", "Method", "MethodArgument", "DefaultValue", "RecommendedValue",
+               "Operator", "Severity")  # fmt: skip
+    fields = {c: _clean(row, c) for c in columns}
+    if any(v is None for v in fields.values()) or fields["Method"] not in METHODS:
+        return None
+    if (
+        not _ID.fullmatch(fields["ID"] or "")
+        or fields["Operator"] not in pscompare.OPERATORS
+        or (fields["Severity"] or "").lower() not in SEVERITY
+    ):
+        return None  # fmt: skip
+    return Check(str(fields["ID"]), " ".join(str(fields["Category"]).split())[:100], " ".join(str(fields["Name"]).split())[:200],
+                 "", "", str(fields["DefaultValue"]), str(fields["RecommendedValue"]), str(fields["Operator"]),
+                 SEVERITY[str(fields["Severity"]).lower()], method=str(fields["Method"]),
+                 argument=str(fields["MethodArgument"]))  # fmt: skip
+
+
 def _check(row: dict[str, Any]) -> Check | None:
     cleaned = {c: _clean(row, c) for c in COLUMNS}
     fields = {c: v for c, v in cleaned.items() if v is not None}
@@ -248,6 +275,8 @@ def parse_list(name: str, family: str, data: bytes, levels: Iterable[str], role:
         raise HardeningKittyError(f"{name} lacks HardeningKitty's columns")
     wanted = set(levels) | ({"L1"} if "L2" in levels else set())  # CIS Level 2 is Level 1 and more
     checks: list[Check] = []
+    admin_checks: list[Check] = []
+    admin_registry: list[Check] = []
     seen: dict[str, tuple[str, str]] = {}
     not_assessed = dropped = 0
     for row in rows:
@@ -255,6 +284,10 @@ def parse_list(name: str, family: str, data: bytes, levels: Iterable[str], role:
             continue
         if row.get("Method") != "Registry":
             not_assessed += 1
+            admin = _admin_check(row)
+            if admin is not None and admin.rule_id not in seen:
+                seen[admin.rule_id] = (admin.operator, admin.recommended)
+                admin_checks.append(admin)
             continue
         check = _check(row)
         if check is None:
@@ -262,6 +295,7 @@ def parse_list(name: str, family: str, data: bytes, levels: Iterable[str], role:
             continue
         if check.admin_only:
             not_assessed += 1
+            admin_registry.append(check)
             continue
         test = (check.operator, check.recommended)
         if seen.get(check.rule_id, test) != test:
@@ -269,7 +303,8 @@ def parse_list(name: str, family: str, data: bytes, levels: Iterable[str], role:
         if check.rule_id not in seen:  # an exact repeat is one check
             seen[check.rule_id] = test
             checks.append(check)
-    return FindingList(name.removesuffix(".csv"), family, tuple(checks), not_assessed, dropped)
+    return FindingList(name.removesuffix(".csv"), family, tuple(checks), not_assessed, dropped, tuple(admin_checks),
+                       tuple(admin_registry))  # fmt: skip
 
 
 def queries(lists: Iterable[FindingList]) -> list[dict[str, str]]:
@@ -347,11 +382,16 @@ def parse_collected(stdout: str) -> tuple[dict[str, Any], dict[tuple[str, str], 
         raise HardeningKittyError("the host's answer is not JSON posture reads") from exc
     if not isinstance(data, dict) or not isinstance(data.get("values"), list):
         raise HardeningKittyError("the host's answer is not posture's registry read")
-    reads = {}
-    for entry in data["values"][:MAX_VALUES]:
+    return _identity(data.get("identity")), reads_of(data["values"])
+
+
+def reads_of(values: Any) -> dict[tuple[str, str], Read]:
+    """{(path, item) lowercased: what the host read} from a collector's `values` list."""
+    reads: dict[tuple[str, str], Read] = {}
+    for entry in values[:MAX_VALUES] if isinstance(values, (list, tuple)) else []:
         if isinstance(entry, dict) and isinstance(entry.get("p"), str) and isinstance(entry.get("i"), str):
             reads[(entry["p"].lower(), entry["i"].lower())] = _read(entry)
-    return _identity(data.get("identity")), reads
+    return reads
 
 
 @dataclass(frozen=True)
@@ -422,3 +462,24 @@ def findings(host_id: str, flist: FindingList, evaluation: Evaluation) -> list[d
             "control_refs": [r[:128] for r in refs],
         })  # fmt: skip
     return found
+
+
+def evaluate_admin(flist: FindingList, data: Any) -> Evaluation:
+    """The administrator-only checks against what the audit identity read (hk_admin.AdminData);
+    nothing counts unless that identity ran elevated."""
+    from src.posture.scanners import hk_admin
+
+    if not data.elevated:
+        return Evaluation((), 0, len(flist.admin_checks))
+    failed, passed, unread = [], 0, 0
+    for check in flist.admin_checks:
+        found = hk_admin.result(check, data)
+        if found is None:
+            unread += 1
+            continue
+        value, default = found
+        if pscompare.passes(check.operator, value, hk_admin.recommended(check, data, value)):
+            passed += 1
+        else:
+            failed.append((check, value, default))
+    return Evaluation(tuple(failed), passed, unread)

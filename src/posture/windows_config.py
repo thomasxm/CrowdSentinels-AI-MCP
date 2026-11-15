@@ -29,7 +29,8 @@ from src.posture.service import PostureError, ServiceContext, _recorded_run, con
 
 PLAYBOOK = "collect_windows_config.yml"
 SCANNER = "hardeningkitty"
-Judged = tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any] | None]  # row, findings, coverage
+# row, findings, coverage, the list chosen for the host (None when none was)
+Judged = tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any] | None, hk.FindingList | None]
 
 
 def _row(host: Host, status: str, detail: str | None, count: int = 0) -> dict[str, Any]:
@@ -58,33 +59,33 @@ class _Lists:
 def _judge(lists: _Lists, host: Host, outputs: dict[str, Any]) -> Judged:
     collected = outputs.get("registry") or {}
     if collected.get("truncated"):
-        return _row(host, "failed", "the host's answer is larger than posture reads"), [], None
+        return _row(host, "failed", "the host's answer is larger than posture reads"), [], None, None
     try:  # whatever the host sent, a row for it and never an exception that stops the other hosts
         identity, reads = hk.parse_collected(str(collected.get("stdout") or ""))
     except hk.HardeningKittyError as exc:
-        return _row(host, "failed", str(exc)), [], None
+        return _row(host, "failed", str(exc)), [], None, None
     except (ValueError, TypeError, KeyError, AttributeError, RecursionError) as exc:
-        return _row(host, "failed", f"the host's answer could not be read ({type(exc).__name__})"), [], None
+        return _row(host, "failed", f"the host's answer could not be read ({type(exc).__name__})"), [], None, None
     name = hk.list_file(lists.family, identity["build"], identity["role"])
     release = f"{identity['product_name'] or 'Windows'} build {identity['build']} ({identity['role']})"
     if name is None or name not in lists.raw:
         other = [f for f in hk.FAMILIES if f != lists.family and hk.list_file(f, identity["build"], identity["role"])]
         hint = f"; it has a {other[0]} list: benchmarks.windows_family: {other[0]}" if other else ""
         detail = f"{release}: HardeningKitty has no {lists.family} list for this release{hint}"
-        return _row(host, "not_run", detail), [], None
+        return _row(host, "not_run", detail), [], None, None
     try:
         flist = lists.get(name, identity["role"])
         evaluation = hk.evaluate(flist, reads)
         found = hk.findings(host.host_id, flist, evaluation)
     except hk.HardeningKittyError as exc:
-        return _row(host, "failed", str(exc)), [], None
+        return _row(host, "failed", str(exc)), [], None, None
     complete = evaluation.unread == 0
     note = "" if complete else f"; partial: {evaluation.unread} values the scan identity could not read"
     detail = (f"{release}, {flist.name.removeprefix('finding_list_')}: {len(found)} failed, {evaluation.passed} passed "
               f"of {len(flist.checks)} registry checks; {flist.not_assessed} need an administrator (not assessed)"
               f"{note}")  # fmt: skip
     coverage = {"host_id": host.host_id, "host_name": host.fqdn or host.name, "layer": hk.LAYER, "complete": complete}
-    return _row(host, "scanned" if complete else "partial", detail, len(found)), found, coverage
+    return _row(host, "scanned" if complete else "partial", detail, len(found)), found, coverage, flist
 
 
 def _lists(ctx: ServiceContext) -> tuple[_Lists, str]:
@@ -126,12 +127,31 @@ def scan_windows_config(
     rows = [{**r.to_dict(), "layer": "config"} for r in outcome.hosts if r.status != "ok"]
     if outcome.status == "scope_violation" or outcome.unexpected_hosts:
         return outcome.summary(), "the run touched hosts outside the selection: nothing it collected is used", rows, {}
-    findings, coverage = [], []
+    findings, coverage, chosen = [], [], []
     for host in (h for h in hosts if h.name in {r.host for r in outcome.hosts if r.status == "ok"}):
-        row, found, covered = _judge(lists, host, outcome.outputs.get(host.name, {}))
+        row, found, covered, flist = _judge(lists, host, outcome.outputs.get(host.name, {}))
         rows.append(row)
         findings += found
         coverage += [covered] if covered else []
-    if not coverage:
-        return outcome.summary(), warning, rows, {}
-    return outcome.summary(), warning, rows, _ingest(ctx, outcome.run_id, version, actor, findings, coverage)
+        chosen += [(host, flist)] if flist is not None and host.has_audit_identity else []
+    ingested = _ingest(ctx, outcome.run_id, version, actor, findings, coverage) if coverage else {}
+    summary = outcome.summary()
+    if chosen:  # the administrator half, on hosts that name an audit identity (src/posture/windows_audit.py)
+        from src.posture import windows_audit
+
+        audit_summary, audit_warning, notes, more = windows_audit.run(ctx, selection, chosen, actor, version)
+        rows = [_with_note(row, notes.get(row["host"])) for row in rows]
+        summary, ingested = {**summary, "audit_run": audit_summary}, {**ingested, **more}
+        warning = "; ".join(w for w in (warning, audit_warning) if w) or None
+    return summary, warning, rows, ingested
+
+
+def _with_note(row: dict[str, Any], note: dict[str, Any] | None) -> dict[str, Any]:
+    """The host's config row with what its administrator checks found."""
+    if note is None:
+        return row
+    count = row["findings"].get(hk.LAYER, 0) + note["count"]
+    status = row["status"] if note["complete"] or row["status"] != "scanned" else "partial"
+    detail = str(row["detail"]).replace("need an administrator (not assessed)", "need an administrator")
+    return {**row, "status": status, "detail": f"{detail}; {note['detail']}",
+            "findings": {hk.LAYER: count} if count else {}}  # fmt: skip

@@ -36,6 +36,13 @@ class Host:
     health_problem: str | None = None  # why posture_health_checks could not be used (apply refuses the host)
     ring: str | None = None  # posture_ring: the rollout ring (remediation.rings), recorded in plans
     platform: str | None = None  # posture_platform: freebsd (no Python: posture's raw-command collector)
+    audit_user: str | None = None  # posture_audit_user: Windows administrator for read-only audit checks
+    audit_password: bool = False  # whether posture_audit_password_file is set (the path is not kept)
+
+    @property
+    def has_audit_identity(self) -> bool:
+        """A Windows host posture may read administrator-only settings on (PSRP, its audit account)."""
+        return bool(self.audit_user and self.audit_password and self.connection == "psrp")
 
     @property
     def is_windows(self) -> bool:

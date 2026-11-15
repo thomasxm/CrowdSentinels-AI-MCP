@@ -190,6 +190,8 @@ def _host(name: str, hostvars: Mapping[str, Any], groups: tuple[str, ...]) -> Ho
         **_health_checks(hostvars.get("posture_health_checks")),
         ring=_ring(hostvars.get("posture_ring")),
         platform=_choice(hostvars.get("posture_platform"), PLATFORMS),
+        audit_user=_audit_user(hostvars.get("posture_audit_user")),
+        audit_password=bool(str(hostvars.get("posture_audit_password_file") or "").strip()),
     )
 
 
@@ -240,6 +242,15 @@ def _patch_user(value: Any) -> str | None:
     """A POSIX user name; anything else (a template, a list) is not a usable patch identity."""
     text = str(value).strip() if value is not None else ""
     return text if _USER.fullmatch(text) else None
+
+
+_AUDIT_USER = re.compile(r"(?:[A-Za-z0-9][A-Za-z0-9.-]{0,14}\\)?[A-Za-z0-9][A-Za-z0-9._-]{0,19}")
+
+
+def _audit_user(value: Any) -> str | None:
+    """A Windows account name (`user` or `DOMAIN\\user`); anything else is no audit identity."""
+    text = str(value).strip() if value is not None else ""
+    return text if _AUDIT_USER.fullmatch(text) else None
 
 
 _TRUE, _FALSE = {"true", "yes", "1", "on"}, {"false", "no", "0", "off"}
