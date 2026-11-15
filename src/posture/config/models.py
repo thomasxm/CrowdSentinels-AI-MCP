@@ -411,6 +411,9 @@ class FeedsConfig(_Strict):
     # this base. "built" is the newest release's revision date: monthly, so five weeks is current.
     msrc: FeedConfig = _feed("https://api.msrc.microsoft.com/cvrf/v3.0/", 24 * 35)
     msrc_months: int = Field(default=12, ge=3, le=60)  # monthly releases kept (~30 MB each to fetch)
+    # FreeBSD vulnerabilities (src/posture/enrich/vuxml.py): the VuXML document `pkg audit` uses.
+    # "built" is its newest entry date; entries arrive most days, so a week is still current.
+    vuxml: FeedConfig = _feed("https://vuxml.freebsd.org/freebsd/vuln.xml.xz", 24 * 7)
 
 
 class DataSourcesConfig(_Strict):

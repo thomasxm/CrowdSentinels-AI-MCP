@@ -448,9 +448,9 @@ def check_access(
     problems = [(host, eligibility.run_problem(host, groups)) for host in selection.result.in_scope]
     results = [HostResult(host.name, "not_run", problem) for host, problem in problems if problem]
     runnable = [host for host, problem in problems if problem is None]
-    posix = tuple(h for h in runnable if not h.is_windows)
+    posix = tuple(h for h in runnable if not h.is_windows and not h.is_freebsd)
     windows = tuple(h for h in runnable if h.is_windows)
-    plan = [("check_access_posix.yml", posix)]
+    plan = [("check_access_posix.yml", posix), ("check_access_freebsd.yml", tuple(h for h in runnable if h.is_freebsd))]
     refusal = _windows_collection_problem(ctx) if windows else None
     if windows and refusal is None:
         plan.append(("check_access_windows.yml", windows))

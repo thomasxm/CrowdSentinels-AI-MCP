@@ -35,10 +35,17 @@ class Host:
     health_checks: tuple[tuple[str, str], ...] = ()  # posture_health_checks: (type, target), plan §10.8
     health_problem: str | None = None  # why posture_health_checks could not be used (apply refuses the host)
     ring: str | None = None  # posture_ring: the rollout ring (remediation.rings), recorded in plans
+    platform: str | None = None  # posture_platform: freebsd (no Python: posture's raw-command collector)
 
     @property
     def is_windows(self) -> bool:
         return self.connection in {"psrp", "winrm"} or self.shell_type in {"powershell", "cmd"}
+
+    @property
+    def is_freebsd(self) -> bool:
+        """Declared FreeBSD (`posture_platform: freebsd`): reached with raw commands only, as FreeBSD
+        has no Python to run Ansible modules; the host's own `uname` must agree."""
+        return self.platform == "freebsd" and not self.is_windows
 
     def to_dict(self) -> dict[str, Any]:
         return {

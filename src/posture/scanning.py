@@ -290,11 +290,16 @@ def _collect_and_analyse(
 
 
 def scan_plan(
-    ctx: ServiceContext, selection: Any, acknowledged: frozenset[str] = frozenset(), windows: bool = False
+    ctx: ServiceContext,
+    selection: Any,
+    acknowledged: frozenset[str] = frozenset(),
+    windows: bool = False,
+    freebsd: bool = False,
 ) -> tuple[tuple[Host, ...], list[dict[str, Any]]]:
     """(the hosts a scan would contact now, a row for every in-scope host it would not):
-    eligibility, unusable ids, IR holds not acknowledged. Windows hosts are included only with
-    `windows` (the os_packages layer's Windows collector); remediation plans POSIX hosts only."""
+    eligibility, unusable ids, IR holds not acknowledged. Windows and FreeBSD hosts are included
+    only with `windows` / `freebsd` (the os_packages layer's collectors for them); every other
+    operation, remediation included, runs Python modules and plans the other POSIX hosts only."""
     groups = group_names(selection.hosts)
     problems = [(host, eligibility.run_problem(host, groups)) for host in selection.result.in_scope]
     rows = [HostResult(h.name, "not_run", p).to_dict() for h, p in problems if p]
@@ -302,8 +307,12 @@ def scan_plan(
     if not windows:
         rows += [HostResult(h.name, "not_run", "windows_not_in_this_operation").to_dict() for h in runnable
                  if h.is_windows]  # fmt: skip
+    if not freebsd:
+        rows += [HostResult(h.name, "not_run", "freebsd_not_in_this_operation").to_dict() for h in runnable
+                 if h.is_freebsd]  # fmt: skip
     rows += _unsafe_ids(runnable)
-    candidates = tuple(h for h in runnable if (windows or not h.is_windows) and _usable_id(h))
+    candidates = tuple(h for h in runnable if (windows or not h.is_windows) and (freebsd or not h.is_freebsd)
+                       and _usable_id(h))  # fmt: skip
     posix, held = _still_releasable(ctx, selection, candidates, acknowledged)
     return posix, rows + [r.to_dict() for r in held]
 
@@ -318,6 +327,21 @@ SCAN_LAYERS = (
     "binaries",
     "lynis",
 )  # `integrity`, `kernel`, `systemd`, `binaries` and `lynis` report the hardening findings layer
+
+
+def _scan_windows() -> Any:
+    from src.posture.windows import scan_windows
+
+    return scan_windows
+
+
+def _scan_freebsd() -> Any:
+    from src.posture.freebsd import scan_freebsd
+
+    return scan_freebsd
+
+
+_PLATFORMS = {"windows": _scan_windows, "freebsd": _scan_freebsd}  # os_packages collectors without Python on the host
 
 
 def _scan_integrity() -> Any:
@@ -392,28 +416,29 @@ def scan(
     if "os_packages" in layers:  # refused before anything is resolved, as before Windows hosts were scanned
         _vulndb(ctx).require_fresh(run_command, ctx.now(), scanners)
     selection = _select(ctx, selector_text, acknowledged)
-    planned, results = scan_plan(ctx, selection, acknowledged, windows="os_packages" in layers)
+    packages = "os_packages" in layers  # Windows and FreeBSD hosts: os_packages only
+    planned, results = scan_plan(ctx, selection, acknowledged, windows=packages, freebsd=packages)
     if only_hosts is not None:
         planned = tuple(h for h in planned if h.name in only_hosts)
         results = [r for r in results if r["host"] in only_hosts]
-    posix = tuple(h for h in planned if not h.is_windows)
-    windows = tuple(h for h in planned if h.is_windows)
+    posix = tuple(h for h in planned if not h.is_windows and not h.is_freebsd)
     runs, warnings, ingested, standing, lifecycle = [], [], {}, {}, {}
-    if windows:
-        from src.posture.windows import scan_windows
-
-        try:  # the Windows collector never stops the POSIX hosts' scan
-            summary, warning, rows, more = scan_windows(ctx, selection, windows, actor)
+    for platform, hosts in (("windows", tuple(h for h in planned if h.is_windows)),
+                            ("freebsd", tuple(h for h in planned if h.is_freebsd))):  # fmt: skip
+        if not hosts:
+            continue
+        try:  # a platform collector never stops the other hosts' scan
+            summary, warning, rows, more = _PLATFORMS[platform]()(ctx, selection, hosts, actor)
         except (PostureError, OSError, ValueError) as exc:
-            summary, warning, more = {"status": "error"}, f"Windows scan failed: {exc}", {}
-            rows = [HostResult(h.name, "failed", f"windows scan: {exc}"[:300]).to_dict() | {"layer": "os_packages"}
-                    for h in windows]  # fmt: skip
+            summary, warning, more = {"status": "error"}, f"{platform} scan failed: {exc}", {}
+            rows = [HostResult(h.name, "failed", f"{platform} scan: {exc}"[:300]).to_dict() | {"layer": "os_packages"}
+                    for h in hosts]  # fmt: skip
         runs.append(summary)
         warnings += [warning] if warning else []
         results += rows
         ingested = {**ingested, **more}
-        results += [HostResult(h.name, "not_run", "layer_not_on_windows").to_dict() | {"layer": layer}
-                    for h in windows for layer in layers if layer != "os_packages"]  # fmt: skip
+        results += [HostResult(h.name, "not_run", f"layer_not_on_{platform}").to_dict() | {"layer": layer}
+                    for h in hosts for layer in layers if layer != "os_packages"]  # fmt: skip
     if posix and "os_packages" in layers:
         outcome, warning, rows, analysis = _collect_and_analyse(ctx, selection, posix, actor, scanners)
         runs.append(outcome.summary())

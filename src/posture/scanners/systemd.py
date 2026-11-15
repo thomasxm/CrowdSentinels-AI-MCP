@@ -40,17 +40,36 @@ def units(text: str) -> tuple[list[dict[str, Any]], int]:
         raise SystemdError("systemd-analyze printed no JSON") from exc
     if not isinstance(data, list):
         raise SystemdError("systemd-analyze JSON is not a list of units")
-    found = []
-    for item in data[:MAX_UNITS]:
-        unit = item.get("unit") if isinstance(item, dict) else None
-        band = item.get("predicate") if isinstance(item, dict) else None
-        try:
-            exposure = float(item.get("exposure"))  # type: ignore[union-attr]
-        except (AttributeError, TypeError, ValueError):
-            continue
-        if isinstance(unit, str) and _UNIT.fullmatch(unit) and band in BANDS and 0.0 <= exposure <= 10.0:
-            found.append({"unit": unit, "exposure": round(exposure, 1), "band": band})
+    found = [entry for item in data[:MAX_UNITS] if isinstance(item, dict)
+             and (entry := _unit(item.get("unit"), item.get("exposure"), item.get("predicate")))]  # fmt: skip
     return found, len(data) - len(found)
+
+
+TABLE_HEADER = ["UNIT", "EXPOSURE", "PREDICATE", "HAPPY"]
+
+
+def _unit(unit: Any, exposure: Any, band: Any) -> dict[str, Any] | None:
+    try:
+        score = float(exposure)
+    except (TypeError, ValueError):
+        return None
+    if isinstance(unit, str) and _UNIT.fullmatch(unit) and band in BANDS and 0.0 <= score <= 10.0:
+        return {"unit": unit, "exposure": round(score, 1), "band": band}
+    return None
+
+
+def units_table(text: str) -> tuple[list[dict[str, Any]], int]:
+    """The same as units() from the plain table systemd < 250 prints (it has no --json): a
+    `UNIT EXPOSURE PREDICATE HAPPY` header, then one unit per line; raises when it is not that."""
+    lines = [line for line in text.splitlines() if line.strip()]
+    if not lines or lines[0].split() != TABLE_HEADER:
+        raise SystemdError("systemd-analyze printed neither JSON nor its unit table")
+    found, rows = [], lines[1 : MAX_UNITS + 1]
+    for line in rows:
+        parts = line.split()
+        entry = _unit(*parts[:3]) if len(parts) >= 3 else None
+        found += [entry] if entry else []
+    return found, len(lines) - 1 - len(found)
 
 
 def running(text: str) -> tuple[set[str], int]:

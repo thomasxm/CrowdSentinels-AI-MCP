@@ -23,6 +23,18 @@
       environment:
         PATH: /usr/bin:/bin:/usr/sbin:/sbin
         SYSTEMD_COLORS: "0"
+      register: posture_security
+      changed_when: false
+      failed_when: false
+
+    # systemd < 250 (Ubuntu 22.04, EL 8, Debian 11) has no --json: the same scores as a table
+    - name: "collect: security_table"
+      ansible.builtin.command:
+        argv: [systemd-analyze, security, --no-pager]
+      environment:
+        PATH: /usr/bin:/bin:/usr/sbin:/sbin
+        SYSTEMD_COLORS: "0"
+      when: (posture_security.rc | default(1)) != 0
       changed_when: false
       failed_when: false
 

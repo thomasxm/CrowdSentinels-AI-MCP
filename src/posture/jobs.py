@@ -83,7 +83,8 @@ def _plan(
     from src.posture.scanning import scan_plan
 
     selection = _select(ctx, selector, frozenset())  # holds are acknowledged on the CLI only
-    hosts, rows = scan_plan(ctx, selection, windows="os_packages" in layers)  # Windows: os_packages only
+    packages = "os_packages" in layers  # Windows and FreeBSD hosts: os_packages only
+    hosts, rows = scan_plan(ctx, selection, windows=packages, freebsd=packages)
     return selection, hosts, rows
 
 
@@ -94,14 +95,18 @@ def _check_selector(selector: str, confirm_all: bool) -> None:
         )
 
 
-def _data_ready(ctx: ServiceContext, scanners: tuple[str, ...], windows: bool = False) -> dict[str, Any]:
-    """Whether the data a scan needs is fresh: the scanners' databases, and Microsoft's security
-    update data (feed `msrc`) when Windows hosts would be scanned."""
+def _data_ready(
+    ctx: ServiceContext, scanners: tuple[str, ...], windows: bool = False, freebsd: bool = False
+) -> dict[str, Any]:
+    """Whether the data a scan needs is fresh: the scanners' databases, Microsoft's security
+    update data (feed `msrc`) when Windows hosts would be scanned, and FreeBSD's VuXML (feed
+    `vuxml`) when FreeBSD hosts would be."""
     from src.posture.data.commands import data_status
 
     status = data_status(ctx)
     stale = [d["db"] for d in status["databases"] if d["kind"] == "database" and d["db"] in scanners and not d["fresh"]]
     stale += [d["db"] for d in status["databases"] if windows and d["db"] == "msrc" and not d["fresh"]]
+    stale += [d["db"] for d in status["databases"] if freebsd and d["db"] == "vuxml" and not d["fresh"]]
     return {"ready": not stale, "stale": stale}
 
 
@@ -154,7 +159,7 @@ def prepare(
         "not_run": rows,
         "refused": _refused(selection.result),
         "layers": list(layers),
-        "data": _data_ready(ctx, scanners, any(h.is_windows for h in posix))
+        "data": _data_ready(ctx, scanners, any(h.is_windows for h in posix), any(h.is_freebsd for h in posix))
         if "os_packages" in layers
         else {"ready": True, "stale": []},
         "note": "Read-only: fetches OS identity files and the package database from each host over SSH.",

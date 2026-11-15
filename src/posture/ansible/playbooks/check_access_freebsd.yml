@@ -1,0 +1,16 @@
+---
+# Read-only. Proves posture can reach and authenticate to each in-scope FreeBSD host
+# (`posture_platform: freebsd`). FreeBSD ships no Python, so this uses `raw` (one command over
+# SSH, no module): `uname -s`, which must say FreeBSD. Changes nothing.
+- name: Posture access check (FreeBSD)
+  hosts: all
+  gather_facts: false
+  pre_tasks:
+    - name: Posture scope pin
+      ansible.builtin.import_tasks: scope_pin.yml
+  tasks:
+    - name: Reach, authenticate and confirm the platform
+      ansible.builtin.raw: uname -s
+      register: posture_uname
+      changed_when: false
+      failed_when: posture_uname.rc != 0 or 'FreeBSD' not in (posture_uname.stdout_lines | map('trim') | list)

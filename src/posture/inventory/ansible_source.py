@@ -189,10 +189,12 @@ def _host(name: str, hostvars: Mapping[str, Any], groups: tuple[str, ...]) -> Ho
         criticality=_choice(hostvars.get("posture_criticality"), CRITICALITIES),
         **_health_checks(hostvars.get("posture_health_checks")),
         ring=_ring(hostvars.get("posture_ring")),
+        platform=_choice(hostvars.get("posture_platform"), PLATFORMS),
     )
 
 
 MISSION_IMPACTS = ("low", "medium", "high")
+PLATFORMS = ("freebsd",)  # posture_platform: hosts posture collects from without Python
 CRITICALITIES = ("low", "medium", "high", "critical")
 _USER = re.compile(r"[a-z_][a-z0-9_.-]{0,31}")
 

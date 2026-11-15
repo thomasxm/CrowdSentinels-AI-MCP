@@ -316,6 +316,10 @@ class TestPlanner:
             ({"simulate_apt": _out(APT + "\nInst bad name [1] (2 x [amd64])", rc=None)}, "could not be read"),
             ({"simulate_apt": _out("E: Unable to locate package libc6", rc=None)}, "simulation failed"),
             ({"simulate_apt": _out("", rc=100)}, "simulation failed"),
+            (
+                {"simulate_apt": _out(rc=None, msg="python3-apt must be installed to use check mode. If run ...")},
+                "python3-apt is not installed",
+            ),
             ({"facts": _out(msg="zypper SLES 15.6"), "simulate_apt": None}, "not supported"),
         ],
     )

@@ -31,6 +31,7 @@ CHECK_TIMEOUT = 480  # per task, under the run's idle timeout
 MIN_FREE_MB = 512  # on / and /var, for downloads and unpacking
 MAX_INSTALLS = 25  # new packages a targeted plan may pull in (dependencies)
 MAX_CHANGES = 500
+APT_NEEDS_BINDINGS = "python3-apt must be installed"  # the apt module's check-mode refusal
 DNF_CHECK_MODE = ("Check mode: No changes made, but would have if not in check mode", "Nothing to do")
 REBOOT_PACKAGES = re.compile(r"(kernel|linux-image|linux-modules|glibc|libc6|systemd|dbus|openssl-libs|libssl)")
 SEVERITIES = ("critical", "high", "medium", "low", "unknown")
@@ -129,6 +130,9 @@ def _transaction(outputs: dict[str, Any], pkg_mgr: str) -> tuple[transactions.Tr
     failed = (None, "the simulation failed (package names unknown to the repositories, or a broken database)")
     if simulated.get("failed") or (simulated.get("rc") not in (None, 0)):
         return failed
+    if pkg_mgr == "apt" and str(simulated.get("msg") or "").startswith(APT_NEEDS_BINDINGS):
+        # a fixed reason: the module's message is host output (plan §12.6) and is not echoed
+        return None, "python3-apt is not installed on the host (Ansible's apt module needs it to simulate)"
     if pkg_mgr == "apt":
         stdout = str(simulated.get("stdout") or "")
         return (transactions.parse_apt(stdout), None) if transactions.APT_SUMMARY.search(stdout) else failed

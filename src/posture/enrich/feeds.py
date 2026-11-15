@@ -30,20 +30,22 @@ from pathlib import Path
 from typing import Any
 
 from src.posture.config.models import FeedsConfig
-from src.posture.enrich import msrc
+from src.posture.enrich import msrc, vuxml
 from src.posture.errors import PostureError
 from src.posture.home import PostureHome, ensure_private_dir
 from src.shared.download import DownloadError, download
 
-FEEDS = ("kev", "epss", "vulnrichment", "endoflife", "msrc")
+FEEDS = ("kev", "epss", "vulnrichment", "endoflife", "msrc", "vuxml")
+OPT_IN = ("msrc", "vuxml")  # fetched once on purpose (`data refresh --feed`), then kept fresh
 MAX_BYTES = {
     "kev": 64 << 20,
     "epss": 128 << 20,
     "vulnrichment": 1 << 30,
     "endoflife": 4 << 20,
     "msrc": msrc.DOCUMENT_MAX_BYTES,
+    "vuxml": vuxml.COMPRESSED_MAX_BYTES,
 }  # endoflife: per product; msrc: per monthly document
-TIMEOUTS = {"kev": 300, "epss": 600, "vulnrichment": 1800, "endoflife": 60, "msrc": 600}
+TIMEOUTS = {"kev": 300, "epss": 600, "vulnrichment": 1800, "endoflife": 60, "msrc": 600, "vuxml": 300}
 # endoflife.date products posture maps host OSes to (src/posture/lifecycle.py)
 EOL_PRODUCTS = (
     "debian",
@@ -59,13 +61,15 @@ EOL_PRODUCTS = (
     "fedora",
     "sles",
     "opensuse",
+    "freebsd",
 )
 _CYCLE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,31}")
 MAX_MEMBER_BYTES = 4 << 20  # one Vulnrichment record
 # The downloader caps what is fetched (compressed); these cap what it expands to, so a hostile
 # mirror's decompression bomb fails the refresh instead of exhausting memory. Real sizes
 # (2026-11): KEV 1.8k entries, EPSS 406k rows / 12 MB, Vulnrichment 220k records / ~1.5 GB.
-MAX_ROWS = {"kev": 100_000, "epss": 3_000_000, "vulnrichment": 3_000_000, "endoflife": 20_000, "msrc": 5_000_000}
+MAX_ROWS = {"kev": 100_000, "epss": 3_000_000, "vulnrichment": 3_000_000, "endoflife": 20_000, "msrc": 5_000_000,
+            "vuxml": 1_000_000}  # fmt: skip
 MAX_CYCLES = 1_000  # per endoflife product: Ubuntu, the longest, has fewer than 50
 MAX_EXPANDED_BYTES = {"epss": 512 << 20, "vulnrichment": 16 << 30}
 CLOCK_SKEW = timedelta(minutes=10)
@@ -77,6 +81,7 @@ _SSVC_VALUES = {
 }
 _SCHEMAS = {
     "msrc": msrc.SCHEMA,
+    "vuxml": vuxml.SCHEMA,
     "endoflife": "CREATE TABLE data (product TEXT, cycle TEXT, support TEXT, eol TEXT, extended TEXT, latest TEXT, "
     "PRIMARY KEY (product, cycle))",
     "kev": "CREATE TABLE data (cve TEXT PRIMARY KEY, date_added TEXT, due_date TEXT, ransomware INTEGER, "
@@ -291,7 +296,7 @@ def parse_endoflife(product: str, path: Path) -> tuple[datetime | None, list[tup
     return built, rows
 
 
-PARSERS = {"kev": parse_kev, "epss": parse_epss, "vulnrichment": parse_vulnrichment}
+PARSERS = {"kev": parse_kev, "epss": parse_epss, "vulnrichment": parse_vulnrichment, "vuxml": vuxml.parse_feed}
 _REFRESH_ERRORS = (
     msrc.MsrcError,
     FeedError,
@@ -315,7 +320,7 @@ def _install(
     os.close(fd)
     try:
         with closing(sqlite3.connect(temp)) as db:
-            db.execute(_SCHEMAS[feed])
+            db.executescript(_SCHEMAS[feed])  # vuxml: its table and a name index
             db.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
             placeholders = ", ".join("?" * len(rows[0]))
             db.executemany(f"INSERT OR REPLACE INTO data VALUES ({placeholders})", rows)  # noqa: S608 - fixed tables
@@ -367,10 +372,10 @@ class Feeds:
         return found
 
     def default_feeds(self) -> tuple[str, ...]:
-        """The feeds a plain refresh covers: all but msrc, which only a Windows fleet needs (~360 MB):
-        it is fetched once on purpose (`data refresh --feed msrc`) and kept fresh from then on."""
-        opted_in = db_path(self.home, "msrc").is_file()
-        return tuple(f for f in FEEDS if f != "msrc" or opted_in)
+        """The feeds a plain refresh covers: all but the opt-in ones a fleet without that OS never
+        needs (msrc: Windows, ~360 MB; vuxml: FreeBSD), until fetched once on purpose (`data
+        refresh --feed msrc|vuxml`); from then on they are kept fresh."""
+        return tuple(f for f in FEEDS if f not in OPT_IN or db_path(self.home, f).is_file())
 
     def refresh(self, now: datetime, feeds: tuple[str, ...] | None = None) -> list[dict[str, Any]]:
         """Download, validate and install each feed; what was installed (raises FeedError after

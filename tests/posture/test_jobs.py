@@ -54,7 +54,9 @@ def ctx(configured_home, monkeypatch):
         )
 
     monkeypatch.setattr(jobs, "_plan", plan)
-    monkeypatch.setattr(jobs, "_data_ready", lambda context, scanners, windows=False: {"ready": True, "stale": []})
+    monkeypatch.setattr(
+        jobs, "_data_ready", lambda context, scanners, windows=False, freebsd=False: {"ready": True, "stale": []}
+    )
     spawned: list[list[str]] = []
     monkeypatch.setattr(
         jobs.subprocess, "Popen", lambda argv, **kw: spawned.append(argv) or type("P", (), {"pid": 4242})()

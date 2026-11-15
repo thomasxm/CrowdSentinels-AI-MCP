@@ -29,12 +29,17 @@ def _row(host: Host, status: str, detail: str | None, count: int = 0) -> dict[st
 def _judge(host: Host, outputs: dict[str, Any]) -> tuple[dict[str, Any], list, dict | None, str | None]:
     """(row, findings, coverage or None, systemd version)."""
     security = outputs.get("security") or {}
+    table = outputs.get("security_table") or {}  # systemd < 250: no --json, the table instead
     version = systemd.version(str((outputs.get("version") or {}).get("stdout") or ""))
-    if security.get("rc") != 0:
+    if security.get("rc") != 0 and table.get("rc") != 0:
         reason = " ".join(str(security.get("stderr") or "no output").split())[:200]
         return _row(host, "failed", f"systemd-analyze security failed: {reason}"), [], None, version
     try:
-        analysed, dropped = systemd.units(str(security.get("stdout") or ""))
+        if security.get("rc") == 0:
+            analysed, dropped = systemd.units(str(security.get("stdout") or ""))
+        else:
+            analysed, dropped = systemd.units_table(str(table.get("stdout") or ""))
+            security = table
     except systemd.SystemdError as exc:
         return _row(host, "failed", str(exc)), [], None, version
     running = outputs.get("running") or {}

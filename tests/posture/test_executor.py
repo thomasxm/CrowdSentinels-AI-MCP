@@ -378,6 +378,11 @@ class TestSecondReviewFixes:
         assert entries[-1]["detail"]["status"] == "error"
         assert entries[-1]["detail"]["error"] == "RuntimeError: ansible-runner exploded with detail"
 
+    def test_no_terminal_is_ever_requested(self, tmp_path):
+        # Ansible adds `ssh -tt` by default; a key restricted with `restrict`/`no-pty` (common on
+        # scan accounts) then fails. Posture needs no terminal: it never answers a sudo prompt.
+        assert enforced_extravars(tmp_path / "known_hosts")["ansible_ssh_use_tty"] is False
+
     def test_inventory_ssh_args_and_binary_are_pinned(self, tmp_path):
         extra = enforced_extravars(tmp_path / "known_hosts")
         assert extra["ansible_ssh_common_args"] == "" and extra["ansible_ssh_extra_args"] == ""
@@ -411,6 +416,8 @@ class TestSecondReviewFixes:
             "collect_checksec.yml",
             "collect_lynis.yml",
             "collect_windows_os.yml",
+            "check_access_freebsd.yml",
+            "collect_freebsd_os.yml",
         } == BUILTIN_PLAYBOOKS
         assert RUN_ID.fullmatch("20261112T224207Z-10044f5a")
         assert not RUN_ID.fullmatch("../../etc")

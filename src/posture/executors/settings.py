@@ -11,6 +11,10 @@ Extra vars have the highest precedence in Ansible, so inventory variables cannot
 - The ssh binary is pinned.
 - Connection multiplexing is off (`ControlPath=none`): an existing master socket from some other,
   less strict, ssh session is never reused.
+- No terminal is requested (`ansible_ssh_use_tty: false`; Ansible's default is `ssh -tt`). Posture
+  never answers a sudo prompt (`sudo -n` only), and keys restricted with `restrict` or `no-pty`,
+  common on scan accounts, refuse a terminal. A host whose sudoers says `requiretty` then fails
+  the patch identity check, with sudo's reason.
 
 Host-key checking is also the DNS defence. A hostname is resolved again when Ansible connects, and
 a server at a swapped address cannot present the known key. PSRP with Kerberos authenticates the
@@ -55,6 +59,7 @@ def enforced_extravars(known_hosts: Path) -> dict[str, Any]:
         "ansible_scp_extra_args": "",
         "ansible_sftp_extra_args": "",
         "ansible_ssh_executable": shutil.which("ssh") or "ssh",
+        "ansible_ssh_use_tty": False,
         "ansible_psrp_cert_validation": "validate",
         "ansible_winrm_server_cert_validation": "validate",
     }

@@ -217,11 +217,12 @@ def _register_scan(commands: Any, output_parent: argparse.ArgumentParser) -> Non
     )
     refresh.add_argument(
         "--only", choices=["databases", "feeds"],
-        help="the scanners' databases, or the feeds (KEV, EPSS, Vulnrichment, endoflife, msrc)",
+        help="the scanners' databases, or the feeds (KEV, EPSS, Vulnrichment, endoflife, msrc, vuxml)",
     )  # fmt: skip
     refresh.add_argument(
-        "--feed", action="append", choices=["kev", "epss", "vulnrichment", "endoflife", "msrc"],
-        help="refresh only this feed (repeatable; implies --only feeds), e.g. msrc for Windows hosts",
+        "--feed", action="append", choices=["kev", "epss", "vulnrichment", "endoflife", "msrc", "vuxml"],
+        help="refresh only this feed (repeatable; implies --only feeds), e.g. msrc for Windows hosts, vuxml for "
+        "FreeBSD hosts",
     )  # fmt: skip
     refresh.set_defaults(func=_cmd_data_refresh)
 

@@ -31,6 +31,14 @@ chronyd.service loaded active running chrony
 """
 
 
+# systemd < 250 (Ubuntu 22.04: 249) has no --json: the plain table, as 249 prints it
+TABLE = """UNIT                                 EXPOSURE PREDICATE HAPPY
+dbus.service                              9.5 UNSAFE    \U0001f628
+ssh.service                               9.6 UNSAFE    \U0001f628
+legacy.service                           10.0 DANGEROUS \U0001f631
+rescue.service                            9.5 UNSAFE    \U0001f628
+chronyd.service                           3.9 OK        \U0001f642
+"""
 CLEAN = ANALYSED[:5]  # what a healthy host prints: every entry usable
 CLEAN_RUNNING = "".join(line + "\n" for line in RUNNING.splitlines() if not line.startswith(";"))
 
@@ -64,6 +72,22 @@ def _outputs(analysed=CLEAN, running=CLEAN_RUNNING, rc=0, stderr="", running_rc=
     return {"version": {"stdout": f"systemd {version} ({version}.33-1~deb12u1)", "rc": 0},
             "security": {"stdout": json.dumps(analysed) if rc == 0 else "", "stderr": stderr, "rc": rc},
             "running": {"stdout": running, "rc": running_rc}}  # fmt: skip
+
+
+def _old_outputs(table=TABLE, table_rc=0):
+    """systemd 249: --json=short refused, the table collected instead."""
+    out = _outputs(rc=1, stderr="systemd-analyze: unrecognized option '--json=short'", version="249")
+    return {**out, "security_table": {"stdout": table, "rc": table_rc}}
+
+
+def test_the_table_of_older_systemd_gives_the_same_units():
+    found, dropped = systemd.units_table(TABLE)
+    assert dropped == 0 and found == systemd.units(json.dumps(CLEAN))[0]
+    odd = TABLE + "../evil.service 9.9 UNSAFE x\nx.service eleven UNSAFE x\nz.service 9.9 SPOOKY x\nshort\n"
+    assert systemd.units_table(odd) == (found, 4)
+    for bad in ("", "UNIT EXPOSURE\ndbus.service 9.5 UNSAFE", "something else entirely"):
+        with pytest.raises(systemd.SystemdError):
+            systemd.units_table(bad)
 
 
 class TestLayer:
@@ -117,6 +141,13 @@ class TestLayer:
         assert rows["h1"]["status"] == "partial" and "partial:" in rows["h1"]["detail"]
         assert ingested["systemd-analyze"]["counts"]["fixed"] == 0
 
+    def test_older_systemd_is_judged_from_its_table(self, configured_home, monkeypatch):
+        _, rows, ingested, _ = self._run(monkeypatch, {"h1": _old_outputs(), "h2": _old_outputs(table_rc=1)})
+        assert rows["h1"]["status"] == "scanned" and rows["h1"]["findings"] == {"hardening": 3}, rows["h1"]
+        assert rows["h1"]["detail"].startswith("5 services scored, 4 running, 3 running at UNSAFE or worse")
+        assert rows["h2"]["status"] == "failed" and "unrecognized option" in rows["h2"]["detail"]
+        assert ingested["systemd-analyze"]["counts"]["new"] == 3
+
     def test_hosts_with_different_systemd_versions_are_ingested(self, configured_home, monkeypatch):
         _, rows, ingested, _ = self._run(monkeypatch, {"h1": _outputs(), "h2": _outputs(version="255")})
         assert ingested["systemd-analyze"]["status"] == "ingested" and ingested["systemd-analyze"]["counts"]["new"] == 6
@@ -136,5 +167,8 @@ def test_the_playbook_is_read_only_and_scope_pinned():
     assert play["pre_tasks"][0]["ansible.builtin.import_tasks"] == "scope_pin.yml"
     assert all(set(task) & {"ansible.builtin.command"} for task in play["tasks"])
     argvs = [task["ansible.builtin.command"]["argv"][:2] for task in play["tasks"]]
-    assert argvs == [["systemd-analyze", "--version"], ["systemd-analyze", "security"], ["systemctl", "list-units"]]
+    assert argvs == [["systemd-analyze", "--version"], ["systemd-analyze", "security"], ["systemd-analyze", "security"],
+                     ["systemctl", "list-units"]]  # fmt: skip
+    table = next(t for t in play["tasks"] if t["name"] == "collect: security_table")
+    assert table["when"] == "(posture_security.rc | default(1)) != 0", "only when --json=short was refused"
     assert not any(task.get("become") for task in play["tasks"])
