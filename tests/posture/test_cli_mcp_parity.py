@@ -50,6 +50,7 @@ PARITY = {
     "remediate_list": "remediate list",
     "remediate_plan_show": "remediate show",
     "remediate_status": "remediate status",
+    "posture_ad_guidance": "remediate guidance",
     "remediate_reject": "remediate reject",
     "remediate_apply": "remediate apply",
     "remediate_verify": "remediate verify",

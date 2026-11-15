@@ -20,7 +20,7 @@ def _commands() -> Any:
 def register(commands: Any, output_parent: argparse.ArgumentParser) -> None:
     remediate = commands.add_parser("remediate", help="Plan, approve and apply remediation (patching)")
     sub = remediate.add_subparsers(
-        dest="remediate_command", metavar="{plan,list,show,status,approve,reject,apply,verify,rollback}"
+        dest="remediate_command", metavar="{plan,list,show,status,guidance,approve,reject,apply,verify,rollback}"
     )
     from src.posture.cli import _print_help
 
@@ -57,6 +57,16 @@ def register(commands: Any, output_parent: argparse.ArgumentParser) -> None:
     reject.add_argument("plan_id")
     reject.add_argument("--reason", required=True)
     reject.set_defaults(func=_cmd_reject)
+    guidance = sub.add_parser(
+        "guidance",
+        parents=[output_parent],
+        help="Active Directory fixes to review and run yourself (posture never writes AD)",
+    )
+    guidance.add_argument(
+        "--host", action="append", default=[], metavar="ad:DOMAIN", help="(repeatable) e.g. ad:corp.example"
+    )
+    guidance.add_argument("--severity", action="append", default=[], choices=SEVERITIES, help="(repeatable)")
+    guidance.set_defaults(func=_cmd_guidance)
     status = sub.add_parser(
         "status", parents=[output_parent], help="A plan's state and, once applied, each host's outcome"
     )
@@ -212,6 +222,14 @@ def _cmd_status(args: argparse.Namespace) -> int:
     from src.posture.cli import _run
 
     return _run(args, "remediate_status", lambda _svc, ctx: status(ctx, args.plan_id), lambda _data: True)
+
+
+def _cmd_guidance(args: argparse.Namespace) -> int:
+    from src.posture.cli import _run
+    from src.posture.remediation.ad_guidance import guidance
+
+    action = lambda _svc, ctx: guidance(ctx, tuple(args.host), tuple(args.severity))  # noqa: E731
+    return _run(args, "remediate_guidance", action, lambda _data: True)
 
 
 def _cmd_reject(args: argparse.Namespace) -> int:

@@ -30,6 +30,7 @@ READ_ONLY_TOOLS = {
     "posture_setup_check",
     "posture_approval_requests",
     "posture_finding_show",
+    "posture_ad_guidance",  # AD fixes to review: guidance only, never a change
 }
 # posture-local state only (a token, a queued job, the ledger); the scans they start read hosts
 SCAN_TOOLS = {"posture_scan_prepare", "posture_scan_start", "posture_run_cancel", "posture_leads_export"}

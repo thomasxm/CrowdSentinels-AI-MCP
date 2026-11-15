@@ -61,8 +61,22 @@ def register_readonly_tools(mcp: FastMCP, ctx: ServiceContext) -> None:
     def posture_scope_summary() -> dict[str, Any]:
         """The installed rules of engagement: status (active/expired/not_yet_valid/missing), who
         authorised it, validity window, include/exclude rules and whether network scanning is
-        allowed. Scopes can only be imported by a human through the CLI. Read-only."""
+        allowed. A new scope takes a person's signature (`posture_scope_import_request`). Read-only."""
         return _guarded(lambda: scope_summary(ctx))
+
+    @mcp.tool(name="posture_ad_guidance", annotations=LOCAL_READ, tags=TAGS)
+    def posture_ad_guidance(hosts: list[str] | None = None, severities: list[str] | None = None) -> dict[str, Any]:
+        """Active Directory fixes for the open `active_directory` findings (from `posture_scan_start`
+        with layer `ad`), most severe first: per account or setting, the change to make and an example
+        PowerShell command for an administrator to review and run. Guidance only: posture never writes
+        to the directory and this contacts no host. `hosts`: `ad:<domain>` ids; `severities` to narrow."""
+
+        def read() -> dict[str, Any]:
+            from src.posture.remediation.ad_guidance import guidance
+
+            return guidance(ctx, tuple(hosts or ()), tuple(severities or ()))
+
+        return _guarded(read)
 
     @mcp.tool(name="posture_inventory_resolve", annotations=INVENTORY_READ, tags=TAGS)
     def posture_inventory_resolve(selector: str) -> dict[str, Any]:

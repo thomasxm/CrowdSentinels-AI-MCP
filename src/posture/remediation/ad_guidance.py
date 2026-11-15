@@ -1,0 +1,88 @@
+"""Active Directory remediation guidance (plan §10.7): for each open `active_directory` finding,
+what to change and an example command for an administrator to review and run. Guidance only:
+posture never writes to the directory, and nothing here contacts a host. Account names come from
+the findings store (validated when the scan was ingested) and are quoted for PowerShell's
+single-quoted strings, so a name cannot end the string it sits in.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from src.posture.service import ServiceContext, findings_query, make_filters
+
+NOTE = ("Guidance only: posture never writes to Active Directory. Review each change against the "
+        "account's purpose and run it yourself (Active Directory module for PowerShell).")  # fmt: skip
+MAX_ITEMS = 500
+
+# rule -> (the change, an example command; {who} is the quoted account, {domain} the quoted domain)
+GUIDANCE: dict[str, tuple[str, str | None]] = {
+    "ad.asrep_roastable": ("Require Kerberos pre-authentication for the account.",
+                           "Set-ADAccountControl -Identity {who} -DoesNotRequirePreAuth $false"),
+    "ad.kerberoastable": ("Run the service as a group managed service account (gMSA), or give the account a long "
+                          "random password (25+ characters) and remove service principal names it does not need.",
+                          "Get-ADUser -Identity {who} -Properties servicePrincipalName | Select-Object -ExpandProperty "
+                          "servicePrincipalName"),
+    "ad.kerberoastable_privileged": ("Take the service principal names off the privileged account: run the service "
+                                     "as a gMSA or a dedicated unprivileged account.",
+                                     "Get-ADUser -Identity {who} -Properties servicePrincipalName,memberOf"),
+    "ad.unconstrained_delegation": ("Replace unconstrained delegation with constrained or resource-based constrained "
+                                    "delegation for the services that need it.",
+                                    "Set-ADAccountControl -Identity {who} -TrustedForDelegation $false"),
+    "ad.reversible_password": ("Stop storing the password with reversible encryption, then reset the password.",
+                               "Set-ADUser -Identity {who} -AllowReversiblePasswordEncryption $false"),
+    "ad.password_not_required": ("Require a password for the account (and make sure it has one).",
+                                 "Set-ADUser -Identity {who} -PasswordNotRequired $false"),
+    "ad.des_only": ("Allow AES Kerberos keys for the account; DES is broken.",
+                    "Set-ADAccountControl -Identity {who} -UseDESKeyOnly $false"),
+    "ad.privileged_password_never_expires": ("Let the privileged account's password expire, or manage it (PAM, "
+                                             "LAPS for local accounts, gMSA for services).",
+                                             "Set-ADUser -Identity {who} -PasswordNeverExpires $false"),
+    "ad.stale_privileged_account": ("Disable the unused privileged account, or take it out of privileged groups.",
+                                    "Disable-ADAccount -Identity {who}"),
+    "ad.krbtgt_password_old": ("Reset the krbtgt password twice, waiting for replication between the resets "
+                               "(Microsoft's New-KrbtgtKeys.ps1 does it safely).", None),
+    "ad.machine_account_quota": ("Set the machine account quota to 0 and delegate computer joins to a group.",
+                                 "Set-ADDomain -Identity {domain} -Replace @{{'ms-DS-MachineAccountQuota'=0}}"),
+    "ad.laps_absent": ("Deploy Windows LAPS: extend the schema, then set the policy for managed computers.",
+                       "Update-LapsADSchema"),
+    "ad.guest_enabled": ("Disable the domain Guest account.", "Disable-ADAccount -Identity Guest"),
+    "ad.schema_or_enterprise_admins_not_empty": ("Remove standing members; add them only for a change and remove "
+                                                 "them afterwards.",
+                                                 "Get-ADGroupMember -Identity {who}"),
+    "ad.functional_level_old": ("Raise the domain functional level once no older domain controller remains.",
+                                "Get-ADDomainController -Filter * | Select-Object Name, OperatingSystem"),
+}  # fmt: skip
+
+
+def quoted(text: str) -> str:
+    """A PowerShell single-quoted string: a quote inside is doubled, so it cannot end the string."""
+    return "'" + text.replace("'", "''") + "'"
+
+
+def _item(finding: dict[str, Any]) -> dict[str, Any] | None:
+    rule = (finding.get("rule") or {}).get("id")
+    if rule not in GUIDANCE:
+        return None
+    change, command = GUIDANCE[rule]
+    host = str((finding.get("host") or {}).get("id") or "")
+    domain = host.removeprefix("ad:")
+    subject = str((finding.get("package") or {}).get("name") or "")
+    return {
+        "fingerprint": finding["posture"]["fingerprint"],
+        "domain": domain,
+        "rule": rule,
+        "severity": finding["rule"].get("severity", "unknown"),
+        "object": subject or domain,
+        "change": change,
+        "example_command": command.format(who=quoted(subject), domain=quoted(domain)) if command else None,
+        "references": list(finding["posture"].get("control_refs") or []),
+    }
+
+
+def guidance(ctx: ServiceContext, hosts: tuple[str, ...] = (), severities: tuple[str, ...] = ()) -> dict[str, Any]:
+    """Guidance for the open AD findings (of these `ad:<domain>` hosts and severities), most severe first."""
+    result = findings_query(ctx, make_filters(hosts=hosts, layers=("active_directory",), severities=severities,
+                                              limit=MAX_ITEMS))  # fmt: skip
+    items = [item for item in map(_item, result["findings"]) if item]
+    return {"total": result["total"], "returned": len(items), "items": items, "note": NOTE}

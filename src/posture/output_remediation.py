@@ -179,6 +179,24 @@ def _signed(data: dict[str, Any]) -> str:
             "the client can now approve it")  # fmt: skip
 
 
+def _guidance_table(data: dict[str, Any]) -> str:
+    if not data["items"]:
+        return "No open Active Directory findings."
+    table, _ = _helpers()
+    rows = [(i["severity"].upper(), i["domain"], i["rule"].removeprefix("ad."), i["object"], i["example_command"] or "-")
+            for i in data["items"]]  # fmt: skip
+    return (
+        table(("SEVERITY", "DOMAIN", "RULE", "OBJECT", "EXAMPLE COMMAND (review, run yourself)"), rows)
+        + f"\n{data['note']}"
+    )
+
+
+def _guidance_summary(data: dict[str, Any]) -> str:
+    lines = [f"{data['returned']} Active Directory fixes to review ({data['note']})"]
+    lines += [f"  [{i['severity']}] {i['domain']} {i['object']}: {i['change']}" for i in data["items"]]
+    return "\n".join(lines)
+
+
 def _status(data: dict[str, Any]) -> str:
     lines = [f"{data['plan_id']}: {data['state']} (sha256 {data['sha256'][:12]}), ready hosts "
              f"{', '.join(data['ready_hosts']) or '-'}"]  # fmt: skip
@@ -215,5 +233,6 @@ RENDERERS = {
     "approval_signed": {"table": _signed, "summary": _signed},
     "approval_request": {"table": _approval_request, "summary": _approval_request},
     "remediate_status": {"table": _status, "summary": _status},
+    "remediate_guidance": {"table": _guidance_table, "summary": _guidance_summary},
     "approval_grant": {"table": _grant, "summary": _grant},
 }

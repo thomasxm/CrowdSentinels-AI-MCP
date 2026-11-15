@@ -163,3 +163,43 @@ def test_the_playbook_only_reads_the_directory():
     for forbidden in ("CommitChanges", "Put(", "SetInfo", "Invoke(", "Set-AD", "New-AD", "Remove-", "ms-Mcs-AdmPwd'"):
         assert forbidden not in script
     assert "PropertiesToLoad" in script and "'ms-Mcs-AdmPwd'" not in script, "never the LAPS password itself"
+
+
+# ── Guidance (src/posture/remediation/ad_guidance.py) ────────────────────────────────────────────
+def test_every_ad_rule_has_guidance():
+    from src.posture.remediation.ad_guidance import GUIDANCE
+
+    assert set(GUIDANCE) == set(ad.RULES)
+
+
+@pytest.mark.parametrize(
+    ("name", "quoted"),
+    [("svc-web", "'svc-web'"), ("o'brien", "'o''brien'"), ("x'; Remove-ADUser y; '", "'x''; Remove-ADUser y; '''")],
+)
+def test_names_are_quoted_so_they_cannot_end_their_string(name, quoted):
+    from src.posture.remediation.ad_guidance import quoted as quote
+
+    assert quote(name) == quoted
+
+
+def test_guidance_for_ingested_findings_never_touches_a_host(configured_home, monkeypatch):
+    from src.posture import ad as layer
+    from src.posture.remediation.ad_guidance import NOTE, guidance
+    from src.posture.service import ServiceContext
+
+    TestLayer()._run(monkeypatch, {"dc1": {"ad": {"stdout": _answer()}}})
+    monkeypatch.setattr(layer, "_recorded_run", lambda *a, **k: pytest.fail("guidance contacts no host"))
+    result = guidance(ServiceContext.from_env(), ("ad:posture.lab",), ("high",))
+    assert result["note"] == NOTE
+    assert sorted(i["rule"] for i in result["items"]) == ["ad.asrep_roastable", "ad.kerberoastable_privileged",
+                                                          "ad.unconstrained_delegation"]  # fmt: skip
+    by_rule = {i["rule"]: i for i in result["items"]}
+    assert (
+        by_rule["ad.asrep_roastable"]["example_command"]
+        == "Set-ADAccountControl -Identity 'roastme' -DoesNotRequirePreAuth $false"
+    )
+    assert by_rule["ad.unconstrained_delegation"]["object"] == "APP1$"
+    everything = guidance(ServiceContext.from_env())
+    quota = next(i for i in everything["items"] if i["rule"] == "ad.machine_account_quota")
+    assert quota["example_command"] == "Set-ADDomain -Identity 'posture.lab' -Replace @{'ms-DS-MachineAccountQuota'=0}"
+    assert everything["returned"] == 11
