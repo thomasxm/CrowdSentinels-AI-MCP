@@ -175,7 +175,8 @@ def test_one_caller_cannot_crowd_out_another_and_expired_requests_go(approver):
         gated.hold_ack_request(ctx, "group:linux", ["IR-x"], "mcp:noisy")
     other = gated.hold_ack_request(ctx, "group:linux", ["IR-x"], "mcp:admin")
     assert other["request_id"], "another caller still gets through"
-    mine = gate.pending(ctx.home, ctx.now())[0]
+    # pending() is sorted by the (random) request id: pick one of mcp:noisy's, never the first one
+    mine = next(r for r in gate.pending(ctx.home, ctx.now()) if r["requested_by"] == "mcp:noisy")
     with pytest.raises(gate.GateError, match="only that caller can cancel"):
         gate.cancel(ctx.home, mine["request_id"], "mcp:admin", ctx.now())
     assert gate.cancel(ctx.home, mine["request_id"], mine["requested_by"], ctx.now())["cancelled"] is True
