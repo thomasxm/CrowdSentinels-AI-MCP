@@ -29,12 +29,13 @@ READ_ONLY_TOOLS = {
     "posture_sbom_list",
     "posture_setup_check",
     "posture_approval_requests",
+    "posture_finding_show",
 }
 # posture-local state only (a token, a queued job, the ledger); the scans they start read hosts
 SCAN_TOOLS = {"posture_scan_prepare", "posture_scan_start", "posture_run_cancel", "posture_leads_export"}
 # operations the CLI has, queued as jobs (src/posture/operations.py); none changes a host
 OPERATION_TOOLS = {"posture_check_access", "posture_tools_install", "posture_data_refresh", "posture_sbom_rematch",
-                   "posture_network_discover", "posture_findings_sync"}  # fmt: skip
+                   "posture_network_discover", "posture_findings_sync", "posture_findings_import"}  # fmt: skip
 # what changes what the AI may do: each needs a person's signature (request, then confirm), but revoke
 GATED_TOOLS = {"posture_scope_import_request", "posture_scope_import", "posture_hold_ack_request", "posture_hold_ack",
                "posture_token_create_request", "posture_token_create", "posture_token_revoke",

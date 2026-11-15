@@ -194,3 +194,16 @@ def setup_apply_confirm(ctx: ServiceContext, request_id: str, signature: str | N
     finally:
         gate.done(ctx.home, request_id)
     return {**report, "approved_by": signer}
+
+
+# ── one entry point for any signed request (the CLI's `approvals confirm`) ─────────────────────
+def confirm(ctx: ServiceContext, request_id: str, signature: str | None, actor: str) -> tuple[str, dict[str, Any]]:
+    """(action, result): carry out whatever the signed request asks for."""
+    action = gate._load(ctx.home, request_id, ctx.now())["action"]
+    if action == "remediate_approve":
+        from src.posture.remediation import commands
+
+        return action, commands.approve_requested(ctx, request_id, signature, actor)
+    handlers = {"scope_import": scope_import_confirm, "hold_ack": hold_ack_confirm,
+                "token_create": token_create_confirm, "setup_apply": setup_apply_confirm}  # fmt: skip
+    return action, handlers[action](ctx, request_id, signature, actor)

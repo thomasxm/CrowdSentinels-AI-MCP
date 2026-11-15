@@ -144,3 +144,34 @@ def register_operation_tools(mcp: FastMCP, ctx: ServiceContext) -> None:  # noqa
             return {"requests": approval_gate.pending(ctx.home, ctx.now())}
 
         return _guarded(read)
+
+
+IMPORT_NAME = r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.json"
+
+
+def _import_path(ctx: ServiceContext, name: str) -> Path:
+    """A batch file in `<home>/imports/` (the only place an MCP client may import from)."""
+    import re
+
+    from src.posture.errors import PostureError
+    from src.posture.home import ensure_private_dir
+
+    if not re.fullmatch(IMPORT_NAME, name or ""):
+        raise PostureError("file: a .json batch file name in <posture home>/imports/ (no paths)")
+    return ensure_private_dir(ctx.home.root / "imports") / name
+
+
+def register_findings_tools(mcp: FastMCP, ctx: ServiceContext) -> None:
+    from src.posture import service
+
+    @mcp.tool(name="posture_finding_show", annotations=LOCAL_READ, tags=TAGS)
+    def posture_finding_show(fingerprint: str) -> dict[str, Any]:
+        """One finding by fingerprint (or a unique prefix of 12+ characters): its sources, history,
+        risk (KEV, EPSS, SSVC, due date) and the observation each scanner made."""
+        return _guarded(lambda: service.findings_show(ctx, fingerprint))
+
+    @mcp.tool(name="posture_findings_import", annotations=LOCAL_STATE, tags=TAGS)
+    def posture_findings_import(file: str) -> dict[str, Any]:
+        """Import a findings batch (posture's batch format, e.g. from another scanner's converter)
+        from `<posture home>/imports/<file>`; validated, ledgered, then synced if a store is set."""
+        return _guarded(lambda: service.findings_import(ctx, _import_path(ctx, file), mcp_actor()))

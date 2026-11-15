@@ -106,10 +106,9 @@ def register_remediation_tools(mcp: FastMCP, ctx: ServiceContext) -> None:
         unknown, not_started), whether the apply halted, and reboot needs (posture never reboots)."""
 
         def read() -> dict[str, Any]:
-            from src.posture.remediation.apply import applied
+            from src.posture.cli_remediate import status
 
-            row = commands.show(ctx, plan_id)
-            return {k: row[k] for k in ("plan_id", "state", "sha256", "ready_hosts")} | {"apply": applied(ctx, plan_id)}
+            return status(ctx, plan_id)
 
         return _guarded(read)
 

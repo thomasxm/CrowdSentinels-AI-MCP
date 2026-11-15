@@ -67,6 +67,9 @@ def register(subparsers: Any, output_parent: argparse.ArgumentParser) -> None:
         metavar="INVESTIGATION_ID",
         help="acknowledge IR holds of this investigation for this run (repeatable; recorded in the ledger)",
     )
+    access.add_argument(
+        "--hold-grant", metavar="GRANT_ID", help="IR holds an approver acknowledged (`approvals request hold-ack`)"
+    )
     access.set_defaults(func=_cmd_check_access)
     _register_scan(commands, output_parent)
     _register_jobs(commands, output_parent)
@@ -93,6 +96,9 @@ def register(subparsers: Any, output_parent: argparse.ArgumentParser) -> None:
     from src.posture import cli_approvals
 
     cli_approvals.register(commands, output_parent)
+    from src.posture import cli_upstreams
+
+    cli_upstreams.register(commands, output_parent)
 
     tools = commands.add_parser("tools", help="Pinned, hash-verified scanner binaries (tool store)")
     tools.set_defaults(func=_print_help(tools))
@@ -199,6 +205,7 @@ def _register_scan(commands: Any, output_parent: argparse.ArgumentParser) -> Non
         " unprivileged from a temporary directory it removes); repeatable; default os_packages",
     )
     scan.add_argument("--ack-hold", action="append", default=[], metavar="INVESTIGATION_ID", help="as for check-access")
+    scan.add_argument("--hold-grant", metavar="GRANT_ID", help="as for check-access")
     scan.set_defaults(func=_cmd_scan)
     sbom = commands.add_parser("sbom", help="Stored host inventories (SBOMs) and re-matching them")
     sbom.set_defaults(func=_print_help(sbom))
@@ -300,13 +307,19 @@ def _cmd_scan(args: argparse.Namespace) -> int:
     actor = _actor()
     scanners = tuple(dict.fromkeys(args.scanner or ["trivy", "grype"]))
     layers = tuple(dict.fromkeys(args.layer or ["os_packages"]))
-    acknowledged = frozenset(args.ack_hold)
-    return _run(
-        args,
-        "scan",
-        lambda _svc, ctx: _scanning().scan(ctx, args.selector, actor, scanners, acknowledged, layers=layers),
-        _all_scanned,
-    )
+
+    def run(_svc: Any, ctx: Any) -> dict[str, Any]:
+        acknowledged = _acknowledged(ctx, args)
+        return _scanning().scan(ctx, args.selector, actor, scanners, acknowledged, layers=layers)
+
+    return _run(args, "scan", run, _all_scanned)
+
+
+def _acknowledged(ctx: Any, args: argparse.Namespace) -> frozenset[str]:
+    """IR holds acknowledged here (--ack-hold, a person at this terminal) or by a signed grant."""
+    from src.posture.gated import acknowledged
+
+    return frozenset(args.ack_hold) | acknowledged(ctx, args.hold_grant, args.selector)
 
 
 def _all_scanned(data: dict[str, Any]) -> bool:
@@ -516,10 +529,8 @@ def _all_ok(data: dict[str, Any]) -> bool:
 
 def _cmd_check_access(args: argparse.Namespace) -> int:
     actor = _actor()
-    acknowledged = frozenset(args.ack_hold)
-    return _run(
-        args, "check_access", lambda svc, ctx: svc.check_access(ctx, args.selector, actor, acknowledged), _all_ok
-    )
+    action = lambda svc, ctx: svc.check_access(ctx, args.selector, actor, _acknowledged(ctx, args))  # noqa: E731
+    return _run(args, "check_access", action, _all_ok)
 
 
 def _cmd_holds_list(args: argparse.Namespace) -> int:

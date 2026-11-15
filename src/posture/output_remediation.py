@@ -103,7 +103,10 @@ def _show_summary(data: dict[str, Any]) -> str:
 def _decision(data: dict[str, Any]) -> str:
     record = data.get("approval") or data.get("rejection") or {}
     until = f" until {record['expires_at']}" if record.get("expires_at") else ""
-    return f"{data['plan_id']}: {data['state']} by {record.get('approver') or record.get('by')}{until} (sha256 {data['sha256']})"
+    who = record.get("approver") or record.get("by")
+    if record.get("signer"):  # the key holder decided; the approver field is whoever asked (an MCP client)
+        who = record["signer"] if record["signer"] == who else f"{record['signer']} (requested by {who})"
+    return f"{data['plan_id']}: {data['state']} by {who}{until} (sha256 {data['sha256']})"
 
 
 def _apply_table(data: dict[str, Any]) -> str:
@@ -176,6 +179,31 @@ def _signed(data: dict[str, Any]) -> str:
             "the client can now approve it")  # fmt: skip
 
 
+def _status(data: dict[str, Any]) -> str:
+    lines = [f"{data['plan_id']}: {data['state']} (sha256 {data['sha256'][:12]}), ready hosts "
+             f"{', '.join(data['ready_hosts']) or '-'}"]  # fmt: skip
+    apply = data.get("apply") or {}
+    for host in apply.get("hosts", []) if isinstance(apply, dict) else []:
+        lines.append(f"  {host.get('host')}: {host.get('status')}")
+    if isinstance(apply, dict) and apply.get("halted"):
+        lines.append("  the apply halted")
+    return "\n".join(lines)
+
+
+def _approval_request(data: dict[str, Any]) -> str:
+    return "\n".join([
+        f"approval request {data['request_id']}: {data['action']} {data['subject']} (valid until {data['valid_until']})",
+        "the approver signs it on the controller:", f"  {data['sign_on_controller']}",
+        "or anywhere:", f"  {data['sign_anywhere']}",
+        f"then: crowdsentinel posture approvals confirm {data['request_id']}",
+    ])  # fmt: skip
+
+
+def _grant(data: dict[str, Any]) -> str:
+    return (f"hold grant {data['grant_id']}: {', '.join(data['investigations'])} for {data['selector']}, approved by "
+            f"{data['approved_by']}, valid until {data['valid_until']} (pass --hold-grant {data['grant_id']})")  # fmt: skip
+
+
 RENDERERS = {
     "remediate_apply": {"table": _apply_table, "summary": _apply_summary},
     "remediate_verify": {"table": _verify_table, "summary": _verify_summary},
@@ -185,4 +213,7 @@ RENDERERS = {
     "remediate_decision": {"table": _decision, "summary": _decision},
     "approvals": {"table": _requests_table, "summary": _requests_summary},
     "approval_signed": {"table": _signed, "summary": _signed},
+    "approval_request": {"table": _approval_request, "summary": _approval_request},
+    "remediate_status": {"table": _status, "summary": _status},
+    "approval_grant": {"table": _grant, "summary": _grant},
 }

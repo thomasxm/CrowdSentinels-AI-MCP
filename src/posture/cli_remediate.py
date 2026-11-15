@@ -20,7 +20,7 @@ def _commands() -> Any:
 def register(commands: Any, output_parent: argparse.ArgumentParser) -> None:
     remediate = commands.add_parser("remediate", help="Plan, approve and apply remediation (patching)")
     sub = remediate.add_subparsers(
-        dest="remediate_command", metavar="{plan,list,show,approve,reject,apply,verify,rollback}"
+        dest="remediate_command", metavar="{plan,list,show,status,approve,reject,apply,verify,rollback}"
     )
     from src.posture.cli import _print_help
 
@@ -57,6 +57,11 @@ def register(commands: Any, output_parent: argparse.ArgumentParser) -> None:
     reject.add_argument("plan_id")
     reject.add_argument("--reason", required=True)
     reject.set_defaults(func=_cmd_reject)
+    status = sub.add_parser(
+        "status", parents=[output_parent], help="A plan's state and, once applied, each host's outcome"
+    )
+    status.add_argument("plan_id")
+    status.set_defaults(func=_cmd_status)
     apply = sub.add_parser("apply", parents=[output_parent], help="Apply an approved plan (changes the hosts)")
     apply.add_argument("plan_id")
     apply.set_defaults(func=_cmd_apply)
@@ -193,6 +198,20 @@ def _cmd_approve(args: argparse.Namespace) -> int:
         return commands.approve(ctx, args.plan_id, args.sha256, actor, key)
 
     return _run(args, "remediate_decision", action, lambda data: data["state"] == "approved")
+
+
+def status(ctx: Any, plan_id: str) -> dict[str, Any]:
+    """A plan's state and apply outcome (the CLI's `remediate status`, MCP's `remediate_status`)."""
+    from src.posture.remediation.apply import applied
+
+    row = _commands().show(ctx, plan_id)
+    return {k: row[k] for k in ("plan_id", "state", "sha256", "ready_hosts")} | {"apply": applied(ctx, plan_id)}
+
+
+def _cmd_status(args: argparse.Namespace) -> int:
+    from src.posture.cli import _run
+
+    return _run(args, "remediate_status", lambda _svc, ctx: status(ctx, args.plan_id), lambda _data: True)
 
 
 def _cmd_reject(args: argparse.Namespace) -> int:

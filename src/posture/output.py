@@ -692,6 +692,13 @@ def render(kind: str, data: dict[str, Any], fmt: str) -> str:
         lines += [f"  inventory gap: {address}" for address in data["gaps"]]
         lines += [f"ingested: {k}: {v['status']} ({_counts(v['counts'])})" for k, v in data["ingested"].items()]
         return "\n".join(lines)
+    if kind == "upstreams":
+        rows = [(u["name"], u["preset"], "yes" if u["ready"] else "no", ", ".join(u["allowed"]) or "-")
+                for u in data["upstreams"]]  # fmt: skip
+        return _table(("UPSTREAM", "PRESET", "READY", "ALLOWED"), rows) if rows else "No upstreams configured."
+    if kind == "upstream_call":
+        note = " (truncated)" if data["truncated"] else ""
+        return f"{data['upstream']}.{data['tool']}{note}, upstream data (untrusted):\n{data['untrusted']}"
     if kind.startswith(("remediate_", "approval")):
         from src.posture.output_remediation import RENDERERS
 
