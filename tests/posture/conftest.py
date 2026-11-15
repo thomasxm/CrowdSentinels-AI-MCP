@@ -15,12 +15,24 @@ import pytest
 
 try:
     import yaml
-except ModuleNotFoundError:  # the posture extra is not installed (a plain `uv sync`)
+except ModuleNotFoundError:  # no PyYAML at all
     yaml = None  # type: ignore[assignment]
 
-# Without the posture extra (`uv sync --extra posture`) nothing here can run: no posture test is
-# collected (CI installs the extra; a plain dev environment skips posture instead of erroring).
-collect_ignore_glob = [] if yaml is not None else ["test_*.py"]
+
+def _posture_extra_installed() -> bool:
+    """The posture extra: PyYAML, and on Python >= 3.11 ansible-runner (PyYAML alone also comes with
+    the dev tools, so it proves nothing). Below 3.11 the extra has no Ansible at all."""
+    import importlib.util
+    import sys
+
+    if yaml is None:
+        return False
+    return sys.version_info < (3, 11) or importlib.util.find_spec("ansible_runner") is not None
+
+
+# Without the posture extra (`uv sync --extra posture`) the posture tests are not collected (CI
+# installs it; a plain dev environment skips posture instead of erroring).
+collect_ignore_glob = [] if _posture_extra_installed() else ["test_*.py"]
 
 # Posture needs Python >= 3.11: ansible-core's controller floor (the posture extra installs without
 # Ansible on 3.10, and `crowdsentinel posture doctor` says why). On an older Python the posture tests
@@ -53,15 +65,39 @@ def _ansible_temp(tmp_path_factory: pytest.TempPathFactory) -> Any:
     patch.undo()
 
 
+@pytest.fixture(scope="session")
+def _path_without_runtimes(tmp_path_factory: pytest.TempPathFactory) -> str:
+    """PATH with the directories that hold podman or docker replaced by private directories of links
+    to everything else in them: made once per session under pytest's own tmp (never a shared,
+    predictable path another user or an interrupted run could have prepared)."""
+    import os
+
+    hidden = {"podman", "docker"}
+    kept = []
+    for n, entry in enumerate(os.environ.get("PATH", "").split(os.pathsep)):
+        folder = Path(entry or ".")
+        if not any((folder / name).exists() for name in hidden):
+            kept.append(entry)
+            continue
+        shadow = tmp_path_factory.mktemp(f"path-{n}")
+        for item in folder.iterdir():
+            if item.name not in hidden:
+                try:
+                    (shadow / item.name).symlink_to(item)
+                except OSError:
+                    continue
+        kept.append(str(shadow))
+    return os.pathsep.join(kept)
+
+
 @pytest.fixture(autouse=True)
 def _no_container_runtime(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
     """Posture picks the execution environment when podman is installed (ee.mode auto), so tests
     would differ between a machine without it and one with it (GitHub's runners have podman and
     docker). Unless a test is marked `container_runtime`, posture finds neither, in this process
-    and in the CLI processes tests start (their PATH leaves out directories holding them)."""
+    and in the CLI processes tests start."""
     if request.node.get_closest_marker("container_runtime"):
         return
-    import os
     import shutil
 
     real = shutil.which
@@ -69,33 +105,7 @@ def _no_container_runtime(request: pytest.FixtureRequest, monkeypatch: pytest.Mo
     monkeypatch.setattr(
         shutil, "which", lambda name, *a, **k: None if Path(str(name)).name in hidden else real(name, *a, **k)
     )
-    monkeypatch.setenv("PATH", os.pathsep.join(_without_runtimes(os.environ.get("PATH", ""), hidden)))
-
-
-def _without_runtimes(path: str, hidden: set[str]) -> list[str]:
-    """PATH entries, those holding podman or docker replaced by a directory of links to the rest."""
-    import hashlib
-    import os
-    import tempfile
-
-    kept = []
-    for entry in path.split(os.pathsep):
-        folder = Path(entry or ".")
-        if not any((folder / name).exists() for name in hidden):
-            kept.append(entry)
-            continue
-        digest = hashlib.sha256(str(folder.resolve()).encode()).hexdigest()[:16]  # stable across runs
-        shadow = Path(tempfile.gettempdir()) / f"posture-tests-path-{os.getuid()}" / digest
-        if not shadow.is_dir():
-            shadow.mkdir(parents=True, exist_ok=True)
-            for item in folder.iterdir():
-                if item.name not in hidden and not (shadow / item.name).exists():
-                    try:
-                        (shadow / item.name).symlink_to(item)
-                    except OSError:
-                        continue
-        kept.append(str(shadow))
-    return kept
+    monkeypatch.setenv("PATH", request.getfixturevalue("_path_without_runtimes"))
 
 
 FIXED_NOW = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)

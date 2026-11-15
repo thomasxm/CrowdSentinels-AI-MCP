@@ -71,6 +71,7 @@
           environment:
             LC_ALL: C
           timeout: "{{ posture_remediate_timeout | int }}"
+          changed_when: true  # the approved fix script changes the host (stated, as the command module assumes)
       always:
         - name: Remove the working directory
           ansible.builtin.file:

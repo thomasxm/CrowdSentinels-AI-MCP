@@ -425,3 +425,50 @@ def test_the_server_entry_point_says_when_the_extra_is_missing(monkeypatch, caps
     assert entry.main() == entry.EXIT_UNAVAILABLE
     err = capsys.readouterr().err
     assert "posture unavailable (No module named 'yaml')" in err and "pip install" in err
+
+
+# ── third review (a2a092a): caps across processes, the plan shown is the plan named ─────────────
+def test_the_caps_hold_when_requests_race(approver):
+    import threading
+
+    ctx, _, _ = approver
+    results: list[str] = []
+
+    def ask(n: int) -> None:
+        try:
+            gated.hold_ack_request(ctx, "group:linux", [f"IR-{n}"], "mcp:racer")
+            results.append("ok")
+        except gate.GateError:
+            results.append("refused")
+
+    threads = [threading.Thread(target=ask, args=(n,)) for n in range(16)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert results.count("ok") == gate.MAX_PENDING_PER_CALLER and results.count("refused") == 8
+
+
+def test_a_write_interrupted_before_its_link_is_pruned_later(approver):
+    ctx, _, _ = approver
+    stray = gate._folder(ctx.home) / f".{gate.new_request_id()}.json.dead.tmp"
+    stray.write_bytes(b"{")
+    gated.hold_ack_request(ctx, "group:linux", ["IR-1"], "mcp")
+    assert stray.exists(), "younger than the grace period"
+    gated.hold_ack_request(_later(ctx, gate.GRACE + timedelta(seconds=5)), "group:linux", ["IR-2"], "mcp")
+    assert not stray.exists()
+
+
+def test_the_plan_shown_must_be_the_plan_the_request_names(posture_home):
+    from tests.posture.test_mcp_parity import PLAN_ID, _plan
+
+    from src.posture.cli_approvals import _show_plan
+    from src.posture.remediation import plans
+    from src.posture.service import ServiceContext
+
+    ctx = ServiceContext.from_env()
+    digest = plans.store(ctx.home, _plan(), "agent")
+    record = {"subject": PLAN_ID, "request_id": "apr-0000000000000001"}
+    assert _show_plan(ctx, record, {"sha256": digest, "expires_at": "x"})[0].startswith(f"plan {PLAN_ID}")
+    with pytest.raises(gate.GateError, match="not the plan this request names"):
+        _show_plan(ctx, record, {"sha256": "0" * 64})

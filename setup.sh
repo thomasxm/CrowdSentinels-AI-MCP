@@ -711,21 +711,24 @@ install_dependencies() {
 
     # --full pulls in ALL optional extras (deobf/chepy, velociraptor, posture, …) so every MCP tool's
     # dependencies are present, except posture-kerberos: gssapi and krb5 build from source (they need
-    # libkrb5-dev and a compiler); posture setup adds it when asked. The default install stays light
-    # (base + dev only), but keeps posture's extra when posture is installed: a plain sync would
-    # remove ansible-core, ansible-runner and pypsrp from under posture's MCP server and timers.
+    # libkrb5-dev and a compiler), so it is installed on request (`uv sync --extra posture
+    # --extra posture-kerberos`) and kept from then on. The default install stays light (base + dev
+    # only), but keeps posture's extras once installed: a plain `uv sync` removes every package not
+    # asked for, ansible-core and pypsrp from under posture's MCP server and timers included.
     local sync_extras=()
+    local has_kerberos=false
+    compgen -G "$SCRIPT_DIR/.venv/lib/python3*/site-packages/gssapi" >/dev/null && has_kerberos=true
     if [ "$FULL_INSTALL" = true ]; then
-        sync_extras=(--all-extras --no-extra posture-kerberos)
+        sync_extras=(--all-extras)
+        [ "$has_kerberos" = true ] || sync_extras+=(--no-extra posture-kerberos)
     elif [ -x "$SCRIPT_DIR/.venv/bin/ansible-runner" ]; then
         sync_extras=(--extra posture)
+        [ "$has_kerberos" = true ] && sync_extras+=(--extra posture-kerberos)
     fi
 
     if [ "$DRY_RUN" = true ]; then
         print_dry_run "Would run: uv sync ${sync_extras[*]:+${sync_extras[*]} }--python $REQUIRED_PYTHON_VERSION"
-        if [ "${#sync_extras[@]}" -gt 0 ]; then
-            print_dry_run "Would include ALL optional extras (deobf/chepy, velociraptor)"
-        else
+        if [ "${#sync_extras[@]}" -eq 0 ]; then
             print_dry_run "Would install base packages only (re-run with --full for all tool deps)"
         fi
         return 0

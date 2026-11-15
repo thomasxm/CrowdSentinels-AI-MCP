@@ -656,8 +656,8 @@ Real intrusions hide C2 addresses and URLs inside encodings the SIEM stores verb
 After the hunt, `crowdsentinel posture` finds what is wrong with the hosts involved (missing security updates, weak configuration on Linux, FreeBSD and Windows, Active Directory exposures) and patches them, from the CLI or its own MCP server (`crowdsentinel-posture-mcp-server`). It needs Python 3.11+ and the `posture` extra (`./setup.sh --with posture`, or `pip install 'crowdsentinel-mcp-server[posture]'`):
 
 - **Scope first** — nothing is contacted until a person imports the rules of engagement; OT/ICS is always excluded
-- **A person approves what matters** — patch plans, scope imports, IR-hold acknowledgements, tokens and setup need an approver's SSH signature (ideally a FIDO key) over exactly what will happen
-- **IR wins** — hosts under investigation are never touched without a signed, expiring grant
+- **A person approves what matters** — when an AI asks (over MCP, or through the gate on the CLI), patch plans, scope imports, IR-hold acknowledgements, tokens and setup need an approver's SSH signature (ideally a FIDO key) over exactly what will happen; on the controller's own CLI these stay administrator actions
+- **IR wins** — hosts under investigation are never touched without a person's acknowledgement (with approver keys set, a signed grant that expires)
 
 Read [docs/POSTURE.md](docs/POSTURE.md) before using it, in particular where the approval boundary is in user mode and system mode.
 

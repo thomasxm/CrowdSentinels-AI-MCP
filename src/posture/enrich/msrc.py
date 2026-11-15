@@ -24,10 +24,10 @@ import subprocess
 import sys
 from collections.abc import Callable
 from datetime import datetime, timezone
-
-UTC = timezone.utc  # datetime.UTC is 3.11+; posture supports 3.10
 from pathlib import Path
 from typing import Any
+
+UTC = timezone.utc  # datetime.UTC needs Python 3.11; this module is imported on 3.10 too (doctor)
 
 FEED = "msrc"
 PARSER_VERSION = 2  # in cache file names: a parser change never reuses rows the old one made

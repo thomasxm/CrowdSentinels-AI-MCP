@@ -1036,3 +1036,13 @@ def test_text_diff_keeps_lines_apart_without_a_final_newline():
     assert diff[-1] == "\\ final newline added by setup"
     only_newline = text_diff(b"x\n", b"x", "f").splitlines()
     assert only_newline == ["--- f (installed)", "+++ f (setup)", "\\ final newline removed by setup"]
+
+
+def test_a_known_hosts_comment_may_hold_utf8_but_never_control_characters(make_ctx, tmp_path):
+    source = tmp_path / "org_known_hosts"
+    source.write_text(f"web01.corp.example {ED25519} Zoë's laptop\n", encoding="utf-8")
+    body = known_hosts_body(_known_hosts_ctx(make_ctx, "file", source))
+    assert "web01.corp.example ssh-ed25519" in body and "Zoë" not in body, "the comment is dropped"
+    source.write_text(f"wéb01.corp.example {ED25519}\n", encoding="utf-8")
+    with pytest.raises(StepError, match="characters a known_hosts entry never has"):
+        known_hosts_body(_known_hosts_ctx(make_ctx, "file", source))

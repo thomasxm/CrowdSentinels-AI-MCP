@@ -76,8 +76,9 @@ def register_gated_tools(mcp: FastMCP, ctx: ServiceContext) -> None:
         approver keys included, units and tools; `steps`: only these). `answers_path`: a file in
         <posture home>/answers (a name, or a path inside it). Check first with `posture_setup_check`.
         Signed: the answers' SHA-256, the content of every file they import (scope, known_hosts or
-        host CA: used as signed, whatever the file holds later) and the paths posture.yaml will point
-        at. Show the user `answers` and the record before they sign."""
+        host CA: used as signed, whatever the file holds later), the files posture.yaml will point at
+        with their SHA-256 (checked again before setup runs) and where setup writes. User mode only.
+        Show the user `answers` and the record before they sign."""
         return _guarded(lambda: gated.setup_apply_request(ctx, gated.mcp_answers_path(ctx, answers_path), steps,
                                                           mcp_actor()))  # fmt: skip
 

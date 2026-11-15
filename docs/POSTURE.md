@@ -14,14 +14,17 @@ refuses more than it allows.
   engagement: who authorised the work, a validity window, and which networks and names are in or
   out. OT/ICS assets are always excluded. Hosts outside the scope are refused, whatever an
   inventory says.
-- **A person approves what matters.** The AI can request and drive everything, but these actions
-  complete only with a person's SSH signature over exactly what will happen: approving a
-  remediation (patch) plan, importing a scope, acknowledging an IR hold, creating an access token,
-  and applying setup. Use a FIDO key (`ssh-keygen -t ed25519-sk`): it needs a touch for every
+- **A person approves what matters.** The AI can request and drive everything, but when it asks,
+  these actions complete only with a person's SSH signature over exactly what will happen:
+  approving a remediation (patch) plan, importing a scope, acknowledging an IR hold, creating an
+  access token, and applying setup. On the controller's CLI, `scope import`, `token create` and
+  `setup` remain administrator commands (in system mode, root's), and plan approval needs the
+  approver key or a person at the terminal. Use a FIDO key (`ssh-keygen -t ed25519-sk`): it needs a touch for every
   signature. Each request is good for one use, expires after 30 minutes, names its own id, and is
   carried out only by the caller that asked for it.
-- **Incident response comes first.** Hosts on an IR hold are never scanned or changed unless a
-  person signs a grant for that selector, and the grant expires.
+- **Incident response comes first.** Hosts on an IR hold are never scanned or changed without a
+  person's acknowledgement: with approver keys set, a signed grant for that selector that expires;
+  without them, the investigation ids typed again at a terminal (see below).
 - **Scans read; plans are checked first.** Scans only read. A remediation plan is a check-mode
   run, its SHA-256 is pinned when it is approved, and apply re-checks it. Rollout can go ring by
   ring with a soak period, and rollback plans need approval too.
@@ -115,14 +118,15 @@ Every command takes `-o json|table|summary`.
 **Scan layers** (`--layer`, repeatable):
 - `os_packages`: missing security updates. Trivy and Grype on Linux, Microsoft's security updates on
   Windows, VuXML on FreeBSD.
-- `integrity`
+- `integrity`: package files whose content changed, and SUID/SGID files no package owns (leads for IR),
+  plus host hardening checks.
 - `config`: OpenSCAP on Linux; HardeningKitty's Microsoft baselines or CIS lists on Windows.
 - `network`: nmap, only if the scope allows network scanning.
-- `kernel`
-- `systemd`
-- `binaries`
-- `lynis`
-- `ad`
+- `kernel`: kernel-hardening-checker on the host's kernel configuration and settings.
+- `systemd`: `systemd-analyze security` for running services with little sandboxing.
+- `binaries`: checksec on service executables and setuid/setgid files.
+- `lynis`: posture's pinned Lynis, run unprivileged from a temporary directory.
+- `ad`: Active Directory (see below).
 
 ## Approver keys and the approval gate
 
@@ -142,7 +146,7 @@ With keys set, an AI client (or a script) makes a request and a person signs it:
 ```bash
 crowdsentinel posture approvals list -o table
 crowdsentinel posture approvals sign <request-id> --key ~/.ssh/approver_ed25519_sk
-crowdsentinel posture approvals confirm <request-id>      # or the matching MCP tool
+crowdsentinel posture approvals confirm <request-id>      # by whoever asked: an MCP client uses its tool
 crowdsentinel posture approvals cancel <request-id>       # withdraw your own request
 ```
 
@@ -161,7 +165,8 @@ What setup's signature covers:
 - the content of the files they import (scope, known_hosts or host CA), which are used as signed;
 - the SHA-256 of the files `posture.yaml` will point at (JWT key, TLS, CA bundles, inventories),
   checked again just before setup runs. Posture reads those files whenever it runs, so whoever can
-  write them later still can;
+  write them later still can. A directory or a file over 1 MiB is listed as "unreadable" rather
+  than hashed: the signer sees that, and it is not pinned;
 - where setup writes.
 
 Setup over the gate is user mode only.

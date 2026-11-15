@@ -197,9 +197,14 @@ def _key_fields(fields: list[str], where: str) -> list[str]:
 
 
 def _printable_entry(line: str, where: str) -> None:
-    """known_hosts entries are printable ASCII (and tabs): anything else (control characters, DEL,
-    C1, a form feed that str.splitlines would take as a line break) is refused, not trusted."""
-    if any(not (ch == "\t" or " " <= ch <= "~") for ch in line):
+    """No control character, DEL or C1 anywhere in a known_hosts line (a form feed, which
+    str.splitlines takes as a line break, included); the hosts, key type and key, which posture
+    keeps, are printable ASCII. A comment (dropped) may hold other text."""
+    if any((ord(ch) < 32 and ch != "\t") or 127 <= ord(ch) <= 159 for ch in line):
+        raise StepError(f"{where}: characters a known_hosts entry never has")
+    fields = line.split()
+    kept = fields[:4] if fields and fields[0].startswith("@") else fields[:3]
+    if any(not all(" " < ch <= "~" for ch in field) for field in kept):
         raise StepError(f"{where}: characters a known_hosts entry never has")
 
 

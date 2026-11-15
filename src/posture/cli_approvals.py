@@ -134,11 +134,19 @@ def _cmd_list(args: argparse.Namespace) -> int:
 MAX_SHOWN = 40  # packages listed per host before "... and N more"
 
 
+def _gate_error(text: str) -> Exception:
+    from src.posture.approval_gate import GateError
+
+    return GateError(text)
+
+
 def _show_plan(ctx: Any, record: dict[str, Any], message: dict[str, Any]) -> list[str]:
     from src.posture.cli_remediate import _scripts, printable
     from src.posture.remediation import plans
 
-    document, _ = plans.load(ctx.home, record["subject"])
+    document, digest = plans.load(ctx.home, record["subject"])
+    if digest != message.get("sha256"):  # the plan on disk is not the one the record names: never shown as it
+        raise _gate_error(f"plan {record['subject']} is not the plan this request names: nothing signed")
     lines = [printable(f"plan {record['subject']}  sha256 {message.get('sha256')}  approval valid until "
                        f"{message.get('expires_at')}")]  # fmt: skip
     for host in document["hosts"]:

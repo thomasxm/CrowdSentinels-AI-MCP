@@ -4,8 +4,7 @@ Each host's identity files and package database are fetched read-only (collect_o
 into `<run>/collected/<host>/` at their own paths, which makes a minimal root filesystem. Trivy
 (`rootfs`) and Grype (`dir:`) then match it against posture's own databases: the binaries are
 the tool store's verified copies, the data is never updated by a scan, and nothing runs on the
-host. Trivy also writes the host's CycloneDX SBOM, kept for re-matching without a new login
-.
+host. Trivy also writes the host's CycloneDX SBOM, kept for re-matching without a new login.
 
 Trivy reads the host's files once, to make the SBOM; its report comes from that SBOM (the same
 matches as a rootfs scan, checked on Debian 12: 220 = 220). The SBOM is also the inventory gate:

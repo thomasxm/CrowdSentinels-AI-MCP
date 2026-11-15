@@ -31,10 +31,13 @@ posture.yaml, approver keys included: the gate then binds a client that has MCP 
 from __future__ import annotations
 
 import base64
+import fcntl
 import json
 import os
 import re
 import secrets
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -119,6 +122,10 @@ def _prune(home: PostureHome, now: datetime) -> dict[str, int]:
         age = _age(path, now)
         if age is not None and age > KEEP_USED.total_seconds() and REQUEST_ID.fullmatch(path.stem):
             _remove(home, path.stem, ".used", ".payload")
+    for path in folder.glob(".apr-*.tmp"):  # a write interrupted before its link
+        age = _age(path, now)
+        if age is not None and age > GRACE.total_seconds():
+            path.unlink(missing_ok=True)
     for path in [*folder.glob("apr-*.payload"), *folder.glob("apr-*.sig")]:  # a request that never got its record
         stem, age = path.name.rsplit(".", 1)[0], _age(path, now)
         orphan = not (folder / f"{stem}.json").exists() and not (folder / f"{stem}.used").exists()
@@ -127,8 +134,19 @@ def _prune(home: PostureHome, now: datetime) -> dict[str, int]:
     return waiting
 
 
+@contextmanager
+def _locked(home: PostureHome) -> Iterator[None]:
+    fd = os.open(_folder(home) / ".lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
 def _write_private(path: Path, content: bytes) -> None:
-    """Write whole or not at all: a temporary name, then a rename (never over an existing file)."""
+    """Write whole or not at all: a temporary name, then a hard link to the final name (which fails
+    if it exists: a request id is never reused) and the temporary name removed."""
     temporary = path.with_name(f".{path.name}.{secrets.token_hex(4)}.tmp")
     fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     try:
@@ -154,21 +172,22 @@ def request(
         raise GateError(f"the record to sign is larger than {MAX_MESSAGE >> 10} KiB (a scope with very many rules?)")
     if len(payload or b"") > MAX_PAYLOAD:
         raise GateError(f"the content to approve is larger than {MAX_PAYLOAD >> 20} MiB")
-    waiting = _prune(home, now)
-    if waiting.get(actor, 0) >= MAX_PENDING_PER_CALLER:
-        raise GateError(f"you have {MAX_PENDING_PER_CALLER} approval requests waiting already: have them signed, "
-                        "cancel some (`approvals cancel`, posture_approval_cancel) or let them expire")  # fmt: skip
-    if sum(waiting.values()) >= MAX_PENDING:
-        raise GateError(f"{MAX_PENDING} approval requests are waiting already: let them be signed or expire first")
     request_id = request_id or new_request_id()
     if not REQUEST_ID.fullmatch(request_id):
         raise GateError("request_id: apr-<16 hex>")
-    if payload is not None:
-        _write_private(_path(home, request_id, ".payload"), payload)
     record = {"request_id": request_id, "action": action, "subject": subject, "requested_by": actor,
               "issued_at": now.isoformat(), "valid_until": (now + REQUEST_TTL).isoformat(),
               "message_b64": base64.b64encode(message).decode()}  # fmt: skip
-    _write_private(_path(home, request_id), json.dumps(record, sort_keys=True).encode())
+    with _locked(home):  # the caps hold across processes (several MCP servers, the CLI)
+        waiting = _prune(home, now)
+        if waiting.get(actor, 0) >= MAX_PENDING_PER_CALLER:
+            raise GateError(f"you have {MAX_PENDING_PER_CALLER} approval requests waiting already: have them "
+                            "signed, cancel some (`approvals cancel`, posture_approval_cancel) or let them expire")  # fmt: skip
+        if sum(waiting.values()) >= MAX_PENDING:
+            raise GateError(f"{MAX_PENDING} approval requests are waiting already: let them be signed or expire first")
+        if payload is not None:
+            _write_private(_path(home, request_id, ".payload"), payload)
+        _write_private(_path(home, request_id), json.dumps(record, sort_keys=True).encode())
     append_entry(home.ledger_file, actor=actor, action="approval_requested", subject=request_id,
                  detail={"action": action, "subject": subject, "valid_until": record["valid_until"]})  # fmt: skip
     return {**{k: record[k] for k in ("request_id", "action", "subject", "valid_until")},

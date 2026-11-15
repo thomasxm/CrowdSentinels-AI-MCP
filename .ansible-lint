@@ -1,0 +1,16 @@
+# ansible-lint for posture's built-in playbooks (src/posture/ansible/playbooks), run in CI
+# (.github/workflows/ci.yml, job posture-static).
+exclude_paths:
+  - .venv/
+  - detection-rules/
+  - tests/
+  - .trees/
+skip_list:
+  # task names are keys, not titles: the runner reads results by "collect: <what>", "remediate: ..."
+  - name[casing]
+kinds:
+  # imported task files (import_tasks), not playbooks
+  - tasks: "**/scope_pin.yml"
+  - tasks: "**/audit_identity.yml"
+  - tasks: "**/patch_identity.yml"
+offline: true

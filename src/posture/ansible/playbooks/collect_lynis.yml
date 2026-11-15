@@ -61,7 +61,7 @@
             dest: "{{ posture_run_dir }}/collected/{{ inventory_hostname }}/report.dat"
             flat: true
             validate_checksum: true
-          ignore_errors: true # keeps `failed` (failed_when: false would clear it)
+          ignore_errors: true  # noqa: ignore-errors (a failed fetch must stay visible: see above) # keeps `failed` (failed_when: false would clear it)
       always:
         - name: Remove the temporary directory
           ansible.builtin.file:

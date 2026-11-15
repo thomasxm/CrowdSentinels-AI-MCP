@@ -10,8 +10,10 @@ the upstream through a short-lived MCP client:
 2. Argument policy: per tool (identifier forms, paths that must resolve inside the upstream's
    `artefacts/` directory, size limits); a refusal never reaches the upstream.
 3. Output policy: text only, capped, returned under `untrusted` (upstream data).
-4. Audit: every call is in the ledger (upstream, tool, SHA-256 of the arguments, caller,
-   outcome, duration); arguments themselves are not logged.
+4. Audit: every call posture forwards, and every call to a tool the allowlist does not name, is
+   in the ledger (upstream, tool, SHA-256 of the arguments, caller, outcome, duration);
+   arguments themselves are not logged. Arguments the policy refuses never leave the MCP tool
+   (the caller gets the refusal).
 
 Presets so far: `osv` (OSV-Scanner `experimental-mcp`): get_vulnerability_details (asks osv.dev
 about one identifier), scan_vulnerable_dependencies (lockfiles under artefacts/ only).

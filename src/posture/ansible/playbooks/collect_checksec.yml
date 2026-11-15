@@ -60,7 +60,7 @@
         follow: true
         get_checksum: false
         get_mime: false
-      loop: "{{ posture_candidates[:posture_collect_max_files | int] }}"
+      loop: "{{ posture_candidates[: posture_collect_max_files | int] }}"
       register: posture_stats
 
     - name: Files to fetch (each and in all within the limits)
@@ -98,4 +98,4 @@
       loop_control:
         index_var: posture_index
         label: "{{ item.path }}"
-      ignore_errors: true
+      ignore_errors: true  # noqa: ignore-errors (a failed fetch must stay visible: see above)

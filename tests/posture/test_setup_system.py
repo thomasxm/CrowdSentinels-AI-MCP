@@ -395,9 +395,13 @@ class TestPreflightAndUninstall:
         assert system.layout.var_dir.exists(), "the account's home and data stay without --purge"
 
     def test_remove_venv_refuses_an_unexpected_prefix(self, system, tmp_path):
-        odd = SystemLayout(prefix=tmp_path / "srv" / "tools", root_uid=ME)
-        (odd.prefix).mkdir(parents=True)
+        import dataclasses
+
         ctx = system.ctx()
+        # only the prefix is odd: every other path stays in the fixture's relocated layout (a fresh
+        # SystemLayout would point the rest at the real /etc and /usr/local, as on a CI runner)
+        odd = dataclasses.replace(ctx.settings.layout, prefix=tmp_path / "srv" / "tools")
+        (odd.prefix).mkdir(parents=True)
         ctx = type(ctx)(**{**ctx.__dict__, "settings": type(ctx.settings)(**{**ctx.settings.__dict__, "layout": odd})})
         report = run_setup(ctx, SYSTEM_UNINSTALL_STEPS, uninstall=True, only=frozenset({"remove_venv"}))
         assert "not posture's install prefix" in _step(report, "remove_venv")["detail"] and odd.prefix.exists()

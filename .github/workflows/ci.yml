@@ -127,11 +127,43 @@ jobs:
         if: github.event_name == 'pull_request'
         run: |
           git fetch --depth=1 origin "${{ github.base_ref }}"
-          if git diff --name-only FETCH_HEAD HEAD -- src/posture/setup/lock.yaml scripts/posture/update_lock.py | grep -q .; then
+          if git diff --name-only FETCH_HEAD HEAD -- src/posture/setup/lock.yaml scripts/posture/update_lock.py src/posture/toolstore/lockfile.py | grep -q .; then
             uv run python scripts/posture/update_lock.py --check
           else
             echo "posture lockfile unchanged by this pull request: not re-derived"
           fi
+
+  posture-static:
+    name: Posture static checks (ansible-lint, PSScriptAnalyzer, shellcheck)
+    needs: [lint]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v4
+
+      - name: ansible-lint (posture's built-in playbooks, .ansible-lint)
+        run: |
+          # the collection version posture's lockfile pins (src/posture/setup/lock.yaml)
+          uvx --from ansible-lint==26.11.0 ansible-galaxy collection install ansible.windows:==3.9.2
+          uvx --from ansible-lint==26.11.0 ansible-lint src/posture/ansible/playbooks/
+
+      - name: Extract the PowerShell the posture playbooks run
+        run: uv run --no-project --with pyyaml python scripts/ci/extract_posture_powershell.py posture-ps
+
+      - name: PSScriptAnalyzer (errors and warnings fail the build)
+        shell: pwsh
+        run: |
+          Install-Module PSScriptAnalyzer -RequiredVersion 1.22.0 -Force -Scope CurrentUser
+          $found = @(Invoke-ScriptAnalyzer -Path posture-ps -Severity Error,Warning)
+          if ($found.Count -gt 0) {
+            $found | Format-Table RuleName,Severity,ScriptName,Line,Message -AutoSize | Out-String -Width 220
+            throw "PSScriptAnalyzer: $($found.Count) finding(s) in posture's PowerShell"
+          }
+          "PSScriptAnalyzer: no findings in $(@(Get-ChildItem posture-ps).Count) scripts"
+
+      - name: shellcheck (setup.sh and posture's scripts)
+        run: shellcheck setup.sh scripts/posture/acceptance/*.sh
 
   sast:
     name: SAST
@@ -162,8 +194,10 @@ jobs:
           has_high = False
 
           for issue in results:
-              severity = issue.get("severity", "").upper()
-              confidence = issue.get("confidence", "").upper()
+              # bandit's JSON names them issue_severity / issue_confidence (the old keys never matched,
+              # so this gate could not fail)
+              severity = issue.get("issue_severity", "").upper()
+              confidence = issue.get("issue_confidence", "").upper()
               filename = issue.get("filename", "")
               line = issue.get("line_number", 0)
               test_id = issue.get("test_id", "")
