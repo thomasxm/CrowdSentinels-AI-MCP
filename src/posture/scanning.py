@@ -326,7 +326,9 @@ SCAN_LAYERS = (
     "systemd",
     "binaries",
     "lynis",
-)  # `integrity`, `kernel`, `systemd`, `binaries` and `lynis` report the hardening findings layer
+    "ad",
+)  # `integrity`, `kernel`, `systemd`, `binaries` and `lynis` report the hardening findings layer; `ad` the
+# active_directory layer, from Windows domain hosts
 
 
 def _scan_windows() -> Any:
@@ -347,11 +349,18 @@ def _scan_windows_config() -> Any:
     return scan_windows_config
 
 
+def _scan_ad() -> Any:
+    from src.posture.ad import scan_ad
+
+    return scan_ad
+
+
 # (platform, layer) -> its collector, for hosts without Python (each returns run summary, warning,
 # rows, ingest summary); any other layer is `layer_not_on_<platform>` for them
 _PLATFORMS = {
     ("windows", "os_packages"): _scan_windows,
     ("windows", "config"): _scan_windows_config,
+    ("windows", "ad"): _scan_ad,
     ("freebsd", "os_packages"): _scan_freebsd,
 }
 
@@ -475,6 +484,8 @@ def scan(
         ingested = {**ingested, **packages}  # never replaces what the Windows collector ingested
         standing = _standing(ctx, analysis) if packages else {}
         lifecycle = _lifecycle(ctx, posix, actor, outcome.run_id)
+    results += [HostResult(h.name, "not_run", "layer_not_on_posix").to_dict() | {"layer": layer}
+                for layer in layers if layer not in _SIDE_LAYERS and layer != "os_packages" for h in posix]  # fmt: skip
     for layer in (name for name in _SIDE_LAYERS if posix and name in layers):
         summary, warning, rows, more = _SIDE_LAYERS[layer]()(ctx, selection, posix, actor)
         runs.append(summary)

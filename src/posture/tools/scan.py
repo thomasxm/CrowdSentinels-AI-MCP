@@ -58,7 +58,10 @@ def register_scan_tools(mcp: FastMCP, ctx: ServiceContext) -> None:
         with little sandboxing, from systemd-analyze security) and/or `binaries` (checksec on service
         executables and setuid/setgid files: missing NX, PIE, RELRO, canary) and/or `lynis` (posture's
         pinned Lynis run unprivileged from a temporary directory on the host, removed afterwards: the
-        only layer that places files on a host). `selector`: `group:<name>`,
+        only layer that places files on a host) and/or `ad` (Active Directory posture of the domain a
+        selected Windows host belongs to, read over LDAP as its scan identity, a domain account: Kerberoastable
+        and AS-REP-roastable accounts, unconstrained delegation, krbtgt password age, machine account quota,
+        LAPS; findings under host `ad:<domain>`). `selector`: `group:<name>`,
         `host:<name>`, or `all` (needs `confirm_all=true`). Returns which hosts would be contacted (`will_scan`), which would not
         and why (`not_run`, `refused`: scope, IR holds), whether the vulnerability data is fresh,
         and a one-use `prepare_token` valid for 15 minutes. Show the user the host list before

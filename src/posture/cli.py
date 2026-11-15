@@ -195,14 +195,16 @@ def _register_scan(commands: Any, output_parent: argparse.ArgumentParser) -> Non
     scan.add_argument(
         "--layer",
         action="append",
-        choices=["os_packages", "integrity", "config", "network", "kernel", "systemd", "binaries", "lynis"],
+        choices=["os_packages", "integrity", "config", "network", "kernel", "systemd", "binaries", "lynis", "ad"],
         help="os_packages (CVEs), integrity (integrity and hardening checks) and/or config (OpenSCAP benchmark"
         " with the host's own SCAP Security Guide content; on Windows hosts HardeningKitty's Microsoft security"
         " baseline or CIS list for the release, from registry values read here) and/or network (nmap from here, if the scope allows"
         " network scanning) and/or kernel (kernel-hardening-checker on what the host's kernel reports)"
         " and/or systemd (systemd-analyze security: running services with little sandboxing) and/or binaries"
         " (checksec on service executables and setuid/setgid files) and/or lynis (posture's pinned Lynis, run"
-        " unprivileged from a temporary directory it removes); repeatable; default os_packages",
+        " unprivileged from a temporary directory it removes) and/or ad (Active Directory posture read over LDAP"
+        " from a domain-joined Windows host as its scan identity: Kerberoastable and AS-REP-roastable accounts,"
+        " delegation, krbtgt age, LAPS, ...); repeatable; default os_packages",
     )
     scan.add_argument("--ack-hold", action="append", default=[], metavar="INVESTIGATION_ID", help="as for check-access")
     scan.add_argument("--hold-grant", metavar="GRANT_ID", help="as for check-access")

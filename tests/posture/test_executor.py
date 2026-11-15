@@ -418,6 +418,7 @@ class TestSecondReviewFixes:
             "collect_windows_os.yml",
             "collect_windows_config.yml",
             "audit_windows_config.yml",
+            "collect_windows_ad.yml",
             "check_access_freebsd.yml",
             "collect_freebsd_os.yml",
         } == BUILTIN_PLAYBOOKS
