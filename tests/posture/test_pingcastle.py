@@ -98,6 +98,29 @@ class TestConvert:
         assert batch["observed_at"] == "2026-11-15T21:15:30.123456+00:00"
         assert batch["run_id"] == "pingcastle-corp.example-20261115T211530Z"
 
+    @pytest.mark.parametrize(("generated", "expected"), [
+        ("2026-11-15T23:15:30.5+02:00", "2026-11-15T21:15:30.500000+00:00"),
+        ("2026-11-15T23:15:30.12345+02:00", "2026-11-15T21:15:30.123450+00:00"),
+        ("2026-11-15T21:15:30Z", "2026-11-15T21:15:30+00:00"),
+    ])  # fmt: skip
+    def test_dotnet_dates_with_any_number_of_fraction_digits(self, generated, expected):
+        assert json.loads(pingcastle.to_batch(_report(generated=generated), DOMAINS))["observed_at"] == expected
+
+    @pytest.mark.parametrize(("raw", "expected"), [
+        ("2026-11-15T23:15:30.5+02:00", "2026-11-15T23:15:30.500000+02:00"),
+        ("2026-11-15T23:15:30.1234567+02:00", "2026-11-15T23:15:30.123456+02:00"),
+        ("2026-11-15T23:15:30+02:00", "2026-11-15T23:15:30+02:00"),
+    ])  # fmt: skip
+    def test_fractions_become_six_digits_for_python_3_10(self, raw, expected):
+        assert pingcastle.six_digit_fraction(raw) == expected
+
+    def test_a_long_domain_still_makes_a_valid_run_id(self):
+        from src.posture.findings.models import parse_batch
+
+        domain = "a" * 40 + "." + "b" * 40 + ".example"
+        content = pingcastle.to_batch(_report(domain=domain), frozenset({domain}))
+        assert len(json.loads(content)["run_id"]) <= 128 and parse_batch(content, "test").run_id
+
     def test_a_risk_id_over_the_limit_is_unusable_not_cut(self):
         batch = json.loads(pingcastle.to_batch(_report(_rule("A" * 65, 10), _rule("S-Ok", 10)), DOMAINS))
         assert [f["rule"]["id"] for f in batch["findings"]] == ["pingcastle.S-Ok"]

@@ -21,6 +21,7 @@ from typing import Any
 from xml.parsers import expat
 
 from src.posture.errors import FindingsError
+from src.posture.scanners.ad import run_label
 
 SCANNER = "pingcastle"
 LAYER = "active_directory"
@@ -50,10 +51,15 @@ def _text(node: ElementTree.Element | None, limit: int = 300) -> str:
     return "".join(c if c.isprintable() else " " for c in raw).strip()[:limit]
 
 
+def six_digit_fraction(text: str) -> str:
+    """.NET writes 1 to 7 fraction digits; Python 3.10's fromisoformat reads exactly 3 or 6: pad
+    or cut the first fraction to 6."""
+    return re.sub(r"\.([0-9]+)", lambda m: "." + (m.group(1) + "000000")[:6], text, count=1)
+
+
 def _when(raw: str) -> datetime:
-    """PingCastle's GenerationDate (.NET's DateTime, with up to seven fraction digits, which
-    Python 3.10's fromisoformat refuses: cut to six), in UTC; no zone is taken as UTC."""
-    text = re.sub(r"(\.[0-9]{6})[0-9]+", r"\1", raw.replace("Z", "+00:00"))
+    """PingCastle's GenerationDate (.NET's DateTime) in UTC; no zone is taken as UTC."""
+    text = six_digit_fraction(raw.replace("Z", "+00:00"))
     try:
         moment = datetime.fromisoformat(text)
     except ValueError as exc:
@@ -134,7 +140,7 @@ def to_batch(content: bytes, known_domains: frozenset[str]) -> bytes:
     found = [r for r in (_rule(n, domain) for n in nodes) if r]
     batch = {
         "batch_version": 1,
-        "run_id": f"pingcastle-{domain}-{observed.strftime('%Y%m%dT%H%M%SZ')}",
+        "run_id": f"pingcastle-{run_label(domain)}-{observed.strftime('%Y%m%dT%H%M%SZ')}",
         "scanner": {"name": SCANNER, "version": version if _VERSION.fullmatch(version) else "unknown"},
         "observed_at": observed.isoformat(),
         # a rule posture could not use is a doubtful read: then nothing retires
