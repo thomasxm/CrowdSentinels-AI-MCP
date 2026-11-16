@@ -32,7 +32,7 @@ class TestFetch:
         assert (tmp_path / "out").read_bytes() == b"artefact"
         assert stat.S_IMODE((tmp_path / "out").stat().st_mode) == 0o600
 
-    @pytest.mark.parametrize("kind", ["link", "directory", "missing", "large"])
+    @pytest.mark.parametrize("kind", ["link", "directory", "missing", "large", "fifo"])
     def test_refuses_and_leaves_nothing(self, tmp_path, kind):
         source = tmp_path / "src"
         if kind == "link":
@@ -42,6 +42,8 @@ class TestFetch:
             source.mkdir()
         elif kind == "large":
             source.write_bytes(b"x" * 101)
+        elif kind == "fifo":  # refused at once, never blocking on a reader-less pipe
+            os.mkfifo(source)
         with pytest.raises(DownloadError):
             sources.fetch(str(source), tmp_path / "out", max_bytes=100, timeout=5, ca_bundle=None)
         assert not (tmp_path / "out").exists()

@@ -692,6 +692,7 @@ def _with_bundle(settings: Any, args: argparse.Namespace) -> Any:
     from dataclasses import replace
 
     from src.posture import bundle
+    from src.posture.toolstore.store import controller_platform
     from src.version import __version__
 
     if args.bundle is None or args.bundle_pubkey is None or args.uninstall:
@@ -701,6 +702,10 @@ def _with_bundle(settings: Any, args: argparse.Namespace) -> Any:
     if verified["posture_version"] != __version__:
         raise bundle.BundleError(f"this bundle is posture {verified['posture_version']}, this is {__version__}: "
                                  "install it with the bundle's setup.sh")  # fmt: skip
+    here = (controller_platform(), f"{sys.version_info.major}.{sys.version_info.minor}")
+    if (verified["platform"], verified["python"]) != here:
+        raise bundle.BundleError(f"this bundle is for {verified['platform']} with Python {verified['python']}; "
+                                 f"this controller is {here[0]} with Python {here[1]}: build one for it")  # fmt: skip
     override = (("tool_store", "local_mirror"), str(path / "mirror"))
     return replace(settings, bundle=path, config_overrides=(*settings.config_overrides, override))
 

@@ -41,6 +41,7 @@ UNLISTED = (SUMS, SIGNATURE)  # the signed root and its signature are the only f
 BUNDLE_VERSION = 1
 PIP = "pip==25.2"  # the pip that downloads the wheels (uvx), pinned
 MAX_LIST_BYTES = 8 * 1024 * 1024
+BUNDLE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")  # an MCP client's bundle, under <home>/bundles
 _PATH = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,127}(/[A-Za-z0-9][A-Za-z0-9._+-]{0,127}){0,5}")
 _SUM_LINE = re.compile(r"([0-9a-f]{64})  (\S+)")
 _PLATFORM = re.compile(r"linux-(x86_64|aarch64)")
@@ -50,11 +51,11 @@ WHEEL_PLATFORMS = {
     "linux-aarch64": ("manylinux_2_28_aarch64", "manylinux_2_17_aarch64", "manylinux2014_aarch64", "linux_aarch64"),
 }
 SETUP_SCRIPT = """#!/bin/sh
-# Install CrowdSentinel posture from this bundle, with no network. Check the bundle FIRST, with
-# OpenSSH and coreutils only (allowed_signers: '<signer> namespaces="{namespace}" <public key>'):
-#   ssh-keygen -Y verify -f allowed_signers -I <signer> -n {namespace} -s SHA256SUMS.sig < SHA256SUMS
-#   (cd <bundle> && sha256sum --strict -c SHA256SUMS)
-# then: sh <bundle>/setup.sh --bundle-pubkey <the signer's public key> [crowdsentinel posture setup options]
+# Install CrowdSentinel posture from this bundle, with no network:
+#   sh <bundle>/setup.sh --bundle-pubkey <the signer's public key> [crowdsentinel posture setup options]
+# Before anything is installed, it checks with OpenSSH and coreutils only that SHA256SUMS is signed
+# by that key, that every file is as SHA256SUMS lists it, and that nothing else is in the bundle.
+# Check this script itself first (docs/POSTURE.md, "Offline controllers"): it is listed too.
 set -eu
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 python=${{POSTURE_PYTHON:-python{python}}}
@@ -65,12 +66,34 @@ if [ "${{1:-}}" != "--bundle-pubkey" ] || [ $# -lt 2 ]; then
 fi
 pubkey=$2
 shift 2
-export PIP_DISABLE_PIP_VERSION_CHECK=1 PIP_NO_INDEX=1
+work=$(mktemp -d)
+refuse() {{ echo "setup.sh: $*: nothing installed" >&2; rm -rf "$work"; exit 3; }}
+have=$("$python" -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null) \\
+  || refuse "no $python on this host (POSTURE_PYTHON names another)"
+[ "$have" = "{python}" ] || refuse "this bundle's wheels are for Python {python}; $python is $have"
+# private copies: what is checked is what pip reads, whatever happens to the bundle meanwhile
+cp "$here/SHA256SUMS" "$here/SHA256SUMS.sig" "$here/requirements-posture.lock.txt" "$work/" 2>/dev/null \\
+  || refuse "not a signed bundle"
+printf 'bundle namespaces="{namespace}" %s\\n' "$(head -n 1 "$pubkey")" > "$work/allowed_signers"
+ssh-keygen -Y verify -f "$work/allowed_signers" -I bundle -n {namespace} -s "$work/SHA256SUMS.sig" \\
+  < "$work/SHA256SUMS" > /dev/null 2>&1 || refuse "SHA256SUMS is not signed by $pubkey"
+(cd "$here" && sha256sum --strict --quiet -c "$work/SHA256SUMS") || refuse "a file is not what SHA256SUMS lists"
+(cd "$work" && grep '  requirements-posture.lock.txt$' SHA256SUMS | sha256sum --strict --quiet -c) \\
+  || refuse "requirements-posture.lock.txt changed"
+[ -z "$(find "$here" ! -type f ! -type d | head -n 1)" ] || refuse "the bundle holds a link or a special file"
+(cd "$here" && find . -type f | sed 's|^\\./||' | grep -vxF -e SHA256SUMS -e SHA256SUMS.sig | LC_ALL=C sort) \\
+  > "$work/found"
+cut -c67- "$work/SHA256SUMS" | LC_ALL=C sort > "$work/listed"
+cmp -s "$work/found" "$work/listed" || refuse "the bundle holds files SHA256SUMS does not list"
+sha=$(grep '  wheels/{wheel}$' "$work/SHA256SUMS" | cut -c1-64)
+printf './{wheel} --hash=sha256:%s\\n' "$sha" > "$work/posture.txt"
+export PIP_DISABLE_PIP_VERSION_CHECK=1 PIP_NO_INDEX=1 PIP_CONFIG_FILE=/dev/null
 "$python" -m venv "$venv"
-"$venv/bin/python" -m pip install --quiet --find-links "$here/wheels" --require-hashes \\
-  -r "$here/requirements-posture.lock.txt"
-"$venv/bin/python" -m pip install --quiet --no-deps "$here/wheels/{wheel}"
-"$venv/bin/crowdsentinel" posture bundle verify "$here" --pubkey "$pubkey"
+"$venv/bin/python" -m pip install --quiet --only-binary=:all: --require-hashes --find-links "$here/wheels" \\
+  -r "$work/requirements-posture.lock.txt"
+(cd "$here/wheels" && "$venv/bin/python" -m pip install --quiet --only-binary=:all: --no-deps --require-hashes \\
+  -r "$work/posture.txt")
+rm -rf "$work"
 exec "$venv/bin/crowdsentinel" posture setup --bundle "$here" --bundle-pubkey "$pubkey" "$@"
 """
 
@@ -120,18 +143,41 @@ def _artefacts(lock: Any, platform: str) -> list[tuple[str, str, str]]:
     return found
 
 
+def _target_requirements(text: str, platform: str, python: str) -> str:
+    """The lock's requirements that apply on `platform` with `python`, markers evaluated for that
+    target (pip download --python-version evaluates them for the build host's own Python)."""
+    from packaging.markers import Marker
+
+    machine = platform.removeprefix("linux-")
+    target = {"python_version": python, "python_full_version": f"{python}.0", "sys_platform": "linux",
+              "platform_system": "Linux", "os_name": "posix", "platform_machine": machine,
+              "implementation_name": "cpython", "platform_python_implementation": "CPython"}  # fmt: skip
+    kept = []
+    for line in text.replace("\\\n", " ").splitlines():
+        requirement, _, hashes = line.partition(" --hash")
+        spec, _, marker = requirement.partition(";")
+        if not spec.strip() or spec.lstrip().startswith(("#", "-")):
+            continue
+        if not marker.strip() or Marker(marker.strip()).evaluate(environment=target):
+            kept = [*kept, f"{spec.strip()} --hash{hashes}".strip() if hashes else spec.strip()]
+    return "".join(f"{line}\n" for line in kept)
+
+
 def _wheels(root: Path, project: Path, requirements: Path, platform: str, python: str) -> str:
     """The locked requirements' wheels for `platform` and `python`, by hash, and posture's own
     (whose file name this returns)."""
     uvx, uv = shutil.which("uvx"), shutil.which("uv")
     if not uvx or not uv:
         raise BundleError("uv is needed to build a bundle (it fetches the wheels and builds posture's own)")
-    argv = [uvx, "--from", PIP, "pip", "download", "--no-deps", "--require-hashes", "--only-binary=:all:",
-            "--python-version", python, "--implementation", "cp", "-r", str(requirements),
-            "-d", str(root / "wheels")]  # fmt: skip
-    for tag in WHEEL_PLATFORMS[platform]:
-        argv += ["--platform", tag]
-    done = subprocess.run(argv, capture_output=True, text=True, timeout=3600, check=False)  # noqa: S603
+    with tempfile.TemporaryDirectory(prefix="posture-req-") as scratch:
+        target = Path(scratch) / "requirements.txt"
+        target.write_text(_target_requirements(requirements.read_text(), platform, python))
+        argv = [uvx, "--from", PIP, "pip", "download", "--no-deps", "--require-hashes", "--only-binary=:all:",
+                "--python-version", python, "--implementation", "cp", "-r", str(target),
+                "-d", str(root / "wheels")]  # fmt: skip
+        for tag in WHEEL_PLATFORMS[platform]:
+            argv += ["--platform", tag]
+        done = subprocess.run(argv, capture_output=True, text=True, timeout=3600, check=False)  # noqa: S603
     if done.returncode != 0:
         raise BundleError(f"pip download failed: {(done.stderr or done.stdout).strip()[-400:]}")
     with tempfile.TemporaryDirectory(prefix="posture-wheel-") as out:  # uv build adds files besides the wheel
@@ -184,7 +230,8 @@ def build(ctx: Any, output: Path, platform: str = "linux-x86_64", python: str | 
         raise BundleError(f"{output}: give an empty or new directory")
     project, settings = _project_root(), load_posture_config(ctx.home).config.tool_store
     requirements = project / "src" / "posture" / "setup" / "requirements-posture.lock.txt"
-    with tempfile.TemporaryDirectory(prefix=".bundle-", dir=output.parent if output.parent.exists() else None) as work:
+    output.parent.mkdir(parents=True, exist_ok=True)  # the work directory beside it: one filesystem
+    with tempfile.TemporaryDirectory(prefix=".bundle-", dir=output.parent) as work:
         root = Path(work) / "bundle"
         root.mkdir(mode=0o755)
         sources = {}
@@ -200,7 +247,6 @@ def build(ctx: Any, output: Path, platform: str = "linux-x86_64", python: str | 
                     "created": datetime.now(timezone.utc).isoformat(timespec="seconds"), "files": files}  # fmt: skip
         (root / MANIFEST).write_text(json.dumps(manifest, indent=1, sort_keys=True) + "\n")
         (root / SUMS).write_text(_sums(root, files))
-        output.parent.mkdir(parents=True, exist_ok=True)
         if output.exists():
             output.rmdir()
         os.replace(root, output)
@@ -220,7 +266,7 @@ def _keygen(args: list[str], data: bytes | None = None) -> subprocess.CompletedP
 def _read_regular(path: Path, what: str, limit: int = MAX_LIST_BYTES) -> bytes:
     """A regular file's bytes, never through a link, at most `limit`."""
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)  # a FIFO never blocks it
     except OSError as exc:
         raise BundleError(f"{path.parent}: no readable {what} ({exc.strerror})") from None
     with os.fdopen(fd, "rb") as handle:
@@ -237,11 +283,20 @@ def sign(bundle: Path, key: Path) -> dict[str, Any]:
     when the key is in ssh-agent or on a hardware token)."""
     if bundle.is_symlink() or not (bundle / SUMS).is_file():
         raise BundleError(f"{bundle}: no SHA256SUMS (build the bundle first)")
-    done = _keygen(["-Y", "sign", "-q", "-f", str(key), "-n", NAMESPACE], _read_regular(bundle / SUMS, SUMS))
+    raw = _read_regular(bundle / SUMS, SUMS)
+    listed = _parse_sums(raw)
+    _check_files(bundle, listed)  # sign only what SHA256SUMS lists, as it lists it
+    _manifest(bundle, listed)
+    done = _keygen(["-Y", "sign", "-q", "-f", str(key), "-n", NAMESPACE], raw)
     if done.returncode != 0 or not done.stdout.startswith(b"-----BEGIN SSH SIGNATURE-----"):
         reason = done.stderr.decode(errors="replace").strip().splitlines()[-1:] or ["no signature"]
         raise BundleError(f"signing failed: {reason[0][:200]}")
-    (bundle / SIGNATURE).write_bytes(done.stdout)
+    try:
+        fd = os.open(bundle / SIGNATURE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644)
+    except OSError as exc:
+        raise BundleError(f"{bundle / SIGNATURE}: cannot write it ({exc.strerror})") from None
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(done.stdout)
     return {"bundle": str(bundle), "signed": True, "signature": SIGNATURE}
 
 
@@ -300,8 +355,11 @@ def _parse_sums(raw: bytes) -> dict[str, str]:
 
 def _manifest(bundle: Path, listed: dict[str, str]) -> dict[str, Any]:
     """manifest.json (its hash already checked), agreeing with SHA256SUMS file for file."""
+    raw = _read_regular(bundle / MANIFEST, MANIFEST)
+    if hashlib.sha256(raw).hexdigest() != listed[MANIFEST]:  # the bytes parsed are the bytes listed
+        raise BundleError(f"{MANIFEST}: its content is not what {SUMS} lists")
     try:
-        document = json.loads(_read_regular(bundle / MANIFEST, MANIFEST))
+        document = json.loads(raw)
     except ValueError:
         document = None
     if not isinstance(document, dict) or document.get("bundle_version") != BUNDLE_VERSION:
@@ -322,6 +380,15 @@ def verify(bundle: Path, keys: list[tuple[str, str]]) -> dict[str, Any]:
     raw = _read_regular(bundle / SUMS, SUMS)
     signer = _check_signature(bundle, raw, keys)
     listed = _parse_sums(raw)
+    _check_files(bundle, listed)
+    manifest = _manifest(bundle, listed)
+    return {"bundle": str(bundle), "verified": True, "signed_by": signer, "files": len(listed), "posture_version":
+            manifest.get("posture_version"), "platform": manifest.get("platform"), "python": manifest.get("python"),
+            "created": manifest.get("created")}  # fmt: skip
+
+
+def _check_files(bundle: Path, listed: dict[str, str]) -> None:
+    """Every listed file as listed, and nothing else in the bundle: no link, no unlisted file."""
     for relative, digest in listed.items():
         path = bundle / relative
         if path.is_symlink() or not path.is_file():
@@ -338,20 +405,13 @@ def verify(bundle: Path, keys: list[tuple[str, str]]) -> dict[str, Any]:
     extra = sorted(present - set(listed))
     if extra:
         raise BundleError(f"{extra[0]}: in the bundle but not in {SUMS}")
-    manifest = _manifest(bundle, listed)
-    return {"bundle": str(bundle), "verified": True, "signed_by": signer, "files": len(listed), "posture_version":
-            manifest.get("posture_version"), "platform": manifest.get("platform"), "python": manifest.get("python"),
-            "created": manifest.get("created")}  # fmt: skip
-
-
-_BUNDLE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 
 
 def home_bundle(ctx: Any, name: str) -> Path:
     """`<home>/bundles/<name>`: where an MCP client's bundles live (it never names a path)."""
     from src.posture.home import ensure_private_dir
 
-    if not _BUNDLE_NAME.fullmatch(name or "") or name in (".", ".."):
+    if not BUNDLE_NAME.fullmatch(name or "") or name in (".", ".."):
         raise BundleError("name: letters, digits, . _ - (a bundle under <posture home>/bundles/)")
     return ensure_private_dir(ctx.home.root / "bundles") / name
 

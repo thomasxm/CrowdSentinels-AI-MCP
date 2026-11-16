@@ -46,7 +46,7 @@ def fetch(source: str, destination: Path, *, max_bytes: int, timeout: int, ca_bu
 
 def _copy(source: Path, destination: Path, max_bytes: int) -> Downloaded:
     try:
-        fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW)
+        fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)  # a FIFO never blocks it
     except OSError as exc:
         raise DownloadError(f"{source}: not in the local mirror ({exc.strerror})") from None
     digest, size = hashlib.sha256(), 0

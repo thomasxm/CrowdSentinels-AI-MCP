@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -18,12 +19,21 @@ from src.posture import bundle
 from src.posture.bundle import BundleError
 
 WHEEL = "crowdsentinel_mcp_server-0.6.0-py3-none-any.whl"
+HOST_PYTHON = f"{sys.version_info.major}.{sys.version_info.minor}"  # setup --bundle wants the controller's own
 
 
 def _keypair(folder: Path, name: str) -> Path:
     key = folder / name
     subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", name, "-f", str(key)], check=True)
     return key
+
+
+def _forge(target: Path, key: Path) -> None:
+    """Sign SHA256SUMS as it stands with ssh-keygen directly (bundle.sign refuses a bundle that
+    does not match its own list): the organisation's key over a list a forger wrote."""
+    done = subprocess.run(["ssh-keygen", "-Y", "sign", "-q", "-f", str(key), "-n", bundle.NAMESPACE],
+                          input=(target / bundle.SUMS).read_bytes(), capture_output=True, check=True)  # fmt: skip
+    (target / bundle.SIGNATURE).write_bytes(done.stdout)
 
 
 def _resum(target: Path) -> None:
@@ -54,7 +64,7 @@ def built(configured_home, tmp_path, monkeypatch):
     monkeypatch.setattr(bundle, "_wheels", fake_wheels)
     ctx = ServiceContext.from_env()
     target = tmp_path / "bundle"
-    return bundle.build(ctx, target, "linux-x86_64", "3.13"), target, fetched, ctx
+    return bundle.build(ctx, target, "linux-x86_64", HOST_PYTHON), target, fetched, ctx
 
 
 @pytest.fixture
@@ -75,7 +85,7 @@ class TestBuild:
         files = manifest["files"]
         sums = bundle._parse_sums((target / bundle.SUMS).read_bytes())
         assert result["signed"] is False and result["files"] == len(sums) == len(files) + 1
-        assert {manifest[k] for k in ("platform", "python", "posture_wheel")} == {"linux-x86_64", "3.13", WHEEL}
+        assert {manifest[k] for k in ("platform", "python", "posture_wheel")} == {"linux-x86_64", HOST_PYTHON, WHEEL}
         trivy = lock.tools["trivy"]
         artefact = trivy.artifacts["linux-x86_64"]
         assert files[f"mirror/trivy/{trivy.version}/{artefact.filename}"]["source"] == artefact.url
@@ -89,8 +99,10 @@ class TestBuild:
     def test_setup_sh_installs_this_bundle_s_wheels_by_hash(self, built):
         _, target, _, _ = built
         script = (target / bundle.SETUP).read_text()
-        assert "python3.13" in script and f"wheels/{WHEEL}" in script and "--require-hashes" in script
-        assert "PIP_NO_INDEX=1" in script and "posture bundle verify" in script and "setup --bundle" in script
+        assert f"python{HOST_PYTHON}" in script and f"wheels/{WHEEL}" in script and "--require-hashes" in script
+        assert "PIP_NO_INDEX=1" in script and "PIP_CONFIG_FILE=/dev/null" in script and "setup --bundle" in script
+        assert script.index("ssh-keygen -Y verify") < script.index("sha256sum") < script.index("-m venv")
+        assert script.count("--only-binary=:all:") == 2
         assert subprocess.run(["sh", "-n", str(target / bundle.SETUP)], check=False).returncode == 0
         usage = subprocess.run(["sh", str(target / bundle.SETUP)], capture_output=True, text=True, check=False)
         assert usage.returncode == 2 and "--bundle-pubkey" in usage.stderr
@@ -221,7 +233,7 @@ class TestSignAndVerify:
             listed[bundle.MANIFEST] = hashlib.sha256((target / bundle.MANIFEST).read_bytes()).hexdigest()
             sums.write_text("".join(f"{d}  {p}\n" for p, d in sorted(listed.items())))
         if resign:
-            bundle.sign(target, key)
+            _forge(target, key)
         with pytest.raises(BundleError):
             bundle.verify(target, bundle.keys_from(Path(f"{key}.pub"), ()))
 
@@ -364,9 +376,124 @@ class TestSetupFromABundle:
         argv = packages.PythonEnvStep()._argv(ctx, change)
         assert argv[:4] == [sys.executable, "-m", "pip", "install"] and "--no-index" in argv
         assert argv[argv.index("--find-links") + 1] == str(tmp_path / "wheels") and "--require-hashes" in argv
+        assert argv[argv.index("-r") + 1] == str(packages.REQUIREMENTS) and "--only-binary=:all:" in argv
 
     def test_the_data_step_says_what_a_bundle_does_not_carry(self, tmp_path):
         from src.posture.setup.steps.data import DataStep
 
         ctx = type("C", (), {"settings": type("S", (), {"bundle": tmp_path})()})()
         assert "no vulnerability data" in DataStep().skip_reason(ctx)
+
+
+class TestReviewOf1149ef3:
+    """setup.sh checks before it installs; sign checks what it signs; the target's own wheels."""
+
+    def _run_setup_sh(self, target, pubkey, tmp_path):
+        env = {**os.environ, "POSTURE_VENV": str(tmp_path / "venv"), "POSTURE_PYTHON": sys.executable}
+        return subprocess.run(["sh", str(target / bundle.SETUP), "--bundle-pubkey", str(pubkey)], env=env,
+                              capture_output=True, text=True, timeout=600, check=False)  # fmt: skip
+
+    @pytest.mark.parametrize("change", ["wheel", "unlisted", "link", "fifo", "stranger", "unsigned", "lock"])
+    def test_setup_sh_refuses_before_installing_anything(self, signed, tmp_path, change):
+        target, key, _ = signed
+        pubkey = Path(f"{key}.pub")
+        if change == "wheel":
+            (target / "wheels" / WHEEL).write_bytes(b"attacker code")
+        elif change == "unlisted":
+            (target / "wheels" / "zz-1.0-py3-none-any.whl").write_bytes(b"x")
+        elif change == "link":
+            (target / "wheels" / "link.whl").symlink_to(target / "wheels" / WHEEL)
+        elif change == "fifo":
+            os.mkfifo(target / "wheels" / "pipe")
+        elif change == "stranger":
+            pubkey = Path(f"{_keypair(tmp_path, 'stranger')}.pub")
+        elif change == "unsigned":
+            (target / bundle.SIGNATURE).unlink()
+        elif change == "lock":
+            (target / "requirements-posture.lock.txt").write_text("evil==1.0 --hash=sha256:" + "0" * 64 + "\n")
+        done = self._run_setup_sh(target, pubkey, tmp_path)
+        assert done.returncode == 3 and "nothing installed" in done.stderr, done.stderr
+        assert not (tmp_path / "venv").exists()
+
+    def test_setup_sh_refuses_another_python(self, signed, tmp_path):
+        target, key, _ = signed
+        other = tmp_path / "python-other"
+        other.write_text("#!/bin/sh\necho 3.99\n")
+        other.chmod(0o755)
+        env = {**os.environ, "POSTURE_VENV": str(tmp_path / "venv"), "POSTURE_PYTHON": str(other)}
+        done = subprocess.run(["sh", str(target / bundle.SETUP), "--bundle-pubkey", f"{key}.pub"], env=env,
+                              capture_output=True, text=True, timeout=120, check=False)  # fmt: skip
+        assert done.returncode == 3 and f"for Python {HOST_PYTHON}" in done.stderr and "is 3.99" in done.stderr
+        assert not (tmp_path / "venv").exists()
+
+    def test_setup_sh_installs_only_after_the_checks_pass(self, signed, tmp_path):
+        target, key, _ = signed
+        done = self._run_setup_sh(target, Path(f"{key}.pub"), tmp_path)
+        # the stand-in wheels are not real ones: pip fails, but only after every check passed
+        assert done.returncode not in (0, 2, 3) and (tmp_path / "venv").is_dir(), done.stderr
+
+    def test_sign_checks_what_it_signs(self, built, tmp_path):
+        _, target, _, _ = built
+        key = _keypair(tmp_path, "org")
+        (target / "wheels" / WHEEL).write_bytes(b"changed after the build")
+        with pytest.raises(BundleError, match="not what SHA256SUMS lists"):
+            bundle.sign(target, key)
+        assert not (target / bundle.SIGNATURE).exists()
+
+    def test_sign_never_writes_through_a_link(self, built, tmp_path):
+        _, target, _, _ = built
+        (tmp_path / "elsewhere").write_text("keep me")
+        (target / bundle.SIGNATURE).symlink_to(tmp_path / "elsewhere")
+        with pytest.raises(BundleError):
+            bundle.sign(target, _keypair(tmp_path, "org"))
+        assert (tmp_path / "elsewhere").read_text() == "keep me"
+
+    def test_the_target_python_s_requirements_not_the_build_host_s(self):
+        text = (
+            "a==1 ; python_full_version == '3.12.*' \\\n    --hash=sha256:" + "1" * 64 + "\n"
+            "a==2 ; python_full_version >= '3.13' \\\n    --hash=sha256:" + "2" * 64 + "\n"
+            "w==1 ; sys_platform == 'win32' \\\n    --hash=sha256:" + "3" * 64 + "\n"
+            "b==1 \\\n    --hash=sha256:" + "4" * 64 + "\n"
+        )
+        for python, kept in (("3.12", ["a==1", "b==1"]), ("3.13", ["a==2", "b==1"])):
+            lines = bundle._target_requirements(text, "linux-x86_64", python).splitlines()
+            assert [line.split(" ")[0] for line in lines] == kept
+            assert all(";" not in line and "--hash=sha256:" in line for line in lines)
+
+    def test_the_packaged_lock_gives_each_python_its_own_ansible_core(self):
+        text = (Path(bundle.__file__).parent / "setup" / "requirements-posture.lock.txt").read_text()
+        cores = {py: [line.split(" ")[0] for line in bundle._target_requirements(text, "linux-x86_64", py).splitlines()
+                      if line.startswith("ansible-core==")] for py in ("3.11", "3.12", "3.13")}  # fmt: skip
+        assert all(len(found) == 1 for found in cores.values()) and len({f[0] for f in cores.values()}) == 3
+
+    @pytest.mark.parametrize("field", ["platform", "python"])
+    def test_setup_refuses_a_bundle_for_another_controller(self, signed, field):
+        from src.posture.cli import _with_bundle
+        from src.posture.setup.answers import resolve_settings
+
+        target, key, _ = signed
+        manifest = json.loads((target / bundle.MANIFEST).read_text())
+        other = {"platform": "linux-aarch64" if manifest["platform"] == "linux-x86_64" else "linux-x86_64",
+                 "python": "3.10" if HOST_PYTHON != "3.10" else "3.11"}[field]  # fmt: skip
+        (target / bundle.MANIFEST).write_text(json.dumps({**manifest, field: other}))
+        _resum(target)
+        bundle.sign(target, key)
+        args = argparse.Namespace(bundle=target, bundle_pubkey=Path(f"{key}.pub"), uninstall=False)
+        with pytest.raises(BundleError, match="this bundle is for"):
+            _with_bundle(resolve_settings(None), args)
+
+    def test_a_bundle_name_is_checked_when_the_job_is_queued(self):
+        from src.posture.operations import OperationError, validate
+
+        with pytest.raises(OperationError, match="name"):
+            validate("bundle_build", {"name": "a@b", "platform": "linux-x86_64", "python": "3.13"})
+
+    def test_a_build_into_a_new_directory_tree(self, configured_home, tmp_path, monkeypatch):
+        from src.posture.service import ServiceContext
+
+        monkeypatch.setattr(bundle, "_fetch", lambda relative, upstream, target, sha256, settings: (
+            target.parent.mkdir(parents=True, exist_ok=True), target.write_bytes(b"x")))  # fmt: skip
+        monkeypatch.setattr(bundle, "_wheels", lambda root, *a: ((root / "wheels").mkdir(), (root / "wheels" / WHEEL)
+                            .write_bytes(b"p"), WHEEL)[-1])  # fmt: skip
+        result = bundle.build(ServiceContext.from_env(), tmp_path / "new" / "tree" / "b", "linux-x86_64", HOST_PYTHON)
+        assert (tmp_path / "new" / "tree" / "b" / bundle.SUMS).is_file() and result["files"] > 3
