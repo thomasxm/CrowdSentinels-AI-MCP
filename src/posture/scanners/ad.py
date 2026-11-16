@@ -217,6 +217,19 @@ def host_id(domain: str) -> str:
     return f"ad:{domain}"
 
 
+def six_digit_fraction(text: str) -> str:
+    """.NET writes 1 to 7 fraction digits; Python 3.10's fromisoformat reads exactly 3 or 6: pad
+    or cut the first fraction to 6."""
+    return re.sub(r"\.([0-9]+)", lambda m: "." + (m.group(1) + "000000")[:6], text, count=1)
+
+
+def iso_text(text: str) -> str:
+    """ISO 8601 as any Python from 3.10 reads it: Z as +00:00, a +0100 zone as +01:00, and the
+    fraction padded or cut to six digits."""
+    text = re.sub(r"([+-][0-9]{2})([0-9]{2})$", r"\1:\2", text.strip().replace("Z", "+00:00"))
+    return six_digit_fraction(text)
+
+
 def run_label(domain: str) -> str:
     """The domain as part of a run id (at most 128 characters in all): whole up to 60 characters,
     else cut, with a hash of the whole name so two long domains never share one."""

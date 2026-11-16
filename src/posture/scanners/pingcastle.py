@@ -21,7 +21,7 @@ from typing import Any
 from xml.parsers import expat
 
 from src.posture.errors import FindingsError
-from src.posture.scanners.ad import run_label
+from src.posture.scanners.ad import run_label, six_digit_fraction
 
 SCANNER = "pingcastle"
 LAYER = "active_directory"
@@ -49,12 +49,6 @@ def severity(points: int) -> str:
 def _text(node: ElementTree.Element | None, limit: int = 300) -> str:
     raw = (node.text or "") if node is not None else ""
     return "".join(c if c.isprintable() else " " for c in raw).strip()[:limit]
-
-
-def six_digit_fraction(text: str) -> str:
-    """.NET writes 1 to 7 fraction digits; Python 3.10's fromisoformat reads exactly 3 or 6: pad
-    or cut the first fraction to 6."""
-    return re.sub(r"\.([0-9]+)", lambda m: "." + (m.group(1) + "000000")[:6], text, count=1)
 
 
 def _when(raw: str) -> datetime:

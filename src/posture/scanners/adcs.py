@@ -53,6 +53,7 @@ ENROLL_RIGHTS = frozenset({"0e10c968-78fb-11d2-90d4-00c04f79dc55",  # Certificat
                            ALL_OBJECTS})  # fmt: skip
 WRITE_RIGHTS = frozenset({"GenericAll", "GenericWrite", "WriteDacl", "WriteOwner"})
 TEMPLATE_CLASS = "pKICertificateTemplate"
+UNREADABLE = "templates_unreadable"  # the collector's flag: the Certificate Templates container not visible
 # attributes whose write access lets a principal make a template ESC1 (their GUIDs come from the schema read)
 DANGEROUS_ATTRIBUTES = ("msPKI-Certificate-Name-Flag", "msPKI-Enrollment-Flag", "pKIExtendedKeyUsage",
                         "msPKI-RA-Signature", "msPKI-Certificate-Application-Policy", "msPKI-RA-Application-Policies")  # fmt: skip
@@ -225,7 +226,7 @@ def parse(adcs: Any) -> dict[str, Any]:
     by_name = {t.name.lower(): t for t in templates}
     unread = any(by_name[name].aces is None for name in published if name in by_name)
     saw_none = bool(published) and not any(name in by_name for name in published)
-    unread = unread or saw_none or adcs.get("templates_unreadable") is not False
+    unread = unread or saw_none or adcs.get(UNREADABLE) is not False
     partial = (not cas_whole or not templates_whole or dropped or unread or not schema_whole
                or bool(adcs.get("cas_truncated")) or bool(adcs.get("templates_truncated")))  # fmt: skip
     return {"present": True, "published": frozenset(published), "templates": templates, "dangerous": dangerous,

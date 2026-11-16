@@ -294,3 +294,14 @@ def test_clean_text_is_what_the_store_keeps():
     from src.posture.findings.models import clean_text
 
     assert clean_text(" T\u200b\u202e\x07 ") == "T" and clean_text("\u200b") == ""
+
+
+@pytest.mark.parametrize(("text", "expected"), [
+    ("2026-11-16T13:05:00Z", "2026-11-16T13:05:00+00:00"),
+    ("2026-11-16T14:05:00+0100", "2026-11-16T14:05:00+01:00"),
+    ("2026-11-16T13:05:00.5-0230", "2026-11-16T13:05:00.500000-02:30"),
+])  # fmt: skip
+def test_iso_text_is_what_python_3_10_reads(text, expected):
+    from src.posture.scanners.ad import iso_text
+
+    assert iso_text(text) == expected

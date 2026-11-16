@@ -140,15 +140,14 @@ class TestConvert:
         title = _batch(_csv(_row("ESC1", "WebServer", issue="line one\nline‮two\x1b[2J")))["findings"][0]["title"]
         assert title == "line one line two [2J"
 
-    def test_the_run_id_is_the_domain_and_content_not_the_time(self):
+    def test_the_run_id_is_the_time_the_domain_and_the_content(self):
         content = _csv(_row("ESC1", "WebServer"))
         assert _batch(content)["run_id"] != _batch(content, complete=False)["run_id"]
-        assert _batch(content)["run_id"].startswith("locksmith-corp.example-") and _batch(content)["run_id"].endswith(
-            "-complete"
-        )
+        assert _batch(content)["run_id"].startswith("locksmith-corp.example-20261115T220000Z-")
+        assert _batch(content)["run_id"].endswith("-complete")
         later = json.loads(locksmith.to_batch(content, DOMAINS, domain="corp.example", complete=True,
                                               observed=WHEN + timedelta(days=1)))  # fmt: skip
-        assert later["run_id"] == _batch(content)["run_id"], "so the store refuses the same file under another time"
+        assert later["run_id"] != _batch(content)["run_id"], "a later run that found the same is a new run"
 
     def test_a_long_domain_still_makes_a_valid_run_id(self):
         domain = "a" * 40 + "." + "b" * 40 + ".example"
@@ -160,6 +159,8 @@ class TestConvert:
     @pytest.mark.parametrize(("text", "expected"), [
         ("2026-11-16T13:05:00Z", datetime(2026, 11, 16, 13, 5, tzinfo=timezone.utc)),
         ("2026-11-16T14:05:00+01:00", datetime(2026, 11, 16, 13, 5, tzinfo=timezone.utc)),
+        ("2026-11-16T14:05:00+0100", datetime(2026, 11, 16, 13, 5, tzinfo=timezone.utc)),
+        ("2026-11-16T13:05:00.5Z", datetime(2026, 11, 16, 13, 5, 0, 500000, tzinfo=timezone.utc)),
     ])  # fmt: skip
     def test_the_observed_time_is_read_with_its_zone(self, text, expected):
         assert locksmith.parse_observed(text) == expected
@@ -207,27 +208,36 @@ def test_a_complete_later_report_retires_only_locksmiths_own_findings(ad_home, t
     assert [f["rule"]["id"] for f in fixed] == ["locksmith.esc8"], "posture-ad's own finding is untouched"
 
 
-def test_an_old_report_copied_again_cannot_rewind_or_pass_as_new(ad_home, tmp_path):
-    """Monday's report found no ESC8, Tuesday's did: Monday's file brought in again on Wednesday
-    must not mark ESC8 fixed, whatever time it is given."""
+def test_a_domain_back_to_an_earlier_state_retires_what_was_fixed(ad_home, tmp_path):
+    """clean, then ESC8, then clean again (byte-identical to the first): the third run is a new
+    run and ESC8 is fixed."""
     from src.posture.service import ServiceContext, findings_import
 
     ctx = ServiceContext.from_env()
     now = datetime.now(timezone.utc)
-    monday, tuesday = _csv(_row("ESC6", "corp-CA")), _csv(_row("ESC6", "corp-CA"), _row("ESC8", "corp-CA"))
-    for name, content, when in (
-        ("mon.csv", monday, now - timedelta(days=2)),
-        ("tue.csv", tuesday, now - timedelta(days=1)),
-    ):
-        (tmp_path / name).write_bytes(content)
-        findings_import(ctx, tmp_path / name, "tester", "locksmith", domain="corp.example", complete=True,
-                        observed_at=_at(when))  # fmt: skip
-    (tmp_path / "copy.csv").write_bytes(monday)
-    with pytest.raises(FindingsError, match="run id|already"):
-        findings_import(ctx, tmp_path / "copy.csv", "tester", "locksmith", domain="corp.example", complete=True,
-                        observed_at=_at(now))  # fmt: skip
+    clean, esc8 = _csv(_row("ESC6", "corp-CA")), _csv(_row("ESC6", "corp-CA"), _row("ESC8", "corp-CA"))
+    counts = []
+    for n, (content, ago) in enumerate(((clean, 3), (esc8, 2), (clean, 1))):
+        (tmp_path / f"{n}.csv").write_bytes(content)
+        counts.append(findings_import(ctx, tmp_path / f"{n}.csv", "tester", "locksmith", domain="corp.example",
+                                      complete=True, observed_at=_at(now - timedelta(days=ago)))["counts"])  # fmt: skip
+    assert counts[1]["new"] == 1 and counts[2]["fixed"] == 1
+
+
+def test_a_report_again_at_its_own_time_changes_nothing_and_an_earlier_time_is_refused(ad_home, tmp_path):
+    from src.posture.service import ServiceContext, findings_import
+
+    ctx = ServiceContext.from_env()
+    now = datetime.now(timezone.utc)
+    (tmp_path / "tue.csv").write_bytes(_csv(_row("ESC6", "corp-CA"), _row("ESC8", "corp-CA")))
+    first = findings_import(ctx, tmp_path / "tue.csv", "tester", "locksmith", domain="corp.example", complete=True,
+                            observed_at=_at(now - timedelta(days=1)))  # fmt: skip
+    again = findings_import(ctx, tmp_path / "tue.csv", "tester", "locksmith", domain="corp.example", complete=True,
+                            observed_at=_at(now - timedelta(days=1)))  # fmt: skip
+    assert first["status"] == "ingested" and again["status"] == "already_ingested"
+    (tmp_path / "mon.csv").write_bytes(_csv(_row("ESC6", "corp-CA")))
     with pytest.raises(FindingsError, match="older than data already imported"):
-        findings_import(ctx, tmp_path / "copy.csv", "tester", "locksmith", domain="corp.example", complete=False,
+        findings_import(ctx, tmp_path / "mon.csv", "tester", "locksmith", domain="corp.example", complete=True,
                         observed_at=_at(now - timedelta(days=2)))  # fmt: skip
 
 

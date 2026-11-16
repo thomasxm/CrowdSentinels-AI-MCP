@@ -29,7 +29,7 @@ from typing import Any
 
 from src.posture.errors import FindingsError
 from src.posture.findings.models import clean_text
-from src.posture.scanners.ad import run_label
+from src.posture.scanners.ad import iso_text, run_label
 
 SCANNER = "locksmith"
 LAYER = "active_directory"
@@ -115,7 +115,7 @@ def parse_observed(text: str | None) -> datetime:
     """When Locksmith ran, as the person importing says (the CSV holds no time; its file name has
     the date and a 12-hour time): ISO 8601 with a zone, in UTC."""
     try:
-        moment = datetime.fromisoformat((text or "").strip().replace("Z", "+00:00"))
+        moment = datetime.fromisoformat(iso_text(text or ""))
     except ValueError as exc:
         raise FindingsError("locksmith: --observed-at is when Locksmith ran, e.g. 2026-11-16T13:05:00Z") from exc
     if moment.tzinfo is None:
@@ -127,8 +127,11 @@ def to_batch(content: bytes, known_domains: frozenset[str], *, domain: str, comp
              observed: datetime) -> bytes:  # fmt: skip
     """The posture findings batch for one Locksmith CSV (raises FindingsError). `domain`: the
     forest the person says it covers; `complete`: they say it was a full (`-Scans All`) run;
-    `observed`: when Locksmith ran, as they say (parse_observed). The run id is the domain and
-    the content: the same file imported again under another time is refused by the store."""
+    `observed`: when Locksmith ran, as they say (parse_observed). The run id is that time, the
+    domain and the content: the same report at the same time is one run (a re-import changes
+    nothing); a later run that found the same thing is a new one; an earlier time than one already
+    imported is refused by the store. So the time given is what keeps an old copy from passing as
+    new."""
     domain = (domain or "").strip().lower()
     if not _DOMAIN.fullmatch(domain):
         raise FindingsError("locksmith: --domain names the forest the report covers (e.g. corp.example)")
@@ -137,10 +140,10 @@ def to_batch(content: bytes, known_domains: frozenset[str], *, domain: str, comp
     rows = _rows(content)
     issues = [_issue(row, domain) for row in rows]
     usable = [i for i in issues if i]
-    digest = hashlib.sha256(domain.encode() + b"\0" + content).hexdigest()[:16]
+    digest = hashlib.sha256(domain.encode() + b"\0" + content).hexdigest()[:12]
     batch = {
         "batch_version": 1,
-        "run_id": f"locksmith-{run_label(domain)}-{digest}{'-complete' if complete else ''}",
+        "run_id": f"locksmith-{run_label(domain)}-{observed:%Y%m%dT%H%M%SZ}-{digest}{'-complete' if complete else ''}",
         "scanner": {"name": SCANNER, "version": "unknown"},  # a Locksmith CSV carries no version
         "observed_at": observed.isoformat(),
         "coverage": [{"host_id": f"ad:{domain}", "host_name": f"{domain} (Active Directory)", "layer": LAYER,

@@ -291,3 +291,11 @@ class TestWiderEscChecks:
         assert (
             adcs.usable_domain_sid(SID) and not adcs.usable_domain_sid("S-1-5-32-544") and not adcs.usable_domain_sid(7)
         )
+
+
+def test_the_collector_writes_the_unreadable_flag_the_parser_reads():
+    """A renamed or misspelt key would make every real domain partial while every other test passes."""
+    from pathlib import Path
+
+    playbook = Path(adcs.__file__).parent.parent / "ansible" / "playbooks" / "collect_windows_ad.yml"
+    assert f"{adcs.UNREADABLE} = -not $templatesVisible" in playbook.read_text()
