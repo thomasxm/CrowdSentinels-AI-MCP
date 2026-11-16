@@ -32,13 +32,15 @@ MAX_PROPERTIES = 60
 _TOKEN = re.compile(r"'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\"|`[^`]*`")
 _PLACEHOLDER = "quotedname"  # a backtick-quoted name: an identifier, whatever it spells
 _UNICODE_ESCAPE = re.compile(r"\\+[uU]")  # any backslash run before u/U: Neo4j decodes them before parsing
+# a keyword is a keyword unless a letter or _ comes right before it (Neo4j ends a number or a
+# quoted name at its last character, so `1LOAD` and `` `m`LOAD `` are LOAD), or a letter, digit or _ after
 _WRITE = re.compile(
-    r"\b(CREATE|INSERT|MERGE|SET|DELETE|DETACH|REMOVE|DROP|CALL|LOAD|FOREACH|USE|GRANT|DENY|REVOKE|ALTER|START|"
-    r"STOP|TERMINATE|SHOW|UNION)\b",
+    r"(?<![A-Za-z_])(CREATE|INSERT|MERGE|SET|DELETE|DETACH|REMOVE|DROP|CALL|LOAD|FOREACH|USE|GRANT|DENY|REVOKE|ALTER|START|"
+    r"STOP|TERMINATE|SHOW|UNION)(?![A-Za-z0-9_])",
     re.IGNORECASE,
 )
 # a namespaced function (apoc.*, db.*, gds.*): procedures and plugins can write or reach out
-_NAMESPACED = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*(?:\s*\.\s*[A-Za-z_][A-Za-z0-9_]*)+)\s*\(")
+_NAMESPACED = re.compile(r"(?<![A-Za-z_])([A-Za-z_][A-Za-z0-9_]*(?:\s*\.\s*[A-Za-z_][A-Za-z0-9_]*)+)\s*\(")
 # Cypher's own read-only temporal and spatial namespaces (date.truncate, duration.between, ...)
 BUILT_IN_NAMESPACES = frozenset({"date", "datetime", "localdatetime", "time", "localtime", "duration", "point"})
 _START = re.compile(r"(OPTIONAL\s+)?MATCH\b", re.IGNORECASE)
@@ -58,7 +60,8 @@ def check_query(query: str) -> str:
     if _UNICODE_ESCAPE.search(text):  # Neo4j decodes these before it parses: \u0027 would end a string
         raise QueryRefused("query: no \\u escapes (Neo4j decodes them before parsing, so they could end a string)")
     # string literals are data; a backtick-quoted name is an identifier (it may still name a function)
-    bare = _TOKEN.sub(lambda m: _PLACEHOLDER if m.group(0).startswith("`") else "''", text)
+    # spaced, so a keyword written against a quoted name (`` `m`LOAD ``) is still a word of its own
+    bare = _TOKEN.sub(lambda m: f" {_PLACEHOLDER} " if m.group(0).startswith("`") else "''", text)
     if "'" in bare.replace("''", "") or '"' in bare or "`" in bare:
         raise QueryRefused("query: an unterminated string literal")
     if ";" in bare or "//" in bare or "/*" in bare:
