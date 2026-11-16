@@ -8,7 +8,6 @@ import json
 from pathlib import Path
 
 import pytest
-import yaml
 
 from src.posture.errors import FindingsError
 from src.posture.scanners import pingcastle
@@ -80,6 +79,7 @@ class TestConvert:
             _rule("bad id; rm", 10), _rule("S-Ok", "ten"), _rule("S-Good", 5, rationale="line\u202etwo"),
         ), DOMAINS))  # fmt: skip
         assert [f["rule"]["id"] for f in batch["findings"]] == ["pingcastle.S-Good"]
+        assert batch["coverage"][0]["complete"] is False, "a rule posture could not use: nothing retires"
         assert "\u202e" not in batch["findings"][0]["title"], "bidirectional controls never reach a terminal"
         with pytest.raises(FindingsError, match="not well-formed"):  # a raw control character is not XML at all
             pingcastle.to_batch(_report(_rule("S-Esc", 5, rationale="a\u001b[2Jb")), DOMAINS)
@@ -92,21 +92,6 @@ class TestConvert:
 
 
 # ── through the import path, as a user and as an MCP client ──────────────────────────────────────
-@pytest.fixture
-def ad_home(configured_home, write_yaml, tmp_path):
-    """The configured home, its inventory naming corp.example as ws01's domain."""
-    from tests.posture.conftest import INVENTORY
-
-    inventory = json.loads(json.dumps(INVENTORY))
-    inventory["all"]["children"]["windows"]["hosts"]["ws01.corp.example"]["posture_ad_domain"] = "corp.example"
-    source = write_yaml(tmp_path / "inventory" / "ad-hosts.yml", inventory)
-    config_file = configured_home / "config" / "posture.yaml"
-    document = yaml.safe_load(config_file.read_text())
-    document["inventory"]["sources"] = [str(source)]
-    config_file.write_text(yaml.safe_dump(document))
-    return configured_home
-
-
 def test_a_later_report_retires_only_pingcastles_own_findings(ad_home, tmp_path):
     from src.posture.service import ServiceContext, findings_import, findings_query, ingest_batch, make_filters
 

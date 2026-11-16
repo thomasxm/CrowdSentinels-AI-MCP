@@ -129,8 +129,9 @@ def to_batch(content: bytes, known_domains: frozenset[str]) -> bytes:
         "run_id": f"pingcastle-{domain}-{observed.strftime('%Y%m%dT%H%M%SZ')}",
         "scanner": {"name": SCANNER, "version": version if _VERSION.fullmatch(version) else "unknown"},
         "observed_at": observed.isoformat(),
+        # a rule posture could not use is a doubtful read: then nothing retires
         "coverage": [{"host_id": f"ad:{domain}", "host_name": f"{domain} (Active Directory)", "layer": LAYER,
-                      "complete": True}],
+                      "complete": len(found) == len(nodes)}],
         "findings": found,
     }  # fmt: skip
     return json.dumps(batch, sort_keys=True).encode()
