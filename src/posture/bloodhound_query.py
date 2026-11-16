@@ -34,9 +34,10 @@ MAX_PROPERTIES = 60
 # 0xaSET, 1_000, 017, 1.e5) is refused, since where Neo4j ends it decides whether a keyword follows.
 _LEX = re.compile(
     r"(?P<space>[ \t\n]+)"
-    r"|(?P<string>'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\")"
+    # only the escapes Neo4j 4.4, Neo4j 5 and BloodHound's parser all read alike (\u is refused before)
+    r"|(?P<string>'(?:[^'\\]|\\[\\'\"bfnrt])*'|\"(?:[^\"\\]|\\[\\'\"bfnrt])*\")"
     r"|(?P<name>`[^`]*`)"
-    r"|(?P<number>(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)"
+    r"|(?P<number>(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE]-?[0-9]+)?)"  # BloodHound reads no `e+`
     r"|(?P<word>[A-Za-z_][A-Za-z0-9_]*)"
     r"|(?P<punct>[()\[\]{},.:=<>+\-*/%^|!&~])",
     re.ASCII,
@@ -61,7 +62,8 @@ class QueryRefused(PostureError):
 
 def _unreadable(char: str) -> str:
     if char in "'\"`":
-        return "query: an unterminated string literal or quoted name"
+        return ("query: an unterminated string literal or quoted name, or an escape other than "
+                "\\\\ \\' \\\" \\b \\f \\n \\r \\t")  # fmt: skip
     if char == ";":
         return "query: one statement, no comments"
     return f"query: {char!r} outside a string: posture passes on plain ASCII Cypher only"

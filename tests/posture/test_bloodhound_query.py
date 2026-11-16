@@ -34,6 +34,9 @@ class TestPolicy:
         "MATCH (n:Computer) WITH n, n {.name, .enabled} AS m RETURN m ORDER BY m.name DESC LIMIT 7",
         "MATCH (g:Group) WHERE EXISTS { MATCH (g)<-[:MemberOf]-(:User) } RETURN g LIMIT 3",
         "MATCH (n) RETURN count(*) AS c, collect(DISTINCT n.domain)[..5] AS d LIMIT 1",
+        "MATCH (n) RETURN date.truncate('day', datetime()) LIMIT 1",
+        "MATCH (n:User) WHERE n.whencreated > 1e5 AND n.x < 2.5E-3 RETURN n LIMIT 1",
+        "MATCH (n:Base) WHERE n.name = 'tab\\there \\\\ \\' \\\" ok' RETURN n LIMIT 1",
     ])  # fmt: skip
     def test_read_only_queries_pass(self, query):
         assert check_query(query) == query.strip()
@@ -107,6 +110,12 @@ class TestPolicy:
         ("MATCH (n) RETURN n LIMIT 10.0", "ends with LIMIT"),
         ("MATCH (n) RETURN n LIMIT 1e3", "ends with LIMIT"),
         ("MATCH (n) RETURN `count`(n) LIMIT 1", "namespaced"),
+        # review of f6e602c: only the escapes every parser reads alike; no `e+` in numbers; split calls
+        ("MATCH (n:Base) WHERE n.name = 'a\\x' RETURN n LIMIT 1", "an escape other than"),
+        ('MATCH (n:Base) WHERE n.name = "a\\q" RETURN n LIMIT 1', "an escape other than"),
+        ("MATCH (n:Base) WHERE n.whencreated > 1e+5 RETURN n LIMIT 1", "against a name"),
+        ("MATCH (n) RETURN apoc\n.coll.sum([1]) LIMIT 1", "namespaced"),
+        ("MATCH (n) RETURN apoc . coll\t. sum ([1]) LIMIT 1", "namespaced"),
         ("MATCH (n)\r RETURN n LIMIT 1", "printable"),
         ("CALL db.labels() YIELD label RETURN label LIMIT 5", "starts with MATCH"),
         ("MATCH (n) WHERE n.name = 'open RETURN n LIMIT 1", "unterminated"),
