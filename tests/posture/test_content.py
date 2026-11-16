@@ -293,3 +293,100 @@ def test_a_version_is_never_a_special_path_part(version):
     with pytest.raises(ValidationError):
         ContentPack(version=version, license="MIT", url="https://example.invalid/x.tar.gz", sha256="a" * 64,
                     root="x-1.0", pinned="lock-time")  # fmt: skip
+
+
+# ── zip packs: a release zip of loose files (SharpHound) ───────────────────────────────────────
+def _zip(path: Path, members: list[tuple[str, bytes, int]]) -> str:
+    """members: (name, data, unix mode); mode 0 is what Windows tools write."""
+    import zipfile
+
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as bundle:
+        for name, data, mode in members:
+            info = zipfile.ZipInfo(name)
+            info.external_attr = mode << 16
+            bundle.writestr(info, data)
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+class TestZip:
+    def test_loose_files_with_windows_modes_and_directories(self, tmp_path):
+        _zip(tmp_path / "p.zip", [("Tool.exe", b"MZ", 0), ("Tool.exe.config", b"<c/>", 0), ("sub/", b"", 0o040755),
+                                  ("sub/x.txt", b"x", 0o100644)])  # fmt: skip
+        out = tmp_path / "out"
+        out.mkdir()
+        assert content.extract(tmp_path / "p.zip", None, out, "zip") == (3, 0)
+        assert (out / "Tool.exe").read_bytes() == b"MZ" and (out / "sub" / "x.txt").read_bytes() == b"x"
+
+    @pytest.mark.parametrize("member", [
+        ("../evil.exe", b"x", 0), ("/abs.exe", b"x", 0), ("C:/win.exe", b"x", 0), ("a\\b.exe", b"x", 0),
+        ("link", b"target", 0o120777), ("fifo", b"", 0o010644),
+    ])  # fmt: skip
+    def test_anything_outside_or_special_is_refused(self, tmp_path, member):
+        _zip(tmp_path / "p.zip", [("ok.exe", b"MZ", 0), member])
+        out = tmp_path / "out"
+        out.mkdir()
+        with pytest.raises(ToolStoreError):
+            content.extract(tmp_path / "p.zip", None, out, "zip")
+
+    def test_the_cap_counts_what_is_really_decompressed(self, tmp_path, monkeypatch):
+        _zip(tmp_path / "p.zip", [("big.bin", b"\0" * 4096, 0)])
+        monkeypatch.setattr(content, "MAX_TOTAL_BYTES", 1024)
+        out = tmp_path / "out"
+        out.mkdir()
+        with pytest.raises(ToolStoreError, match="more files or bytes"):
+            content.extract(tmp_path / "p.zip", None, out, "zip")
+
+    def test_a_duplicate_member_or_a_damaged_zip_is_a_tool_store_error(self, tmp_path):
+        _zip(tmp_path / "dup.zip", [("a.exe", b"1", 0), ("a.exe", b"2", 0)])
+        (tmp_path / "bad.zip").write_bytes(b"PK\x03\x04 not really a zip")
+        for name in ("dup.zip", "bad.zip"):
+            out = tmp_path / f"out-{name}"
+            out.mkdir()
+            with pytest.raises(ToolStoreError):
+                content.extract(tmp_path / name, None, out, "zip")
+
+    def test_a_zip_pack_installs_and_materializes(self, posture_home, tmp_path, monkeypatch):
+        from src.posture.service import ServiceContext
+
+        sha = _zip(tmp_path / "src.zip", [("SharpHound.exe", b"MZ-stand-in", 0), ("SharpHound.exe.config", b"<c/>", 0)])
+        pack = ContentPack(version="2.17.1", license="GPL-3.0", url="https://example.invalid/sh.zip", sha256=sha,
+                           format="zip", pinned="upstream-checksums")  # fmt: skip
+
+        def fake_download(url, destination, *, max_bytes, timeout, ca_bundle=None):
+            data = (tmp_path / "src.zip").read_bytes()
+            destination.write_bytes(data)
+            return type("D", (), {"path": destination, "sha256": hashlib.sha256(data).hexdigest(), "size": len(data)})()
+
+        monkeypatch.setattr(content, "download", fake_download)
+        cs = content.ContentStore(ServiceContext.from_env().home, Lockfile(lock_version=1, tools={}, content={"sh": pack}),
+                                  64, 60, None)  # fmt: skip
+        outcome, record = cs.install("sh")
+        assert outcome == "installed" and record["files"] == 2
+        assert (cs.materialize("sh", tmp_path / "run") / "SharpHound.exe").read_bytes() == b"MZ-stand-in"
+
+
+def test_a_tarball_pack_must_name_its_root_and_a_zip_need_not():
+    from pydantic import ValidationError
+
+    base = {"version": "1.0", "license": "MIT", "url": "https://example.invalid/x", "sha256": "a" * 64,
+            "pinned": "lock-time"}  # fmt: skip
+    ContentPack(**base, format="zip")
+    with pytest.raises(ValidationError, match="names its top-level directory"):
+        ContentPack(**base)
+
+
+def test_the_generator_pins_a_release_asset_to_its_own_checksum_file(monkeypatch):
+    module = TestGenerator()._module()
+    data = b"zip bytes"
+    good = hashlib.sha256(data).hexdigest()
+    spec = {"repo": "SpecterOps/SharpHound", "version": "2.17.1", "license": "GPL-3.0", "tag": "v{v}",
+            "asset": "SharpHound_v{v}_windows_x86.zip"}  # fmt: skip
+    monkeypatch.setattr(module, "_fetch", lambda url, limit: data if url.endswith(".zip")
+                        else f"{good} *SharpHound_v2.17.1_windows_x86.zip\n".encode())  # fmt: skip
+    entry = module._content_entry(spec)
+    assert entry["format"] == "zip" and entry["root"] is None and entry["sha256"] == good
+    assert entry["checksums_url"].endswith("SharpHound_v2.17.1_windows_x86.zip.sha256")
+    monkeypatch.setattr(module, "_fetch", lambda url, limit: data if url.endswith(".zip")
+                        else f"{'0' * 64} *SharpHound_v2.17.1_windows_x86.zip\n".encode())  # fmt: skip
+    with pytest.raises(SystemExit, match="is not the one"):
+        module._content_entry(spec)

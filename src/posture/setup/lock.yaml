@@ -144,3 +144,12 @@ content:
     root: HardeningKitty-v.0.9.4
     pinned: lock-time
     checksums_url: null
+  sharphound:
+    version: 2.17.1
+    license: GPL-3.0
+    url: https://github.com/SpecterOps/SharpHound/releases/download/v2.17.1/SharpHound_v2.17.1_windows_x86.zip
+    sha256: 638d6d408f87067a664b381efc11dae5d76bcbfb451452453145f963c709b24a
+    format: zip
+    root: null
+    pinned: upstream-checksums
+    checksums_url: https://github.com/SpecterOps/SharpHound/releases/download/v2.17.1/SharpHound_v2.17.1_windows_x86.zip.sha256

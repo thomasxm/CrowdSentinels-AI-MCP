@@ -340,6 +340,7 @@ def test_tools_list_cli_with_the_packaged_lockfile(posture_home, fmt):
                 "nuclei",
                 "nuclei-templates",
                 "osv-scanner",
+                "sharphound",
                 "trivy",
             ],
             "missing",
