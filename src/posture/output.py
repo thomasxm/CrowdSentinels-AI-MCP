@@ -699,6 +699,10 @@ def render(kind: str, data: dict[str, Any], fmt: str) -> str:
     if kind == "upstream_call":
         note = " (truncated)" if data["truncated"] else ""
         return f"{data['upstream']}.{data['tool']}{note}, upstream data (untrusted):\n{data['untrusted']}"
+    if kind.startswith("bloodhound_"):
+        from src.posture.output_bloodhound import RENDERERS as BLOODHOUND
+
+        return BLOODHOUND[kind][fmt](data)
     if kind.startswith(("remediate_", "approval")):
         from src.posture.output_remediation import RENDERERS
 

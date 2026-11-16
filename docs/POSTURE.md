@@ -217,6 +217,30 @@ it with Claude Code for you (`mcp_clients` in the answers).
 - AD remediation is guidance only (`crowdsentinel posture remediate guidance`). Posture never
   writes to the directory.
 
+## BloodHound CE
+
+Posture works with your own BloodHound CE; it neither ships nor runs one. It signs each API request
+with BloodHound's token scheme (no session, no password), using two least-privilege tokens:
+
+- a token whose BloodHound user has the **Read-Only** role, for posture's queries;
+- optionally, one whose user has the **Upload-Only** role, for collections posture ingests.
+
+A token whose user holds any other role is refused, so posture can never change the graph or
+BloodHound's settings. Create the users and their API tokens in BloodHound (Administration, Manage
+Users), and write each token to a file only the posture user can read, as `<token id>:<token key>`:
+
+```yaml
+bloodhound:
+  enabled: true
+  url: https://bloodhound.corp.example     # https, or http to a loopback address only
+  ca_cert: /etc/crowdsentinel/bloodhound-ca.pem   # optional
+  read_token_file: /etc/crowdsentinel/bloodhound-read.token
+  upload_token_file: /etc/crowdsentinel/bloodhound-upload.token   # optional
+```
+
+`crowdsentinel posture bloodhound check` (MCP: `posture_bloodhound_check`) confirms the server
+answers and shows each token's user and roles.
+
 ## What is pinned, and what is not
 
 - **Scanner binaries and content** (the tool store) are pinned by SHA-256. The values come from
