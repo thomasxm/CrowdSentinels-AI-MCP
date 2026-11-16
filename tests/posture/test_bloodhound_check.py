@@ -139,3 +139,77 @@ def test_rebuild_sends_the_checked_documents_and_nothing_else():
     assert sorted(rebuilt.namelist()) == ["posture_domains.json", "posture_gpos.json", "posture_groups.json",
                                           "posture_users.json"]  # fmt: skip
     assert json.loads(rebuilt.read("posture_users.json")) == collection.documents["users"]
+
+
+# ── review of 0de173f: BloodHound's reader is lenient (Go: any letter case), trusts rename nodes ──
+def _with_users(users, domains_extra=None):
+    collection = _collection("corp.example", users=users)
+    if not domains_extra:
+        return collection
+    members = {
+        n: zipfile.ZipFile(io.BytesIO(collection)).read(n) for n in zipfile.ZipFile(io.BytesIO(collection)).namelist()
+    }
+    domain = json.loads(members["20261116120000_domains.json"])
+    domain["data"][0].update(domains_extra)
+    members["20261116120000_domains.json"] = json.dumps(domain).encode()
+    return _zip(members)
+
+
+class TestLenientReader:
+    @pytest.mark.parametrize("user", [
+        # review HIGH 1: only "properties" (Go reads it as Properties), naming domain B
+        {"ObjectIdentifier": f"{SID}-1105", "properties": {"domain": "B.LOCAL", "unconstraineddelegation": True}},
+        {"ObjectIdentifier": f"{SID}-1105"},  # no Properties at all
+        {"ObjectIdentifier": f"{SID}-1105", "Properties": {}, "domainSid": OTHER_SID},  # DomainSID respelt
+        {"objectIdentifier": f"{SID}-1105", "Properties": {}},
+    ])  # fmt: skip
+    def test_a_checked_field_in_another_spelling_or_missing_is_refused(self, user):
+        with pytest.raises(CollectionRefused, match="users file holds objects of another domain"):
+            parse_collection(_with_users([user]), "corp.example")
+
+    @pytest.mark.parametrize(("trusts", "reason"), [
+        ([{"TargetDomainSid": "not-a-sid", "TargetDomainName": "B.LOCAL"}], "names no plain domain"),
+        ([{"TargetDomainSid": OTHER_SID, "TargetDomainName": "B LOCAL"}], "names no plain domain"),
+        ([{"TargetDomainSid": SID, "TargetDomainName": "B.LOCAL"}], "the collected domain itself"),
+        ([{"TargetDomainSid": OTHER_SID, "TargetDomainName": "CORP.EXAMPLE"}], "the collected domain itself"),
+        ([{"targetdomainsid": OTHER_SID, "TargetDomainName": "B.LOCAL"}], "not SharpHound's shape"),
+        ("not a list", "not SharpHound's shape"),
+    ])  # fmt: skip
+    def test_a_trust_that_is_not_plain_is_refused(self, trusts, reason):
+        with pytest.raises(CollectionRefused, match=reason):
+            parse_collection(_with_users(None, {"Trusts": trusts}), "corp.example")
+
+    def test_a_trust_that_would_rename_a_held_domain_is_refused(self):
+        trust = {"Trusts": [{"TargetDomainSid": OTHER_SID, "TargetDomainName": "EVIL.LOCAL"}]}
+        collection = parse_collection(_with_users(None, trust), "corp.example")
+        assert collection.trusts == [(OTHER_SID, "EVIL.LOCAL")]
+        with pytest.raises(CollectionRefused, match="rename a domain BloodHound holds"):
+            check_against_graph(_Graph(domains=[("B.LOCAL", OTHER_SID)]), collection)
+        check_against_graph(_Graph(domains=[("EVIL.LOCAL", OTHER_SID)]), collection)  # its own name: fine
+
+    def test_nan_is_refused(self):
+        collection = _collection("corp.example")
+        members = {
+            n: zipfile.ZipFile(io.BytesIO(collection)).read(n)
+            for n in zipfile.ZipFile(io.BytesIO(collection)).namelist()
+        }
+        members["20261116120000_users.json"] = (
+            b'{"data": [{"ObjectIdentifier": "%s-1105", "Properties": {"x": NaN}}], "meta": {"type": "users"}}'
+            % SID.encode()
+        )
+        with pytest.raises(CollectionRefused, match="NaN"):
+            parse_collection(_zip(members), "corp.example")
+
+
+class TestBindingSeesStubs:
+    def test_a_domain_known_only_through_a_trust_binds_its_sid_too(self):
+        graph = _Graph(domains=[("CORP.EXAMPLE", OTHER_SID)])
+        check_against_graph(_Graph(), parse_collection(_collection("corp.example"), "corp.example"))
+        with pytest.raises(CollectionRefused, match="not the one BloodHound holds"):
+            check_against_graph(graph, parse_collection(_collection("corp.example"), "corp.example"))
+        assert "collected" not in graph.queries[0], "stubs count: no collected filter"
+
+    def test_a_guid_held_as_a_reference_only_counts_as_another_domain_s(self):
+        graph = _Graph()
+        check_against_graph(graph, parse_collection(_collection("corp.example"), "corp.example"))
+        assert any("coalesce(n.domain, '')" in q for q in graph.queries)

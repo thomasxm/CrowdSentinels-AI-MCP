@@ -268,8 +268,10 @@ For your own questions, `crowdsentinel posture bloodhound query "<cypher>"` (MCP
 a query before it reaches BloodHound unless it:
 - starts with `MATCH`;
 - is a single statement with no comments;
-- has no write or procedure keyword outside its string literals;
-- ends with `LIMIT n`, where n is at most 1000.
+- has no write or procedure keyword, `UNION`, or namespaced function (`apoc.…`, `db.…`) outside
+  its string literals;
+- ends with `LIMIT n`, where n is at most 1000 rows. A row can still hold a collection; BloodHound's
+  reply is capped at 32 MiB.
 
 Results are graph data, kept to printable text and capped. Each call is recorded in the ledger by
 the query's SHA-256.

@@ -23,6 +23,7 @@ class TestPolicy:
         "MATCH (n:Base) WHERE n.name = 'CREATE ME; DROP // x' RETURN n LIMIT 5",  # data, not keywords
         "MATCH (n:Base) WHERE n.description STARTS WITH 'x' RETURN n LIMIT 5",  # STARTS is not START
         "match (n:User)\n  return n limit 3",
+        "MATCH (n:Base) WHERE toUpper(n.name) CONTAINS 'APOC.X(' RETURN n LIMIT 1",  # a literal, data
     ])  # fmt: skip
     def test_read_only_queries_pass(self, query):
         assert check_query(query) == query.strip()
@@ -40,6 +41,10 @@ class TestPolicy:
         ("MATCH (n) RETURN n // comment\n LIMIT 1", "one statement, no comments"),
         ("MATCH (n) /* x */ RETURN n LIMIT 1", "no comments"),
         ("RETURN 1 LIMIT 1", "starts with MATCH"),
+        ("MATCH (n) INSERT (m:X) RETURN n LIMIT 1", "INSERT is not read-only"),
+        ("MATCH (n) RETURN n UNION ALL MATCH (m) RETURN m LIMIT 1", "UNION is not read-only"),
+        ("MATCH (n) RETURN apoc.cypher.runFirstColumnMany('x', {}) LIMIT 1", "namespaced functions"),
+        ("MATCH (n) WHERE db . labels() IS NOT NULL RETURN n LIMIT 1", "namespaced functions"),
         ("CALL db.labels() YIELD label RETURN label LIMIT 5", "starts with MATCH"),
         ("MATCH (n) WHERE n.name = 'open RETURN n LIMIT 1", "unterminated"),
         ("MATCH (n:`Base) RETURN n LIMIT 1", "unterminated"),
@@ -106,6 +111,19 @@ class TestAsk:
         entry = json.loads(ctx.home.ledger_file.read_text().splitlines()[-1])
         assert entry["action"] == "bloodhound_query" and entry["detail"]["nodes"] == 1
         assert "MATCH" not in json.dumps(entry), "the ledger keeps the query's digest, not the query"
+
+    def test_a_failure_before_bloodhound_is_ledgered_as_failed(self, ask, monkeypatch):
+        from src.posture.service import ServiceContext
+
+        def broken(ctx, use, **_):
+            raise OSError("config unreadable")
+
+        monkeypatch.setattr(bloodhound, "client", broken)
+        ctx = ServiceContext.from_env()
+        with pytest.raises(OSError):
+            bloodhound_query.query(ctx, "MATCH (n:Domain) RETURN n LIMIT 1", "t")
+        entry = json.loads(ctx.home.ledger_file.read_text().splitlines()[-1])
+        assert entry["detail"]["outcome"] == "failed: OSError"
 
     def test_no_result_is_empty(self, ask):
         result, _ = ask(_Api(status=404), bloodhound_query.query, "MATCH (n:Domain) RETURN n LIMIT 1", "t")

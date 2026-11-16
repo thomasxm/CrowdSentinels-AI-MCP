@@ -3,8 +3,9 @@ the owner chose these over mounting the community bloodhound_mcp, whose third-pa
 hold the token). Through posture's role-checked client with the Read-Only token only.
 
 Posture's own policy in front of BloodHound's (a Read-Only user; Cypher mutations off by default):
-a query starts with MATCH, holds one statement, no comment and no write or procedure keyword
-outside its string literals, and ends with a LIMIT of at most MAX_LIMIT. Names for a lookup are
+a query starts with MATCH, holds one statement (no UNION), no comment, no write or procedure
+keyword and no namespaced function outside its string literals, and ends with a LIMIT of at most
+MAX_LIMIT rows (a row may still hold a collection; BloodHound's reply is capped at 32 MiB). Names for a lookup are
 checked before they reach a query. Results are graph data, the directory's own content: labels
 and properties kept to printable text, capped, never instructions. Every call is in the ledger
 (the query's SHA-256, not the query).
@@ -28,10 +29,12 @@ MAX_RESULT_CHARS = 256 * 1024
 MAX_PROPERTIES = 60
 _LITERAL = re.compile(r"'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\"|`[^`]*`")
 _WRITE = re.compile(
-    r"\b(CREATE|MERGE|SET|DELETE|DETACH|REMOVE|DROP|CALL|LOAD|FOREACH|USE|GRANT|DENY|REVOKE|ALTER|START|STOP|"
-    r"TERMINATE|SHOW)\b",
+    r"\b(CREATE|INSERT|MERGE|SET|DELETE|DETACH|REMOVE|DROP|CALL|LOAD|FOREACH|USE|GRANT|DENY|REVOKE|ALTER|START|"
+    r"STOP|TERMINATE|SHOW|UNION)\b",
     re.IGNORECASE,
 )
+# a namespaced function (apoc.*, db.*, gds.*): procedures and plugins can write or reach out
+_NAMESPACED = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]*\s*\.\s*[A-Za-z_][A-Za-z0-9_.]*\s*\(")
 _START = re.compile(r"(OPTIONAL\s+)?MATCH\b", re.IGNORECASE)
 _LIMIT = re.compile(r"\bLIMIT\s+([0-9]{1,7})\s*$", re.IGNORECASE)
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._@$-]{0,127}")
@@ -56,6 +59,8 @@ def check_query(query: str) -> str:
     word = _WRITE.search(bare)
     if word:
         raise QueryRefused(f"query: {word.group(1).upper()} is not read-only: posture asks BloodHound questions only")
+    if _NAMESPACED.search(bare):
+        raise QueryRefused("query: no namespaced functions (apoc., db., ...): plain Cypher only")
     limit = _LIMIT.search(bare)
     if not limit or not 0 < int(limit.group(1)) <= MAX_LIMIT:
         raise QueryRefused(f"query: it ends with LIMIT n, n at most {MAX_LIMIT}")
@@ -117,6 +122,9 @@ def _ask(ctx: ServiceContext, query: str, properties: bool, actor: str, what: st
                 raise
     except bloodhound.BloodHoundError as exc:
         outcome = f"failed: HTTP {exc.status}" if exc.status else "failed"
+        raise
+    except Exception as exc:  # a configuration or other failure: never ledgered as answered
+        outcome = f"failed: {type(exc).__name__}"
         raise
     finally:
         detail = {"what": what, "query_sha256": digest, "outcome": outcome, "nodes": len(result["nodes"]),
