@@ -79,21 +79,31 @@ class PythonEnvStep(Step):
             return ()
         more = f" and {len(drift) - SHOWN_DRIFT} more" if len(drift) > SHOWN_DRIFT else ""
         detail = f"{len(drift)} distribution(s) differ from the release lock: {', '.join(drift[:SHOWN_DRIFT])}{more}"
+        if ctx.settings.bundle is not None:
+            return (Change("sync", str(ctx.settings.bundle), detail + " (pip install from the bundle's wheels)"),)
         root = checkout_root()
         if root is not None and ctx.which("uv"):
             return (Change("sync", str(root), detail + " (uv sync --frozen)"),)
         manual = f"{detail}; reinstall with ./setup.sh --only posture"
         return (Change("sync", sys.prefix, manual, manual=True),)
 
-    def apply(self, ctx: SetupContext, changes: tuple[Change, ...]) -> None:
+    def _argv(self, ctx: SetupContext, change: Change) -> list[str]:
+        bundle = ctx.settings.bundle
+        if bundle is not None:  # verified before setup started; no index, every wheel by its locked hash
+            return [sys.executable, "-m", "pip", "install", "--no-index", "--find-links", str(bundle / "wheels"),
+                    "--require-hashes", "-r", str(bundle / REQUIREMENTS.name)]  # fmt: skip
         uv = ctx.which("uv")
         if uv is None:
             raise StepError("uv not found")
+        return [uv, "sync", "--frozen", "--inexact", "--no-dev", "--extra", "posture", "--project", change.target]
+
+    def apply(self, ctx: SetupContext, changes: tuple[Change, ...]) -> None:
         for change in changes:
-            argv = [uv, "sync", "--frozen", "--inexact", "--no-dev", "--extra", "posture", "--project", change.target]
+            argv = self._argv(ctx, change)
             result = ctx.run(argv, timeout=900)
             if result.returncode != 0:
-                raise StepError(f"uv sync failed: {(result.stderr or result.stdout).strip()[-300:]}")
+                tool = "pip install" if ctx.settings.bundle is not None else "uv sync"
+                raise StepError(f"{tool} failed: {(result.stderr or result.stdout).strip()[-300:]}")
 
     def describe(self, ctx: SetupContext) -> str:
         count = len(pinned_requirements(REQUIREMENTS.read_text()))

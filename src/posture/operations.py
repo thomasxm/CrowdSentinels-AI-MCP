@@ -15,7 +15,9 @@ from typing import Any
 from src.posture.errors import PostureError
 from src.posture.service import ServiceContext
 
-KINDS = ("check_access", "tools_install", "data_refresh", "sbom_rematch", "network_discover", "findings_sync")
+KINDS = ("check_access", "tools_install", "data_refresh", "sbom_rematch", "network_discover", "findings_sync",
+         "bundle_build")  # fmt: skip
+PLATFORMS = ("linux-x86_64", "linux-aarch64")
 PARTS = ("databases", "feeds")
 SCANNERS = ("trivy", "grype")
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._@-]{0,127}")
@@ -68,6 +70,13 @@ def validate(kind: str, request: dict[str, Any]) -> dict[str, Any]:
         return {"hosts": _names(request.get("hosts"), "hosts"), "scanners": scanners}
     if kind == "findings_sync":
         return {"full": bool(request.get("full"))}
+    if kind == "bundle_build":
+        name, platform, python = (str(request.get(k) or "") for k in ("name", "platform", "python"))
+        if not _NAME.fullmatch(name) or ".." in name:
+            raise OperationError("name: the bundle's name under <posture home>/bundles/")
+        if platform not in PLATFORMS or not re.fullmatch(r"3\.1[0-9]", python):
+            raise OperationError("platform: linux-x86_64 or linux-aarch64; python: e.g. 3.13")
+        return {"name": name, "platform": platform, "python": python}
     return {}
 
 
@@ -97,4 +106,9 @@ def run(ctx: ServiceContext, kind: str, request: dict[str, Any], actor: str) -> 
         from src.posture.discovery import discover
 
         return discover(ctx, actor)
+    if kind == "bundle_build":
+        from src.posture import bundle
+
+        target = bundle.home_bundle(ctx, checked["name"])
+        return bundle.build(ctx, target, checked["platform"], checked["python"])
     return service.findings_sync(ctx, actor, full=checked["full"])

@@ -786,6 +786,8 @@ class TestRegisterTools:
             "posture_sbom_rematch",
             "posture_network_discover",
             "posture_findings_sync",
+            "posture_bundle_build",
+            "posture_bundle_verify",
             "posture_setup_check",
             "posture_approval_cancel",
             "posture_approval_requests",

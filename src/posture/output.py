@@ -360,7 +360,10 @@ def _rematch_summary(data: dict[str, Any]) -> str:
 
 
 def _jobs_table(data: dict[str, Any]) -> str:
-    rows = [(j["job_id"], j["status"], j["selector"], j["actor"], j.get("finished_at") or "") for j in data["jobs"]]
+    rows = [
+        (j["job_id"], j["status"], j.get("selector") or "-", j["actor"], j.get("finished_at") or "")
+        for j in data["jobs"]
+    ]
     return _table(("JOB", "STATUS", "SELECTOR", "ACTOR", "FINISHED"), rows) if rows else "No jobs."
 
 
@@ -374,8 +377,9 @@ def _jobs_summary(data: dict[str, Any]) -> str:
 def _job_lines(data: dict[str, Any]) -> list[tuple[str, object]]:
     rows: list[tuple[str, object]] = [
         ("job", data["job_id"]),
+        ("kind", data.get("kind") or "scan"),
         ("status", data["status"]),
-        ("selector", data["selector"]),
+        ("selector", data.get("selector") or "-"),
         ("hosts", ", ".join(data.get("hosts") or [])),
         ("actor", data["actor"]),
         ("queued_at", data.get("queued_at") or ""),
@@ -384,8 +388,15 @@ def _job_lines(data: dict[str, Any]) -> list[tuple[str, object]]:
     if data.get("error"):
         rows.append(("error", data["error"]))
     result = data.get("result") or {}
-    for row in result.get("results", []):
-        rows.append((f"host {row['host']}", f"{row['status']} {_scan_counts(row)} {row.get('detail') or ''}".strip()))
+    for row in result.get("results", []) if isinstance(result, dict) else []:
+        if isinstance(row, dict) and "host" in row and "status" in row:  # a scan's row
+            rows.append(
+                (f"host {row['host']}", f"{row['status']} {_scan_counts(row)} {row.get('detail') or ''}".strip())
+            )
+        elif isinstance(row, dict) and "tool" in row:  # a tool install's row
+            rows.append((f"tool {row['tool']}", f"{row.get('version', '')} {row.get('result', '')}".strip()))
+    if data.get("kind") == "bundle_build" and isinstance(result, dict) and "bundle" in result:
+        rows += [("bundle", result["bundle"]), ("files", result["files"]), ("signed", result["signed"])]
     return rows
 
 
@@ -395,8 +406,11 @@ def _job_table(data: dict[str, Any]) -> str:
 
 def _job_summary(data: dict[str, Any]) -> str:
     result = data.get("result") or {}
-    scanned = sum(1 for r in result.get("results", []) if r["status"] == "scanned")
-    tail = f"; {scanned} of {len(data.get('hosts') or [])} host(s) scanned" if result else ""
+    rows = [r for r in result.get("results", []) if isinstance(r, dict)] if isinstance(result, dict) else []
+    scanned = sum(1 for r in rows if r.get("status") == "scanned")  # a scan's rows; other jobs' rows differ
+    tail = f"; {scanned} of {len(data['hosts'])} host(s) scanned" if result and data.get("hosts") else ""
+    if data.get("kind") == "bundle_build" and "bundle" in result:
+        tail = f"; {_bundle_summary('build', result)}"
     return f"job {data['job_id']}: {data['status']}{tail}" + (f" ({data['error']})" if data.get("error") else "")
 
 
@@ -657,6 +671,16 @@ def setup_diffs(data: dict[str, Any]) -> str:
     return "\n".join(diffs) if diffs else "(no file diffs)"
 
 
+def _bundle_summary(step: str, data: dict[str, Any]) -> str:
+    if step == "build":
+        return (f"Bundle built: {data['bundle']} ({data['files']} files, {data['bytes'] / 1e6:.0f} MB, "
+                f"{data['platform']}, Python {data['python']}), unsigned: sign it with `crowdsentinel posture bundle sign`")  # fmt: skip
+    if step == "sign":
+        return f"Bundle signed: {data['bundle']} ({data['signature']})"
+    return (f"Bundle verified: {data['bundle']}, signed by {data['signed_by']}, {data['files']} files as listed, "
+            f"posture {data['posture_version']} for {data['platform']}, Python {data['python']} (built {data['created']})")  # fmt: skip
+
+
 _RENDERERS: dict[str, dict[str, Renderer]] = {
     "doctor": {"table": _doctor_table, "summary": _doctor_summary},
     "scope": {"table": _scope_table, "summary": _scope_summary},
@@ -681,6 +705,15 @@ _RENDERERS: dict[str, dict[str, Renderer]] = {
     "tools": {"table": _tools_table, "summary": _tools_summary},
     "tools_install": {"table": _install_table, "summary": _install_summary},
     "setup": {"table": _setup_table, "summary": _setup_summary},
+    "bundle_build": {
+        "table": lambda d: _key_values(tuple(d.items())),
+        "summary": lambda d: _bundle_summary("build", d),
+    },
+    "bundle_sign": {"table": lambda d: _key_values(tuple(d.items())), "summary": lambda d: _bundle_summary("sign", d)},
+    "bundle_verify": {
+        "table": lambda d: _key_values(tuple(d.items())),
+        "summary": lambda d: _bundle_summary("verify", d),
+    },
 }
 
 

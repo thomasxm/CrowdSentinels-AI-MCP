@@ -372,3 +372,43 @@ def test_expired_prepares_are_pruned_and_pending_ones_capped(ctx, monkeypatch):
     monkeypatch.setattr(jobs, "MAX_PENDING", 1)
     with pytest.raises(jobs.JobError, match="prepared scans are waiting"):
         jobs.prepare(ctx, "group:linux", "tester")
+
+
+@pytest.mark.parametrize(
+    ("kind", "result", "table", "summary"),
+    [
+        # a tool install's rows carry `tool` and `result`, not a scan's `host` and `status`
+        (
+            "tools_install",
+            {
+                "platform": "linux-x86_64",
+                "results": [{"tool": "trivy", "version": "0.58.1", "result": "installed", "detail": "", "path": None}],
+            },  # fmt: skip
+            "tool trivy",
+            "job j1: finished",
+        ),
+        (
+            "bundle_build",
+            {
+                "bundle": "/b/x",
+                "files": 83,
+                "bytes": 2e8,
+                "platform": "linux-x86_64",
+                "python": "3.13",
+                "signed": False,
+            },  # fmt: skip
+            "bundle",
+            "Bundle built: /b/x",
+        ),
+        ("findings_sync", {"sent": 3}, "findings_sync", "job j1: finished"),
+    ],
+)
+def test_every_kind_of_job_renders(kind, result, table, summary):
+    from src.posture.output import render
+
+    job = {"job_id": "j1", "kind": kind, "status": "finished", "actor": "a", "queued_at": "", "hosts": [],
+           "selector": None, "result": result}  # fmt: skip
+    assert table in render("job", job, "table")
+    rendered = render("job", job, "summary")
+    assert summary in rendered and "host(s) scanned" not in rendered
+    assert " - " in render("jobs", {"jobs": [job]}, "table")

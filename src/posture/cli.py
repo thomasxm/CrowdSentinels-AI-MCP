@@ -31,7 +31,7 @@ def register(subparsers: Any, output_parent: argparse.ArgumentParser) -> None:
     commands = posture.add_subparsers(
         dest="posture_command",
         metavar="{setup,doctor,scope,inventory,check-access,scan,sbom,data,jobs,leads,holds,findings,token,network,"
-        "remediate,approvals,upstream,bloodhound,tools}",
+        "remediate,approvals,upstream,bloodhound,bundle,tools}",
     )
 
     _register_setup(commands, output_parent)
@@ -105,6 +105,9 @@ def register(subparsers: Any, output_parent: argparse.ArgumentParser) -> None:
     from src.posture import cli_bloodhound
 
     cli_bloodhound.register(commands, output_parent)
+    from src.posture import cli_bundle
+
+    cli_bundle.register(commands, output_parent)
 
     tools = commands.add_parser("tools", help="Pinned, hash-verified scanner binaries (tool store)")
     tools.set_defaults(func=_print_help(tools))
@@ -154,6 +157,8 @@ def _register_setup(commands: Any, output_parent: argparse.ArgumentParser) -> No
         "when the host already matches. Secrets are never read from the answers file.",
     )
     setup.add_argument("--answers", type=Path, metavar="FILE", help="answers file (setup.answers.yaml)")
+    setup.add_argument("--bundle", type=Path, metavar="DIR", help="install offline from this signed bundle")
+    setup.add_argument("--bundle-pubkey", type=Path, metavar="FILE", help="the public key the bundle was signed with")
     setup.add_argument("--mode", choices=["user", "system"], help="user (default): per-user install, no root")
     setup.add_argument(
         "--non-interactive", action="store_true", help="never prompt (setup asks nothing; accepted for setup.sh)"
@@ -681,6 +686,25 @@ def _cmd_findings_show(args: argparse.Namespace) -> int:
     return _run(args, "finding", lambda svc, ctx: svc.findings_show(ctx, args.fingerprint), lambda _data: True)
 
 
+def _with_bundle(settings: Any, args: argparse.Namespace) -> Any:
+    """Settings that install from a signed offline bundle, verified here before any step runs:
+    its wheels for the Python environment, its mirror/ as tool_store.local_mirror."""
+    from dataclasses import replace
+
+    from src.posture import bundle
+    from src.version import __version__
+
+    if args.bundle is None or args.bundle_pubkey is None or args.uninstall:
+        raise bundle.BundleError("--bundle DIR and --bundle-pubkey FILE go together, and not with --uninstall")
+    path = args.bundle.resolve()
+    verified = bundle.verify(path, bundle.keys_from(args.bundle_pubkey, ()))
+    if verified["posture_version"] != __version__:
+        raise bundle.BundleError(f"this bundle is posture {verified['posture_version']}, this is {__version__}: "
+                                 "install it with the bundle's setup.sh")  # fmt: skip
+    override = (("tool_store", "local_mirror"), str(path / "mirror"))
+    return replace(settings, bundle=path, config_overrides=(*settings.config_overrides, override))
+
+
 def _cmd_setup(args: argparse.Namespace) -> int:
     refused = _administrator_only("setup")
     if refused is not None:
@@ -704,6 +728,8 @@ def _cmd_setup(args: argparse.Namespace) -> int:
         answers = load_answers(args.answers, content) if args.answers else None
         answers_dir = None if from_stdin or not args.answers else args.answers.resolve().parent
         settings = resolve_settings(answers, answers_dir=answers_dir, mode_flag=args.mode, purge=args.purge)
+        if args.bundle is not None or args.bundle_pubkey is not None:
+            settings = _with_bundle(settings, args)
         ctx = engine.SetupContext.create(
             settings, check=args.check, actor=actor, uninstall=args.uninstall, lock_request=args.lock_request
         )

@@ -21,8 +21,9 @@ from src.posture.config.models import ToolStoreConfig
 from src.posture.errors import ToolStoreError
 from src.posture.home import PostureHome, ensure_private_dir
 from src.posture.tooling import ansible_tool, path_with_posture_first
+from src.posture.toolstore import sources
 from src.posture.toolstore.lockfile import Collection
-from src.shared.download import DownloadError, download
+from src.shared.download import DownloadError
 
 INSTALL_TIMEOUT = 300
 _SHIPPED_BY_GALAXY = frozenset({"MANIFEST.json", "FILES.json"})
@@ -126,9 +127,8 @@ def collection_problem(home: PostureHome, name: str, pinned: Collection) -> str 
 
 
 def _source_url(name: str, pinned: Collection, settings: ToolStoreConfig) -> str:
-    if settings.mirror:
-        return f"{settings.mirror}/collections/{name}/{pinned.version}/{pinned.filename}"
-    return pinned.url
+    relative = f"collections/{name}/{pinned.version}/{pinned.filename}"
+    return sources.location(settings.local_mirror, settings.mirror, relative, pinned.url)
 
 
 def fetch(home: PostureHome, name: str, pinned: Collection, settings: ToolStoreConfig) -> Path:
@@ -140,7 +140,7 @@ def fetch(home: PostureHome, name: str, pinned: Collection, settings: ToolStoreC
     part = target.with_name(target.name + ".part")
     part.unlink(missing_ok=True)  # left by a killed run
     try:
-        result = download(
+        result = sources.fetch(
             _source_url(name, pinned, settings),
             part,
             max_bytes=settings.max_download_mb * 1024 * 1024,

@@ -73,6 +73,23 @@ def register_operation_tools(mcp: FastMCP, ctx: ServiceContext) -> None:  # noqa
         HardeningKitty lists, Lynis, ...): version, licence, and installed, missing or tampered."""
         return _guarded(lambda: service.tools_status(ctx))
 
+    @mcp.tool(name="posture_bundle_build", annotations=LOCAL_STATE, tags=TAGS)
+    def posture_bundle_build(name: str, platform: str = "linux-x86_64", python: str = "3.13") -> dict[str, Any]:
+        """Queue building an unsigned offline bundle under `<posture home>/bundles/<name>`: every
+        locked wheel (for `python` on `platform`), posture's own wheel, the pinned scanners,
+        content packs and collections, each checked against the lockfile, and a manifest of
+        every file's SHA-256. A person signs it (`crowdsentinel posture bundle sign`); then it can
+        be carried to a controller with no internet."""
+        return _guarded(lambda: _queue(ctx, "bundle_build", name=name, platform=platform, python=python))
+
+    @mcp.tool(name="posture_bundle_verify", annotations=LOCAL_READ, tags=TAGS)
+    def posture_bundle_verify(name: str) -> dict[str, Any]:
+        """Check the bundle `<posture home>/bundles/<name>`: signed by one of posture.yaml's approver
+        keys, every file as its manifest says, nothing missing, unlisted or linked."""
+        from src.posture import bundle
+
+        return _guarded(lambda: bundle.verify_with_approvers(ctx, bundle.home_bundle(ctx, name)))
+
     @mcp.tool(name="posture_tools_install", annotations=LOCAL_STATE, tags=TAGS)
     def posture_tools_install(tools: list[str]) -> dict[str, Any]:
         """Install pinned tools or content packs by name (from `posture_tools_list`): downloaded

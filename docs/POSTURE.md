@@ -82,6 +82,46 @@ dependencies build from source and need `libkrb5-dev` and a compiler.
 Posture keeps its state in `~/.crowdsentinel/posture` (or `$CROWDSENTINEL_POSTURE_HOME`) in user
 mode, and under `/var/lib/crowdsentinel/posture` in system mode.
 
+## Offline controllers: a signed bundle
+
+A controller with no internet installs from a bundle built on a connected host and signed with
+the organisation's SSH key:
+
+```bash
+# On a connected host, from a checkout:
+crowdsentinel posture bundle build --dir posture-bundle      # wheels, scanners, content packs, collections
+crowdsentinel posture bundle sign posture-bundle --key ~/.ssh/org_ed25519
+crowdsentinel posture bundle verify posture-bundle --pubkey ~/.ssh/org_ed25519.pub
+
+# On the offline controller, before running anything in it (OpenSSH and coreutils only):
+printf 'org namespaces="crowdsentinel-posture-bundle" %s\n' "$(cat org.pub)" > allowed_signers
+ssh-keygen -Y verify -f allowed_signers -I org -n crowdsentinel-posture-bundle \
+  -s posture-bundle/SHA256SUMS.sig < posture-bundle/SHA256SUMS
+(cd posture-bundle && sha256sum --strict -c SHA256SUMS)
+sh posture-bundle/setup.sh --bundle-pubkey org.pub          # then any `posture setup` options
+```
+
+- `build` takes `--platform` (`linux-x86_64`, the default, or `linux-aarch64`) and `--python` (the
+  offline controller's Python, default 3.13). Every scanner, content pack and collection is checked
+  against the lockfile as it is fetched, from `tool_store.mirror` or `local_mirror` when set.
+  Posture's own wheel is built from the checkout.
+- `SHA256SUMS` lists every file in the bundle, `manifest.json` and `setup.sh` included, and is
+  the file that is signed, so the offline host can check the bundle before posture is installed.
+- `setup.sh` creates a virtual environment (`POSTURE_VENV`, default
+  `~/.local/share/crowdsentinel-posture/venv`) and installs every wheel by its locked hash, with no
+  package index. It then runs `posture bundle verify`, which also refuses unlisted files, links and
+  paths outside the bundle, and finally `posture setup --bundle DIR --bundle-pubkey FILE`.
+- `setup --bundle` verifies the bundle again before any step runs, and refuses a bundle built for
+  another posture release. It sets `tool_store.local_mirror` to the bundle's `mirror/`, so
+  scanners, content packs and collections come from the bundle, including later
+  `posture tools install` runs. Keep the bundle where it is, or point `local_mirror` at a copy.
+- A bundle does not yet carry vulnerability data or the execution-environment image. The data step
+  is skipped; point `data_sources` at your mirrors, then run `posture data refresh`. Without
+  podman, playbooks run in posture's own process.
+- From an MCP client: `posture_bundle_build` queues a build under `<posture home>/bundles/<name>`,
+  and `posture_bundle_verify` checks one against `remediation.approver_keys`. Signing is a person's
+  step, as approving is: there is no signing tool.
+
 ## A first run
 
 ```bash

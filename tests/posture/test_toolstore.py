@@ -634,3 +634,37 @@ def test_an_install_leaves_no_staging_behind(tmp_path, mirror):
     store = _store(tmp_path, _lock("scanner-a", "scanner-a.tar.gz", sha), mirror)
     store.install("scanner-a", PLATFORM)
     assert not (tmp_path / "home" / "tool-store" / ".staging").exists()
+
+
+class TestLocalMirror:
+    """tool_store.local_mirror: a directory in the mirror layout (an offline bundle's mirror/)."""
+
+    def test_installs_from_a_local_mirror_with_no_request(self, tmp_path, mirror):
+        sha = _publish(mirror, "scanner", "1.2.3", "scanner.tar.gz", _tarball({"scanner": BINARY}))
+        store = ToolStore(PostureHome(tmp_path / "home"), _lock("scanner", "scanner.tar.gz", sha),
+                          ToolStoreConfig(mirror=mirror.url, local_mirror=str(mirror.root)))  # fmt: skip
+        outcome, installed = store.install("scanner", PLATFORM)
+        assert outcome == "installed" and installed.path.read_bytes() == BINARY
+        assert mirror.requests == []  # the local mirror comes before the HTTP one
+        manifest = json.loads((installed.path.parent / "manifest.json").read_text())
+        assert manifest["source_url"] == str(mirror.root / "scanner" / "1.2.3" / "scanner.tar.gz")
+
+    def test_a_local_artefact_that_is_not_the_lockfile_s_installs_nothing(self, tmp_path, mirror):
+        _publish(mirror, "scanner", "1.2.3", "scanner.tar.gz", _tarball({"scanner": BINARY}))
+        store = ToolStore(PostureHome(tmp_path / "home"), _lock("scanner", "scanner.tar.gz", "0" * 64),
+                          ToolStoreConfig(local_mirror=str(mirror.root)))  # fmt: skip
+        with pytest.raises(ToolStoreError, match="sha256 mismatch"):
+            store.install("scanner", PLATFORM)
+        assert store.status()[0].state != "installed"
+
+    def test_a_missing_local_artefact_says_so(self, tmp_path):
+        (tmp_path / "empty").mkdir()
+        store = ToolStore(PostureHome(tmp_path / "home"), _lock("scanner", "scanner.tar.gz", "0" * 64),
+                          ToolStoreConfig(local_mirror=str(tmp_path / "empty")))  # fmt: skip
+        with pytest.raises(ToolStoreError, match="not in the local mirror"):
+            store.install("scanner", PLATFORM)
+
+    @pytest.mark.parametrize("value", ["relative/dir", "/a/../b", "/a\x00b"])
+    def test_local_mirror_is_an_absolute_path(self, value):
+        with pytest.raises(ValueError, match="absolute directory path"):
+            ToolStoreConfig(local_mirror=value)

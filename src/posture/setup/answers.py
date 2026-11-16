@@ -193,6 +193,7 @@ class Settings:
     store_admin_key_file: Path | None = None  # Elasticsearch admin key: setup reads it, nothing stores it
     # files setup imports, as a person signed them (src/posture/gated.py): read instead of the path
     pinned: tuple[tuple[Path, bytes], ...] = ()
+    bundle: Path | None = None  # setup --bundle: a verified offline bundle (its wheels and mirror/)
 
 
 def read_source(settings: Settings, path: Path) -> bytes:

@@ -39,9 +39,10 @@ from typing import Any
 from src.posture.config.models import ToolStoreConfig
 from src.posture.errors import ToolStoreError
 from src.posture.home import PostureHome, ensure_private_dir
+from src.posture.toolstore import sources
 from src.posture.toolstore.archive import extract_member
 from src.posture.toolstore.lockfile import Artifact, Lockfile, Tool
-from src.shared.download import DownloadError, download
+from src.shared.download import DownloadError
 
 MACHINE_PLATFORMS = {
     "x86_64": "linux-x86_64",
@@ -307,13 +308,13 @@ class ToolStore:
         )
 
     def _source_url(self, tool_id: str, tool: Tool, artifact: Artifact) -> str:
-        mirror = self._settings.mirror
-        return f"{mirror}/{tool_id}/{tool.version}/{artifact.filename}" if mirror else artifact.url
+        relative = f"{tool_id}/{tool.version}/{artifact.filename}"
+        return sources.location(self._settings.local_mirror, self._settings.mirror, relative, artifact.url)
 
     def _stage(self, tool_id: str, tool: Tool, artifact: Artifact, platform: str, staging: Path) -> InstalledTool:
-        url = self._source_url(tool_id, tool, artifact)
         try:
-            fetched = download(
+            url = self._source_url(tool_id, tool, artifact)
+            fetched = sources.fetch(
                 url,
                 staging / f"{artifact.filename}.part",
                 max_bytes=self.max_bytes,

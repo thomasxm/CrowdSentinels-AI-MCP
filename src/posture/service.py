@@ -500,6 +500,7 @@ def content_store(ctx: ServiceContext) -> Any:
         settings.timeout_seconds,
         settings.ca_bundle,
         settings.mirror,
+        settings.local_mirror,
     )
 
 

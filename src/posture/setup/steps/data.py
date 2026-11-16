@@ -37,6 +37,9 @@ class DataStep(Step):
         return all(states.get(tool) == "installed" for tool in SCANNER_TOOLS)
 
     def skip_reason(self, ctx: SetupContext) -> str | None:
+        if ctx.settings.bundle is not None:
+            return ("an offline bundle holds no vulnerability data yet: point data_sources at your mirrors, "
+                    "then `crowdsentinel posture data refresh`")  # fmt: skip
         if not self._scanners_ready(ctx):  # the feeds only enrich what the scanners find
             return "the scanners are not installed (tool_store); `crowdsentinel posture data refresh` once they are"
         return None

@@ -286,6 +286,8 @@ class ToolStoreConfig(_Strict):
     checked against the SHA-256 in the packaged lockfile, whichever server delivered it."""
 
     mirror: str | None = None  # base URL laid out as <mirror>/<tool>/<version>/<file>; null = upstream
+    # a directory laid out the same way (a verified offline bundle's mirror/, a file share); before `mirror`
+    local_mirror: str | None = None
     ca_bundle: str | None = None  # extra CA bundle for TLS-intercepting proxies or internal mirrors
     max_download_mb: int = Field(default=512, ge=1, le=4096)
     timeout_seconds: int = Field(default=300, ge=10, le=3600)
@@ -303,6 +305,15 @@ class ToolStoreConfig(_Strict):
         if parts.query or parts.fragment:
             raise ValueError("mirror URL must be a plain base URL (no query or fragment)")
         return value.rstrip("/")
+
+    @field_validator("local_mirror")
+    @classmethod
+    def _local_mirror(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if not value.startswith("/") or "\x00" in value or "/../" in f"{value}/":
+            raise ValueError("local_mirror must be an absolute directory path")
+        return value.rstrip("/") or "/"
 
 
 class IrBridgeConfig(_Strict):
