@@ -31,6 +31,7 @@ READ_ONLY_TOOLS = {
     "posture_approval_requests",
     "posture_finding_show",
     "posture_ad_guidance",  # AD fixes to review: guidance only, never a change
+    "posture_bloodhound_check",  # the organisation's BloodHound: its version and the tokens' roles
 }
 # posture-local state only (a token, a queued job, the ledger); the scans they start read hosts
 SCAN_TOOLS = {"posture_scan_prepare", "posture_scan_start", "posture_run_cancel", "posture_leads_export"}
@@ -42,7 +43,9 @@ OPERATION_TOOLS = {"posture_check_access", "posture_tools_install", "posture_dat
 GATED_TOOLS = {"posture_scope_import_request", "posture_scope_import", "posture_hold_ack_request", "posture_hold_ack",
                "posture_token_create_request", "posture_token_create", "posture_token_revoke",
                "posture_setup_apply_request", "posture_setup_apply", "posture_approval_cancel"}  # fmt: skip
-EXPECTED_TOOLS = READ_ONLY_TOOLS | SCAN_TOOLS | OPERATION_TOOLS | GATED_TOOLS
+# reads the organisation's BloodHound (Read-Only token) and files findings in posture's store; no host
+BLOODHOUND_TOOLS = {"posture_bloodhound_assess"}
+EXPECTED_TOOLS = READ_ONLY_TOOLS | SCAN_TOOLS | OPERATION_TOOLS | GATED_TOOLS | BLOODHOUND_TOOLS
 
 
 def _payload(content) -> dict:
