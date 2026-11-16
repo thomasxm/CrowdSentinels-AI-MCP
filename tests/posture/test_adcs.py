@@ -299,3 +299,14 @@ def test_the_collector_writes_the_unreadable_flag_the_parser_reads():
 
     playbook = Path(adcs.__file__).parent.parent / "ansible" / "playbooks" / "collect_windows_ad.yml"
     assert f"{adcs.UNREADABLE} = -not $templatesVisible" in playbook.read_text()
+
+
+def test_an_enrollment_services_container_the_scan_account_cannot_see_is_an_error_not_no_ad_cs():
+    """Every forest has the container, CA or not (an empty one without a CA, checked on a lab DC
+    that never had one): when the collector cannot see it, it answers with an error."""
+    from pathlib import Path
+
+    playbook = (Path(adcs.__file__).parent.parent / "ansible" / "playbooks" / "collect_windows_ad.yml").read_text()
+    assert "$adcs = [ordered]@{ present = $true; error = $true }\n          try {" in playbook
+    assert "present = $false" not in playbook
+    assert adcs.parse({"present": True, "error": True})["partial"] is True

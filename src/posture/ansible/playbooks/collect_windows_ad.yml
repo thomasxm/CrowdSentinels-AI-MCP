@@ -61,8 +61,10 @@
               ForEach-Object { $_['lDAPDisplayName'] })
           # AD CS, read-only: each CA (Enrollment Services) with the templates it publishes, and every
           # certificate template's flags, EKUs and access rules (its DACL, which any domain user may
-          # read). Absent AD CS is "present = false"; a failed read is "error" (the domain is partial).
-          $adcs = [ordered]@{ present = $false }
+          # read). No CA is an empty Enrollment Services container: every forest has it (and the other
+          # Public Key Services containers), CA or not, so one the scan account cannot see is a read
+          # that cannot be trusted, like a failed one: "error" (the domain is partial).
+          $adcs = [ordered]@{ present = $true; error = $true }
           try {
               $pks = 'CN=Public Key Services,CN=Services,' + [string]$rootDse.configurationNamingContext
               if ([adsi]::Exists("LDAP://CN=Enrollment Services,$pks")) {
