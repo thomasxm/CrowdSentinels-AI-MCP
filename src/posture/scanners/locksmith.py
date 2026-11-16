@@ -23,11 +23,13 @@ import hashlib
 import io
 import json
 import re
-from datetime import datetime
+from datetime import datetime, timezone
 from itertools import islice
 from typing import Any
 
 from src.posture.errors import FindingsError
+from src.posture.findings.models import clean_text
+from src.posture.scanners.ad import run_label
 
 SCANNER = "locksmith"
 LAYER = "active_directory"
@@ -76,12 +78,15 @@ def _rows(content: bytes) -> list[dict[str, Any]]:
 def _issue(row: dict[str, Any], domain: str) -> tuple[str, str, str, str] | None:
     """(technique, object name, severity, issue text) for one usable row, else None."""
     values = [row.get(c) for c in REQUIRED]
-    if not all(isinstance(v, str) for v in values):
-        return None  # a short or over-long row
+    if None in row or not all(isinstance(v, str) for v in values):
+        return None  # a short row (missing values) or an over-long one (DictReader's None key)
     forest, technique, name, issue, risk = (v.strip() for v in values)
     if forest.lower() != domain:
-        raise FindingsError(f"locksmith: a row names forest {_printable(forest, 64)!r}, not {domain}: not imported")
+        raise FindingsError(f"locksmith: a row names another forest than {domain}: not imported")
     if not (_TECHNIQUE.fullmatch(technique) and _NAME.fullmatch(name) and risk.lower() in SEVERITY):
+        return None
+    name = clean_text(name)  # as the store keeps it: names it would store alike are one finding here too
+    if not name:
         return None
     return technique, name, SEVERITY[risk.lower()], _printable(issue, 300) or technique
 
@@ -106,11 +111,24 @@ def _merge(issues: list[tuple[str, str, str, str]], domain: str) -> list[dict[st
     return found
 
 
+def parse_observed(text: str | None) -> datetime:
+    """When Locksmith ran, as the person importing says (the CSV holds no time; its file name has
+    the date and a 12-hour time): ISO 8601 with a zone, in UTC."""
+    try:
+        moment = datetime.fromisoformat((text or "").strip().replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise FindingsError("locksmith: --observed-at is when Locksmith ran, e.g. 2026-11-16T13:05:00Z") from exc
+    if moment.tzinfo is None:
+        raise FindingsError("locksmith: --observed-at needs a zone (Z or +01:00): the file name's time is local")
+    return moment.astimezone(timezone.utc)
+
+
 def to_batch(content: bytes, known_domains: frozenset[str], *, domain: str, complete: bool,
              observed: datetime) -> bytes:  # fmt: skip
     """The posture findings batch for one Locksmith CSV (raises FindingsError). `domain`: the
     forest the person says it covers; `complete`: they say it was a full (`-Scans All`) run;
-    `observed`: when Locksmith wrote it (the file's modification time)."""
+    `observed`: when Locksmith ran, as they say (parse_observed). The run id is the domain and
+    the content: the same file imported again under another time is refused by the store."""
     domain = (domain or "").strip().lower()
     if not _DOMAIN.fullmatch(domain):
         raise FindingsError("locksmith: --domain names the forest the report covers (e.g. corp.example)")
@@ -119,10 +137,10 @@ def to_batch(content: bytes, known_domains: frozenset[str], *, domain: str, comp
     rows = _rows(content)
     issues = [_issue(row, domain) for row in rows]
     usable = [i for i in issues if i]
-    stamp = f"{observed:%Y%m%dT%H%M%SZ}-{hashlib.sha256(content).hexdigest()[:12]}"
+    digest = hashlib.sha256(domain.encode() + b"\0" + content).hexdigest()[:16]
     batch = {
         "batch_version": 1,
-        "run_id": f"locksmith-{domain}-{stamp}{'-complete' if complete else ''}",
+        "run_id": f"locksmith-{run_label(domain)}-{digest}{'-complete' if complete else ''}",
         "scanner": {"name": SCANNER, "version": "unknown"},  # a Locksmith CSV carries no version
         "observed_at": observed.isoformat(),
         "coverage": [{"host_id": f"ad:{domain}", "host_name": f"{domain} (Active Directory)", "layer": LAYER,

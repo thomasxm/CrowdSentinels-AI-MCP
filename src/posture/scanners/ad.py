@@ -10,6 +10,7 @@ capped, and a list the host says it cut short makes the domain partial (nothing 
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from dataclasses import dataclass
@@ -214,6 +215,12 @@ def _domain_rules(data: dict[str, Any], now: datetime) -> list[tuple[str, str, s
 
 def host_id(domain: str) -> str:
     return f"ad:{domain}"
+
+
+def run_label(domain: str) -> str:
+    """The domain as part of a run id (at most 128 characters in all): whole up to 60 characters,
+    else cut, with a hash of the whole name so two long domains never share one."""
+    return domain if len(domain) <= 60 else f"{domain[:51]}-{hashlib.sha256(domain.encode()).hexdigest()[:8]}"
 
 
 def _finding(domain: str, rule: str, account: str = "", value: str = "", subject: str = "") -> dict[str, Any]:

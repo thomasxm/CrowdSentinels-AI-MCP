@@ -7,7 +7,6 @@ from __future__ import annotations
 import csv
 import io
 import json
-import os
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -95,9 +94,21 @@ class TestConvert:
         content = _csv(_row("ESC6", "corp-CA")) + b'"corp.example","ESC1"\r\n'
         assert _batch(content)["coverage"][0]["complete"] is False
 
-    def test_a_row_for_another_forest_refuses_the_file(self):
-        with pytest.raises(FindingsError, match="names forest 'other.example'"):
+    def test_a_row_for_another_forest_refuses_the_file_without_echoing_it(self):
+        with pytest.raises(FindingsError, match="another forest than corp.example") as refused:
             _batch(_csv(_row("ESC6", "corp-CA"), _row("ESC8", "x-CA", forest="other.example")))
+        assert "other.example" not in str(refused.value), "the file's content never reaches the caller"
+
+    def test_an_over_long_row_is_unusable(self):
+        content = _csv(_row("ESC6", "corp-CA")) + b'"corp.example","ESC1","T","issue","High","extra"\r\n'
+        batch = _batch(content)
+        assert [f["rule"]["id"] for f in batch["findings"]] == ["locksmith.esc6"]
+        assert batch["coverage"][0]["complete"] is False
+
+    def test_names_the_store_keeps_alike_are_one_finding_at_the_highest_risk(self):
+        batch = _batch(_csv(_row("ESC4", "T", "Low"), _row("ESC4", "T\u200b", "Critical"), _row("ESC4", "\u200b")))
+        assert [(f["package"]["name"], f["rule"]["severity"]) for f in batch["findings"]] == [("T", "critical")]
+        assert batch["coverage"][0]["complete"] is False, "a name of format characters only is unusable"
 
     @pytest.mark.parametrize(("domain", "message"), [
         ("other.example", "no domain the inventory names"),
@@ -129,20 +140,44 @@ class TestConvert:
         title = _batch(_csv(_row("ESC1", "WebServer", issue="line one\nline‮two\x1b[2J")))["findings"][0]["title"]
         assert title == "line one line two [2J"
 
-    def test_complete_and_incomplete_imports_of_one_file_are_different_runs(self):
+    def test_the_run_id_is_the_domain_and_content_not_the_time(self):
         content = _csv(_row("ESC1", "WebServer"))
         assert _batch(content)["run_id"] != _batch(content, complete=False)["run_id"]
-        assert _batch(content)["run_id"].startswith("locksmith-corp.example-20261115T220000Z-")
+        assert _batch(content)["run_id"].startswith("locksmith-corp.example-") and _batch(content)["run_id"].endswith(
+            "-complete"
+        )
+        later = json.loads(locksmith.to_batch(content, DOMAINS, domain="corp.example", complete=True,
+                                              observed=WHEN + timedelta(days=1)))  # fmt: skip
+        assert later["run_id"] == _batch(content)["run_id"], "so the store refuses the same file under another time"
+
+    def test_a_long_domain_still_makes_a_valid_run_id(self):
+        domain = "a" * 40 + "." + "b" * 40 + ".example"
+        batch = json.loads(locksmith.to_batch(b"", frozenset({domain}), domain=domain, complete=False, observed=WHEN))
+        from src.posture.findings.models import parse_batch
+
+        assert len(batch["run_id"]) <= 128 and parse_batch(json.dumps(batch).encode(), "test").run_id
+
+    @pytest.mark.parametrize(("text", "expected"), [
+        ("2026-11-16T13:05:00Z", datetime(2026, 11, 16, 13, 5, tzinfo=timezone.utc)),
+        ("2026-11-16T14:05:00+01:00", datetime(2026, 11, 16, 13, 5, tzinfo=timezone.utc)),
+    ])  # fmt: skip
+    def test_the_observed_time_is_read_with_its_zone(self, text, expected):
+        assert locksmith.parse_observed(text) == expected
+
+    @pytest.mark.parametrize(("text", "message"), [
+        (None, "when Locksmith ran"), ("yesterday", "when Locksmith ran"), ("2026-11-16T13:05:00", "needs a zone"),
+    ])  # fmt: skip
+    def test_an_observed_time_posture_cannot_place_is_refused(self, text, message):
+        with pytest.raises(FindingsError, match=message):
+            locksmith.parse_observed(text)
 
     def test_rule_ids(self):
         assert locksmith.rule_id("ESC11") == "locksmith.esc11" and locksmith.rule_id("DETECT") == "locksmith.auditing"
 
 
 # ── through the import path, as a user and as an MCP client ──────────────────────────────────────
-def _write(path: Path, content: bytes, when: datetime) -> Path:
-    path.write_bytes(content)
-    os.utime(path, (when.timestamp(), when.timestamp()))
-    return path
+def _at(when: datetime) -> str:
+    return when.replace(microsecond=0).isoformat()
 
 
 def test_a_complete_later_report_retires_only_locksmiths_own_findings(ad_home, tmp_path):
@@ -157,50 +192,82 @@ def test_a_complete_later_report_retires_only_locksmiths_own_findings(ad_home, t
                          "rule": {"id": "adcs.esc1", "severity": "critical"},
                          "package": {"name": "WebServer", "type": "adcs_template"}}]}  # fmt: skip
     ingest_batch(ctx, json.dumps(own).encode(), "test", "t", sync=False)
-    first = _write(tmp_path / "a.csv", _csv(_row("ESC6", "corp-CA"), _row("ESC8", "corp-CA")), now - timedelta(days=2))
+
+    def run(name, content, when, complete):
+        (tmp_path / name).write_bytes(content)
+        return findings_import(ctx, tmp_path / name, "tester", "locksmith", domain="corp.example", complete=complete,
+                               observed_at=_at(when))["counts"]  # fmt: skip
+
     assert (
-        findings_import(ctx, first, "tester", "locksmith", domain="corp.example", complete=True)["counts"]["new"] == 2
+        run("a.csv", _csv(_row("ESC6", "corp-CA"), _row("ESC8", "corp-CA")), now - timedelta(days=2), True)["new"] == 2
     )
-    partial = _write(tmp_path / "b.csv", _csv(_row("ESC6", "corp-CA")), now - timedelta(days=1))
-    assert findings_import(ctx, partial, "tester", "locksmith", domain="corp.example")["counts"]["fixed"] == 0
-    later = _write(tmp_path / "c.csv", _csv(_row("ESC6", "corp-CA")), now - timedelta(hours=1))
-    assert (
-        findings_import(ctx, later, "tester", "locksmith", domain="corp.example", complete=True)["counts"]["fixed"] == 1
-    )
+    assert run("b.csv", _csv(_row("ESC6", "corp-CA")), now - timedelta(days=1), False)["fixed"] == 0
+    assert run("c.csv", _csv(_row("ESC6", "corp-CA")), now - timedelta(hours=1), True)["fixed"] == 1
     fixed = findings_query(ctx, make_filters(states=("fixed",), limit=50))["findings"]
     assert [f["rule"]["id"] for f in fixed] == ["locksmith.esc8"], "posture-ad's own finding is untouched"
 
 
-def test_a_file_dated_in_the_future_counts_as_written_now(ad_home, tmp_path):
+def test_an_old_report_copied_again_cannot_rewind_or_pass_as_new(ad_home, tmp_path):
+    """Monday's report found no ESC8, Tuesday's did: Monday's file brought in again on Wednesday
+    must not mark ESC8 fixed, whatever time it is given."""
     from src.posture.service import ServiceContext, findings_import
 
-    report = _write(
-        tmp_path / "future.csv", _csv(_row("ESC6", "corp-CA")), datetime.now(timezone.utc) + timedelta(days=9)
-    )
-    done = findings_import(ServiceContext.from_env(), report, "tester", "locksmith", domain="corp.example")
-    assert done["counts"]["new"] == 1
+    ctx = ServiceContext.from_env()
+    now = datetime.now(timezone.utc)
+    monday, tuesday = _csv(_row("ESC6", "corp-CA")), _csv(_row("ESC6", "corp-CA"), _row("ESC8", "corp-CA"))
+    for name, content, when in (
+        ("mon.csv", monday, now - timedelta(days=2)),
+        ("tue.csv", tuesday, now - timedelta(days=1)),
+    ):
+        (tmp_path / name).write_bytes(content)
+        findings_import(ctx, tmp_path / name, "tester", "locksmith", domain="corp.example", complete=True,
+                        observed_at=_at(when))  # fmt: skip
+    (tmp_path / "copy.csv").write_bytes(monday)
+    with pytest.raises(FindingsError, match="run id|already"):
+        findings_import(ctx, tmp_path / "copy.csv", "tester", "locksmith", domain="corp.example", complete=True,
+                        observed_at=_at(now))  # fmt: skip
+    with pytest.raises(FindingsError, match="older than data already imported"):
+        findings_import(ctx, tmp_path / "copy.csv", "tester", "locksmith", domain="corp.example", complete=False,
+                        observed_at=_at(now - timedelta(days=2)))  # fmt: skip
 
 
-def test_domain_and_complete_belong_to_locksmith_only(ad_home, tmp_path):
+def test_a_time_in_the_future_is_refused(ad_home, tmp_path):
     from src.posture.service import ServiceContext, findings_import
 
-    report = _write(tmp_path / "x.json", b"{}", datetime.now(timezone.utc))
+    (tmp_path / "future.csv").write_bytes(_csv(_row("ESC6", "corp-CA")))
+    with pytest.raises(FindingsError, match="future"):
+        findings_import(ServiceContext.from_env(), tmp_path / "future.csv", "tester", "locksmith",
+                        domain="corp.example", observed_at=_at(datetime.now(timezone.utc) + timedelta(days=9)))  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    "extra", [{"domain": "corp.example"}, {"complete": True}, {"observed_at": "2026-11-16T13:05:00Z"}]
+)
+def test_locksmith_options_belong_to_locksmith_only(ad_home, tmp_path, extra):
+    from src.posture.service import ServiceContext, findings_import
+
+    (tmp_path / "x.json").write_bytes(b"{}")
     with pytest.raises(FindingsError, match="only for the locksmith format"):
-        findings_import(ServiceContext.from_env(), report, "tester", "pingcastle", domain="corp.example")
+        findings_import(ServiceContext.from_env(), tmp_path / "x.json", "tester", "pingcastle", **extra)
 
 
 def test_the_cli_imports_a_report_in_every_format(ad_home, tmp_path):
     from tests.posture.test_cli import run_cli
 
-    report = _write(tmp_path / "Locksmith ADCSIssues.CSV", _csv(_row("ESC8", "corp-CA", "Critical")),
-                    datetime.now(timezone.utc) - timedelta(minutes=5))  # fmt: skip
+    report = tmp_path / "Locksmith ADCSIssues.CSV"
+    report.write_bytes(_csv(_row("ESC8", "corp-CA", "Critical")))
+    when = _at(datetime.now(timezone.utc) - timedelta(minutes=5))
     for fmt in ("json", "table", "summary"):
         done = run_cli(ad_home, "posture", "findings", "import", str(report), "--format", "locksmith",
-                       "--domain", "corp.example", "--complete", "-o", fmt)  # fmt: skip
+                       "--domain", "corp.example", "--observed-at", when, "--complete", "-o", fmt)  # fmt: skip
         assert done.returncode == 0, done.stderr
     assert "locksmith" in done.stdout
-    no_domain = run_cli(ad_home, "posture", "findings", "import", str(report), "--format", "locksmith")
+    no_domain = run_cli(ad_home, "posture", "findings", "import", str(report), "--format", "locksmith",
+                        "--observed-at", when)  # fmt: skip
     assert no_domain.returncode != 0 and "names the forest" in no_domain.stderr
+    no_time = run_cli(ad_home, "posture", "findings", "import", str(report), "--format", "locksmith",
+                      "--domain", "corp.example")  # fmt: skip
+    assert no_time.returncode != 0 and "when Locksmith ran" in no_time.stderr
 
 
 @pytest.mark.asyncio
@@ -212,16 +279,14 @@ async def test_an_mcp_client_imports_a_report_from_the_imports_folder(ad_home):
 
     imports = Path(ad_home) / "imports"
     imports.mkdir(mode=0o700, exist_ok=True)
-    _write(imports / "Locksmith 2026-11-15 10-00-00 ADCSIssues.CSV", _csv(_row("ESC11", "corp-CA")),
-           datetime.now(timezone.utc) - timedelta(minutes=5))  # fmt: skip
+    (imports / "Locksmith 2026-11-15 10-00-00 ADCSIssues.CSV").write_bytes(_csv(_row("ESC11", "corp-CA")))
+    arguments = {"format": "locksmith", "domain": "corp.example",
+                 "observed_at": _at(datetime.now(timezone.utc) - timedelta(minutes=5))}  # fmt: skip
     async with Client(build_server()) as client:
         result = await client.call_tool(
-            "posture_findings_import",
-            {"file": "Locksmith 2026-11-15 10-00-00 ADCSIssues.CSV", "format": "locksmith", "domain": "corp.example"},
+            "posture_findings_import", {"file": "Locksmith 2026-11-15 10-00-00 ADCSIssues.CSV", **arguments}
         )
         with pytest.raises(ToolError, match="no paths"):
-            await client.call_tool(
-                "posture_findings_import", {"file": "../escape.csv", "format": "locksmith", "domain": "corp.example"}
-            )
+            await client.call_tool("posture_findings_import", {"file": "../escape.csv", **arguments})
     data = json.loads(result[0].text)
     assert data["scanner"] == "locksmith unknown" and data["counts"]["new"] == 1

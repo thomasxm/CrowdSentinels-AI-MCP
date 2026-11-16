@@ -66,6 +66,12 @@ def _clean(value: str) -> str:
 _DROPPED = frozenset({"Cc", "Cf", "Cs", "Co", "Zl", "Zp"})
 
 
+def clean_text(value: str) -> str:
+    """What the store keeps of a text value (see _clean): converters group by it, so two values
+    the store would store alike are one finding there too."""
+    return _clean(value)
+
+
 def _non_empty(value: str) -> str:
     if not value:
         raise ValueError("must not be empty")

@@ -280,3 +280,17 @@ def test_guidance_reads_only_postures_own_ad_scanner(configured_home):
                            "rule": {"id": "ad.asrep_roastable", "severity": "high"}, "package": {"name": "eve"}}]}  # fmt: skip
     ingest_batch(ServiceContext.from_env(), json.dumps(batch).encode(), "test", "t", sync=False)
     assert guidance(ServiceContext.from_env())["items"] == []
+
+
+def test_a_run_label_keeps_short_domains_and_tells_long_ones_apart():
+    from src.posture.scanners.ad import run_label
+
+    assert run_label("corp.example") == "corp.example"
+    first, second = run_label("a" * 70 + ".one"), run_label("a" * 70 + ".two")
+    assert len(first) == 60 and first != second
+
+
+def test_clean_text_is_what_the_store_keeps():
+    from src.posture.findings.models import clean_text
+
+    assert clean_text(" T\u200b\u202e\x07 ") == "T" and clean_text("\u200b") == ""

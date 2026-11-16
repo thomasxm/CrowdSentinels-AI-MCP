@@ -191,14 +191,20 @@ def register_findings_tools(mcp: FastMCP, ctx: ServiceContext) -> None:
 
     @mcp.tool(name="posture_findings_import", annotations=LOCAL_STATE, tags=TAGS)
     def posture_findings_import(
-        file: str, format: str = "batch", domain: str | None = None, complete: bool = False
+        file: str,
+        format: str = "batch",
+        domain: str | None = None,
+        complete: bool = False,
+        observed_at: str | None = None,
     ) -> dict[str, Any]:
         """Import from `<posture home>/imports/<file>`: a findings batch (`format` batch, posture's
         JSON, e.g. from another scanner's converter), a PingCastle health-check report the user
         ran (`format` pingcastle, ad_hc_<domain>.xml: one finding per risk rule under ad:<domain>),
-        or a Locksmith AD CS CSV (`format` locksmith, with `domain` the forest it covers; `complete`
-        only if it was a full -Scans All run, which then retires Locksmith findings it no longer
-        lists). The domain must be one the inventory names. Validated, ledgered, then synced if a
-        store is set."""
+        or a Locksmith AD CS CSV (`format` locksmith, with `domain` the forest it covers and
+        `observed_at` when it ran, ISO 8601 with a zone: ask the person who ran it; `complete` only
+        if they say it was a full -Scans All run, which then retires Locksmith findings it no
+        longer lists). The domain must be one the inventory names. Validated, ledgered, then
+        synced if a store is set."""
         return _guarded(lambda: service.findings_import(ctx, _import_path(ctx, file), mcp_actor(), format,
-                                                        domain=domain, complete=complete))  # fmt: skip
+                                                        domain=domain, complete=complete,
+                                                        observed_at=observed_at))  # fmt: skip

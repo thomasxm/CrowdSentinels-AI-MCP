@@ -467,6 +467,8 @@ def _register_findings(commands: Any, output_parent: argparse.ArgumentParser) ->
                       help="batch (posture's JSON, default), pingcastle (a health-check XML you ran) or locksmith "
                       "(Invoke-Locksmith -Mode 2 or 3); the domain must be one the inventory names")  # fmt: skip
     load.add_argument("--domain", help="locksmith: the forest the CSV covers (every row must name it)")
+    load.add_argument("--observed-at", help="locksmith: when it ran, with a zone (e.g. 2026-11-16T13:05:00Z); "
+                      "the CSV holds no time, its file name has the date and a 12-hour time")  # fmt: skip
     load.add_argument("--complete", action="store_true",
                       help="locksmith: it was a full run (-Scans All), so Locksmith findings it no longer lists are "
                       "fixed; without it, nothing is retired")  # fmt: skip
@@ -612,7 +614,13 @@ def _cmd_findings_import(args: argparse.Namespace) -> int:
         args,
         "findings_import",
         lambda svc, ctx: svc.findings_import(
-            ctx, args.file, actor, args.format, domain=args.domain, complete=args.complete
+            ctx,
+            args.file,
+            actor,
+            args.format,
+            domain=args.domain,
+            complete=args.complete,
+            observed_at=args.observed_at,
         ),
         lambda data: data["warning"] is None and data["store"]["status"] in {"disabled", "synced"},
     )
