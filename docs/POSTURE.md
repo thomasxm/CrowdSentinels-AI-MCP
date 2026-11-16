@@ -247,8 +247,20 @@ each Windows host whose inventory names its domain (`posture_ad_domain`), postur
 hash-verified SharpHound CE runs as the scan identity with `DCOnly`: LDAP to the domain
 controllers only, nothing on any other host. It runs from a temporary folder that is removed
 afterwards. The zip is uploaded with the Upload-Only token only if it describes exactly that
-domain. Endpoint protection may block SharpHound; allow it for the scan identity's temporary
-folder if your policy permits.
+domain. Endpoint protection may block SharpHound; if it does, set `bloodhound.collection_dir` to a
+folder the scan identity can write to, and allow SharpHound there if your policy permits.
+
+`crowdsentinel posture bloodhound assess --domain <domain>` (MCP: `posture_bloodhound_assess`) asks
+your BloodHound a fixed set of read-only questions about one domain the inventory names, and files
+the answers as findings under the domain (scanner `bloodhound`):
+
+- non-Tier-Zero principals with an AD CS escalation to the domain (BloodHound's ESC edges);
+- non-Tier-Zero principals with DCSync rights;
+- computers outside Tier Zero trusted for unconstrained delegation;
+- Kerberoastable Tier Zero users;
+- rights that every user or computer of the domain holds over other objects.
+
+Earlier BloodHound findings are retired only when every question was answered in full.
 
 ## What is pinned, and what is not
 

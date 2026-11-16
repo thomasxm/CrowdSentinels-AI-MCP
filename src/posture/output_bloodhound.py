@@ -23,4 +23,26 @@ def _check_summary(data: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-RENDERERS = {"bloodhound_check": {"table": _check_table, "summary": _check_summary}}
+def _assess_table(data: dict[str, Any]) -> str:
+    from src.posture.output import _table
+
+    rows = [(r["rule"], r["found"], "yes" if r["complete"] else "no") for r in data["rules"]]
+    counts = data["ingested"].get("counts") or {}
+    tail = f"\n\ningested: {data['ingested'].get('status')} ({', '.join(f'{k} {v}' for k, v in counts.items())})"
+    return _table(("RULE", "FOUND", "COMPLETE"), rows) + tail
+
+
+def _assess_summary(data: dict[str, Any]) -> str:
+    found = sum(r["found"] for r in data["rules"])
+    state = "complete" if data["complete"] else "partial: nothing retired"
+    counts = data["ingested"].get("counts") or {}
+    lines = [f"BloodHound assessment of {data['domain']}: {found} findings from {len(data['rules'])} queries ({state})"]
+    lines += [f"  {r['rule']}: {r['found']}" + ("" if r["complete"] else " (incomplete)") for r in data["rules"]]
+    lines.append(f"  ingested: {data['ingested'].get('status')}; " + ", ".join(f"{v} {k}" for k, v in counts.items()))
+    return "\n".join(lines)
+
+
+RENDERERS = {
+    "bloodhound_check": {"table": _check_table, "summary": _check_summary},
+    "bloodhound_assess": {"table": _assess_table, "summary": _assess_summary},
+}

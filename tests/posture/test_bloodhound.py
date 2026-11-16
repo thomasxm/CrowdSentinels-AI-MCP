@@ -257,7 +257,7 @@ async def test_an_mcp_client_gets_the_same_check(bh_home):
 
 
 @pytest.mark.asyncio
-async def test_register_bloodhound_tools_adds_one_read_only_tool(bh_home):
+async def test_register_bloodhound_tools_adds_check_and_assess(bh_home):
     from fastmcp import Client, FastMCP
 
     from src.posture.tools.bloodhound import register_bloodhound_tools
@@ -266,5 +266,6 @@ async def test_register_bloodhound_tools_adds_one_read_only_tool(bh_home):
     register_bloodhound_tools(mcp, _ctx())
     async with Client(mcp) as client:
         tools = {t.name: t for t in await client.list_tools()}
-    assert set(tools) == {"posture_bloodhound_check"}
+    assert set(tools) == {"posture_bloodhound_check", "posture_bloodhound_assess"}
     assert tools["posture_bloodhound_check"].annotations.readOnlyHint is True
+    assert tools["posture_bloodhound_assess"].annotations.readOnlyHint is False, "it files findings"

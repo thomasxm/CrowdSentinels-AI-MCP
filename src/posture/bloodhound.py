@@ -35,7 +35,12 @@ _TOKEN = re.compile(
 
 
 class BloodHoundError(PostureError):
-    """BloodHound unreachable, a token unusable, or a reply posture cannot use."""
+    """BloodHound unreachable, a token unusable, or a reply posture cannot use. `status`: the HTTP
+    status when BloodHound answered with one (its Cypher endpoint answers no result with 404)."""
+
+    def __init__(self, message: str, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status
 
 
 @dataclass(frozen=True)
@@ -123,7 +128,9 @@ class Client:
             with self._opener.open(request, timeout=self.timeout) as reply:
                 raw = reply.read(MAX_REPLY_BYTES + 1)
         except urllib.error.HTTPError as exc:
-            raise BloodHoundError(f"BloodHound {method} {path}: HTTP {exc.code}: {_message(exc.read(4096))}") from None
+            raise BloodHoundError(
+                f"BloodHound {method} {path}: HTTP {exc.code}: {_message(exc.read(4096))}", exc.code
+            ) from None
         except (urllib.error.URLError, OSError) as exc:
             reason = getattr(exc, "reason", exc)
             raise BloodHoundError(f"BloodHound unreachable at {self.base}: {reason}") from None

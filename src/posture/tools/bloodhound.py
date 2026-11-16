@@ -7,12 +7,14 @@ from typing import Any
 from fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 
-from src.posture import bloodhound
+from src.posture import bloodhound, bloodhound_assess
 from src.posture.service import ServiceContext
 from src.posture.tools.readonly import _guarded
+from src.posture.tools.scan import mcp_actor
 
 # reads from the organisation's BloodHound server; changes nothing anywhere
 BLOODHOUND_READ = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=True)
+BLOODHOUND_ASSESS = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=True)
 TAGS = {"posture", "bloodhound"}
 
 
@@ -23,3 +25,14 @@ def register_bloodhound_tools(mcp: FastMCP, ctx: ServiceContext) -> None:
         each configured token its user and roles. Ready when the read token's user is Read-Only
         (and the upload token's, if set, Upload-Only); a token with more rights is refused."""
         return _guarded(lambda: bloodhound.check(ctx))
+
+    # reads the graph, and files what it finds in posture's findings store
+    @mcp.tool(name="posture_bloodhound_assess", annotations=BLOODHOUND_ASSESS, tags=TAGS)
+    def posture_bloodhound_assess(domain: str) -> dict[str, Any]:
+        """Assess one domain (one the inventory names) in the organisation's BloodHound with
+        posture's fixed, read-only queries, and file the results as findings under ad:<domain>
+        (scanner bloodhound): non-Tier-Zero principals with AD CS escalation or DCSync,
+        unconstrained delegation off Tier Zero, Kerberoastable Tier Zero users, and rights that
+        every user of the domain holds over other objects. Retires earlier BloodHound findings
+        only when every query answered in full."""
+        return _guarded(lambda: bloodhound_assess.assess(ctx, domain, mcp_actor()))
