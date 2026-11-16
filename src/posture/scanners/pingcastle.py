@@ -25,6 +25,7 @@ from src.posture.errors import FindingsError
 SCANNER = "pingcastle"
 LAYER = "active_directory"
 MAX_RULES = 1000
+MAX_BYTES = 64 * 1024 * 1024
 _DOMAIN = re.compile(r"[A-Za-z0-9][A-Za-z0-9.-]{0,252}")
 _RISK_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 _WORD = re.compile(r"[A-Za-z0-9_]{1,64}")
@@ -50,11 +51,14 @@ def _text(node: ElementTree.Element | None, limit: int = 300) -> str:
 
 
 def _when(raw: str) -> datetime:
+    """PingCastle's GenerationDate (.NET's DateTime, with up to seven fraction digits, which
+    Python 3.10's fromisoformat refuses: cut to six), in UTC; no zone is taken as UTC."""
+    text = re.sub(r"(\.[0-9]{6})[0-9]+", r"\1", raw.replace("Z", "+00:00"))
     try:
-        moment = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        moment = datetime.fromisoformat(text)
     except ValueError as exc:
         raise FindingsError("pingcastle: the report's GenerationDate is not a date") from exc
-    return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
+    return (moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)).astimezone(timezone.utc)
 
 
 class _Declared(Exception):
@@ -83,6 +87,8 @@ def _refuse_declarations(content: bytes) -> None:
 
 
 def _root(content: bytes) -> ElementTree.Element:
+    if len(content) > MAX_BYTES:
+        raise FindingsError(f"pingcastle: larger than {MAX_BYTES} bytes: not a report posture reads")
     _refuse_declarations(content)
     try:
         root = ElementTree.fromstring(content)  # nosec B314: no document type, so no entities (checked above)
@@ -94,7 +100,7 @@ def _root(content: bytes) -> ElementTree.Element:
 
 
 def _rule(node: ElementTree.Element, domain: str) -> dict[str, Any] | None:
-    risk_id = _text(node.find("RiskId"), 64)
+    risk_id = _text(node.find("RiskId"), 65)  # one over the limit, so a longer id fails, never collides
     points_text = _text(node.find("Points"), 6)
     if not _RISK_ID.fullmatch(risk_id) or not re.fullmatch(r"-?[0-9]{1,5}", points_text):
         return None
@@ -120,7 +126,9 @@ def to_batch(content: bytes, known_domains: frozenset[str]) -> bytes:
     version = _text(root.find("EngineVersion"), 64)
     observed = _when(_text(root.find("GenerationDate"), 64))
     rules = root.find("RiskRules")
-    nodes = list(rules)[: MAX_RULES + 1] if rules is not None else []
+    if rules is None:  # PingCastle always writes it, empty when nothing was found
+        raise FindingsError("pingcastle: the report has no RiskRules: not a report posture reads")
+    nodes = list(rules)[: MAX_RULES + 1]
     if len(nodes) > MAX_RULES:
         raise FindingsError(f"pingcastle: more than {MAX_RULES} risk rules: not a report posture reads")
     found = [r for r in (_rule(n, domain) for n in nodes) if r]

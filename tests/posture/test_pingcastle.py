@@ -84,6 +84,29 @@ class TestConvert:
         with pytest.raises(FindingsError, match="not well-formed"):  # a raw control character is not XML at all
             pingcastle.to_batch(_report(_rule("S-Esc", 5, rationale="a\u001b[2Jb")), DOMAINS)
 
+    def test_a_report_without_risk_rules_is_refused_and_an_empty_one_is_clean(self):
+        bare = _report().replace(b"<RiskRules></RiskRules>", b"")
+        with pytest.raises(FindingsError, match="no RiskRules"):
+            pingcastle.to_batch(bare, DOMAINS)
+        clean = json.loads(
+            pingcastle.to_batch(_report().replace(b"<RiskRules></RiskRules>", b"<RiskRules />"), DOMAINS)
+        )
+        assert clean["findings"] == [] and clean["coverage"][0]["complete"] is True
+
+    def test_dotnet_dates_with_seven_fraction_digits_and_a_zone_are_utc(self):
+        batch = json.loads(pingcastle.to_batch(_report(generated="2026-11-15T23:15:30.1234567+02:00"), DOMAINS))
+        assert batch["observed_at"] == "2026-11-15T21:15:30.123456+00:00"
+        assert batch["run_id"] == "pingcastle-corp.example-20261115T211530Z"
+
+    def test_a_risk_id_over_the_limit_is_unusable_not_cut(self):
+        batch = json.loads(pingcastle.to_batch(_report(_rule("A" * 65, 10), _rule("S-Ok", 10)), DOMAINS))
+        assert [f["rule"]["id"] for f in batch["findings"]] == ["pingcastle.S-Ok"]
+        assert batch["coverage"][0]["complete"] is False
+
+    def test_a_report_over_the_size_cap_is_refused(self):
+        with pytest.raises(FindingsError, match="larger than"):
+            pingcastle.to_batch(b" " * (pingcastle.MAX_BYTES + 1), DOMAINS)
+
     def test_a_bad_date_or_domain_is_refused(self):
         with pytest.raises(FindingsError, match="GenerationDate"):
             pingcastle.to_batch(_report(generated="yesterday"), DOMAINS)
