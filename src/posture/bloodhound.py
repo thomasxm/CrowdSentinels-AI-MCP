@@ -102,15 +102,20 @@ class Client:
             raise BloodHoundError(f"CA bundle {ca_cert}: {exc}") from None
         self._opener = urllib.request.build_opener(_NoRedirect, urllib.request.HTTPSHandler(context=context))
 
-    def request(self, method: str, path: str, body: Any = None) -> Any:
-        """The reply's JSON (None for an empty reply); BloodHoundError for any failure."""
-        data = json.dumps(body).encode() if body is not None else b""
+    def request(
+        self, method: str, path: str, body: Any = None, *, raw: bytes | None = None, content_type: str = "application/json",
+        headers: dict[str, str] | None = None,
+    ) -> Any:  # fmt: skip
+        """The reply's JSON (None for an empty reply); BloodHoundError for any failure. `raw`: bytes
+        sent as they are (a collection), instead of `body` as JSON."""
+        data = raw if raw is not None else (json.dumps(body).encode() if body is not None else b"")
         when = datetime.now(timezone.utc).isoformat()
         headers = {
+            **(headers or {}),
             "Authorization": f"bhesignature {self.token.id}",
             "RequestDate": when,
             "Signature": signature(self.token.key, method, path, when, data),
-            "Content-Type": "application/json",
+            "Content-Type": content_type,
             "Accept": "application/json",
         }
         request = urllib.request.Request(self.base + path, data=data or None, method=method, headers=headers)
@@ -177,3 +182,28 @@ def check(ctx: Any) -> dict[str, Any]:
         version = "".join(c for c in str(answer.get("server_version", "")) if c.isprintable())[:64] or None
     ready = tokens[0]["status"] == "ok" and tokens[1]["status"] in {"ok", "not_configured"}
     return {"url": config.url, "version": version, "tokens": tokens, "ready": ready}
+
+
+MAX_UPLOAD_BYTES = 256 * 1024 * 1024
+_UPLOAD_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._-]{0,127}")
+
+
+def upload(ctx: Any, data: bytes, name: str) -> dict[str, Any]:
+    """Send one collection (a SharpHound or bloodhound.py zip) to BloodHound with the Upload-Only
+    token: a file-upload job started, the zip posted, the job ended (BloodHound ingests it then).
+    A failed post still ends the job, so none is left open. {job_id, bytes}."""
+    if len(data) > MAX_UPLOAD_BYTES:
+        raise BloodHoundError(f"collection larger than {MAX_UPLOAD_BYTES} bytes: not uploaded")
+    if not data.startswith(b"PK\x03\x04"):
+        raise BloodHoundError("not a zip: BloodHound collections are uploaded as the collector's zip")
+    upload_name = name if _UPLOAD_NAME.fullmatch(name) else "posture-collection.zip"
+    api = client(ctx, "upload")
+    job = ((api.request("POST", "/api/v2/file-upload/start", {}) or {}).get("data") or {}).get("id")
+    if not isinstance(job, int) or isinstance(job, bool) or job < 0:
+        raise BloodHoundError("BloodHound started no upload job (no job id in its answer)")
+    try:
+        api.request("POST", f"/api/v2/file-upload/{job}", raw=data, content_type="application/zip",
+                    headers={"X-File-Upload-Name": upload_name})  # fmt: skip
+    finally:
+        api.request("POST", f"/api/v2/file-upload/{job}/end", {})
+    return {"job_id": job, "bytes": len(data)}

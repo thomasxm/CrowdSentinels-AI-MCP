@@ -327,8 +327,10 @@ SCAN_LAYERS = (
     "binaries",
     "lynis",
     "ad",
+    "bloodhound",
 )  # `integrity`, `kernel`, `systemd`, `binaries` and `lynis` report the hardening findings layer; `ad` the
-# active_directory layer, from Windows domain hosts
+# active_directory layer, from Windows domain hosts; `bloodhound` collects the domain for BloodHound
+# CE (SharpHound, DCOnly) and uploads it: no findings of its own
 
 
 def _scan_windows() -> Any:
@@ -355,12 +357,19 @@ def _scan_ad() -> Any:
     return scan_ad
 
 
+def _scan_bloodhound() -> Any:
+    from src.posture.bloodhound_collect import scan_bloodhound
+
+    return scan_bloodhound
+
+
 # (platform, layer) -> its collector, for hosts without Python (each returns run summary, warning,
 # rows, ingest summary); any other layer is `layer_not_on_<platform>` for them
 _PLATFORMS = {
     ("windows", "os_packages"): _scan_windows,
     ("windows", "config"): _scan_windows_config,
     ("windows", "ad"): _scan_ad,
+    ("windows", "bloodhound"): _scan_bloodhound,
     ("freebsd", "os_packages"): _scan_freebsd,
 }
 

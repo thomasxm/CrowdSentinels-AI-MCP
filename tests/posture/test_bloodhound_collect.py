@@ -1,0 +1,221 @@
+"""The `bloodhound` scan layer (src/posture/bloodhound_collect.py) and the upload it ends with
+(src/posture/bloodhound.py upload): a fake run puts the fetched zip where collect_bloodhound.yml
+would, and BloodHound and the tool store are stand-ins, so every decision the layer makes is
+checked without a Windows host (the live check is the lab DC)."""
+
+from __future__ import annotations
+
+import io
+import json
+import zipfile
+
+import pytest
+
+from src.posture import bloodhound, bloodhound_collect
+from src.posture.errors import PostureError
+
+
+def _zip(members: dict[str, bytes]) -> bytes:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as bundle:
+        for name, data in members.items():
+            bundle.writestr(name, data)
+    return buffer.getvalue()
+
+
+def _collection(*domains: str) -> bytes:
+    data = [{"ObjectIdentifier": f"S-1-5-21-1-2-{n}", "Properties": {"name": d.upper()}} for n, d in enumerate(domains)]
+    return _zip({"20261116_domains.json": json.dumps({"data": data, "meta": {"type": "domains", "count": len(data)}}),
+                 "20261116_users.json": b'{"data": [], "meta": {"type": "users"}}'})  # fmt: skip
+
+
+PACK = _zip({"SharpHound.exe": b"MZ-stand-in", "SharpHound.exe.config": b"<configuration/>", "SharpHound.ps1": b"x"})
+
+
+def _hosts(*names: str, domain: str | None = "corp.example"):
+    from src.posture.inventory.models import Host
+
+    return tuple(Host(name=n, host_id=n, fqdn=None, addresses=("192.0.2.9",), groups=(), asset_class="unknown",
+                      connection="psrp", ad_domain=domain) for n in names)  # fmt: skip
+
+
+class _Store:
+    def __init__(self, archive=PACK):
+        self.archive = archive
+        self.lock = type("L", (), {"content": {"sharphound": type("P", (), {"version": "2.17.1"})()}})()
+
+    def archive_bytes(self, content_id):
+        assert content_id == "sharphound"
+        return self.archive
+
+
+@pytest.fixture
+def layer(configured_home, monkeypatch):
+    """Stand-ins for the tool store and BloodHound; `run(collections, ...)` fakes one playbook run."""
+    from src.posture.executors.runner import HostResult, RunOutcome
+    from src.posture.service import ServiceContext
+
+    sent, runs = [], []
+    monkeypatch.setattr(bloodhound_collect, "content_store", lambda ctx: _Store())
+    monkeypatch.setattr(bloodhound, "client", lambda ctx, use: object())
+    monkeypatch.setattr(bloodhound, "upload", lambda ctx, data, name: sent.append((data, name)) or
+                        {"job_id": 7, "bytes": len(data)})  # fmt: skip
+    ctx = ServiceContext.from_env()
+
+    def run(collections: dict[str, bytes | None], *, status="successful", unexpected=(), said=None):
+        def recorded(c, selection, playbook, hosts, actor, extra, inputs=None):
+            runs.append({"playbook": playbook, "hosts": [h.name for h in hosts], "extra": extra, "inputs": inputs})
+            run_id = "20261116T000001Z-0000abcd"
+            outputs = {}
+            for name, data in collections.items():
+                answer = {"exit_code": 0, "zips": 1 if data else 0, "zip_bytes": len(data or b""), "said": said or []}
+                outputs[name] = {"run": {"stdout": json.dumps(answer)}, "fetch": {"failed": data is None}}
+                if data is not None:
+                    folder = c.home.runs_dir / run_id / "collected" / name
+                    folder.mkdir(parents=True, exist_ok=True)
+                    (folder / "collection.zip").write_bytes(data)
+            results = tuple(HostResult(n, "ok") for n in collections)
+            return RunOutcome(run_id, playbook, status, 0, results, tuple(unexpected), outputs), None
+
+        monkeypatch.setattr(bloodhound_collect, "_recorded_run", recorded)
+        summary, warning, rows, ingested = bloodhound_collect.scan_bloodhound(ctx, None, _hosts(*collections), "tester")
+        return {r["host"]: r for r in rows}, warning, ingested
+
+    return run, sent, runs, ctx
+
+
+class TestLayer:
+    def test_a_domain_is_collected_once_and_uploaded(self, layer):
+        run, sent, runs, ctx = layer
+        rows, warning, ingested = run({"dc1": _collection("corp.example"), "dc2": _collection("corp.example")})
+        assert rows["dc1"]["status"] == "scanned" and "upload job 7" in rows["dc1"]["detail"]
+        assert rows["dc2"]["status"] == "not_run" and "already collected" in rows["dc2"]["detail"]
+        assert [name for _, name in sent] == ["posture-corp.example.zip"] and ingested == {} and warning is None
+        assert runs[0]["playbook"] == "collect_bloodhound.yml"
+        assert runs[0]["inputs"] == {"SharpHound.exe": b"MZ-stand-in", "SharpHound.exe.config": b"<configuration/>"}
+        assert not (ctx.home.runs_dir / "20261116T000001Z-0000abcd" / "collected").exists(), "collections are removed"
+
+    @pytest.mark.parametrize("collection", [_collection("other.example"), _collection("corp.example", "x.example"),
+                                            _zip({"users.json": b"{}"}), b"PK\x03\x04 broken"])  # fmt: skip
+    def test_a_collection_that_is_not_exactly_the_host_s_domain_is_not_uploaded(self, layer, collection):
+        run, sent, _, _ = layer
+        rows, _, _ = run({"dc1": collection})
+        assert rows["dc1"]["status"] == "failed" and "not uploaded" in rows["dc1"]["detail"] and sent == []
+
+    def test_no_collection_says_why(self, layer):
+        run, sent, _, _ = layer
+        rows, _, _ = run({"dc1": None}, said=["Error: unable to connect to LDAP"])
+        assert rows["dc1"]["status"] == "failed" and "unable to connect to LDAP" in rows["dc1"]["detail"] and sent == []
+
+    def test_a_run_outside_the_selection_uses_nothing(self, layer):
+        run, sent, _, _ = layer
+        rows, warning, _ = run({"dc1": _collection("corp.example")}, status="scope_violation", unexpected=("evil",))
+        assert "outside the selection" in warning and sent == []
+
+    def test_an_upload_failure_is_reported_on_the_host(self, layer, monkeypatch):
+        run, _, _, _ = layer
+
+        def refuse(ctx, data, name):
+            raise bloodhound.BloodHoundError("BloodHound POST /api/v2/file-upload/start: HTTP 403: forbidden")
+
+        monkeypatch.setattr(bloodhound, "upload", refuse)
+        rows, _, _ = run({"dc1": _collection("corp.example")})
+        assert rows["dc1"]["status"] == "failed" and "collected, not uploaded" in rows["dc1"]["detail"]
+
+
+class TestNothingIsRun:
+    def _forbid_runs(self, monkeypatch):
+        monkeypatch.setattr(bloodhound_collect, "_recorded_run", lambda *a, **k: pytest.fail("no host is contacted"))
+
+    def test_without_posture_ad_domain(self, configured_home, monkeypatch):
+        from src.posture.service import ServiceContext
+
+        self._forbid_runs(monkeypatch)
+        _, _, rows, _ = bloodhound_collect.scan_bloodhound(
+            ServiceContext.from_env(), None, _hosts("ws1", domain=None), "t"
+        )
+        assert rows[0]["status"] == "not_run" and "posture_ad_domain" in rows[0]["detail"]
+
+    def test_without_an_upload_token_nothing_is_collected(self, configured_home, monkeypatch):
+        from src.posture.service import ServiceContext
+
+        self._forbid_runs(monkeypatch)
+
+        def no_token(ctx, use):
+            raise bloodhound.BloodHoundError("no upload token configured (posture.yaml bloodhound.upload_token_file)")
+
+        monkeypatch.setattr(bloodhound, "client", no_token)
+        _, _, rows, _ = bloodhound_collect.scan_bloodhound(ServiceContext.from_env(), None, _hosts("dc1"), "t")
+        assert rows[0]["status"] == "not_run" and "no upload token" in rows[0]["detail"]
+
+    def test_a_pack_without_the_collector_runs_nothing(self, configured_home, monkeypatch):
+        from src.posture.service import ServiceContext
+
+        self._forbid_runs(monkeypatch)
+        monkeypatch.setattr(bloodhound_collect, "content_store", lambda ctx: _Store(_zip({"other.exe": b"x"})))
+        monkeypatch.setattr(bloodhound, "client", lambda ctx, use: object())
+        _, _, rows, _ = bloodhound_collect.scan_bloodhound(ServiceContext.from_env(), None, _hosts("dc1"), "t")
+        assert rows[0]["status"] == "not_run"
+
+
+def test_collector_files_refuses_an_oversized_member(monkeypatch):
+    monkeypatch.setattr(bloodhound_collect, "MAX_COLLECTOR_BYTES", 4)
+    with pytest.raises(PostureError, match="larger than posture pushes"):
+        bloodhound_collect.collector_files(PACK)
+
+
+def test_collection_domain():
+    assert bloodhound_collect.collection_domain(_collection("Corp.Example")) == "corp.example"
+    assert bloodhound_collect.collection_domain(_collection()) is None
+    assert bloodhound_collect.collection_domain(_zip({"a_domains.json": b"not json"})) is None
+    assert bloodhound_collect.collection_domain(_zip({"a_domains.json": b"{}", "b_domains.json": b"{}"})) is None
+
+
+# ── the upload itself (BloodHound's file-upload job: start, post, end) ─────────────────────────
+class _Api:
+    def __init__(self, job=3, fail_post=False):
+        self.calls, self.job, self.fail_post = [], job, fail_post
+
+    def request(self, method, path, body=None, *, raw=None, content_type="application/json", headers=None):
+        self.calls.append((method, path, content_type, (headers or {}).get("X-File-Upload-Name")))
+        if path.endswith("/start"):
+            return {"data": {"id": self.job}}
+        if self.fail_post and not path.endswith("/end"):
+            raise bloodhound.BloodHoundError("HTTP 400: bad file")
+        return None
+
+
+def test_upload_starts_posts_and_ends_a_job(monkeypatch):
+    api = _Api()
+    monkeypatch.setattr(bloodhound, "client", lambda ctx, use: api)
+    assert bloodhound.upload(None, _collection("corp.example"), "posture-corp.example.zip")["job_id"] == 3
+    assert [c[1] for c in api.calls] == [
+        "/api/v2/file-upload/start",
+        "/api/v2/file-upload/3",
+        "/api/v2/file-upload/3/end",
+    ]
+    assert api.calls[1][2:] == ("application/zip", "posture-corp.example.zip")
+
+
+def test_a_failed_post_still_ends_the_job(monkeypatch):
+    api = _Api(fail_post=True)
+    monkeypatch.setattr(bloodhound, "client", lambda ctx, use: api)
+    with pytest.raises(bloodhound.BloodHoundError, match="bad file"):
+        bloodhound.upload(None, _collection("corp.example"), "x.zip")
+    assert api.calls[-1][1] == "/api/v2/file-upload/3/end"
+
+
+@pytest.mark.parametrize(("data", "job", "message"), [
+    (b"not a zip", 3, "not a zip"), (None, None, "no upload job"),
+])  # fmt: skip
+def test_what_upload_refuses(monkeypatch, data, job, message):
+    monkeypatch.setattr(bloodhound, "client", lambda ctx, use: _Api(job=job))
+    with pytest.raises(bloodhound.BloodHoundError, match=message):
+        bloodhound.upload(None, data if data is not None else _collection("corp.example"), "x.zip")
+
+
+def test_an_oversized_collection_is_not_sent(monkeypatch):
+    monkeypatch.setattr(bloodhound, "MAX_UPLOAD_BYTES", 8)
+    monkeypatch.setattr(bloodhound, "client", lambda ctx, use: pytest.fail("nothing is sent"))
+    with pytest.raises(bloodhound.BloodHoundError, match="larger than"):
+        bloodhound.upload(None, _collection("corp.example"), "x.zip")

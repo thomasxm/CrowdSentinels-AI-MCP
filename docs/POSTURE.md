@@ -127,6 +127,7 @@ Every command takes `-o json|table|summary`.
 - `binaries`: checksec on service executables and setuid/setgid files.
 - `lynis`: posture's pinned Lynis, run unprivileged from a temporary directory.
 - `ad`: Active Directory (see below).
+- `bloodhound`: a SharpHound collection uploaded to your BloodHound CE (see below).
 
 ## Approver keys and the approval gate
 
@@ -240,6 +241,14 @@ bloodhound:
 
 `crowdsentinel posture bloodhound check` (MCP: `posture_bloodhound_check`) confirms the server
 answers and shows each token's user and roles.
+
+`crowdsentinel posture scan <selector> --layer bloodhound` collects a domain for BloodHound. On
+each Windows host whose inventory names its domain (`posture_ad_domain`), posture's pinned,
+hash-verified SharpHound CE runs as the scan identity with `DCOnly`: LDAP to the domain
+controllers only, nothing on any other host. It runs from a temporary folder that is removed
+afterwards. The zip is uploaded with the Upload-Only token only if it describes exactly that
+domain. Endpoint protection may block SharpHound; allow it for the scan identity's temporary
+folder if your policy permits.
 
 ## What is pinned, and what is not
 

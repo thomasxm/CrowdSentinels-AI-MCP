@@ -202,7 +202,18 @@ def _register_scan(commands: Any, output_parent: argparse.ArgumentParser) -> Non
     scan.add_argument(
         "--layer",
         action="append",
-        choices=["os_packages", "integrity", "config", "network", "kernel", "systemd", "binaries", "lynis", "ad"],
+        choices=[
+            "os_packages",
+            "integrity",
+            "config",
+            "network",
+            "kernel",
+            "systemd",
+            "binaries",
+            "lynis",
+            "ad",
+            "bloodhound",
+        ],
         help="os_packages (CVEs), integrity (integrity and hardening checks) and/or config (OpenSCAP benchmark"
         " with the host's own SCAP Security Guide content; on Windows hosts HardeningKitty's Microsoft security"
         " baseline or CIS list for the release, from registry values read here) and/or network (nmap from here, if the scope allows"
