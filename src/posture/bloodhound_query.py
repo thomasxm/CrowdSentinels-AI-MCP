@@ -27,14 +27,18 @@ MAX_QUERY_CHARS = 4000
 MAX_LIMIT = 1000
 MAX_RESULT_CHARS = 256 * 1024
 MAX_PROPERTIES = 60
-_LITERAL = re.compile(r"'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\"|`[^`]*`")
+_LITERAL = re.compile(r"'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\"")
+_QUOTED = re.compile(r"`[^`]*`")  # a backtick-quoted name: an identifier, whatever it spells
+_PLACEHOLDER = "quotedname"
 _WRITE = re.compile(
     r"\b(CREATE|INSERT|MERGE|SET|DELETE|DETACH|REMOVE|DROP|CALL|LOAD|FOREACH|USE|GRANT|DENY|REVOKE|ALTER|START|"
     r"STOP|TERMINATE|SHOW|UNION)\b",
     re.IGNORECASE,
 )
 # a namespaced function (apoc.*, db.*, gds.*): procedures and plugins can write or reach out
-_NAMESPACED = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]*\s*\.\s*[A-Za-z_][A-Za-z0-9_.]*\s*\(")
+_NAMESPACED = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*[A-Za-z_][A-Za-z0-9_.]*\s*\(")
+# Cypher's own read-only temporal and spatial namespaces (date.truncate, duration.between, ...)
+BUILT_IN_NAMESPACES = frozenset({"date", "datetime", "localdatetime", "time", "localtime", "duration", "point"})
 _START = re.compile(r"(OPTIONAL\s+)?MATCH\b", re.IGNORECASE)
 _LIMIT = re.compile(r"\bLIMIT\s+([0-9]{1,7})\s*$", re.IGNORECASE)
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._@$-]{0,127}")
@@ -49,7 +53,8 @@ def check_query(query: str) -> str:
     text = (query or "").strip()
     if not text or len(text) > MAX_QUERY_CHARS or any(not c.isprintable() and c not in "\n\t" for c in text):
         raise QueryRefused(f"query: printable Cypher of at most {MAX_QUERY_CHARS} characters")
-    bare = _LITERAL.sub("''", text)  # keywords inside string literals or quoted names are data
+    # string literals are data; a backtick-quoted name is an identifier (it may still name a function)
+    bare = _QUOTED.sub(_PLACEHOLDER, _LITERAL.sub("''", text))
     if "'" in bare.replace("''", "") or '"' in bare or "`" in bare:
         raise QueryRefused("query: an unterminated string literal")
     if ";" in bare or "//" in bare or "/*" in bare:
@@ -59,7 +64,8 @@ def check_query(query: str) -> str:
     word = _WRITE.search(bare)
     if word:
         raise QueryRefused(f"query: {word.group(1).upper()} is not read-only: posture asks BloodHound questions only")
-    if _NAMESPACED.search(bare):
+    namespaces = {m.group(1).lower() for m in _NAMESPACED.finditer(bare)}
+    if namespaces - BUILT_IN_NAMESPACES or re.search(rf"\b{_PLACEHOLDER}\s*\(", bare):
         raise QueryRefused("query: no namespaced functions (apoc., db., ...): plain Cypher only")
     limit = _LIMIT.search(bare)
     if not limit or not 0 < int(limit.group(1)) <= MAX_LIMIT:
@@ -111,7 +117,8 @@ def shape(body: Any, properties: bool) -> dict[str, Any]:
 
 def _ask(ctx: ServiceContext, query: str, properties: bool, actor: str, what: str) -> dict[str, Any]:
     digest = hashlib.sha256(query.encode()).hexdigest()
-    started, outcome, result = time.monotonic(), "ok", {"nodes": [], "edges": [], "truncated": False}
+    # "failed" until BloodHound has answered: an interruption is never ledgered as answered
+    started, outcome, result = time.monotonic(), "failed", {"nodes": [], "edges": [], "truncated": False}
     try:
         api = bloodhound.client(ctx, "read")
         try:
@@ -120,6 +127,7 @@ def _ask(ctx: ServiceContext, query: str, properties: bool, actor: str, what: st
         except bloodhound.BloodHoundError as exc:
             if exc.status != 404:  # 404 is BloodHound's "no result"
                 raise
+        outcome = "ok"
     except bloodhound.BloodHoundError as exc:
         outcome = f"failed: HTTP {exc.status}" if exc.status else "failed"
         raise

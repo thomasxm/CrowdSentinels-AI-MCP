@@ -276,6 +276,16 @@ a query before it reaches BloodHound unless it:
 Results are graph data, kept to printable text and capped. Each call is recorded in the ledger by
 the query's SHA-256.
 
+What posture checks in a collection before it reaches BloodHound:
+- every object is the collecting host's domain's;
+- the domain SID and trust targets match what BloodHound already holds;
+- nothing DCOnly would not collect is present.
+
+BloodHound receives a zip rebuilt from the checked objects. What it cannot rule out without refusing
+real multi-domain data is a forged cross-domain group membership, which BloodHound's analysis can
+use to tag another domain's principal as Tier Zero. So collect from hosts you trust as you would
+BloodHound's own collectors.
+
 If a domain is rebuilt under the same name, it gets a new SID. Posture then refuses to collect or
 assess it until BloodHound's old data for that name is cleared.
 

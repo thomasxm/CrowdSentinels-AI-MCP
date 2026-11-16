@@ -24,6 +24,9 @@ class TestPolicy:
         "MATCH (n:Base) WHERE n.description STARTS WITH 'x' RETURN n LIMIT 5",  # STARTS is not START
         "match (n:User)\n  return n limit 3",
         "MATCH (n:Base) WHERE toUpper(n.name) CONTAINS 'APOC.X(' RETURN n LIMIT 1",  # a literal, data
+        "MATCH (u:User) WHERE u.pwdlastset < datetime().epochSeconds - duration('P365D').seconds RETURN u LIMIT 10",
+        "MATCH (u:User) RETURN duration.between(datetime({epochSeconds: u.pwdlastset}), datetime()) LIMIT 5",
+        "MATCH (n:`Tag_Tier_Zero`) RETURN n LIMIT 5",  # a quoted label is just a name
     ])  # fmt: skip
     def test_read_only_queries_pass(self, query):
         assert check_query(query) == query.strip()
@@ -45,6 +48,10 @@ class TestPolicy:
         ("MATCH (n) RETURN n UNION ALL MATCH (m) RETURN m LIMIT 1", "UNION is not read-only"),
         ("MATCH (n) RETURN apoc.cypher.runFirstColumnMany('x', {}) LIMIT 1", "namespaced functions"),
         ("MATCH (n) WHERE db . labels() IS NOT NULL RETURN n LIMIT 1", "namespaced functions"),
+        # review of 34a599a: backtick-quoted names hid namespaced calls
+        ("MATCH (n) RETURN `apoc`.`coll`.`sum`([1]) LIMIT 1", "namespaced functions"),
+        ("MATCH (n) RETURN `apoc.coll.sum`([1]) LIMIT 1", "namespaced functions"),
+        ("MATCH (n) RETURN `db`.labels() LIMIT 1", "namespaced functions"),
         ("CALL db.labels() YIELD label RETURN label LIMIT 5", "starts with MATCH"),
         ("MATCH (n) WHERE n.name = 'open RETURN n LIMIT 1", "unterminated"),
         ("MATCH (n:`Base) RETURN n LIMIT 1", "unterminated"),
@@ -124,6 +131,18 @@ class TestAsk:
             bloodhound_query.query(ctx, "MATCH (n:Domain) RETURN n LIMIT 1", "t")
         entry = json.loads(ctx.home.ledger_file.read_text().splitlines()[-1])
         assert entry["detail"]["outcome"] == "failed: OSError"
+
+    def test_an_interrupted_query_is_ledgered_as_failed(self, ask):
+        class _Interrupted(_Api):
+            def request(self, method, path, body=None, **_):
+                raise KeyboardInterrupt
+
+        with pytest.raises(KeyboardInterrupt):
+            _, ctx = ask(_Interrupted(), bloodhound_query.query, "MATCH (n:Domain) RETURN n LIMIT 1", "t")
+        from src.posture.service import ServiceContext
+
+        entry = json.loads(ServiceContext.from_env().home.ledger_file.read_text().splitlines()[-1])
+        assert entry["detail"]["outcome"] == "failed"
 
     def test_no_result_is_empty(self, ask):
         result, _ = ask(_Api(status=404), bloodhound_query.query, "MATCH (n:Domain) RETURN n LIMIT 1", "t")

@@ -44,10 +44,6 @@ class TestParse:
          "ous file holds objects of another domain"),
         (_collection("corp.example", extra={"20261116120000_ous.json": _file("ous", [
             {"ObjectIdentifier": "AAAA-BBBB", "Properties": {}}])}), "ous file holds objects of another domain"),
-        # review probe 3: DomainSID on the CA stores names the collected domain only
-        (_collection("corp.example", extra={"20261116120000_ntauthstores.json": _file("ntauthstores", [
-            {"ObjectIdentifier": "11111111-2222-3333-4444-555555555555", "DomainSID": OTHER_SID,
-             "Properties": {"domain": "CORP.EXAMPLE"}}])}), "ntauthstores file holds objects of another domain"),
         (_collection("corp.example", extra={"evil.dll": b"MZ"}), "not one of SharpHound's"),
         (_collection("corp.example", extra={"20261116120001_users.json": _file("users", [])}), "not one of SharpHound's"),
         (_collection("corp.example", extra={"20261116120000_sites.json": _file("users", [])}), "not SharpHound's shape"),
@@ -183,7 +179,7 @@ class TestLenientReader:
         trust = {"Trusts": [{"TargetDomainSid": OTHER_SID, "TargetDomainName": "EVIL.LOCAL"}]}
         collection = parse_collection(_with_users(None, trust), "corp.example")
         assert collection.trusts == [(OTHER_SID, "EVIL.LOCAL")]
-        with pytest.raises(CollectionRefused, match="rename a domain BloodHound holds"):
+        with pytest.raises(CollectionRefused, match="under another name or SID"):
             check_against_graph(_Graph(domains=[("B.LOCAL", OTHER_SID)]), collection)
         check_against_graph(_Graph(domains=[("EVIL.LOCAL", OTHER_SID)]), collection)  # its own name: fine
 
@@ -213,3 +209,77 @@ class TestBindingSeesStubs:
         graph = _Graph()
         check_against_graph(graph, parse_collection(_collection("corp.example"), "corp.example"))
         assert any("coalesce(n.domain, '')" in q for q in graph.queries)
+
+
+# ── review of 34a599a: more of BloodHound's ingest, and legitimate output not refused ──────────────
+def _with_object(kind: str, item: dict) -> bytes:
+    return _collection("corp.example", extra={f"20261116120000_{kind}.json": _file(kind, [item])})
+
+
+class TestMoreIngestPaths:
+    def test_a_forest_wide_object_naming_another_domain_is_left_out_not_uploaded(self):
+        """A child domain's collection names the forest root for configuration-partition objects:
+        left out (the root's own collection brings them), never refusing the collection."""
+        store = {"ObjectIdentifier": "11111111-2222-3333-4444-555555555555", "DomainSID": OTHER_SID,
+                 "Properties": {"domain": "ROOT.EXAMPLE"}}  # fmt: skip
+        collection = parse_collection(_with_object("ntauthstores", store), "corp.example")
+        assert collection.left_out == 1 and collection.documents["ntauthstores"]["data"] == []
+        rebuilt = zipfile.ZipFile(io.BytesIO(rebuild(collection)))
+        assert json.loads(rebuilt.read("posture_ntauthstores.json"))["data"] == []
+
+    def test_a_domain_object_s_own_types_still_refuse(self):
+        with pytest.raises(CollectionRefused, match="ous file holds objects of another domain"):
+            parse_collection(_with_object("ous", {"ObjectIdentifier": "11111111-2222-3333-4444-555555555555",
+                                                  "Properties": {"domain": "ROOT.EXAMPLE"}}), "corp.example")  # fmt: skip
+
+    @pytest.mark.parametrize("field", [
+        {"LocalNames": [{"ObjectIdentifier": OTHER_SID, "Name": "EVIL"}]},  # review HIGH 2: renames B's node
+        {"LocalGroups": [{"ObjectIdentifier": f"{OTHER_SID}-544", "Results": []}]},
+        {"Sessions": {"Collected": True, "Results": [{"UserSID": f"{OTHER_SID}-500"}]}},
+        {"localnames": [{"ObjectIdentifier": OTHER_SID}]},  # and in another spelling
+    ])  # fmt: skip
+    def test_what_dconly_never_collects_is_refused(self, field):
+        computer = {"ObjectIdentifier": f"{SID}-1200", "Properties": {"domain": "CORP.EXAMPLE"}, **field}
+        with pytest.raises(CollectionRefused, match="computers file holds objects of another domain"):
+            parse_collection(_with_object("computers", computer), "corp.example")
+
+    def test_dconly_s_empty_sections_pass(self):
+        computer = {"ObjectIdentifier": f"{SID}-1200", "Properties": {"domain": "CORP.EXAMPLE"}, "LocalGroups": [],
+                    "Sessions": {"Collected": False, "FailureReason": None, "Results": []}}  # fmt: skip
+        assert parse_collection(_with_object("computers", computer), "corp.example").objects == 6
+
+    @pytest.mark.parametrize("changes", [
+        {"AffectedComputers": [{"ObjectIdentifier": f"{OTHER_SID}-1000", "ObjectType": "Computer"}]},  # review HIGH 1
+        {"affectedcomputers": [{"ObjectIdentifier": f"{OTHER_SID}-1000"}]},
+        "not a dict",
+    ])  # fmt: skip
+    def test_gpo_changes_reach_the_domain_s_computers_only(self, changes):
+        ou = {"ObjectIdentifier": "11111111-2222-3333-4444-555555555555", "Properties": {"domain": "CORP.EXAMPLE"},
+              "GPOChanges": changes}  # fmt: skip
+        with pytest.raises(CollectionRefused, match="ous file holds objects of another domain"):
+            parse_collection(_with_object("ous", ou), "corp.example")
+
+    def test_a_downlevel_trust_by_netbios_name_passes(self):
+        trust = {"Trusts": [{"TargetDomainSid": OTHER_SID, "TargetDomainName": "LEGACY"}]}
+        assert parse_collection(_with_users(None, trust), "corp.example").trusts == [(OTHER_SID, "LEGACY")]
+
+    def test_a_trust_binding_a_held_name_to_a_fresh_sid_is_refused(self):
+        """Review MEDIUM 5: found by name too, so a second Domain node with B's name cannot be made."""
+        trust = {"Trusts": [{"TargetDomainSid": "S-1-5-21-8-8-8", "TargetDomainName": "B.LOCAL"}]}
+        with pytest.raises(CollectionRefused, match="under another name or SID"):
+            check_against_graph(
+                _Graph(domains=[("B.LOCAL", OTHER_SID)]), parse_collection(_with_users(None, trust), "corp.example")
+            )
+
+    def test_an_overflowing_number_is_refused(self):
+        collection = _collection("corp.example")
+        members = {
+            n: zipfile.ZipFile(io.BytesIO(collection)).read(n)
+            for n in zipfile.ZipFile(io.BytesIO(collection)).namelist()
+        }
+        members["20261116120000_users.json"] = (
+            b'{"data": [{"ObjectIdentifier": "%s-1105", "Properties": {"x": 1e999}}], "meta": {"type": "users"}}'
+            % SID.encode()
+        )
+        with pytest.raises(CollectionRefused, match="number"):
+            parse_collection(_zip(members), "corp.example")

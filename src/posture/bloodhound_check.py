@@ -17,8 +17,13 @@ Field names posture checks must be spelled exactly (BloodHound's reader matches 
 any letter case). A domain's trusts name other domains' nodes: each target must be a plain
 domain SID and DNS name, and may not rename a domain BloodHound already holds. References inside
 objects (ACL principals, members, SID history, delegation targets) may name other domains: that is
-how trusts look, and it cannot set another domain's properties. The first collection of a domain
-BloodHound knows nothing of fixes its SID there: posture has no other source to bind it to.
+how trusts look, and it cannot set another domain's properties. What posture cannot rule out
+without refusing real multi-domain data: such references feed BloodHound's own analysis (a forged
+membership of another domain's principal in this domain's Tier Zero group makes it Tier Zero too),
+and the first collection of a domain BloodHound knows nothing of fixes its SID there. Collect from
+hosts trusted as BloodHound's own collectors are. What DCOnly never collects (sessions, local
+groups and names, user rights) is refused; GPO-set local groups reach the domain's own computers
+only; forest-wide objects a child domain's collection names the forest root for are left out.
 """
 
 from __future__ import annotations
@@ -40,10 +45,18 @@ _MEMBER = re.compile(rf"[0-9]{{8,20}}_({'|'.join(TYPES)})\.json")
 _DOMAIN_SID = re.compile(r"S-1-5-21-[0-9]{1,10}-[0-9]{1,10}-[0-9]{1,10}")
 _GUID = re.compile(r"[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}")
 _DNS = re.compile(r"[A-Z0-9](?:[A-Z0-9-]{0,62}[.])+[A-Z0-9-]{1,63}")
+_NETBIOS = re.compile(r"[A-Z0-9][A-Z0-9-]{0,14}")  # a downlevel trust names its target so
+# forest-wide objects (the configuration partition): a child domain's collection names the forest
+# root for them; they are left out of its upload (the root's own collection brings them)
+CONFIG_TYPES = frozenset({"certtemplates", "enterprisecas", "rootcas", "aiacas", "ntauthstores", "issuancepolicies",
+                          "sites", "siteservers", "sitesubnets"})  # fmt: skip
+# what DCOnly never collects (sessions, local groups and names, user rights): refused when not empty
+NOT_DCONLY = ("Sessions", "PrivilegedSessions", "RegistrySessions", "LocalGroups", "LocalNames", "UserRights")
 LOOKUP_CHUNK = 200
 # fields posture checks: BloodHound's reader (Go) matches field names in any letter case, so a key
 # that is one of these in another spelling would be read as it while posture's check missed it
-CHECKED_FIELDS = ("ObjectIdentifier", "Properties", "DomainSID", "Trusts", "TargetDomainSid", "TargetDomainName")
+CHECKED_FIELDS = ("ObjectIdentifier", "Properties", "DomainSID", "Trusts", "TargetDomainSid", "TargetDomainName",
+                  "GPOChanges", "AffectedComputers", *NOT_DCONLY)  # fmt: skip
 _CANONICAL = {name.casefold(): name for name in CHECKED_FIELDS}
 
 
@@ -59,6 +72,7 @@ class Collection:
     guids: list[str] = field(default_factory=list)
     trusts: list[tuple[str, str]] = field(default_factory=list)  # (target SID, target name)
     objects: int = 0
+    left_out: int = 0  # forest-wide objects naming another domain (the forest root)
 
 
 def _no_repeats(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -75,9 +89,28 @@ def _no_constant(name: str) -> Any:
     raise CollectionRefused(f"it holds {name}, which BloodHound's reader refuses")
 
 
-def _spelled(item: dict[str, Any]) -> bool:
-    """Every key that is a checked field in some letter case is spelled exactly so."""
-    return all(_CANONICAL.get(key.casefold(), key) == key for key in item)
+def _finite(text: str) -> float:
+    value = float(text)
+    if value != value or value in (float("inf"), float("-inf")):
+        raise CollectionRefused("it holds a number BloodHound's reader refuses")
+    return value
+
+
+def _spelled(value: Any) -> bool:
+    """Every key, at every level but inside Properties (a map BloodHound keeps as it is), that is a
+    checked field in some letter case is spelled exactly so (BloodHound's reader folds case)."""
+    if isinstance(value, list):
+        return all(_spelled(v) for v in value)
+    if not isinstance(value, dict):
+        return True
+    return all(_CANONICAL.get(k.casefold(), k) == k and (k == "Properties" or _spelled(v)) for k, v in value.items())
+
+
+def _empty(value: Any) -> bool:
+    """A list with nothing in it, or SharpHound's {Collected, Results} with no results."""
+    if value is None or value == []:
+        return True
+    return isinstance(value, dict) and value.get("Results") in (None, [])
 
 
 def _members(bundle: zipfile.ZipFile) -> dict[str, zipfile.ZipInfo]:
@@ -100,7 +133,7 @@ def _document(bundle: zipfile.ZipFile, info: zipfile.ZipInfo, kind: str, budget:
     budget[0] -= len(raw)
     if budget[0] < 0:
         raise CollectionRefused(f"it unpacks to more than {MAX_UNCOMPRESSED_BYTES} bytes")
-    document = json.loads(raw, object_pairs_hook=_no_repeats, parse_constant=_no_constant)
+    document = json.loads(raw, object_pairs_hook=_no_repeats, parse_constant=_no_constant, parse_float=_finite)
     if not isinstance(document, dict) or set(document) != {"data", "meta"}:
         raise CollectionRefused(f"its {kind} file is not SharpHound's shape")
     meta, data = document["meta"], document["data"]
@@ -109,25 +142,38 @@ def _document(bundle: zipfile.ZipFile, info: zipfile.ZipInfo, kind: str, budget:
     return document
 
 
-def _belongs(item: Any, kind: str, collection: Collection) -> bool:
+def _gpo_changes(item: dict[str, Any], sid: str) -> bool:
+    """GPO-set local groups (domain and OU objects) reach computers of the collected domain only."""
+    changes = item.get("GPOChanges")
+    if changes is None:
+        return True
+    affected = changes.get("AffectedComputers", []) if isinstance(changes, dict) else None
+    return isinstance(affected, list) and all(
+        isinstance(c, dict) and str(c.get("ObjectIdentifier", "")).upper().startswith(f"{sid}-") for c in affected
+    )
+
+
+def _judge(item: Any, kind: str, collection: Collection) -> str:
+    """keep, leave_out (a forest-wide object naming another domain) or refuse."""
     if not isinstance(item, dict) or not _spelled(item) or not isinstance(item.get("ObjectIdentifier"), str):
-        return False
-    if not isinstance(item.get("Properties"), dict):
-        return False  # SharpHound always writes them; posture judges an object by them
-    identifier = item["ObjectIdentifier"].upper()
-    props = item["Properties"]
-    for stated, expected in ((props.get("domain"), collection.domain), (props.get("domainsid"), collection.sid),
-                             (item.get("DomainSID"), collection.sid)):  # fmt: skip
-        if stated is not None and str(stated).upper() != expected:
-            return False
+        return "refuse"
+    if not isinstance(item.get("Properties"), dict) or not all(_empty(item.get(k)) for k in NOT_DCONLY):
+        return "refuse"  # SharpHound always writes Properties; DCOnly never writes the others
+    if not _gpo_changes(item, collection.sid):
+        return "refuse"
+    identifier, props = item["ObjectIdentifier"].upper(), item["Properties"]
+    stated = [(props.get("domain"), collection.domain), (props.get("domainsid"), collection.sid),
+              (item.get("DomainSID"), collection.sid)]  # fmt: skip
+    if any(value is not None and str(value).upper() != expected for value, expected in stated):
+        return "leave_out" if kind in CONFIG_TYPES and _GUID.fullmatch(identifier) else "refuse"
     if kind == "domains":
-        return identifier == collection.sid
+        return "keep" if identifier == collection.sid else "refuse"
     if kind in SID_TYPES:
-        return identifier.startswith(f"{collection.sid}-") or identifier.startswith(f"{collection.domain}-S-1-")
+        return "keep" if identifier.startswith((f"{collection.sid}-", f"{collection.domain}-S-1-")) else "refuse"
     if not _GUID.fullmatch(identifier) or (props.get("domain") is None and props.get("domainsid") is None):
-        return False
+        return "refuse"
     collection.guids.append(identifier)
-    return True
+    return "keep"
 
 
 def parse_collection(data: bytes, domain: str) -> Collection:
@@ -151,9 +197,16 @@ def parse_collection(data: bytes, domain: str) -> Collection:
     collection = Collection(domain, sid, documents)
     _trusts(domains[0], collection)
     for kind, document in documents.items():
-        if not all(_belongs(item, kind, collection) for item in document["data"]):
-            raise CollectionRefused(f"its {kind} file holds objects of another domain")
-        collection.objects += len(document["data"])
+        kept = []
+        for item in document["data"]:
+            verdict = _judge(item, kind, collection)
+            if verdict == "refuse":
+                raise CollectionRefused(f"its {kind} file holds objects of another domain")
+            if verdict == "keep":
+                kept.append(item)
+        collection.left_out += len(document["data"]) - len(kept)
+        collection.documents[kind] = {"data": kept, "meta": {**document["meta"], "count": len(kept)}}
+        collection.objects += len(kept)
     return collection
 
 
@@ -168,7 +221,8 @@ def _trusts(domain: dict[str, Any], collection: Collection) -> None:
             raise CollectionRefused("its domain's trusts are not SharpHound's shape")
         target_sid = str(trust.get("TargetDomainSid", "")).upper()
         target_name = str(trust.get("TargetDomainName", "")).upper()
-        if not _DOMAIN_SID.fullmatch(target_sid) or not _DNS.fullmatch(target_name) or len(target_name) > 253:
+        plain_name = (_DNS.fullmatch(target_name) and len(target_name) <= 253) or _NETBIOS.fullmatch(target_name)
+        if not _DOMAIN_SID.fullmatch(target_sid) or not plain_name:
             raise CollectionRefused("a trust in it names no plain domain")
         if target_sid == collection.sid or target_name == collection.domain:
             raise CollectionRefused("a trust in it names the collected domain itself")
@@ -213,13 +267,18 @@ def check_against_graph(api: Any, collection: Collection) -> None:
         if _ask(api, f"MATCH (n:Base) WHERE n.objectid IN [{chunk}] AND coalesce(n.domain, '') <> '{domain}' "
                      "RETURN n LIMIT 1"):  # fmt: skip
             raise CollectionRefused("it names an object BloodHound holds for another domain")
-    for target_sid, target_name in collection.trusts:  # a trust sets the name of the domain node it names
-        for node in _ask(api, f"MATCH (d:Domain) WHERE d.objectid = '{target_sid}' RETURN d LIMIT 1").values():
+    for target_sid, target_name in collection.trusts:  # a trust binds a name and a SID on the node it names
+        found = _ask(api, f"MATCH (d:Domain) WHERE d.objectid = '{target_sid}' OR d.name = '{target_name}' "
+                          "RETURN d LIMIT 10")  # fmt: skip
+        for node in found.values():
             props = (
                 node.get("properties") if isinstance(node, dict) and isinstance(node.get("properties"), dict) else {}
             )
-            if str(props.get("name", "")).upper() not in {"", target_name}:
-                raise CollectionRefused("a trust in it would rename a domain BloodHound holds")
+            name, objectid = str(props.get("name", "")).upper(), str(node.get("objectId") or "").upper()
+            if (objectid == target_sid and name not in {"", target_name}) or (
+                name == target_name and objectid != target_sid
+            ):
+                raise CollectionRefused("a trust in it names a domain BloodHound holds under another name or SID")
 
 
 def rebuild(collection: Collection) -> bytes:
@@ -227,5 +286,5 @@ def rebuild(collection: Collection) -> bytes:
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as bundle:
         for kind, document in collection.documents.items():
-            bundle.writestr(f"posture_{kind}.json", json.dumps(document, separators=(",", ":")))
+            bundle.writestr(f"posture_{kind}.json", json.dumps(document, separators=(",", ":"), allow_nan=False))
     return buffer.getvalue()
