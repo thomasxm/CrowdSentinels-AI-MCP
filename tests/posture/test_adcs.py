@@ -17,6 +17,10 @@ DOMAIN_USERS, DOMAIN_ADMINS, AUTHENTICATED = f"{SID}-513", f"{SID}-512", "S-1-5-
 ENROLL = "0e10c968-78fb-11d2-90d4-00c04f79dc55"
 ALL = "00000000-0000-0000-0000-000000000000"
 CLIENT = "1.3.6.1.5.5.7.3.2"
+TEMPLATE_CLASS = "e5209ca2-3bba-11d2-90cc-00c04fd91ab1"
+NAME_FLAG_ATTRIBUTE = "ea1dddc4-60ff-416e-8cc0-17cee534bce7"
+SCHEMA = {"pKICertificateTemplate": TEMPLATE_CLASS, "msPKI-Certificate-Name-Flag": NAME_FLAG_ATTRIBUTE,
+          **{name: f"{n:08x}-0000-0000-0000-000000000000" for n, name in enumerate(adcs.DANGEROUS_ATTRIBUTES[1:], 1)}}  # fmt: skip
 
 
 def _ace(sid, rights="ReadProperty, ExtendedRight", object_type=ENROLL, kind="Allow"):
@@ -32,7 +36,7 @@ def _template(name, name_flag=0, enrollment_flag=0, ra=0, schema=2, ekus=(CLIENT
 def _adcs(*templates, published=None):
     names = [t["name"] for t in templates] if published is None else published
     return {"present": True, "cas": [{"name": "corp-CA", "templates": names}], "cas_truncated": False,
-            "templates": list(templates), "templates_truncated": False}  # fmt: skip
+            "templates": list(templates), "templates_truncated": False, "schema_guids": dict(SCHEMA)}  # fmt: skip
 
 
 def _rules(found):
@@ -101,7 +105,7 @@ class TestHostileOrCutReads:
 
     def test_no_ad_cs_is_complete_and_empty(self):
         assert adcs.parse({"present": False}) == {"present": False, "published": frozenset(), "templates": [],
-                                                  "partial": False}  # fmt: skip
+                                                  "dangerous": frozenset(), "partial": False}  # fmt: skip
 
     @pytest.mark.parametrize("cut", [{"templates_truncated": True}, {"cas_truncated": True}, {"templates": "x"}])
     def test_a_cut_list_is_partial(self, cut):
@@ -177,5 +181,77 @@ def test_low_privileged_principals_and_template_rules_directly():
     assert set(adcs.low_privileged(None)) == {"S-1-1-0", "S-1-5-7", "S-1-5-11", "S-1-5-32-545"}
     template = adcs.parse(_adcs(_template("T", name_flag=0x1)))["templates"][0]
     assert adcs.template_rules(template, low) == [("adcs.esc1", ["Domain Users"])]
-    unread = adcs.Template("U", 1, 0, 0, 2, frozenset(), None)
+    unread = adcs.Template("U", 1, 0, 0, 2, frozenset(), None, None)
     assert adcs.template_rules(unread, low) == [], "access rules not read: nothing claimed"
+
+
+# ── review of 783c48e: nothing dropped silently, the wider ESC1/ESC4, inheritance ───────────────
+class TestNothingDroppedSilently:
+    def test_a_published_template_with_no_record_is_partial(self):
+        assert adcs.parse(_adcs(_template("T"), published=["T", "Ghost"]))["partial"] is True
+
+    def test_names_match_whatever_their_case(self):
+        data = adcs.parse(_adcs(_template("WebServer", name_flag=0x1), published=["webserver"]))
+        assert data["partial"] is False and _rules(adcs.findings("corp.example", data, SID)) == [
+            ("adcs.esc1", "WebServer")
+        ]
+
+    @pytest.mark.parametrize("change", [
+        {"aces": [_ace(DOMAIN_USERS)] * (adcs.MAX_ACES + 1)},
+        {"aces": [{"sid": "junk"}, _ace(DOMAIN_USERS)]},
+        {"ekus": ["not-an-oid"]},
+        {"ekus": [CLIENT] * 65},
+        {"enrollment_flag": "x"},
+        {"name_flag": "0x1"},
+        {"schema_version": None},
+    ])  # fmt: skip
+    def test_a_value_posture_cannot_use_makes_the_template_unread_and_the_domain_partial(self, change):
+        template = {**_template("T", name_flag=0x1), **change}
+        data = adcs.parse(_adcs(template))
+        assert data["partial"] is True and adcs.findings("corp.example", data, SID) == []
+
+    def test_without_the_schema_guids_the_domain_is_partial(self):
+        answer = _adcs(_template("T"))
+        del answer["schema_guids"]["msPKI-Enrollment-Flag"]
+        assert adcs.parse(answer)["partial"] is True
+
+    def test_published_templates_without_a_domain_sid_are_partial(self):
+        from tests.posture.test_ad import _answer
+
+        assert ad.parse(_answer(domain_sid=None, adcs=_adcs(_template("T"))))["partial"] is True
+        assert ad.parse(_answer(domain_sid=None, adcs={"present": False}))["partial"] is False
+
+    def test_no_ca_and_no_templates_is_complete(self):
+        data = adcs.parse({"present": True, "cas": [], "templates": [], "schema_guids": dict(SCHEMA)})
+        assert data["partial"] is False and data["published"] == frozenset()
+
+
+class TestWiderEscChecks:
+    def test_a_subject_alternative_name_from_the_request_is_esc1(self):
+        assert _rules(_evaluate(_adcs(_template("San", name_flag=0x10000)))) == [("adcs.esc1", "San")]
+
+    def test_writing_a_dangerous_attribute_or_owning_the_template_is_esc4(self):
+        attribute = _template("Attr", aces=[_ace(DOMAIN_USERS, "WriteProperty", NAME_FLAG_ATTRIBUTE)])
+        harmless = _template("Desc", aces=[_ace(DOMAIN_USERS, "WriteProperty", "bf967950-0de6-11d0-a285-00aa003049e2")])
+        owned = {**_template("Owned", aces=[_ace(DOMAIN_ADMINS, "GenericAll", ALL)]), "owner": AUTHENTICATED}
+        found = _evaluate(_adcs(attribute, harmless, owned))
+        assert _rules(found) == [("adcs.esc4", "Attr"), ("adcs.esc4", "Owned")]
+        assert "Authenticated Users (owner)" in next(f for f in found if f["package"]["name"] == "Owned")["title"]
+
+    def test_inherit_only_or_another_class_s_entries_grant_nothing_here(self):
+        inherit_only = {**_ace(DOMAIN_USERS), "inherit_only": True}
+        other_class = {**_ace(DOMAIN_USERS), "inherited_object_type": "bf967aba-0de6-11d0-a285-00aa003049e2"}
+        this_class = {**_ace(DOMAIN_USERS), "inherited_object_type": TEMPLATE_CLASS}
+        assert _evaluate(_adcs(_template("A", name_flag=0x1, aces=[inherit_only]))) == []
+        assert _evaluate(_adcs(_template("B", name_flag=0x1, aces=[other_class]))) == []
+        assert _rules(_evaluate(_adcs(_template("C", name_flag=0x1, aces=[this_class])))) == [("adcs.esc1", "C")]
+
+    def test_bidirectional_and_zero_width_characters_never_reach_a_title(self):
+        found = _evaluate(_adcs(_template("Web\u202eServer\u200b", name_flag=0x1)))
+        assert found and "\u202e" not in found[0]["title"] and "\u200b" not in found[0]["title"]
+        assert found[0]["package"]["name"] == "Web\u202eServer\u200b", "the identity keeps the real name"
+
+    def test_the_domain_sid_check(self):
+        assert (
+            adcs.usable_domain_sid(SID) and not adcs.usable_domain_sid("S-1-5-32-544") and not adcs.usable_domain_sid(7)
+        )

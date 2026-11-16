@@ -144,6 +144,8 @@ def parse(stdout: str) -> dict[str, Any]:
         "domain_sid": sid if isinstance(sid, str) and len(sid) < 128 else None,
         "adcs": certificates,
         "partial": certificates["partial"]
+        # published templates, but no domain SID: Domain Users / Domain Computers cannot be judged
+        or (bool(certificates["published"]) and not adcs.usable_domain_sid(sid))
         or bool(data.get("users_truncated"))
         or bool(data.get("computers_truncated"))
         or not isinstance(users_raw, list)

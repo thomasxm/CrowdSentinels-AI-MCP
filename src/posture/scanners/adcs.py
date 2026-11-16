@@ -17,8 +17,11 @@ Checked, for templates a CA publishes (an unpublished template cannot be enrolle
   low-privileged principals (application policies can be added to the request, CVE-2024-49019).
 
 Not assessed here: what lives in the CA's own configuration rather than the directory (ESC6, ESC7,
-ESC8, ESC11: EDITF flags, CA officer rights, web enrolment, RPC encryption). Only Allow entries are
-counted (a Deny is not evaluated), which can over-report, never under-report. Rule texts are
+ESC8, ESC11: EDITF flags, CA officer rights, web enrolment, RPC encryption), nor the CA's own
+enrolment permissions, Enrollment Agent restrictions (ESC3) or whether the November 2024 updates are
+installed (ESC15). Only Allow entries are counted (a Deny is not evaluated), and low-privileged means
+the fixed set below: each can over-report, never under-report. A value posture cannot use makes the
+template, and so the domain, partial: nothing retires on a doubtful read. Rule texts are
 posture's own; the ESC numbering follows the SpecterOps "Certified Pre-Owned" research.
 """
 
@@ -38,6 +41,7 @@ _OID = re.compile(r"[0-9]+(\.[0-9]+){1,40}")
 _GUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 
 ENROLLEE_SUPPLIES_SUBJECT = 0x1  # msPKI-Certificate-Name-Flag
+ENROLLEE_SUPPLIES_SAN = 0x10000  # msPKI-Certificate-Name-Flag: the subject alternative name (as good for ESC1)
 PEND_ALL_REQUESTS = 0x2  # msPKI-Enrollment-Flag: manager approval
 NO_SECURITY_EXTENSION = 0x80000  # msPKI-Enrollment-Flag
 ANY_PURPOSE = "2.5.29.37.0"
@@ -48,6 +52,10 @@ ENROLL_RIGHTS = frozenset({"0e10c968-78fb-11d2-90d4-00c04f79dc55",  # Certificat
                            "a05b8cc2-17bc-4802-a710-e7c15ab866a2",  # Certificate-AutoEnrollment
                            ALL_OBJECTS})  # fmt: skip
 WRITE_RIGHTS = frozenset({"GenericAll", "GenericWrite", "WriteDacl", "WriteOwner"})
+TEMPLATE_CLASS = "pKICertificateTemplate"
+# attributes whose write access lets a principal make a template ESC1 (their GUIDs come from the schema read)
+DANGEROUS_ATTRIBUTES = ("msPKI-Certificate-Name-Flag", "msPKI-Enrollment-Flag", "pKIExtendedKeyUsage",
+                        "msPKI-RA-Signature", "msPKI-Certificate-Application-Policy", "msPKI-RA-Application-Policies")  # fmt: skip
 WELL_KNOWN = {"S-1-1-0": "Everyone", "S-1-5-7": "Anonymous Logon", "S-1-5-11": "Authenticated Users",
               "S-1-5-32-545": "Users"}  # fmt: skip
 DOMAIN_GROUPS = {"513": "Domain Users", "515": "Domain Computers"}
@@ -79,6 +87,7 @@ class Ace:
     rights: frozenset[str]
     allow: bool
     object_type: str
+    applies: bool  # False: inherit-only, or inherited for another class of object
 
 
 @dataclass(frozen=True)
@@ -89,7 +98,12 @@ class Template:
     ra_signatures: int
     schema_version: int
     ekus: frozenset[str]
-    aces: tuple[Ace, ...] | None  # None: the access rules could not be read
+    owner: str | None
+    aces: tuple[Ace, ...] | None  # None: not read whole (unreadable, cut, or a value posture cannot use)
+
+
+class _Unread(ValueError):
+    """A template value posture cannot use: the template counts as not read."""
 
 
 def _int(value: Any) -> int | None:
@@ -105,91 +119,149 @@ def _strings(value: Any, pattern: re.Pattern[str], limit: int = 64) -> list[str]
     return [v for v in items[:limit] if isinstance(v, str) and pattern.fullmatch(v)]
 
 
-def _ace(entry: Any) -> Ace | None:
+def _all_strings(value: Any, pattern: re.Pattern[str], limit: int) -> list[str]:
+    """Every item, or _Unread: one bad or one too many is a list posture did not read whole."""
+    items = [] if value is None else [value] if isinstance(value, str) else value
+    if not isinstance(items, list) or len(items) > limit:
+        raise _Unread
+    if not all(isinstance(v, str) and pattern.fullmatch(v) for v in items):
+        raise _Unread
+    return list(items)
+
+
+def _flag(entry: dict[str, Any], key: str, default: int | None = 0) -> int:
+    raw = entry.get(key)
+    value = default if raw is None else _int(raw)
+    if value is None:
+        raise _Unread
+    return value
+
+
+def _ace(entry: Any, template_class: str | None) -> Ace:
     if not isinstance(entry, dict):
-        return None
+        raise _Unread
     sid, rights, kind, object_type = (entry.get(k) for k in ("sid", "rights", "type", "object_type"))
+    inherit_only, inherited_for = entry.get("inherit_only", False), entry.get("inherited_object_type", ALL_OBJECTS)
     if not (isinstance(sid, str) and _SID.fullmatch(sid) and isinstance(rights, str) and len(rights) < 512):
-        return None
-    if kind not in ("Allow", "Deny") or not (isinstance(object_type, str) and _GUID.fullmatch(object_type)):
-        return None
-    return Ace(sid, frozenset(r.strip() for r in rights.split(",")), kind == "Allow", object_type.lower())
+        raise _Unread
+    if kind not in ("Allow", "Deny") or not isinstance(inherit_only, bool):
+        raise _Unread
+    if not all(isinstance(g, str) and _GUID.fullmatch(g) for g in (object_type, inherited_for)):
+        raise _Unread
+    inherited_for = inherited_for.lower()
+    other_class = inherited_for != ALL_OBJECTS and template_class is not None and inherited_for != template_class
+    return Ace(sid, frozenset(r.strip() for r in rights.split(",")), kind == "Allow", object_type.lower(),
+               not inherit_only and not other_class)  # fmt: skip
 
 
-def _template(entry: Any) -> Template | None:
+def _template(entry: Any, template_class: str | None) -> Template | None:
+    """A template, or None for an entry with no usable name. Any value posture cannot use (a bad
+    flag or OID, an access rule it cannot read, a list cut short) makes the template unread
+    (aces None): never a guess that could raise or retire a finding."""
     if not isinstance(entry, dict) or not isinstance(entry.get("name"), str) or not _NAME.fullmatch(entry["name"]):
         return None
-    raw = entry.get("aces")
-    raw = [raw] if isinstance(raw, dict) else raw
-    aces = tuple(a for a in map(_ace, raw[:MAX_ACES]) if a) if isinstance(raw, list) else None
-    ekus = (_strings(entry.get("ekus"), _OID) or []) + (_strings(entry.get("application_policies"), _OID) or [])
-    return Template(
-        name=entry["name"],
-        name_flag=_int(entry.get("name_flag")) or 0,
-        enrollment_flag=_int(entry.get("enrollment_flag")) or 0,
-        ra_signatures=_int(entry.get("ra_signatures")) or 0,
-        schema_version=_int(entry.get("schema_version")) or 1,
-        ekus=frozenset(ekus),
-        aces=aces,
+    owner = entry.get("owner") if isinstance(entry.get("owner"), str) and _SID.fullmatch(entry["owner"]) else None
+    try:
+        raw = entry.get("aces")
+        raw = [raw] if isinstance(raw, dict) else raw
+        if not isinstance(raw, list) or len(raw) > MAX_ACES:
+            raise _Unread
+        aces: tuple[Ace, ...] | None = tuple(_ace(a, template_class) for a in raw)
+        ekus = _all_strings(entry.get("ekus"), _OID, 64) + _all_strings(entry.get("application_policies"), _OID, 64)
+        flags = (_flag(entry, "name_flag"), _flag(entry, "enrollment_flag"), _flag(entry, "ra_signatures"),
+                 _flag(entry, "schema_version", None))  # fmt: skip
+    except _Unread:
+        return Template(entry["name"], 0, 0, 0, 0, frozenset(), owner, None)
+    return Template(entry["name"], *flags, ekus=frozenset(ekus), owner=owner, aces=aces)
+
+
+def _schema(adcs: dict[str, Any]) -> tuple[str | None, frozenset[str], bool]:
+    """(the template class's GUID, the dangerous attributes' GUIDs, whether all were read)."""
+    raw = adcs.get("schema_guids")
+    found = (
+        {k: v.lower() for k, v in raw.items() if isinstance(v, str) and _GUID.fullmatch(v)}
+        if isinstance(raw, dict)
+        else {}
     )
+    dangerous = frozenset(found[name] for name in DANGEROUS_ATTRIBUTES if name in found)
+    return found.get(TEMPLATE_CLASS), dangerous, len(dangerous) == len(DANGEROUS_ATTRIBUTES)
 
 
 def parse(adcs: Any) -> dict[str, Any]:
-    """{present, published (template names any CA publishes), templates, partial} from the
-    collector's `adcs` object. A failed or cut read is partial: nothing then retires."""
+    """{present, published (lower-cased template names any CA publishes), templates, dangerous
+    (attribute GUIDs), partial} from the collector's `adcs` object. A failed or cut read, a
+    published template with no usable record, or one not read whole is partial: nothing retires."""
     if not isinstance(adcs, dict) or not isinstance(adcs.get("present"), bool) or adcs.get("error"):
-        return {"present": True, "published": frozenset(), "templates": [], "partial": True}
+        return {"present": True, "published": frozenset(), "templates": [], "dangerous": frozenset(), "partial": True}
     if not adcs["present"]:
-        return {"present": False, "published": frozenset(), "templates": [], "partial": False}
+        return {"present": False, "published": frozenset(), "templates": [], "dangerous": frozenset(), "partial": False}
+    template_class, dangerous, schema_whole = _schema(adcs)
     cas_raw = [adcs.get("cas")] if isinstance(adcs.get("cas"), dict) else adcs.get("cas")
     templates_raw = adcs.get("templates")
     templates_raw = [templates_raw] if isinstance(templates_raw, dict) else templates_raw
     published: set[str] = set()
+    cas_whole = isinstance(cas_raw, list)
     for ca in cas_raw[:MAX_CAS] if isinstance(cas_raw, list) else []:
-        if isinstance(ca, dict):
-            published.update(_strings(ca.get("templates"), _NAME, MAX_TEMPLATES) or [])
-    templates = (
-        [t for t in map(_template, templates_raw[:MAX_TEMPLATES]) if t] if isinstance(templates_raw, list) else []
-    )
-    unread = any(t.aces is None for t in templates if t.name in published)
-    partial = (not isinstance(cas_raw, list) or not isinstance(templates_raw, list) or unread
+        names = ca.get("templates") if isinstance(ca, dict) else None
+        names = [names] if isinstance(names, str) else names
+        try:
+            published.update(n.lower() for n in _all_strings(names, _NAME, MAX_TEMPLATES))
+        except _Unread:
+            cas_whole = False
+    raw_list = templates_raw[:MAX_TEMPLATES] if isinstance(templates_raw, list) else []
+    templates = [t for t in (_template(e, template_class) for e in raw_list) if t]
+    by_name = {t.name.lower(): t for t in templates}
+    missing = any(name not in by_name for name in published)
+    unread = any(by_name[name].aces is None for name in published if name in by_name)
+    partial = (not cas_whole or not isinstance(templates_raw, list) or unread or missing or not schema_whole
                or bool(adcs.get("cas_truncated")) or bool(adcs.get("templates_truncated")))  # fmt: skip
-    return {"present": True, "published": frozenset(published), "templates": templates, "partial": partial}
+    return {"present": True, "published": frozenset(published), "templates": templates, "dangerous": dangerous,
+            "partial": partial}  # fmt: skip
+
+
+def usable_domain_sid(domain_sid: Any) -> bool:
+    return isinstance(domain_sid, str) and bool(_DOMAIN_SID.fullmatch(domain_sid))
 
 
 def low_privileged(domain_sid: str | None) -> dict[str, str]:
     """SID -> name of the principals any user or computer of the domain is a member of."""
     names = dict(WELL_KNOWN)
-    if domain_sid and _DOMAIN_SID.fullmatch(domain_sid):
+    if usable_domain_sid(domain_sid):
         names.update({f"{domain_sid}-{rid}": label for rid, label in DOMAIN_GROUPS.items()})
     return names
 
 
 def _who(aces: tuple[Ace, ...], low: dict[str, str], wanted: Any) -> list[str]:
-    return sorted({low[a.sid] for a in aces if a.allow and a.sid in low and wanted(a)})
+    return sorted({low[a.sid] for a in aces if a.allow and a.applies and a.sid in low and wanted(a)})
 
 
 def _may_enrol(ace: Ace) -> bool:
     return "GenericAll" in ace.rights or ("ExtendedRight" in ace.rights and ace.object_type in ENROLL_RIGHTS)
 
 
-def _may_write(ace: Ace) -> bool:
-    return bool(ace.rights & WRITE_RIGHTS) or ("WriteProperty" in ace.rights and ace.object_type == ALL_OBJECTS)
-
-
-def template_rules(template: Template, low: dict[str, str]) -> list[tuple[str, list[str]]]:
-    """(rule, the low-privileged principals that make it so) for one published template."""
+def template_rules(template: Template, low: dict[str, str], dangerous: frozenset[str] = frozenset()) -> list[
+    tuple[str, list[str]]
+]:  # fmt: skip
+    """(rule, the low-privileged principals that make it so) for one published template;
+    `dangerous`: the GUIDs of the attributes whose write access makes ESC4."""
     if template.aces is None:
         return []
     found = []
-    writers = _who(template.aces, low, _may_write)
+
+    def may_write(ace: Ace) -> bool:
+        attribute = ace.object_type == ALL_OBJECTS or ace.object_type in dangerous
+        return bool(ace.rights & WRITE_RIGHTS) or ("WriteProperty" in ace.rights and attribute)
+
+    writers = set(_who(template.aces, low, may_write))
+    if template.owner in low:
+        writers.add(f"{low[template.owner]} (owner)")
     if writers:
-        found.append(("adcs.esc4", writers))
+        found.append(("adcs.esc4", sorted(writers)))
     enrollers = _who(template.aces, low, _may_enrol)
     if not enrollers:
         return found
     unattended = not template.enrollment_flag & PEND_ALL_REQUESTS and template.ra_signatures <= 0
-    supplies_subject = bool(template.name_flag & ENROLLEE_SUPPLIES_SUBJECT)
+    supplies_subject = bool(template.name_flag & (ENROLLEE_SUPPLIES_SUBJECT | ENROLLEE_SUPPLIES_SAN))
     client_auth = not template.ekus or bool(template.ekus & CLIENT_AUTH)
     if unattended and supplies_subject and client_auth:
         found.append(("adcs.esc1", enrollers))
@@ -211,15 +283,16 @@ def findings(domain: str, data: dict[str, Any], domain_sid: str | None) -> list[
     low = low_privileged(domain_sid)
     found = []
     for template in data["templates"]:
-        if template.name not in data["published"]:
+        if template.name.lower() not in data["published"]:
             continue
-        for rule, who in template_rules(template, low):
+        shown = "".join(c for c in template.name if c.isprintable())  # no bidi or zero-width trickery in titles
+        for rule, who in template_rules(template, low, data.get("dangerous", frozenset())):
             severity, title, refs = RULES[rule]
             found.append({
                 "host_id": host_id(domain), "layer": LAYER, "confidence": "high",
                 "rule": {"id": rule, "name": rule.removeprefix("adcs.").upper(), "ruleset": "posture-ad",
                          "severity": severity},
-                "title": title.format(template=template.name, who=", ".join(who))[:300],
+                "title": title.format(template=shown, who=", ".join(who))[:300],
                 "package": {"name": template.name, "type": "adcs_template"},
                 "control_refs": list(refs),
             })  # fmt: skip
