@@ -190,6 +190,17 @@ it with Claude Code for you (`mcp_clients` in the answers).
   the domain it may speak for (`posture_ad_domain`). It finds Kerberoastable and
   AS-REP-roastable accounts, unconstrained delegation, the krbtgt password age, the machine
   account quota and missing LAPS.
+- The same read covers AD CS: the certificate templates a CA publishes, their flags, EKUs, owner
+  and access rules. Templates that low-privileged groups (Domain Users, Domain Computers,
+  Authenticated Users, Everyone) can enrol in or change are reported as ESC1, ESC2, ESC3, ESC4,
+  ESC9 and ESC15. The CA's own configuration (ESC6, ESC7, ESC8, ESC11) is not read. A value
+  posture cannot use, or a list cut short, marks the domain partial, and then nothing is retired.
+- PingCastle reports (bring your own; its licence keeps it out of posture's bundle): run
+  `PingCastle.exe --healthcheck` on a domain-joined host, then
+  `crowdsentinel posture findings import ad_hc_<domain>.xml --format pingcastle`. Each risk rule
+  becomes a finding under the domain, scored from its points. Only a domain that an inventory host
+  names (`posture_ad_domain`) is accepted, and a later report retires only PingCastle's own
+  findings. An MCP client imports from the posture home's `imports` folder.
 - AD remediation is guidance only (`crowdsentinel posture remediate guidance`). Posture never
   writes to the directory.
 

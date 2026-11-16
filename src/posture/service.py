@@ -609,9 +609,28 @@ def _read_batch(source: Path) -> bytes:
         raise FindingsError(f"{source}: cannot read ({exc.strerror})") from exc
 
 
-def findings_import(ctx: ServiceContext, source: Path, actor: str) -> dict[str, Any]:
-    """Ingest one scanner batch file into the findings store and record it in the ledger."""
-    return ingest_batch(ctx, _read_batch(source), str(source), actor)
+IMPORT_FORMATS = ("batch", "pingcastle")
+
+
+def inventory_ad_domains(ctx: ServiceContext) -> frozenset[str]:
+    """The AD domains the inventory names (posture_ad_domain): the only ones a report may speak for."""
+    config = load_posture_config(ctx.home).config
+    hosts = load_inventory(_absolute_sources(config), config.inventory.timeout_seconds, workdir=PLAYBOOK_DIR,
+                           ansible_config=_managed_cfg(ctx))  # fmt: skip
+    return frozenset(h.ad_domain.lower() for h in hosts if h.ad_domain)
+
+
+def findings_import(ctx: ServiceContext, source: Path, actor: str, fmt: str = "batch") -> dict[str, Any]:
+    """Ingest one file into the findings store and record it in the ledger: a posture batch, or a
+    PingCastle health-check XML (converted first, for a domain the inventory names)."""
+    if fmt not in IMPORT_FORMATS:
+        raise FindingsError(f"format: one of {', '.join(IMPORT_FORMATS)}")
+    content = _read_batch(source)
+    if fmt == "pingcastle":
+        from src.posture.scanners import pingcastle
+
+        content = pingcastle.to_batch(content, inventory_ad_domains(ctx))
+    return ingest_batch(ctx, content, str(source), actor)
 
 
 def ingest_batch(ctx: ServiceContext, content: bytes, source: str, actor: str, *, sync: bool = True) -> dict[str, Any]:
