@@ -51,7 +51,8 @@ _NETBIOS = re.compile(r"[A-Z0-9][A-Z0-9-]{0,14}")  # a downlevel trust names its
 CONFIG_TYPES = frozenset({"certtemplates", "enterprisecas", "rootcas", "aiacas", "ntauthstores", "issuancepolicies",
                           "sites", "siteservers", "sitesubnets"})  # fmt: skip
 # what DCOnly never collects (sessions, local groups and names, user rights): refused when not empty
-NOT_DCONLY = ("Sessions", "PrivilegedSessions", "RegistrySessions", "LocalGroups", "LocalNames", "UserRights")
+NOT_DCONLY = ("Sessions", "PrivilegedSessions", "RegistrySessions", "NtlmSessions", "LocalGroups", "LocalNames",
+              "UserRights")  # fmt: skip
 LOOKUP_CHUNK = 200
 # fields posture checks: BloodHound's reader (Go) matches field names in any letter case, so a key
 # that is one of these in another spelling would be read as it while posture's check missed it

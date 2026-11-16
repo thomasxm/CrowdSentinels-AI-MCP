@@ -236,6 +236,7 @@ class TestMoreIngestPaths:
         {"LocalNames": [{"ObjectIdentifier": OTHER_SID, "Name": "EVIL"}]},  # review HIGH 2: renames B's node
         {"LocalGroups": [{"ObjectIdentifier": f"{OTHER_SID}-544", "Results": []}]},
         {"Sessions": {"Collected": True, "Results": [{"UserSID": f"{OTHER_SID}-500"}]}},
+        {"NtlmSessions": {"Collected": True, "Results": [{"UserSID": f"{OTHER_SID}-500"}]}},
         {"localnames": [{"ObjectIdentifier": OTHER_SID}]},  # and in another spelling
     ])  # fmt: skip
     def test_what_dconly_never_collects_is_refused(self, field):
