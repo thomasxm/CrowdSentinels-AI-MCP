@@ -35,6 +35,10 @@ class TestPolicy:
         "MATCH (g:Group) WHERE EXISTS { MATCH (g)<-[:MemberOf]-(:User) } RETURN g LIMIT 3",
         "MATCH (n) RETURN count(*) AS c, collect(DISTINCT n.domain)[..5] AS d LIMIT 1",
         "MATCH (n) RETURN date.truncate('day', datetime()) LIMIT 1",
+        # review of 7e1f60d: an even backslash run before U is escaped backslashes, not a \U escape
+        r"MATCH (n) WHERE n.p = 'C:\\Users\\bob' RETURN n LIMIT 1",
+        r"MATCH (n:User) WHERE n.homedirectory = '\\\\server\\users\\bob' RETURN n LIMIT 1",
+        "MATCH (n) RETURN n.x[1..5], n.y[..2] LIMIT 1",
         "MATCH (n:User) WHERE n.whencreated > 1e5 AND n.x < 2.5E-3 RETURN n LIMIT 1",
         "MATCH (n:Base) WHERE n.name = 'tab\\there \\\\ \\' \\\" ok' RETURN n LIMIT 1",
     ])  # fmt: skip
@@ -116,6 +120,12 @@ class TestPolicy:
         ("MATCH (n:Base) WHERE n.whencreated > 1e+5 RETURN n LIMIT 1", "against a name"),
         ("MATCH (n) RETURN apoc\n.coll.sum([1]) LIMIT 1", "namespaced"),
         ("MATCH (n) RETURN apoc . coll\t. sum ([1]) LIMIT 1", "namespaced"),
+        # review of 7e1f60d: an escape only BloodHound reads; e+ in any case; .5 read as a number by Neo4j
+        (r"MATCH (n:Base) WHERE n.name = 'a\N' RETURN n LIMIT 1", "an escape other than"),
+        ("MATCH (n) WHERE n.x > 1E+5 RETURN n LIMIT 1", "against a name"),
+        ("MATCH (n) WHERE n.x > 1.5e+3 RETURN n LIMIT 1", "against a name"),
+        ("MATCH (n) WHERE n.x = n.5.9 RETURN n LIMIT 1", "right after a dot"),
+        (r"MATCH (n) WHERE n.p = 'C:\\\Users' RETURN n LIMIT 1", "escapes"),
         ("MATCH (n)\r RETURN n LIMIT 1", "printable"),
         ("CALL db.labels() YIELD label RETURN label LIMIT 5", "starts with MATCH"),
         ("MATCH (n) WHERE n.name = 'open RETURN n LIMIT 1", "unterminated"),

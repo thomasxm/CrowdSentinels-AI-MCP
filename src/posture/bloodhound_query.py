@@ -43,7 +43,9 @@ _LEX = re.compile(
     re.ASCII,
 )
 _AFTER_NUMBER = re.compile(r"[A-Za-z0-9_]|\.[A-Za-z_]", re.ASCII)
-_UNICODE_ESCAPE = re.compile(r"\\+[uU]")  # any backslash run before u/U: Neo4j decodes them before parsing
+# an odd run of backslashes before u/U: Neo4j decodes it before parsing (an even run is escaped backslashes,
+# as in 'C:\\Users', which Neo4j reads in pairs)
+_UNICODE_ESCAPE = re.compile(r"(?<!\\)(?:\\\\)*\\[uU]")
 WRITE_KEYWORDS = frozenset({
     "CREATE", "INSERT", "MERGE", "SET", "DELETE", "DETACH", "REMOVE", "DROP", "CALL", "LOAD", "FOREACH", "USE",
     "GRANT", "DENY", "REVOKE", "ALTER", "RENAME", "START", "STOP", "TERMINATE", "SHOW", "UNION", "ENABLE",
@@ -77,7 +79,9 @@ def _lex(text: str) -> list[Token]:
         match = _LEX.match(text, pos)
         if match is None:
             raise QueryRefused(_unreadable(text[pos]))
-        kind, value, pos = match.lastgroup or "", match.group(), match.end()
+        kind, value, start, pos = match.lastgroup or "", match.group(), match.start(), match.end()
+        if kind == "number" and text[max(0, start - 1) : start] == "." and text[max(0, start - 2) : start] != "..":
+            raise QueryRefused("query: a number right after a dot (n.5): Neo4j reads .5 as a number of its own")
         if kind == "number" and _AFTER_NUMBER.match(text, pos):
             raise QueryRefused(
                 "query: a number written against a name (1SET, 0x1F, 1_000): decimal numbers, then a space"
@@ -114,7 +118,7 @@ def check_query(query: str) -> str:
     text = (query or "").strip()
     if not text or len(text) > MAX_QUERY_CHARS or any(not c.isprintable() and c not in "\n\t" for c in text):
         raise QueryRefused(f"query: printable Cypher of at most {MAX_QUERY_CHARS} characters")
-    if _UNICODE_ESCAPE.search(text):  # Neo4j decodes these before it parses: ' would end a string
+    if _UNICODE_ESCAPE.search(text):  # Neo4j decodes these before it parses: \u0027 would end a string
         raise QueryRefused("query: no \\u escapes (Neo4j decodes them before parsing, so they could end a string)")
     tokens = _lex(text)
     words = [value.upper() if kind == "word" else "" for kind, value in tokens]
