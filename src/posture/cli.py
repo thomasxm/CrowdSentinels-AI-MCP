@@ -459,12 +459,17 @@ def _register_findings(commands: Any, output_parent: argparse.ArgumentParser) ->
     findings.set_defaults(func=_print_help(findings))
     sub = findings.add_subparsers(dest="findings_command", metavar="{import,sync,list,show}")
     load = sub.add_parser(
-        "import", parents=[output_parent], help="Import a scanner findings batch, or a PingCastle report"
+        "import", parents=[output_parent], help="Import a scanner findings batch, a PingCastle or a Locksmith report"
     )
-    load.add_argument("file", type=Path, help="findings batch (batch_version 1), or PingCastle's ad_hc_<domain>.xml")
-    load.add_argument("--format", choices=["batch", "pingcastle"], default="batch",
-                      help="batch (posture's JSON, default) or pingcastle (a health-check XML you ran; the domain "
-                      "must be one the inventory names)")  # fmt: skip
+    load.add_argument("file", type=Path, help="findings batch (batch_version 1), PingCastle's ad_hc_<domain>.xml, "
+                      "or Locksmith's ADCSIssues.CSV / ADCSRemediation.CSV")  # fmt: skip
+    load.add_argument("--format", choices=["batch", "pingcastle", "locksmith"], default="batch",
+                      help="batch (posture's JSON, default), pingcastle (a health-check XML you ran) or locksmith "
+                      "(Invoke-Locksmith -Mode 2 or 3); the domain must be one the inventory names")  # fmt: skip
+    load.add_argument("--domain", help="locksmith: the forest the CSV covers (every row must name it)")
+    load.add_argument("--complete", action="store_true",
+                      help="locksmith: it was a full run (-Scans All), so Locksmith findings it no longer lists are "
+                      "fixed; without it, nothing is retired")  # fmt: skip
     load.set_defaults(func=_cmd_findings_import)
     sync = sub.add_parser(
         "sync", parents=[output_parent], help="Send findings Elasticsearch does not have yet (retry after an import)"
@@ -606,7 +611,9 @@ def _cmd_findings_import(args: argparse.Namespace) -> int:
     return _run(
         args,
         "findings_import",
-        lambda svc, ctx: svc.findings_import(ctx, args.file, actor, args.format),
+        lambda svc, ctx: svc.findings_import(
+            ctx, args.file, actor, args.format, domain=args.domain, complete=args.complete
+        ),
         lambda data: data["warning"] is None and data["store"]["status"] in {"disabled", "synced"},
     )
 

@@ -200,7 +200,16 @@ it with Claude Code for you (`mcp_clients` in the answers).
   `crowdsentinel posture findings import ad_hc_<domain>.xml --format pingcastle`. Each risk rule
   becomes a finding under the domain, scored from its points. Only a domain that an inventory host
   names (`posture_ad_domain`) is accepted, and a later report retires only PingCastle's own
-  findings. An MCP client imports from the posture home's `imports` folder.
+  findings. A risk rule posture cannot use is dropped, and then that report retires nothing.
+- Locksmith reports (bring your own; MIT with the Commons Clause): run `Invoke-Locksmith -Mode 2`
+  (or `-Mode 3`) on a domain-joined host, then
+  `crowdsentinel posture findings import "<file> ADCSIssues.CSV" --format locksmith --domain <forest>`.
+  This adds the CA side that posture's own read does not cover (ESC5, ESC6, ESC7, ESC8, ESC11,
+  ESC16), ESC13, ESC17 and CA auditing. A Locksmith CSV records neither which scans ran nor, when
+  it found nothing, the forest. So you name the forest, and earlier Locksmith findings are retired
+  only with `--complete` (a full `-Scans All` run). The Fix column is never read. The file's
+  modification time is taken as when Locksmith ran.
+- An MCP client imports PingCastle and Locksmith reports from the posture home's `imports` folder.
 - AD remediation is guidance only (`crowdsentinel posture remediate guidance`). Posture never
   writes to the directory.
 

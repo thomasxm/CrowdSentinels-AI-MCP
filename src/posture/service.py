@@ -11,7 +11,7 @@ import shutil
 import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -609,7 +609,7 @@ def _read_batch(source: Path) -> bytes:
         raise FindingsError(f"{source}: cannot read ({exc.strerror})") from exc
 
 
-IMPORT_FORMATS = ("batch", "pingcastle")
+IMPORT_FORMATS = ("batch", "pingcastle", "locksmith")
 
 
 def inventory_ad_domains(ctx: ServiceContext) -> frozenset[str]:
@@ -620,16 +620,34 @@ def inventory_ad_domains(ctx: ServiceContext) -> frozenset[str]:
     return frozenset(h.ad_domain.lower() for h in hosts if h.ad_domain)
 
 
-def findings_import(ctx: ServiceContext, source: Path, actor: str, fmt: str = "batch") -> dict[str, Any]:
-    """Ingest one file into the findings store and record it in the ledger: a posture batch, or a
-    PingCastle health-check XML (converted first, for a domain the inventory names)."""
+def findings_import(
+    ctx: ServiceContext,
+    source: Path,
+    actor: str,
+    fmt: str = "batch",
+    *,
+    domain: str | None = None,
+    complete: bool = False,
+) -> dict[str, Any]:
+    """Ingest one file into the findings store and record it in the ledger: a posture batch, a
+    PingCastle health-check XML, or a Locksmith CSV (both converted first, for a domain the
+    inventory names). `domain` and `complete` are Locksmith's: the forest the CSV covers, and
+    whether it was a full run (only then does it retire earlier Locksmith findings)."""
     if fmt not in IMPORT_FORMATS:
         raise FindingsError(f"format: one of {', '.join(IMPORT_FORMATS)}")
+    if fmt != "locksmith" and (domain is not None or complete):
+        raise FindingsError("domain and complete: only for the locksmith format")
     content = _read_batch(source)
     if fmt == "pingcastle":
         from src.posture.scanners import pingcastle
 
         content = pingcastle.to_batch(content, inventory_ad_domains(ctx))
+    elif fmt == "locksmith":
+        from src.posture.scanners import locksmith
+
+        written = datetime.fromtimestamp(source.stat().st_mtime, timezone.utc).replace(microsecond=0)
+        content = locksmith.to_batch(content, inventory_ad_domains(ctx), domain=domain or "", complete=complete,
+                                     observed=min(written, ctx.now().replace(microsecond=0)))  # fmt: skip
     return ingest_batch(ctx, content, str(source), actor)
 
 
