@@ -167,6 +167,11 @@ class TestRefused:
         with pytest.raises(PostureError, match="holds no collected data"):
             assess({"held": None})
 
+    def test_two_collected_domains_with_one_name_are_refused(self, assess):
+        stale = {**DOMAIN, "objectId": "S-1-5-21-9-9-9"}
+        with pytest.raises(PostureError, match="more than one collected domain named"):
+            assess({"held": {"data": {"nodes": {"1": DOMAIN, "2": stale}, "edges": []}}})
+
     def test_only_a_collected_domain_counts_as_held(self):
         assert "d.collected = true" in bloodhound_assess.HELD, "a domain known only through a trust is not held"
 

@@ -163,7 +163,10 @@ def check_against_graph(api: Any, collection: Collection) -> None:
         props = node.get("properties") if isinstance(node, dict) and isinstance(node.get("properties"), dict) else {}
         name, objectid = str(props.get("name", "")).upper(), str(node.get("objectId") or "").upper()
         if (name == domain) != (objectid == sid):
-            raise CollectionRefused("its domain SID is not the one BloodHound holds for this domain")
+            raise CollectionRefused(
+                "its domain SID is not the one BloodHound holds for this domain (a domain keeps "
+                "its SID; if it was rebuilt, clear the old one's data in BloodHound first)"
+            )
     for start in range(0, len(collection.guids), LOOKUP_CHUNK):
         chunk = ", ".join(f"'{g}'" for g in collection.guids[start : start + LOOKUP_CHUNK])
         if _ask(api, f"MATCH (n:Base) WHERE n.objectid IN [{chunk}] AND n.domain <> '{domain}' RETURN n LIMIT 1"):

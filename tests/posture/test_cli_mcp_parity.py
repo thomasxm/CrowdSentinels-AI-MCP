@@ -27,6 +27,8 @@ PARITY = {
     "posture_findings_import": "findings import",
     "posture_bloodhound_check": "bloodhound check",
     "posture_bloodhound_assess": "bloodhound assess",
+    "posture_bloodhound_query": "bloodhound query",
+    "posture_bloodhound_lookup": "bloodhound lookup",
     "posture_findings_sync": "findings sync",
     "posture_tools_list": "tools list",
     "posture_tools_install": "tools install",

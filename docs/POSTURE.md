@@ -262,6 +262,21 @@ the answers as findings under the domain (scanner `bloodhound`):
 
 Earlier BloodHound findings are retired only when every question was answered in full.
 
+For your own questions, `crowdsentinel posture bloodhound query "<cypher>"` (MCP:
+`posture_bloodhound_query`) asks one read-only Cypher query with the Read-Only token, and
+`bloodhound lookup <name>` (MCP: `posture_bloodhound_lookup`) finds objects by name. Posture refuses
+a query before it reaches BloodHound unless it:
+- starts with `MATCH`;
+- is a single statement with no comments;
+- has no write or procedure keyword outside its string literals;
+- ends with `LIMIT n`, where n is at most 1000.
+
+Results are graph data, kept to printable text and capped. Each call is recorded in the ledger by
+the query's SHA-256.
+
+If a domain is rebuilt under the same name, it gets a new SID. Posture then refuses to collect or
+assess it until BloodHound's old data for that name is cleared.
+
 Limits:
 - `DCOnly` reads the directory only. Sessions, local groups set outside GPOs, and the CA registry
   settings behind some ESC6, ESC9 and ESC10 edges are not collected, so those are not assessed.

@@ -286,7 +286,8 @@ async def test_register_bloodhound_tools_adds_check_and_assess(bh_home):
     register_bloodhound_tools(mcp, _ctx())
     async with Client(mcp) as client:
         tools = {t.name: t for t in await client.list_tools()}
-    assert set(tools) == {"posture_bloodhound_check", "posture_bloodhound_assess"}
+    assert set(tools) == {"posture_bloodhound_check", "posture_bloodhound_assess", "posture_bloodhound_query",
+                          "posture_bloodhound_lookup"}  # fmt: skip
     assert tools["posture_bloodhound_check"].annotations.readOnlyHint is True
     assert tools["posture_bloodhound_assess"].annotations.readOnlyHint is False, "it files findings"
 

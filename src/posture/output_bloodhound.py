@@ -49,7 +49,28 @@ def _assess_summary(data: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _query_table(data: dict[str, Any]) -> str:
+    from src.posture.output import _table
+
+    rows = [(n["kind"] or "-", n["label"] or "-", "yes" if n["tier_zero"] else "no", n["objectid"] or "-")
+            for n in data["nodes"]]  # fmt: skip
+    edges = [(e["source"], e["kind"] or "-", e["target"]) for e in data["edges"]]
+    text = _table(("KIND", "NAME", "TIER ZERO", "OBJECT ID"), rows) if rows else "No objects."
+    if edges:
+        text += "\n\n" + _table(("FROM", "EDGE", "TO"), edges)
+    return text + ("\n(truncated)" if data["truncated"] else "")
+
+
+def _query_summary(data: dict[str, Any]) -> str:
+    tier_zero = sum(1 for n in data["nodes"] if n["tier_zero"])
+    lines = [f"BloodHound: {len(data['nodes'])} objects ({tier_zero} Tier Zero), {len(data['edges'])} edges"
+             + (" (truncated)" if data["truncated"] else "")]  # fmt: skip
+    lines += [f"  {n['kind']}: {n['label']}" + (" [Tier Zero]" if n["tier_zero"] else "") for n in data["nodes"][:20]]
+    return "\n".join(lines)
+
+
 RENDERERS = {
+    "bloodhound_query": {"table": _query_table, "summary": _query_summary},
     "bloodhound_check": {"table": _check_table, "summary": _check_summary},
     "bloodhound_assess": {"table": _assess_table, "summary": _assess_summary},
 }

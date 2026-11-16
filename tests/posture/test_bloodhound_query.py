@@ -1,0 +1,151 @@
+"""Read-only BloodHound questions (src/posture/bloodhound_query.py): posture's policy in front of the
+Cypher endpoint, the shaping of graph data, the ledger, and the CLI and MCP doors."""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from src.posture import bloodhound, bloodhound_query
+from src.posture.bloodhound_query import QueryRefused, check_query
+
+USERS = {"label": "DOMAIN USERS@CORP.EXAMPLE", "kind": "Group", "isTierZero": False, "objectId": "S-1-5-21-1-2-3-513",
+         "properties": {"name": "DOMAIN USERS@CORP.EXAMPLE", "admincount": False, "nested": {"x": 1}}}  # fmt: skip
+DOMAIN = {"label": "CORP.EXAMPLE", "kind": "Domain", "isTierZero": True, "objectId": "S-1-5-21-1-2-3"}
+
+
+class TestPolicy:
+    @pytest.mark.parametrize("query", [
+        "MATCH (n:Domain) RETURN n LIMIT 1",
+        "OPTIONAL MATCH (n:User) WHERE n.hasspn = true RETURN n LIMIT 1000",
+        "MATCH p=(s:Group)-[:ADCSESC1]->(d:Domain) RETURN p LIMIT 20",
+        "MATCH (n:Base) WHERE n.name = 'CREATE ME; DROP // x' RETURN n LIMIT 5",  # data, not keywords
+        "MATCH (n:Base) WHERE n.description STARTS WITH 'x' RETURN n LIMIT 5",  # STARTS is not START
+        "match (n:User)\n  return n limit 3",
+    ])  # fmt: skip
+    def test_read_only_queries_pass(self, query):
+        assert check_query(query) == query.strip()
+
+    @pytest.mark.parametrize(("query", "reason"), [
+        ("MATCH (n) DETACH DELETE n", "DETACH is not read-only"),
+        ("MATCH (n) SET n.owned = true RETURN n LIMIT 1", "SET is not read-only"),
+        ("MATCH (n) MERGE (m:X) RETURN n LIMIT 1", "MERGE is not read-only"),
+        ("MATCH (n) CALL apoc.x() RETURN n LIMIT 1", "CALL is not read-only"),
+        ("MATCH (n) FOREACH (x IN [1] | CREATE (m)) RETURN n LIMIT 1", "FOREACH is not read-only"),
+        ("MATCH (n) RETURN n", "ends with LIMIT"),
+        ("MATCH (n) RETURN n LIMIT 1001", "ends with LIMIT"),
+        ("MATCH (n) RETURN n LIMIT 0", "ends with LIMIT"),
+        ("MATCH (n) RETURN n LIMIT 1; MATCH (m) RETURN m LIMIT 1", "one statement"),
+        ("MATCH (n) RETURN n // comment\n LIMIT 1", "one statement, no comments"),
+        ("MATCH (n) /* x */ RETURN n LIMIT 1", "no comments"),
+        ("RETURN 1 LIMIT 1", "starts with MATCH"),
+        ("CALL db.labels() YIELD label RETURN label LIMIT 5", "starts with MATCH"),
+        ("MATCH (n) WHERE n.name = 'open RETURN n LIMIT 1", "unterminated"),
+        ("MATCH (n:`Base) RETURN n LIMIT 1", "unterminated"),
+        ("MATCH (n) RETURN n LIMIT 1\x1b[2J", "printable"),
+        ("", "printable"),
+        ("MATCH (n) WHERE n.name = '" + "x" * 5000 + "' RETURN n LIMIT 1", "at most"),
+    ])  # fmt: skip
+    def test_what_is_refused(self, query, reason):
+        with pytest.raises(QueryRefused, match=reason):
+            check_query(query)
+
+
+class TestShape:
+    def test_nodes_edges_and_printable_labels(self):
+        hostile = {**USERS, "label": "EVIL‮NAME\x1b[2J"}
+        body = {"nodes": {"1": hostile, "2": DOMAIN}, "edges": [{"source": "1", "target": "2", "kind": "ADCSESC1"}]}
+        shaped = bloodhound_query.shape(body, properties=False)
+        assert [n["label"] for n in shaped["nodes"]] == ["EVILNAME[2J", "CORP.EXAMPLE"]
+        assert shaped["nodes"][1]["tier_zero"] is True and "properties" not in shaped["nodes"][0]
+        assert shaped["edges"] == [{"source": "1", "target": "2", "kind": "ADCSESC1"}]
+
+    def test_properties_are_scalars_only_when_asked(self):
+        shaped = bloodhound_query.shape({"nodes": {"1": USERS}, "edges": []}, properties=True)
+        assert shaped["nodes"][0]["properties"] == {"name": "DOMAIN USERS@CORP.EXAMPLE", "admincount": False}
+
+    def test_a_large_answer_is_cut_and_says_so(self, monkeypatch):
+        monkeypatch.setattr(bloodhound_query, "MAX_RESULT_CHARS", 2000)
+        body = {"nodes": {str(n): {**USERS, "label": f"G{n}" * 20} for n in range(50)}, "edges": []}
+        shaped = bloodhound_query.shape(body, properties=False)
+        assert shaped["truncated"] is True and len(json.dumps(shaped)) <= 2500
+
+    def test_a_reply_of_another_shape_is_empty(self):
+        assert bloodhound_query.shape(["x"], properties=True) == {"nodes": [], "edges": [], "truncated": False}
+
+
+class _Api:
+    def __init__(self, reply=None, status=None):
+        self.reply, self.status, self.queries = reply, status, []
+
+    def request(self, method, path, body=None, **_):
+        self.queries.append(body)
+        if self.status:
+            raise bloodhound.BloodHoundError(f"HTTP {self.status}: x", self.status)
+        return self.reply
+
+
+@pytest.fixture
+def ask(configured_home, monkeypatch):
+    from src.posture.service import ServiceContext
+
+    def run(api, call, *args):
+        monkeypatch.setattr(bloodhound, "client", lambda ctx, use, **_: api)
+        ctx = ServiceContext.from_env()
+        return call(ctx, *args), ctx
+
+    return run
+
+
+class TestAsk:
+    def test_a_query_is_asked_and_ledgered_by_digest(self, ask):
+        api = _Api({"data": {"nodes": {"1": DOMAIN}, "edges": []}})
+        result, ctx = ask(api, bloodhound_query.query, "MATCH (n:Domain) RETURN n LIMIT 1", "tester", True)
+        assert [n["label"] for n in result["nodes"]] == ["CORP.EXAMPLE"] and api.queries[0]["include_properties"]
+        entry = json.loads(ctx.home.ledger_file.read_text().splitlines()[-1])
+        assert entry["action"] == "bloodhound_query" and entry["detail"]["nodes"] == 1
+        assert "MATCH" not in json.dumps(entry), "the ledger keeps the query's digest, not the query"
+
+    def test_no_result_is_empty(self, ask):
+        result, _ = ask(_Api(status=404), bloodhound_query.query, "MATCH (n:Domain) RETURN n LIMIT 1", "t")
+        assert result["nodes"] == [] and result["edges"] == []
+
+    def test_a_failure_is_raised_and_ledgered(self, ask):
+        with pytest.raises(bloodhound.BloodHoundError, match="HTTP 500"):
+            ask(_Api(status=500), bloodhound_query.query, "MATCH (n:Domain) RETURN n LIMIT 1", "t")
+
+    def test_a_refused_query_never_reaches_bloodhound(self, ask):
+        api = _Api({"data": {"nodes": {}, "edges": []}})
+        with pytest.raises(QueryRefused):
+            ask(api, bloodhound_query.query, "MATCH (n) DETACH DELETE n", "t")
+        assert api.queries == []
+
+    def test_lookup(self, ask):
+        api = _Api({"data": {"nodes": {"1": USERS}, "edges": []}})
+        result, _ = ask(api, bloodhound_query.lookup, "domain users", "t")
+        assert result["nodes"][0]["label"] == "DOMAIN USERS@CORP.EXAMPLE"
+        assert "CONTAINS 'DOMAIN USERS'" in api.queries[0]["query"]
+
+    @pytest.mark.parametrize("name", ["x' OR 1=1 //", "a}) MATCH (n) DETACH DELETE n", "", "x" * 200])
+    def test_a_lookup_name_that_could_change_the_query_is_refused(self, ask, name):
+        with pytest.raises(QueryRefused, match="name:"):
+            ask(_Api(), bloodhound_query.lookup, name, "t")
+
+
+def test_the_cli_refuses_a_write_query(configured_home):
+    from tests.posture.test_cli import run_cli
+
+    done = run_cli(configured_home, "posture", "bloodhound", "query", "MATCH (n) DETACH DELETE n")
+    assert done.returncode != 0 and "not read-only" in done.stderr
+
+
+def test_the_renderers(configured_home):
+    from src.posture.output import render
+
+    data = {"query_sha256": "x", "nodes": bloodhound_query.shape({"nodes": {"1": USERS, "2": DOMAIN}}, False)["nodes"],
+            "edges": [{"source": "1", "target": "2", "kind": "ADCSESC1"}], "truncated": False, "note": ""}  # fmt: skip
+    assert "1 Tier Zero" in render("bloodhound_query", data, "summary")
+    assert "TIER ZERO" in render("bloodhound_query", data, "table") and "ADCSESC1" in render(
+        "bloodhound_query", data, "table"
+    )

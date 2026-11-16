@@ -82,7 +82,7 @@ RULES = (
          f"MATCH p=(s:Base)-[:{'|'.join(CONTROL_EDGES)}]->(t:Base) WHERE ({_everyone_like('s')}) "
          f"AND s.domain = '{{domain}}' AND t.domain = '{{domain}}' RETURN p LIMIT {LIMIT}", paths=True),
 )  # fmt: skip
-HELD = "MATCH (d:Domain {name: '{domain}'}) WHERE d.collected = true RETURN d LIMIT 1"
+HELD = "MATCH (d:Domain {name: '{domain}'}) WHERE d.collected = true RETURN d LIMIT 2"
 
 
 def _text(value: Any, limit: int = 120) -> str:
@@ -166,11 +166,15 @@ def _version(api: bloodhound.Client) -> str:
 def _held(api: bloodhound.Client, domain: str) -> str:
     """When BloodHound last collected `domain`; PostureError when it holds no collected data."""
     body = _ask(api, HELD, domain, properties=True) or {}
-    node = next(iter((body.get("nodes") or {}).values()), None)
-    if not isinstance(node, dict):
+    held = [n for n in (body.get("nodes") or {}).values() if isinstance(n, dict)]
+    if not held:
         raise PostureError(
             f"BloodHound holds no collected data for {domain}: collect it first (scan --layer bloodhound)"
         )
+    if len(held) > 1:  # the queries match by name: a rebuilt domain's old data would be read as its own
+        raise PostureError(f"BloodHound holds more than one collected domain named {domain} (different SIDs): "
+                           "clear the stale one's data in BloodHound before assessing")  # fmt: skip
+    node = held[0]
     props = node.get("properties") if isinstance(node.get("properties"), dict) else {}
     when = props.get("lastcollected") or node.get("lastSeen")
     return _text(str(when) if isinstance(when, (str, int, float)) and not isinstance(when, bool) else "unknown", 40)

@@ -32,6 +32,8 @@ READ_ONLY_TOOLS = {
     "posture_finding_show",
     "posture_ad_guidance",  # AD fixes to review: guidance only, never a change
     "posture_bloodhound_check",  # the organisation's BloodHound: its version and the tokens' roles
+    "posture_bloodhound_query",  # read-only Cypher through posture's policy (Read-Only token)
+    "posture_bloodhound_lookup",
 }
 # posture-local state only (a token, a queued job, the ledger); the scans they start read hosts
 SCAN_TOOLS = {"posture_scan_prepare", "posture_scan_start", "posture_run_cancel", "posture_leads_export"}
