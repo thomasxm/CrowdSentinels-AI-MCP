@@ -153,8 +153,9 @@ def _config(ctx: Any) -> Any:
 
 def _who(api: Client) -> tuple[str, list[str]]:
     """(principal, roles) of the token's user, as BloodHound says."""
-    me = ((api.request("GET", "/api/v2/self") or {}).get("data") or {}) if api else {}
-    me = me if isinstance(me, dict) else {}
+    reply = api.request("GET", "/api/v2/self")
+    me = reply.get("data") if isinstance(reply, dict) else None
+    me = me if isinstance(me, dict) else {}  # a reply of another shape names no role: refused
     roles = sorted(str(r.get("name", "")) for r in me.get("roles") or [] if isinstance(r, dict))
     return "".join(c for c in str(me.get("principal_name", "")) if c.isprintable())[:128], roles
 
@@ -199,7 +200,8 @@ def check(ctx: Any) -> dict[str, Any]:
     version = None
     if tokens[0]["status"] == "ok":
         try:
-            answer = (client(ctx, "read", verify=False).request("GET", "/api/version") or {}).get("data") or {}
+            reply = client(ctx, "read", verify=False).request("GET", "/api/version")
+            answer = reply.get("data") if isinstance(reply, dict) else {}
         except BloodHoundError:
             answer = {}  # the tokens' report stands; the version is unknown
         answer = answer if isinstance(answer, dict) else {}
@@ -228,7 +230,7 @@ def upload(ctx: Any, data: bytes, name: str) -> dict[str, Any]:
     try:
         api.request("POST", f"/api/v2/file-upload/{job}", raw=data, content_type="application/zip",
                     headers={"X-File-Upload-Name": upload_name})  # fmt: skip
-    except BloodHoundError:
+    except Exception:  # any failure of the post, a broken connection too
         try:  # the job is ended all the same; a failure to end it must not hide why the post failed
             api.request("POST", f"/api/v2/file-upload/{job}/end", {})
         except BloodHoundError:

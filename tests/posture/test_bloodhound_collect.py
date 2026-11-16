@@ -70,6 +70,13 @@ class _Store:
         return self.archive
 
 
+class _EmptyGraph:
+    """The Read-Only client for the graph checks: BloodHound holds nothing yet (its 404)."""
+
+    def request(self, method, path, body=None, **_):
+        raise bloodhound.BloodHoundError("HTTP 404: resource not found", 404)
+
+
 @pytest.fixture
 def layer(configured_home, monkeypatch):
     """Stand-ins for the tool store and BloodHound; `run(collections, ...)` fakes one playbook run."""
@@ -78,7 +85,7 @@ def layer(configured_home, monkeypatch):
 
     sent, runs = [], []
     monkeypatch.setattr(bloodhound_collect, "content_store", lambda ctx: _Store())
-    monkeypatch.setattr(bloodhound, "client", lambda ctx, use: object())
+    monkeypatch.setattr(bloodhound, "client", lambda ctx, use, **_: _EmptyGraph())
     monkeypatch.setattr(bloodhound, "upload", lambda ctx, data, name: sent.append((data, name)) or
                         {"job_id": 7, "bytes": len(data)})  # fmt: skip
     ctx = ServiceContext.from_env()
@@ -86,16 +93,17 @@ def layer(configured_home, monkeypatch):
     def run(collections: dict[str, bytes | None], *, status="successful", unexpected=(), said=None):
         def recorded(c, selection, playbook, hosts, actor, extra, inputs=None):
             runs.append({"playbook": playbook, "hosts": [h.name for h in hosts], "extra": extra, "inputs": inputs})
-            run_id = "20261116T000001Z-0000abcd"
+            run_id = f"20261116T00000{len(runs)}Z-0000abcd"
             outputs = {}
-            for name, data in collections.items():
+            asked = {h.name for h in hosts}
+            for name, data in ((n, d) for n, d in collections.items() if n in asked):
                 answer = {"exit_code": 0, "zips": 1 if data else 0, "zip_bytes": len(data or b""), "said": said or []}
                 outputs[name] = {"run": {"stdout": json.dumps(answer)}, "fetch": {"failed": data is None}}
                 if data is not None:
                     folder = c.home.runs_dir / run_id / "collected" / name
                     folder.mkdir(parents=True, exist_ok=True)
                     (folder / "collection.zip").write_bytes(data)
-            results = tuple(HostResult(n, "ok") for n in collections)
+            results = tuple(HostResult(n, "ok") for n in collections if n in asked)
             return RunOutcome(run_id, playbook, status, 0, results, tuple(unexpected), outputs), None
 
         monkeypatch.setattr(bloodhound_collect, "_recorded_run", recorded)
@@ -111,12 +119,41 @@ class TestLayer:
         rows, warning, ingested = run({"dc1": _collection("corp.example"), "dc2": _collection("corp.example")})
         assert rows["dc1"]["status"] == "scanned" and "upload job 7" in rows["dc1"]["detail"]
         assert "5 objects" in rows["dc1"]["detail"]
-        assert rows["dc2"]["status"] == "not_run" and "collected through dc1" in rows["dc2"]["detail"]
-        assert runs[0]["hosts"] == ["dc1"], "only one host per domain runs SharpHound"
+        assert rows["dc2"]["status"] == "not_run" and "collected through another host" in rows["dc2"]["detail"]
+        assert [r["hosts"] for r in runs] == [["dc1"]], "only one host per domain runs SharpHound"
+        uploaded = zipfile.ZipFile(io.BytesIO(sent[0][0]))
+        assert "posture_users.json" in uploaded.namelist(), "BloodHound gets the rebuilt zip, not the host's"
         assert [name for _, name in sent] == ["posture-corp.example.zip"] and ingested == {} and warning is None
         assert runs[0]["playbook"] == "collect_bloodhound.yml"
         assert runs[0]["inputs"] == {"SharpHound.exe": b"MZ-stand-in", "SharpHound.exe.config": b"<configuration/>"}
         assert not (ctx.home.runs_dir / "20261116T000001Z-0000abcd" / "collected").exists(), "collections are removed"
+
+    def test_a_collection_bloodhound_holds_under_another_sid_is_not_uploaded(self, layer, monkeypatch):
+        run, sent, _, _ = layer
+
+        class _Held(_EmptyGraph):
+            def request(self, method, path, body=None, **_):
+                if body["query"].startswith("MATCH (d:Domain)"):
+                    held = {"objectId": "S-1-5-21-7-7-7", "properties": {"name": "CORP.EXAMPLE"}}
+                    return {"data": {"nodes": {"1": held}, "edges": []}}
+                return super().request(method, path, body)
+
+        monkeypatch.setattr(bloodhound, "client", lambda ctx, use, **_: _Held())
+        rows, _, _ = run({"dc1": _collection("corp.example")})
+        assert rows["dc1"]["status"] == "failed" and "not the one BloodHound holds" in rows["dc1"]["detail"]
+        assert sent == []
+
+    def test_when_the_chosen_host_gives_nothing_the_next_one_tries(self, layer):
+        run, sent, runs, _ = layer
+        rows, _, _ = run({"app01": None, "dc01": _collection("corp.example")})
+        assert [r["hosts"] for r in runs] == [["app01"], ["dc01"]]
+        assert rows["app01"]["status"] == "failed" and rows["dc01"]["status"] == "scanned" and len(sent) == 1
+
+    def test_at_most_three_hosts_try(self, layer):
+        run, sent, runs, _ = layer
+        rows, _, _ = run({f"h{n}": None for n in range(5)})
+        assert len(runs) == 3 and sent == []
+        assert rows["h3"]["status"] == "not_run" and "no host was tried after 3 attempts" in rows["h3"]["detail"]
 
     @pytest.mark.parametrize("collection", [
         _collection("other.example"),
@@ -212,44 +249,6 @@ def test_collector_files_refuses_an_oversized_member(monkeypatch):
         bloodhound_collect.collector_files(PACK)
 
 
-class TestCheckCollection:
-    def test_the_domain_s_own_objects_pass(self):
-        assert bloodhound_collect.check_collection(_collection("corp.example"), "CORP.example") == 5
-
-    @pytest.mark.parametrize(("collection", "reason"), [
-        # another domain's user, by SID or by its stated domain: it could rewrite that domain's graph
-        (_collection("corp.example", users=[{"ObjectIdentifier": "S-1-5-21-9-9-9-1105", "Properties": {}}]),
-         "users file holds objects of another domain"),
-        (_collection("corp.example", users=[{"ObjectIdentifier": f"{SID}-1105", "Properties": {"domain": "B.EXAMPLE"}}]),
-         "users file holds objects of another domain"),
-        (_collection("corp.example", extra={"20261116120000_ous.json": _file("ous", [
-            {"ObjectIdentifier": "AAAA-BBBB", "Properties": {}}])}), "ous file holds objects of another domain"),
-        (_collection("corp.example", extra={"evil.dll": b"MZ"}), "not one of SharpHound's"),
-        (_collection("corp.example", extra={"20261116120001_users.json": _file("users", [])}), "not one of SharpHound's"),
-        (_collection("corp.example", extra={"20261116120000_sites.json": _file("users", [])}), "not SharpHound's shape"),
-        (_collection("other.example"), "describes another domain"),
-        (_zip({"20261116120000_users.json": _file("users", [])}), "no domains file"),
-        (b"PK\x03\x04 broken", "cannot be read"),
-    ])  # fmt: skip
-    def test_what_is_refused(self, collection, reason):
-        with pytest.raises(bloodhound_collect.CollectionRefused, match=reason):
-            bloodhound_collect.check_collection(collection, "corp.example")
-
-    def test_the_cap_counts_every_file_together(self, monkeypatch):
-        collection = _collection("corp.example")
-        with zipfile.ZipFile(io.BytesIO(collection)) as bundle:
-            largest, total = max(i.file_size for i in bundle.infolist()), sum(i.file_size for i in bundle.infolist())
-        monkeypatch.setattr(bloodhound_collect, "MAX_UNCOMPRESSED_BYTES", total - 1)
-        assert largest < total - 1, "each file alone is under the cap"
-        with pytest.raises(bloodhound_collect.CollectionRefused, match="unpacks to more than"):
-            bloodhound_collect.check_collection(collection, "corp.example")
-
-    def test_the_uncompressed_cap(self, monkeypatch):
-        monkeypatch.setattr(bloodhound_collect, "MAX_UNCOMPRESSED_BYTES", 64)
-        with pytest.raises(bloodhound_collect.CollectionRefused, match="unpacks to more than"):
-            bloodhound_collect.check_collection(_collection("corp.example"), "corp.example")
-
-
 # ── the upload itself (BloodHound's file-upload job: start, post, end) ─────────────────────────
 class _Api:
     def __init__(self, job=3, fail_post=False):
@@ -298,3 +297,20 @@ def test_an_oversized_collection_is_not_sent(monkeypatch):
     monkeypatch.setattr(bloodhound, "client", lambda ctx, use: pytest.fail("nothing is sent"))
     with pytest.raises(bloodhound.BloodHoundError, match="larger than"):
         bloodhound.upload(None, _collection("corp.example"), "x.zip")
+
+
+def test_a_broken_connection_during_the_post_still_ends_the_job(monkeypatch):
+    import http.client
+
+    class _Broken(_Api):
+        def request(self, method, path, body=None, **kwargs):
+            if path == "/api/v2/file-upload/3":
+                self.calls.append((method, path, None, None))
+                raise http.client.IncompleteRead(b"")
+            return super().request(method, path, body, **kwargs)
+
+    api = _Broken()
+    monkeypatch.setattr(bloodhound, "client", lambda ctx, use: api)
+    with pytest.raises(http.client.IncompleteRead):
+        bloodhound.upload(None, _collection("corp.example"), "x.zip")
+    assert api.calls[-1][1] == "/api/v2/file-upload/3/end"

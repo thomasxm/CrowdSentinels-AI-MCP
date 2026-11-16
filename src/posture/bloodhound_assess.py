@@ -124,8 +124,12 @@ def _findings(rule: Rule, domain: str, body: dict[str, Any]) -> tuple[list[dict[
                 continue
             if source.get("isTierZero") is True:
                 continue  # the query filters Tier Zero sources; a reply that disagrees is not trusted for them
-            key = (_text(source.get("label")), _text(target.get("label")) if "{target}" in rule.title else "")
-            grouped.setdefault(key, set()).add(_text(edge.get("kind"), 40))
+            named, kind = _text(target.get("label")) if "{target}" in rule.title else "-", _text(edge.get("kind"), 40)
+            if not named or not kind:  # an edge posture cannot name or type is not read whole
+                whole = False
+                continue
+            key = (_text(source.get("label")), named if "{target}" in rule.title else "")
+            grouped.setdefault(key, set()).add(kind)
     else:
         whole = whole and (bool(nodes) or not body)
         for node in nodes.values():

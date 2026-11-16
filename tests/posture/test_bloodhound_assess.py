@@ -112,6 +112,16 @@ class TestAssess:
         result, _ = assess({"bloodhound.dcsync": reply})
         assert result["complete"] is False
 
+    @pytest.mark.parametrize("target", [{"kind": "CertTemplate"}, {**MACHINE, "label": ""}])
+    def test_an_edge_to_a_target_posture_cannot_name_is_partial(self, assess, target):
+        result, _ = assess({"bloodhound.everyone_controls": _paths((USERS, "WriteDacl", target))})
+        assert result["complete"] is False
+
+    def test_an_edge_without_a_kind_is_partial(self, assess):
+        reply = _paths((USERS, "WriteDacl", MACHINE))
+        reply["data"]["edges"][0]["kind"] = None
+        assert assess({"bloodhound.everyone_controls": reply})[0]["complete"] is False
+
     def test_a_node_rule_reply_with_a_node_posture_cannot_name_is_partial(self, assess):
         reply = {"data": {"nodes": {"1": {"kind": "Computer"}}, "edges": []}}
         assert assess({"bloodhound.unconstrained_delegation": reply})[0]["complete"] is False

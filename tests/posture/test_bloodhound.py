@@ -315,3 +315,11 @@ class TestTokensInUse:
         _StandIn.version_fails = True
         data = bloodhound.check(_ctx())
         assert data["ready"] is True and data["version"] is None
+
+
+def test_a_self_reply_of_another_shape_names_no_role():
+    class _Api:
+        def request(self, method, path, body=None, **_):
+            return ["not", "a", "dict"]
+
+    assert bloodhound._who(_Api()) == ("", [])
