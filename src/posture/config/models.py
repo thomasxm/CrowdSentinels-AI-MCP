@@ -578,6 +578,10 @@ class BloodHoundConfig(_Strict):
     read_token_file: str | None = None
     upload_token_file: str | None = None
     timeout_seconds: int = Field(default=60, ge=1, le=600)
+    # where on a Windows host the collector runs (a per-run folder below it, removed afterwards):
+    # null = the scan identity's temporary folder. A fixed folder lets endpoint protection allow
+    # SharpHound there and nowhere else; the scan identity must be able to create folders in it.
+    collection_dir: str | None = Field(default=None, pattern=r"^[A-Za-z]:\\[A-Za-z0-9 ._\\-]{1,200}$")
 
     @field_validator("url")
     @classmethod

@@ -107,6 +107,26 @@ class TestLayer:
         rows, _, _ = run({"dc1": None}, said=["Error: unable to connect to LDAP"])
         assert rows["dc1"]["status"] == "failed" and "unable to connect to LDAP" in rows["dc1"]["detail"] and sent == []
 
+    def test_a_collector_endpoint_protection_blocks_is_named_with_the_way_out(self, layer, monkeypatch):
+        run, sent, _, _ = layer
+        rows, _, _ = run({"dc1": None})
+        outputs = {"run": {"stdout": json.dumps({"blocked": "Program 'SharpHound.exe' failed to run: Operation did not "
+                                                            "complete successfully because the file contains a virus or "
+                                                            "potentially unwanted software", "zips": 0})}}  # fmt: skip
+        reason = bloodhound_collect._why_not(outputs)
+        assert reason.startswith("SharpHound could not start") and "bloodhound.collection_dir" in reason
+
+    def test_the_collection_folder_reaches_the_playbook(self, layer, configured_home):
+        import yaml
+
+        config_file = configured_home / "config" / "posture.yaml"
+        document = yaml.safe_load(config_file.read_text())
+        document["bloodhound"] = {"collection_dir": "C:\\ProgramData\\posture-bh"}
+        config_file.write_text(yaml.safe_dump(document))
+        run, _, runs, _ = layer
+        run({"dc1": _collection("corp.example")})
+        assert runs[-1]["extra"]["posture_collection_dir"] == "C:\\ProgramData\\posture-bh"
+
     def test_a_run_outside_the_selection_uses_nothing(self, layer):
         run, sent, _, _ = layer
         rows, warning, _ = run({"dc1": _collection("corp.example")}, status="scope_violation", unexpected=("evil",))

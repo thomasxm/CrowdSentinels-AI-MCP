@@ -90,6 +90,11 @@ def _why_not(outputs: dict[str, Any]) -> str:
     if not isinstance(answer, dict) or not answer:
         reason = " ".join(str(run.get("stderr") or run.get("msg") or "the collector did not run").split())
         return reason[-200:]
+    blocked = answer.get("blocked")
+    if isinstance(blocked, str) and blocked:
+        advice = (" (endpoint protection: allow SharpHound in posture.yaml bloodhound.collection_dir if your "
+                  "policy permits)" if "virus" in blocked.lower() or "unwanted" in blocked.lower() else "")  # fmt: skip
+        return f"SharpHound could not start: {' '.join(blocked.split())[:200]}{advice}"
     said = " ".join(str(line) for line in (answer.get("said") or [])[-3:] if isinstance(line, str))
     if answer.get("zips") != 1:
         return f"SharpHound wrote {answer.get('zips')} zips (exit {answer.get('exit_code')}): {said[-200:]}"
@@ -125,7 +130,10 @@ def scan_bloodhound(
         version = store.lock.content[CONTENT].version
     except (PostureError, zipfile.BadZipFile, KeyError) as exc:
         return {"status": "not_run"}, None, unnamed + [_row(h, "not_run", str(exc)) for h in hosts], {}
-    extravars = {"posture_collect_max_bytes": bloodhound.MAX_UPLOAD_BYTES}
+    from src.posture.config.loader import load_posture_config
+
+    extravars = {"posture_collect_max_bytes": bloodhound.MAX_UPLOAD_BYTES,
+                 "posture_collection_dir": load_posture_config(ctx.home).config.bloodhound.collection_dir}  # fmt: skip
     outcome, warning = _recorded_run(ctx, selection, PLAYBOOK, hosts, actor, extravars, inputs=inputs)
     collected = ctx.home.runs_dir / outcome.run_id / "collected"
     rows = unnamed + [{**r.to_dict(), "layer": "bloodhound"} for r in outcome.hosts if r.status != "ok"]

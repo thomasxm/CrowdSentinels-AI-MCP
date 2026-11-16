@@ -14,10 +14,11 @@
   tasks:
     - name: SharpHound in a private temporary directory
       block:
-        - name: Temporary directory
+        - name: Temporary directory (below posture.yaml bloodhound.collection_dir when set)
           ansible.windows.win_tempfile:
             state: directory
             prefix: posture-bh.
+            path: "{{ posture_collection_dir | default(omit, true) }}"
           register: posture_tmp
 
         - name: Copy the verified collector
@@ -39,11 +40,23 @@
               $ErrorActionPreference = 'Stop'
               $Ansible.Changed = $false
               $collector = Join-Path $Directory 'SharpHound.exe'
-              $said = & $collector --collectionmethods DCOnly --domain $Domain --outputdirectory $Directory `
-                  --zipfilename posture.zip --memcache 2>&1
+              $blocked = $null
+              $said = @()
+              $code = $null
+              try {
+                  # Continue: in Windows PowerShell 5.1 a native program's stderr (2>&1) would stop a
+                  # Stop run at its first line; a program that cannot start still stops it
+                  $ErrorActionPreference = 'Continue'
+                  $said = & $collector --collectionmethods DCOnly --domain $Domain --outputdirectory $Directory `
+                      --zipfilename posture.zip --memcache 2>&1
+                  $code = $LASTEXITCODE
+              } catch {
+                  $blocked = ([string]$_.Exception.Message).Substring(0, [Math]::Min(300, ([string]$_.Exception.Message).Length))
+              }
               $zips = @(Get-ChildItem -LiteralPath $Directory -Filter '*posture.zip' -File)
               [ordered]@{
-                  exit_code = $LASTEXITCODE
+                  blocked   = $blocked
+                  exit_code = $code
                   zip       = if ($zips.Count -eq 1) { $zips[0].FullName } else { $null }
                   zip_bytes = if ($zips.Count -eq 1) { $zips[0].Length } else { $null }
                   zips      = $zips.Count
