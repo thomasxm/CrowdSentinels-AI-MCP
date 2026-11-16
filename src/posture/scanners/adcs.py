@@ -87,7 +87,7 @@ class Ace:
     rights: frozenset[str]
     allow: bool
     object_type: str
-    applies: bool  # False: inherit-only, or inherited for another class of object
+    applies: bool  # False: inherit-only (it applies to child objects, not this one)
 
 
 @dataclass(frozen=True)
@@ -137,83 +137,93 @@ def _flag(entry: dict[str, Any], key: str, default: int | None = 0) -> int:
     return value
 
 
-def _ace(entry: Any, template_class: str | None) -> Ace:
+def _ace(entry: Any) -> Ace:
+    """One access rule. Inherit-only entries do not apply to the template itself; the access check
+    ignores InheritedObjectType for an entry that does apply, so posture does too."""
     if not isinstance(entry, dict):
         raise _Unread
     sid, rights, kind, object_type = (entry.get(k) for k in ("sid", "rights", "type", "object_type"))
-    inherit_only, inherited_for = entry.get("inherit_only", False), entry.get("inherited_object_type", ALL_OBJECTS)
+    inherit_only = entry.get("inherit_only", False)
     if not (isinstance(sid, str) and _SID.fullmatch(sid) and isinstance(rights, str) and len(rights) < 512):
         raise _Unread
     if kind not in ("Allow", "Deny") or not isinstance(inherit_only, bool):
         raise _Unread
-    if not all(isinstance(g, str) and _GUID.fullmatch(g) for g in (object_type, inherited_for)):
+    if not (isinstance(object_type, str) and _GUID.fullmatch(object_type)):
         raise _Unread
-    inherited_for = inherited_for.lower()
-    other_class = inherited_for != ALL_OBJECTS and template_class is not None and inherited_for != template_class
     return Ace(sid, frozenset(r.strip() for r in rights.split(",")), kind == "Allow", object_type.lower(),
-               not inherit_only and not other_class)  # fmt: skip
+               not inherit_only)  # fmt: skip
 
 
-def _template(entry: Any, template_class: str | None) -> Template | None:
+def _template(entry: Any) -> Template | None:
     """A template, or None for an entry with no usable name. Any value posture cannot use (a bad
     flag or OID, an access rule it cannot read, a list cut short) makes the template unread
     (aces None): never a guess that could raise or retire a finding."""
     if not isinstance(entry, dict) or not isinstance(entry.get("name"), str) or not _NAME.fullmatch(entry["name"]):
         return None
-    owner = entry.get("owner") if isinstance(entry.get("owner"), str) and _SID.fullmatch(entry["owner"]) else None
+    owner = entry.get("owner")
     try:
+        if not (isinstance(owner, str) and _SID.fullmatch(owner)):
+            raise _Unread  # an owner posture cannot read could be the one that makes it ESC4
         raw = entry.get("aces")
         raw = [raw] if isinstance(raw, dict) else raw
         if not isinstance(raw, list) or len(raw) > MAX_ACES:
             raise _Unread
-        aces: tuple[Ace, ...] | None = tuple(_ace(a, template_class) for a in raw)
+        aces: tuple[Ace, ...] | None = tuple(_ace(a) for a in raw)
         ekus = _all_strings(entry.get("ekus"), _OID, 64) + _all_strings(entry.get("application_policies"), _OID, 64)
         flags = (_flag(entry, "name_flag"), _flag(entry, "enrollment_flag"), _flag(entry, "ra_signatures"),
                  _flag(entry, "schema_version", None))  # fmt: skip
     except _Unread:
-        return Template(entry["name"], 0, 0, 0, 0, frozenset(), owner, None)
+        return Template(entry["name"], 0, 0, 0, 0, frozenset(), None, None)
     return Template(entry["name"], *flags, ekus=frozenset(ekus), owner=owner, aces=aces)
 
 
-def _schema(adcs: dict[str, Any]) -> tuple[str | None, frozenset[str], bool]:
-    """(the template class's GUID, the dangerous attributes' GUIDs, whether all were read)."""
+def _schema(adcs: dict[str, Any]) -> tuple[frozenset[str], bool]:
+    """(the GUIDs whose write access makes ESC4: the dangerous attributes, and the template class,
+    which as a WriteProperty object type means every attribute; whether all of them were read)."""
     raw = adcs.get("schema_guids")
     found = (
         {k: v.lower() for k, v in raw.items() if isinstance(v, str) and _GUID.fullmatch(v)}
         if isinstance(raw, dict)
         else {}
     )
-    dangerous = frozenset(found[name] for name in DANGEROUS_ATTRIBUTES if name in found)
-    return found.get(TEMPLATE_CLASS), dangerous, len(dangerous) == len(DANGEROUS_ATTRIBUTES)
+    wanted = (*DANGEROUS_ATTRIBUTES, TEMPLATE_CLASS)
+    dangerous = frozenset(found[name] for name in wanted if name in found)
+    return dangerous, len(dangerous) == len(wanted)
 
 
 def parse(adcs: Any) -> dict[str, Any]:
     """{present, published (lower-cased template names any CA publishes), templates, dangerous
-    (attribute GUIDs), partial} from the collector's `adcs` object. A failed or cut read, a
-    published template with no usable record, or one not read whole is partial: nothing retires."""
+    (attribute and class GUIDs), partial} from the collector's `adcs` object. A failed or cut read,
+    a template entry posture cannot use, or a published template not read whole is partial: nothing
+    retires. A published name with no template object (a deleted template a CA still lists) is no
+    template anyone can enrol in: it is not a doubtful read."""
     if not isinstance(adcs, dict) or not isinstance(adcs.get("present"), bool) or adcs.get("error"):
         return {"present": True, "published": frozenset(), "templates": [], "dangerous": frozenset(), "partial": True}
     if not adcs["present"]:
         return {"present": False, "published": frozenset(), "templates": [], "dangerous": frozenset(), "partial": False}
-    template_class, dangerous, schema_whole = _schema(adcs)
+    dangerous, schema_whole = _schema(adcs)
     cas_raw = [adcs.get("cas")] if isinstance(adcs.get("cas"), dict) else adcs.get("cas")
     templates_raw = adcs.get("templates")
     templates_raw = [templates_raw] if isinstance(templates_raw, dict) else templates_raw
     published: set[str] = set()
-    cas_whole = isinstance(cas_raw, list)
+    cas_whole = isinstance(cas_raw, list) and len(cas_raw) <= MAX_CAS
     for ca in cas_raw[:MAX_CAS] if isinstance(cas_raw, list) else []:
-        names = ca.get("templates") if isinstance(ca, dict) else None
+        if not isinstance(ca, dict):
+            cas_whole = False
+            continue
+        names = ca.get("templates")
         names = [names] if isinstance(names, str) else names
         try:
             published.update(n.lower() for n in _all_strings(names, _NAME, MAX_TEMPLATES))
         except _Unread:
             cas_whole = False
+    templates_whole = isinstance(templates_raw, list) and len(templates_raw) <= MAX_TEMPLATES
     raw_list = templates_raw[:MAX_TEMPLATES] if isinstance(templates_raw, list) else []
-    templates = [t for t in (_template(e, template_class) for e in raw_list) if t]
+    templates = [t for t in map(_template, raw_list) if t]
+    dropped = len(templates) != len(raw_list)  # an entry with no usable name: it may be a published one
     by_name = {t.name.lower(): t for t in templates}
-    missing = any(name not in by_name for name in published)
     unread = any(by_name[name].aces is None for name in published if name in by_name)
-    partial = (not cas_whole or not isinstance(templates_raw, list) or unread or missing or not schema_whole
+    partial = (not cas_whole or not templates_whole or dropped or unread or not schema_whole
                or bool(adcs.get("cas_truncated")) or bool(adcs.get("templates_truncated")))  # fmt: skip
     return {"present": True, "published": frozenset(published), "templates": templates, "dangerous": dangerous,
             "partial": partial}  # fmt: skip

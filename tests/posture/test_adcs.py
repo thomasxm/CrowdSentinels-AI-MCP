@@ -29,7 +29,7 @@ def _ace(sid, rights="ReadProperty, ExtendedRight", object_type=ENROLL, kind="Al
 
 def _template(name, name_flag=0, enrollment_flag=0, ra=0, schema=2, ekus=(CLIENT,), aces=None):
     return {"name": name, "name_flag": str(name_flag), "enrollment_flag": str(enrollment_flag), "ra_signatures": str(ra),
-            "schema_version": str(schema), "ekus": list(ekus), "application_policies": [],
+            "schema_version": str(schema), "ekus": list(ekus), "application_policies": [], "owner": DOMAIN_ADMINS,
             "aces": aces if aces is not None else [_ace(DOMAIN_ADMINS, "GenericAll", ALL), _ace(DOMAIN_USERS)]}  # fmt: skip
 
 
@@ -187,8 +187,24 @@ def test_low_privileged_principals_and_template_rules_directly():
 
 # ── review of 783c48e: nothing dropped silently, the wider ESC1/ESC4, inheritance ───────────────
 class TestNothingDroppedSilently:
-    def test_a_published_template_with_no_record_is_partial(self):
-        assert adcs.parse(_adcs(_template("T"), published=["T", "Ghost"]))["partial"] is True
+    def test_a_published_name_with_no_template_object_is_no_doubtful_read(self):
+        """A template deleted in certtmpl.msc stays in the CA's list: no one can enrol in it, and
+        it must not leave every AD finding of the domain unable to retire."""
+        data = adcs.parse(_adcs(_template("T", name_flag=0x1), published=["T", "Ghost"]))
+        assert data["partial"] is False and _rules(adcs.findings("corp.example", data, SID)) == [("adcs.esc1", "T")]
+
+    def test_a_template_entry_with_no_usable_name_is_partial(self):
+        assert adcs.parse(_adcs(_template("T"), {**_template("x"), "name": "bad\x07"}, published=["T"]))["partial"]
+
+    @pytest.mark.parametrize("owner", ["garbage", None, 7])
+    def test_an_owner_posture_cannot_read_makes_the_template_unread(self, owner):
+        data = adcs.parse(_adcs({**_template("T"), "owner": owner}))
+        assert data["partial"] is True
+
+    def test_a_ca_entry_posture_cannot_use_or_too_many_cas_is_partial(self):
+        answer = _adcs(_template("T"))
+        assert adcs.parse({**answer, "cas": [*answer["cas"], "junk"]})["partial"] is True
+        assert adcs.parse({**answer, "cas": answer["cas"] * (adcs.MAX_CAS + 1)})["partial"] is True
 
     def test_names_match_whatever_their_case(self):
         data = adcs.parse(_adcs(_template("WebServer", name_flag=0x1), published=["webserver"]))
@@ -238,13 +254,20 @@ class TestWiderEscChecks:
         assert _rules(found) == [("adcs.esc4", "Attr"), ("adcs.esc4", "Owned")]
         assert "Authenticated Users (owner)" in next(f for f in found if f["package"]["name"] == "Owned")["title"]
 
-    def test_inherit_only_or_another_class_s_entries_grant_nothing_here(self):
+    def test_inherit_only_entries_grant_nothing_here_and_inherited_object_type_is_ignored(self):
         inherit_only = {**_ace(DOMAIN_USERS), "inherit_only": True}
         other_class = {**_ace(DOMAIN_USERS), "inherited_object_type": "bf967aba-0de6-11d0-a285-00aa003049e2"}
-        this_class = {**_ace(DOMAIN_USERS), "inherited_object_type": TEMPLATE_CLASS}
         assert _evaluate(_adcs(_template("A", name_flag=0x1, aces=[inherit_only]))) == []
-        assert _evaluate(_adcs(_template("B", name_flag=0x1, aces=[other_class]))) == []
-        assert _rules(_evaluate(_adcs(_template("C", name_flag=0x1, aces=[this_class])))) == [("adcs.esc1", "C")]
+        assert _rules(_evaluate(_adcs(_template("B", name_flag=0x1, aces=[other_class])))) == [("adcs.esc1", "B")]
+
+    def test_write_property_on_the_template_class_is_every_attribute(self):
+        found = _evaluate(_adcs(_template("Cls", aces=[_ace(DOMAIN_USERS, "WriteProperty", TEMPLATE_CLASS)])))
+        assert _rules(found) == [("adcs.esc4", "Cls")]
+
+    def test_without_the_template_class_guid_the_domain_is_partial(self):
+        answer = _adcs(_template("T"))
+        del answer["schema_guids"]["pKICertificateTemplate"]
+        assert adcs.parse(answer)["partial"] is True
 
     def test_bidirectional_and_zero_width_characters_never_reach_a_title(self):
         found = _evaluate(_adcs(_template("Web\u202eServer\u200b", name_flag=0x1)))
