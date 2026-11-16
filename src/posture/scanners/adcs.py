@@ -195,8 +195,9 @@ def parse(adcs: Any) -> dict[str, Any]:
     """{present, published (lower-cased template names any CA publishes), templates, dangerous
     (attribute and class GUIDs), partial} from the collector's `adcs` object. A failed or cut read,
     a template entry posture cannot use, or a published template not read whole is partial: nothing
-    retires. A published name with no template object (a deleted template a CA still lists) is no
-    template anyone can enrol in: it is not a doubtful read."""
+    retires. One published name with no template object (a deleted template a CA still lists) is no
+    template anyone can enrol in, not a doubtful read; but published names and none of them found
+    (or a Certificate Templates container the scan account cannot see) is a read that saw nothing."""
     if not isinstance(adcs, dict) or not isinstance(adcs.get("present"), bool) or adcs.get("error"):
         return {"present": True, "published": frozenset(), "templates": [], "dangerous": frozenset(), "partial": True}
     if not adcs["present"]:
@@ -223,6 +224,8 @@ def parse(adcs: Any) -> dict[str, Any]:
     dropped = len(templates) != len(raw_list)  # an entry with no usable name: it may be a published one
     by_name = {t.name.lower(): t for t in templates}
     unread = any(by_name[name].aces is None for name in published if name in by_name)
+    saw_none = bool(published) and not any(name in by_name for name in published)
+    unread = unread or saw_none or adcs.get("templates_unreadable") is not False
     partial = (not cas_whole or not templates_whole or dropped or unread or not schema_whole
                or bool(adcs.get("cas_truncated")) or bool(adcs.get("templates_truncated")))  # fmt: skip
     return {"present": True, "published": frozenset(published), "templates": templates, "dangerous": dangerous,

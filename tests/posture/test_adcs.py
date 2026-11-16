@@ -36,7 +36,8 @@ def _template(name, name_flag=0, enrollment_flag=0, ra=0, schema=2, ekus=(CLIENT
 def _adcs(*templates, published=None):
     names = [t["name"] for t in templates] if published is None else published
     return {"present": True, "cas": [{"name": "corp-CA", "templates": names}], "cas_truncated": False,
-            "templates": list(templates), "templates_truncated": False, "schema_guids": dict(SCHEMA)}  # fmt: skip
+            "templates": list(templates), "templates_truncated": False, "templates_unreadable": False,
+            "schema_guids": dict(SCHEMA)}  # fmt: skip
 
 
 def _rules(found):
@@ -193,6 +194,16 @@ class TestNothingDroppedSilently:
         data = adcs.parse(_adcs(_template("T", name_flag=0x1), published=["T", "Ghost"]))
         assert data["partial"] is False and _rules(adcs.findings("corp.example", data, SID)) == [("adcs.esc1", "T")]
 
+    def test_published_names_with_none_of_them_found_is_a_read_that_saw_nothing(self):
+        """A domain user who cannot see the templates gets an empty list, not an error: that must
+        never read as every template fixed."""
+        assert adcs.parse(_adcs(published=["WebServer", "User"]))["partial"] is True
+        assert adcs.parse(_adcs(_template("Other"), published=["WebServer"]))["partial"] is True
+
+    @pytest.mark.parametrize("flag", [True, None, "no"])
+    def test_a_templates_container_the_scan_account_cannot_see_is_partial(self, flag):
+        assert adcs.parse({**_adcs(_template("T")), "templates_unreadable": flag})["partial"] is True
+
     def test_a_template_entry_with_no_usable_name_is_partial(self):
         assert adcs.parse(_adcs(_template("T"), {**_template("x"), "name": "bad\x07"}, published=["T"]))["partial"]
 
@@ -238,7 +249,9 @@ class TestNothingDroppedSilently:
         assert ad.parse(_answer(domain_sid=None, adcs={"present": False}))["partial"] is False
 
     def test_no_ca_and_no_templates_is_complete(self):
-        data = adcs.parse({"present": True, "cas": [], "templates": [], "schema_guids": dict(SCHEMA)})
+        data = adcs.parse(
+            {"present": True, "cas": [], "templates": [], "templates_unreadable": False, "schema_guids": dict(SCHEMA)}
+        )
         assert data["partial"] is False and data["published"] == frozenset()
 
 

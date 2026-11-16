@@ -84,7 +84,9 @@
                   }
                   $templates = @()
                   $templatesTruncated = $false
-                  if ([adsi]::Exists("LDAP://CN=Certificate Templates,$pks")) {
+                  # every forest has this container: not visible means the read cannot be trusted
+                  $templatesVisible = [adsi]::Exists("LDAP://CN=Certificate Templates,$pks")
+                  if ($templatesVisible) {
                   $templateSearcher = New-Object System.DirectoryServices.DirectorySearcher([adsi]"LDAP://CN=Certificate Templates,$pks", '(objectClass=pKICertificateTemplate)')
                   $templateSearcher.PageSize = 500
                   $templateSearcher.SizeLimit = 1001
@@ -123,7 +125,8 @@
                   $templatesTruncated = $templates.Count -gt 1000
                   }
                   $adcs = [ordered]@{ present = $true; cas = $cas; cas_truncated = $cas.Count -gt 100; schema_guids = $schemaGuids
-                                      templates = $templates; templates_truncated = $templatesTruncated }
+                                      templates = $templates; templates_truncated = $templatesTruncated
+                                      templates_unreadable = -not $templatesVisible }
               }
           } catch { $adcs = [ordered]@{ present = $true; error = $true } }
           [ordered]@{
