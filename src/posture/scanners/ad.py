@@ -16,6 +16,8 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from src.posture.scanners import adcs
+
 LAYER = "active_directory"
 MAX_BYTES = 8 << 20
 MAX_ACCOUNTS = 5000
@@ -126,6 +128,8 @@ def parse(stdout: str) -> dict[str, Any]:
     counts = {rid: _int(groups.get(rid)) for rid in ("512", "518", "519", "525")}
     guest = _int(data.get("guest_uac"))
     laps = data.get("laps")
+    sid = data.get("domain_sid")
+    certificates = adcs.parse(data.get("adcs"))  # absent (an older collector) or failed: partial
     return {
         "joined": True,
         "domain": domain.lower(),
@@ -137,7 +141,10 @@ def parse(stdout: str) -> dict[str, Any]:
         "groups": counts,
         "guest_uac": guest,
         "laps": [n for n in laps if isinstance(n, str)][:4] if isinstance(laps, list) else None,
-        "partial": bool(data.get("users_truncated"))
+        "domain_sid": sid if isinstance(sid, str) and len(sid) < 128 else None,
+        "adcs": certificates,
+        "partial": certificates["partial"]
+        or bool(data.get("users_truncated"))
         or bool(data.get("computers_truncated"))
         or not isinstance(users_raw, list)
         or not isinstance(computers_raw, list)
@@ -233,4 +240,4 @@ def findings(data: dict[str, Any], now: datetime) -> list[dict[str, Any]]:
         if computer.uac & UAC["trusted_for_delegation"] and not computer.uac & UAC["server_trust"]:
             found.append(_finding(domain, "ad.unconstrained_delegation", computer.name))
     found += [_finding(domain, rule, value=value, subject=subject) for rule, value, subject in _domain_rules(data, now)]
-    return found
+    return found + adcs.findings(domain, data["adcs"], data["domain_sid"])

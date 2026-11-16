@@ -39,6 +39,7 @@ def _answer(**override) -> str:
                       {"sAMAccountName": "APP1$", "userAccountControl": str(0x1000 | 0x80000)}],
         "computers_truncated": False,
         "groups": {"512": 2, "518": 1, "519": 0, "525": 0}, "guest_uac": str(0x222), "laps": [],
+        "domain_sid": "S-1-5-21-1-2-3", "adcs": {"present": False},
     }  # fmt: skip
     return json.dumps({**data, **override})
 
@@ -169,8 +170,9 @@ def test_the_playbook_only_reads_the_directory():
 # ── Guidance (src/posture/remediation/ad_guidance.py) ────────────────────────────────────────────
 def test_every_ad_rule_has_guidance():
     from src.posture.remediation.ad_guidance import GUIDANCE
+    from src.posture.scanners import adcs
 
-    assert set(GUIDANCE) == set(ad.RULES)
+    assert set(GUIDANCE) == set(ad.RULES) | set(adcs.RULES), "guidance for every AD and AD CS rule, nothing else"
 
 
 @pytest.mark.parametrize(

@@ -16,6 +16,14 @@ NOTE = ("Guidance only: posture never writes to Active Directory. Review each ch
         "account's purpose and run it yourself (Active Directory module for PowerShell).")  # fmt: skip
 MAX_ITEMS = 500
 
+# an AD CS template ({who}: its quoted name) with its flags, EKUs and access rules
+_TEMPLATE = ("$t = Get-ADObject -SearchBase ('CN=Certificate Templates,CN=Public Key Services,CN=Services,' + "
+             "(Get-ADRootDSE).configurationNamingContext) -Filter * -Properties * | Where-Object cn -eq {who}; "
+             "$t | Select-Object cn, msPKI-Certificate-Name-Flag, msPKI-Enrollment-Flag, msPKI-RA-Signature, "
+             "pKIExtendedKeyUsage")  # fmt: skip
+_TEMPLATE_ACL = (_TEMPLATE.split("; $t |")[0] + "; (Get-Acl ('AD:' + $t.DistinguishedName)).Access | "
+                 "Format-Table IdentityReference, ActiveDirectoryRights, ObjectType")  # fmt: skip
+
 # rule -> (the change, an example command; {who} is the quoted account, {domain} the quoted domain)
 GUIDANCE: dict[str, tuple[str, str | None]] = {
     "ad.asrep_roastable": ("Require Kerberos pre-authentication for the account.",
@@ -53,6 +61,21 @@ GUIDANCE: dict[str, tuple[str, str | None]] = {
                                                  "Get-ADGroupMember -Identity {who}"),
     "ad.functional_level_old": ("Raise the domain functional level once no older domain controller remains.",
                                 "Get-ADDomainController -Filter * | Select-Object Name, OperatingSystem"),
+    # AD CS: the template, its flags and its access rules, to review before changing it (Certificate
+    # Templates console, certtmpl.msc); every change applies to certificates issued afterwards
+    "adcs.esc1": ("Clear 'Supply in the request' (Subject Name) on the template, or require CA certificate manager "
+                  "approval, and allow enrolment only to the accounts that need it.", _TEMPLATE),
+    "adcs.esc2": ("Give the template only the application policies (EKUs) it needs (never Any Purpose or none), or "
+                  "require approval, and narrow who may enrol.", _TEMPLATE),
+    "adcs.esc3": ("Allow Certificate Request Agent enrolment only to the enrolment agents that need it, and restrict "
+                  "enrolment agents on the CA (Restrict Enrollment Agents).", _TEMPLATE),
+    "adcs.esc4": ("Remove Full Control, Write, Write permissions and Write owner for broad groups on the template: "
+                  "only PKI administrators should change templates.", _TEMPLATE_ACL),
+    "adcs.esc9": ("Remove the No Security Extension flag (msPKI-Enrollment-Flag 0x80000) and enforce strong "
+                  "certificate mapping on the domain controllers (StrongCertificateBindingEnforcement = 2).",
+                  _TEMPLATE),
+    "adcs.esc15": ("Supersede the schema version 1 template with a duplicate (version 2 or later) or clear 'Supply in "
+                   "the request', and install the November 2024 updates (CVE-2024-49019).", _TEMPLATE),
 }  # fmt: skip
 
 

@@ -59,6 +59,53 @@
           try { $guest = [string]([adsi]"LDAP://<SID=$domainSid-501>").userAccountControl[0] } catch { $guest = $null }
           $laps = @(Find-DirectoryEntry $schemaContext '(|(lDAPDisplayName=ms-Mcs-AdmPwd)(lDAPDisplayName=msLAPS-Password))' @('lDAPDisplayName') |
               ForEach-Object { $_['lDAPDisplayName'] })
+          # AD CS, read-only: each CA (Enrollment Services) with the templates it publishes, and every
+          # certificate template's flags, EKUs and access rules (its DACL, which any domain user may
+          # read). Absent AD CS is "present = false"; a failed read is "error" (the domain is partial).
+          $adcs = [ordered]@{ present = $false }
+          try {
+              $pks = 'CN=Public Key Services,CN=Services,' + [string]$rootDse.configurationNamingContext
+              if ([adsi]::Exists("LDAP://CN=Enrollment Services,$pks")) {
+                  $caSearcher = New-Object System.DirectoryServices.DirectorySearcher([adsi]"LDAP://CN=Enrollment Services,$pks", '(objectClass=pKIEnrollmentService)')
+                  $caSearcher.SizeLimit = 101
+                  $cas = @(foreach ($entry in $caSearcher.FindAll()) {
+                      [ordered]@{ name = [string]$entry.Properties['cn'][0]
+                                  templates = @($entry.Properties['certificatetemplates'] | ForEach-Object { [string]$_ }) }
+                  })
+                  $templateSearcher = New-Object System.DirectoryServices.DirectorySearcher([adsi]"LDAP://CN=Certificate Templates,$pks", '(objectClass=pKICertificateTemplate)')
+                  $templateSearcher.PageSize = 500
+                  $templateSearcher.SizeLimit = 1001
+                  $templateSearcher.SecurityMasks = [System.DirectoryServices.SecurityMasks]::Dacl
+                  $templateFields = 'cn', 'mspki-certificate-name-flag', 'mspki-enrollment-flag', 'mspki-ra-signature', 'pkiextendedkeyusage',
+                      'mspki-certificate-application-policy', 'mspki-template-schema-version', 'ntsecuritydescriptor'
+                  foreach ($field in $templateFields) { [void]$templateSearcher.PropertiesToLoad.Add($field) }
+                  $templates = @(foreach ($entry in $templateSearcher.FindAll()) {
+                      $props = $entry.Properties
+                      $aces = $null
+                      try {
+                          $security = New-Object System.DirectoryServices.ActiveDirectorySecurity
+                          $security.SetSecurityDescriptorBinaryForm([byte[]]$props['ntsecuritydescriptor'][0])
+                          $aces = @(foreach ($rule in $security.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])) {
+                              [ordered]@{ sid = $rule.IdentityReference.Value; rights = [string]$rule.ActiveDirectoryRights
+                                          type = [string]$rule.AccessControlType; object_type = [string]$rule.ObjectType }
+                          })
+                      } catch { $aces = $null }
+                      $one = { param($name) if ($props[$name].Count -ge 1) { [string]$props[$name][0] } else { $null } }
+                      [ordered]@{
+                          name                 = [string]$props['cn'][0]
+                          name_flag            = & $one 'mspki-certificate-name-flag'
+                          enrollment_flag      = & $one 'mspki-enrollment-flag'
+                          ra_signatures        = & $one 'mspki-ra-signature'
+                          schema_version       = & $one 'mspki-template-schema-version'
+                          ekus                 = @($props['pkiextendedkeyusage'] | ForEach-Object { [string]$_ })
+                          application_policies = @($props['mspki-certificate-application-policy'] | ForEach-Object { [string]$_ })
+                          aces                 = $aces
+                      }
+                  })
+                  $adcs = [ordered]@{ present = $true; cas = $cas; cas_truncated = $cas.Count -gt 100
+                                      templates = $templates; templates_truncated = $templates.Count -gt 1000 }
+              }
+          } catch { $adcs = [ordered]@{ present = $true; error = $true } }
           [ordered]@{
               joined                = $true
               domain                = [string]$domain.Name
@@ -73,5 +120,7 @@
               groups                = $groups
               guest_uac             = $guest
               laps                  = $laps
-          } | ConvertTo-Json -Compress -Depth 4
+              domain_sid            = $domainSid
+              adcs                  = $adcs
+          } | ConvertTo-Json -Compress -Depth 8
       changed_when: false
