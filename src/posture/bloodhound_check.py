@@ -45,6 +45,7 @@ _MEMBER = re.compile(rf"[0-9]{{8,20}}_({'|'.join(TYPES)})\.json")
 _DOMAIN_SID = re.compile(r"S-1-5-21-[0-9]{1,10}-[0-9]{1,10}-[0-9]{1,10}")
 _GUID = re.compile(r"[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}")
 _DNS = re.compile(r"[A-Z0-9](?:[A-Z0-9-]{0,62}[.])+[A-Z0-9-]{1,63}")
+_CONFIGURATION = re.compile(r"(^|,)CN=CONFIGURATION,DC=")  # the configuration partition, its root included
 _NETBIOS = re.compile(r"[A-Z0-9][A-Z0-9-]{0,14}")  # a downlevel trust names its target so
 # forest-wide objects (the configuration partition): a child domain's collection names the forest
 # root for them; they are left out of its upload (the root's own collection brings them)
@@ -181,7 +182,9 @@ def _judge(item: Any, kind: str, collection: Collection) -> str:
     stated = [(props.get("domain"), collection.domain), (props.get("domainsid"), collection.sid),
               (item.get("DomainSID"), collection.sid)]  # fmt: skip
     if any(value is not None and str(value).upper() != expected for value, expected in stated):
-        forest_wide = kind in CONFIG_TYPES or ",CN=CONFIGURATION," in str(props.get("distinguishedname", "")).upper()
+        forest_wide = kind in CONFIG_TYPES or bool(
+            _CONFIGURATION.search(str(props.get("distinguishedname", "")).upper())
+        )
         return "leave_out" if forest_wide and _GUID.fullmatch(identifier) else "refuse"
     if kind == "domains":
         return "keep" if identifier == collection.sid else "refuse"

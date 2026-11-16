@@ -324,6 +324,11 @@ class TestFinalReview:
         collection = parse_collection(_with_object("containers", container), "corp.example")
         assert collection.left_out == 1 and collection.documents["containers"]["data"] == []
 
+    def test_the_configuration_partition_s_root_container_is_left_out_too(self):
+        root = {"ObjectIdentifier": "11111111-2222-3333-4444-555555555555",
+                "Properties": {"domain": "ROOT.EXAMPLE", "distinguishedname": "CN=CONFIGURATION,DC=ROOT,DC=EXAMPLE"}}  # fmt: skip
+        assert parse_collection(_with_object("containers", root), "corp.example").left_out == 1
+
     def test_a_domain_partition_container_of_another_domain_still_refuses(self):
         container = {"ObjectIdentifier": "11111111-2222-3333-4444-555555555555",
                      "Properties": {"domain": "ROOT.EXAMPLE", "distinguishedname": "CN=USERS,DC=ROOT,DC=EXAMPLE"}}  # fmt: skip

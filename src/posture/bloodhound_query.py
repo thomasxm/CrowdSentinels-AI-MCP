@@ -31,6 +31,7 @@ MAX_PROPERTIES = 60
 # backtick name never opens a string, and a backtick inside a string never opens a name)
 _TOKEN = re.compile(r"'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\"|`[^`]*`")
 _PLACEHOLDER = "quotedname"  # a backtick-quoted name: an identifier, whatever it spells
+_UNICODE_ESCAPE = re.compile(r"\\+[uU]")  # any backslash run before u/U: Neo4j decodes them before parsing
 _WRITE = re.compile(
     r"\b(CREATE|INSERT|MERGE|SET|DELETE|DETACH|REMOVE|DROP|CALL|LOAD|FOREACH|USE|GRANT|DENY|REVOKE|ALTER|START|"
     r"STOP|TERMINATE|SHOW|UNION)\b",
@@ -54,6 +55,8 @@ def check_query(query: str) -> str:
     text = (query or "").strip()
     if not text or len(text) > MAX_QUERY_CHARS or any(not c.isprintable() and c not in "\n\t" for c in text):
         raise QueryRefused(f"query: printable Cypher of at most {MAX_QUERY_CHARS} characters")
+    if _UNICODE_ESCAPE.search(text):  # Neo4j decodes these before it parses: \u0027 would end a string
+        raise QueryRefused("query: no \\u escapes (Neo4j decodes them before parsing, so they could end a string)")
     # string literals are data; a backtick-quoted name is an identifier (it may still name a function)
     bare = _TOKEN.sub(lambda m: _PLACEHOLDER if m.group(0).startswith("`") else "''", text)
     if "'" in bare.replace("''", "") or '"' in bare or "`" in bare:
