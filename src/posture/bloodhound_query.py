@@ -3,8 +3,9 @@ the owner chose these over mounting the community bloodhound_mcp, whose third-pa
 hold the token). Through posture's role-checked client with the Read-Only token only.
 
 Posture's own policy in front of BloodHound's (a Read-Only user; Cypher mutations off by default):
-a query starts with MATCH, holds one statement (no UNION), no comment, no write or procedure
-keyword and no namespaced function outside its string literals, and ends with a LIMIT of at most
+the query is read as tokens, as Neo4j's lexer reads it, and refused when posture cannot read it the
+same way (_lex). It starts with MATCH, holds one statement (no UNION), no comment, no write or
+procedure keyword and no namespaced function outside its string literals, and ends with a LIMIT of at most
 MAX_LIMIT rows (a row may still hold a collection; BloodHound's reply is capped at 32 MiB). Names for a lookup are
 checked before they reach a query. Results are graph data, the directory's own content: labels
 and properties kept to printable text, capped, never instructions. Every call is in the ledger
@@ -27,29 +28,83 @@ MAX_QUERY_CHARS = 4000
 MAX_LIMIT = 1000
 MAX_RESULT_CHARS = 256 * 1024
 MAX_PROPERTIES = 60
-# strings and backtick-quoted names in ONE pass, so the leftmost token wins (a quote inside a
-# backtick name never opens a string, and a backtick inside a string never opens a name)
-_TOKEN = re.compile(r"'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\"|`[^`]*`")
-_PLACEHOLDER = "quotedname"  # a backtick-quoted name: an identifier, whatever it spells
-_UNICODE_ESCAPE = re.compile(r"\\+[uU]")  # any backslash run before u/U: Neo4j decodes them before parsing
-# a keyword is a keyword unless a letter or _ comes right before it (Neo4j ends a number or a
-# quoted name at its last character, so `1LOAD` and `` `m`LOAD `` are LOAD), or a letter, digit or _ after
-_WRITE = re.compile(
-    r"(?<![A-Za-z_])(CREATE|INSERT|MERGE|SET|DELETE|DETACH|REMOVE|DROP|CALL|LOAD|FOREACH|USE|GRANT|DENY|REVOKE|ALTER|START|"
-    r"STOP|TERMINATE|SHOW|UNION)(?![A-Za-z0-9_])",
-    re.IGNORECASE,
+# A question is read the way Neo4j's lexer reads it, and refused when posture cannot be sure it
+# reads it the same way: outside string literals and backtick-quoted names only ASCII words, plain
+# decimal numbers, whitespace and Cypher's punctuation. A number written against a letter (1SET,
+# 0xaSET, 1_000, 017, 1.e5) is refused, since where Neo4j ends it decides whether a keyword follows.
+_LEX = re.compile(
+    r"(?P<space>[ \t\n]+)"
+    r"|(?P<string>'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\")"
+    r"|(?P<name>`[^`]*`)"
+    r"|(?P<number>(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)"
+    r"|(?P<word>[A-Za-z_][A-Za-z0-9_]*)"
+    r"|(?P<punct>[()\[\]{},.:=<>+\-*/%^|!&~])",
+    re.ASCII,
 )
-# a namespaced function (apoc.*, db.*, gds.*): procedures and plugins can write or reach out
-_NAMESPACED = re.compile(r"(?<![A-Za-z_])([A-Za-z_][A-Za-z0-9_]*(?:\s*\.\s*[A-Za-z_][A-Za-z0-9_]*)+)\s*\(")
-# Cypher's own read-only temporal and spatial namespaces (date.truncate, duration.between, ...)
+_AFTER_NUMBER = re.compile(r"[A-Za-z0-9_]|\.[A-Za-z_]", re.ASCII)
+_UNICODE_ESCAPE = re.compile(r"\\+[uU]")  # any backslash run before u/U: Neo4j decodes them before parsing
+WRITE_KEYWORDS = frozenset({
+    "CREATE", "INSERT", "MERGE", "SET", "DELETE", "DETACH", "REMOVE", "DROP", "CALL", "LOAD", "FOREACH", "USE",
+    "GRANT", "DENY", "REVOKE", "ALTER", "RENAME", "START", "STOP", "TERMINATE", "SHOW", "UNION", "ENABLE",
+    "DISABLE", "DEALLOCATE", "REALLOCATE",
+})  # fmt: skip
+# Cypher's own read-only temporal and spatial namespaces (date.truncate, duration.between, ...); a
+# function outside a namespace is always Neo4j's own (plugins must name a namespace)
 BUILT_IN_NAMESPACES = frozenset({"date", "datetime", "localdatetime", "time", "localtime", "duration", "point"})
-_START = re.compile(r"(OPTIONAL\s+)?MATCH\b", re.IGNORECASE)
-_LIMIT = re.compile(r"\bLIMIT\s+([0-9]{1,7})\s*$", re.IGNORECASE)
-_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._@$-]{0,127}")
+Token = tuple[str, str]
+_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._@$-]{0,127}")  # a lookup's name, inside a string literal
 
 
 class QueryRefused(PostureError):
     """A query posture's policy refuses before it reaches BloodHound."""
+
+
+def _unreadable(char: str) -> str:
+    if char in "'\"`":
+        return "query: an unterminated string literal or quoted name"
+    if char == ";":
+        return "query: one statement, no comments"
+    return f"query: {char!r} outside a string: posture passes on plain ASCII Cypher only"
+
+
+def _lex(text: str) -> list[Token]:
+    """(kind, text) for every token but whitespace; QueryRefused for anything else."""
+    tokens: list[Token] = []
+    pos = 0
+    while pos < len(text):
+        match = _LEX.match(text, pos)
+        if match is None:
+            raise QueryRefused(_unreadable(text[pos]))
+        kind, value, pos = match.lastgroup or "", match.group(), match.end()
+        if kind == "number" and _AFTER_NUMBER.match(text, pos):
+            raise QueryRefused(
+                "query: a number written against a name (1SET, 0x1F, 1_000): decimal numbers, then a space"
+            )
+        if value == "/" and text[pos : pos + 1] in ("/", "*"):
+            raise QueryRefused("query: one statement, no comments")
+        if kind != "space":
+            tokens = [*tokens, (kind, value)]
+    return tokens
+
+
+def _calls(tokens: list[Token]) -> list[list[Token]]:
+    """Every function call's name: the words or quoted names, joined by dots, right before a `(`."""
+    calls = []
+    for at, token in enumerate(tokens):
+        if token != ("punct", "(") or at == 0 or tokens[at - 1][0] not in ("word", "name"):
+            continue
+        first, parts = at - 1, [tokens[at - 1]]
+        while first >= 2 and tokens[first - 1] == ("punct", ".") and tokens[first - 2][0] in ("word", "name"):
+            first, parts = first - 2, [tokens[first - 2], *parts]
+        calls = [*calls, parts]
+    return calls
+
+
+def _plain(call: list[Token]) -> bool:
+    """A function posture lets through: a word (Neo4j's own), or <built-in namespace>.<word>."""
+    if any(kind == "name" for kind, _ in call):  # a quoted name may spell any function
+        return False
+    return len(call) == 1 or (len(call) == 2 and call[0][1].lower() in BUILT_IN_NAMESPACES)
 
 
 def check_query(query: str) -> str:
@@ -57,26 +112,19 @@ def check_query(query: str) -> str:
     text = (query or "").strip()
     if not text or len(text) > MAX_QUERY_CHARS or any(not c.isprintable() and c not in "\n\t" for c in text):
         raise QueryRefused(f"query: printable Cypher of at most {MAX_QUERY_CHARS} characters")
-    if _UNICODE_ESCAPE.search(text):  # Neo4j decodes these before it parses: \u0027 would end a string
+    if _UNICODE_ESCAPE.search(text):  # Neo4j decodes these before it parses: ' would end a string
         raise QueryRefused("query: no \\u escapes (Neo4j decodes them before parsing, so they could end a string)")
-    # string literals are data; a backtick-quoted name is an identifier (it may still name a function)
-    # spaced, so a keyword written against a quoted name (`` `m`LOAD ``) is still a word of its own
-    bare = _TOKEN.sub(lambda m: f" {_PLACEHOLDER} " if m.group(0).startswith("`") else "''", text)
-    if "'" in bare.replace("''", "") or '"' in bare or "`" in bare:
-        raise QueryRefused("query: an unterminated string literal")
-    if ";" in bare or "//" in bare or "/*" in bare:
-        raise QueryRefused("query: one statement, no comments")
-    if not _START.match(bare):
+    tokens = _lex(text)
+    words = [value.upper() if kind == "word" else "" for kind, value in tokens]
+    if words[:1] != ["MATCH"] and words[:2] != ["OPTIONAL", "MATCH"]:
         raise QueryRefused("query: it starts with MATCH (or OPTIONAL MATCH)")
-    word = _WRITE.search(bare)
-    if word:
-        raise QueryRefused(f"query: {word.group(1).upper()} is not read-only: posture asks BloodHound questions only")
-    # a namespaced call is allowed only as <built-in namespace>.<function>, nothing deeper
-    calls = [re.sub(r"\s+", "", m.group(1)).lower().split(".") for m in _NAMESPACED.finditer(bare)]
-    if any(len(c) != 2 or c[0] not in BUILT_IN_NAMESPACES for c in calls) or re.search(rf"\b{_PLACEHOLDER}\s*\(", bare):
+    written = next((word for word in words if word in WRITE_KEYWORDS), None)
+    if written:
+        raise QueryRefused(f"query: {written} is not read-only: posture asks BloodHound questions only")
+    if not all(_plain(call) for call in _calls(tokens)):
         raise QueryRefused("query: no namespaced functions (apoc., db., ...): plain Cypher only")
-    limit = _LIMIT.search(bare)
-    if not limit or not 0 < int(limit.group(1)) <= MAX_LIMIT:
+    limit = tokens[-1][1] if len(tokens) > 2 and words[-2] == "LIMIT" and tokens[-1][0] == "number" else ""
+    if not limit.isdigit() or not 0 < int(limit) <= MAX_LIMIT:
         raise QueryRefused(f"query: it ends with LIMIT n, n at most {MAX_LIMIT}")
     return text
 

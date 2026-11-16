@@ -267,6 +267,10 @@ For your own questions, `crowdsentinel posture bloodhound query "<cypher>"` (MCP
 `bloodhound lookup <name>` (MCP: `posture_bloodhound_lookup`) finds objects by name. Posture refuses
 a query before it reaches BloodHound unless it:
 - starts with `MATCH`;
+- outside its string literals and backtick-quoted names, holds only ASCII words, plain decimal
+  numbers (a number written against a letter, such as `0x1F`, `1_000` or `1SET`, is refused) and
+  Cypher's punctuation, with no `\u` escape anywhere and no `$` parameter: posture then reads the
+  query as Neo4j does;
 - is a single statement with no comments;
 - has no write or procedure keyword, `UNION`, or namespaced function (`apoc.…`, `db.…`) outside
   its string literals;
