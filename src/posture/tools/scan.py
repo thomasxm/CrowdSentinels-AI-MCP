@@ -57,8 +57,12 @@ def register_scan_tools(mcp: FastMCP, ctx: ServiceContext) -> None:
         kernel's sysctls, command line and build configuration) and/or `systemd` (running services
         with little sandboxing, from systemd-analyze security) and/or `binaries` (checksec on service
         executables and setuid/setgid files: missing NX, PIE, RELRO, canary) and/or `lynis` (posture's
-        pinned Lynis run unprivileged from a temporary directory on the host, removed afterwards: the
-        only layer that places files on a host) and/or `ad` (Active Directory posture of the domain a
+        pinned Lynis run unprivileged from a temporary directory on the host, removed afterwards) and/or
+        `bloodhound` (posture's pinned SharpHound CE run with DCOnly as the scan identity from a private
+        temporary directory on one Windows host per domain, removed afterwards, and its collection
+        uploaded to the organisation's BloodHound; no findings of its own: `posture_bloodhound_assess`
+        files them; lynis and bloodhound are the layers that place files on a host) and/or `ad`
+        (Active Directory posture of the domain a
         selected Windows host belongs to, read over LDAP as its scan identity, a domain account: Kerberoastable
         and AS-REP-roastable accounts, unconstrained delegation, krbtgt password age, machine account quota,
         LAPS; findings under host `ad:<domain>`). `selector`: `group:<name>`,

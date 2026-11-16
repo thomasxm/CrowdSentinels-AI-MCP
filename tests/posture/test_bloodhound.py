@@ -35,6 +35,8 @@ def _expected(key: str, method: str, path: str, when: str, body: bytes) -> bytes
 class _StandIn(BaseHTTPRequestHandler):
     redirect = False
     huge = False
+    version_fails = False
+    received: list = []
 
     def log_message(self, *args):  # quiet
         pass
@@ -63,13 +65,31 @@ class _StandIn(BaseHTTPRequestHandler):
         if self.path == "/api/v2/self":
             return self._answer(200, {"data": {"principal_name": known[1], "roles": [{"name": r} for r in known[2]]}})
         if self.path == "/api/version":
+            if _StandIn.version_fails:
+                return self._answer(500, {"errors": [{"message": "boom"}]})
             return self._answer(200, {"data": {"server_version": "v9.9.2"}})
         return self._answer(404, {"errors": [{"message": "not found"}]})
+
+    def do_POST(self):  # noqa: N802
+        """BloodHound's file-upload job, for the Upload-Only token, signature checked over the body."""
+        body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        known = USERS.get(self.headers.get("Authorization", "").removeprefix("bhesignature "))
+        when, given = self.headers.get("RequestDate", ""), self.headers.get("Signature", "")
+        if known is None or base64.b64decode(given) != _expected(known[0], "POST", self.path, when, body):
+            return self._answer(401, {"errors": [{"message": "signature digest mismatch"}]})
+        if known[2] != ["Upload-Only"]:
+            return self._answer(403, {"errors": [{"message": "forbidden"}]})
+        _StandIn.received.append((self.path, self.headers.get("Content-Type"), self.headers.get("X-File-Upload-Name"),
+                                  body))  # fmt: skip
+        if self.path == "/api/v2/file-upload/start":
+            return self._answer(201, {"data": {"id": 5}})
+        return self._answer(202 if not self.path.endswith("/end") else 200, b"")
 
 
 @pytest.fixture
 def server():
-    _StandIn.redirect = _StandIn.huge = False
+    _StandIn.redirect = _StandIn.huge = _StandIn.version_fails = False
+    _StandIn.received = []
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), _StandIn)
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     thread.start()
@@ -269,3 +289,29 @@ async def test_register_bloodhound_tools_adds_check_and_assess(bh_home):
     assert set(tools) == {"posture_bloodhound_check", "posture_bloodhound_assess"}
     assert tools["posture_bloodhound_check"].annotations.readOnlyHint is True
     assert tools["posture_bloodhound_assess"].annotations.readOnlyHint is False, "it files findings"
+
+
+class TestTokensInUse:
+    def test_a_token_with_more_rights_is_refused_before_any_use(self, bh_home, tmp_path):
+        _set(bh_home, read_token_file=str(_token_file(tmp_path, "admin.token", ADMIN)))
+        with pytest.raises(bloodhound.BloodHoundError, match="Read-Only user only"):
+            bloodhound.client(_ctx(), "read")
+
+    def test_an_upload_goes_through_the_signed_client(self, bh_home):
+        import io
+        import zipfile
+
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as bundle:
+            bundle.writestr("20261116120000_domains.json", "{}")
+        sent = bloodhound.upload(_ctx(), buffer.getvalue(), "posture-corp.example.zip")
+        assert sent == {"job_id": 5, "bytes": len(buffer.getvalue())}
+        paths = [r[0] for r in _StandIn.received]
+        assert paths == ["/api/v2/file-upload/start", "/api/v2/file-upload/5", "/api/v2/file-upload/5/end"]
+        _, content_type, name, body = _StandIn.received[1]
+        assert (content_type, name, body) == ("application/zip", "posture-corp.example.zip", buffer.getvalue())
+
+    def test_a_failing_version_call_leaves_the_check_standing(self, bh_home):
+        _StandIn.version_fails = True
+        data = bloodhound.check(_ctx())
+        assert data["ready"] is True and data["version"] is None

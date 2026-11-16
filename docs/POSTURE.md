@@ -262,6 +262,13 @@ the answers as findings under the domain (scanner `bloodhound`):
 
 Earlier BloodHound findings are retired only when every question was answered in full.
 
+Limits:
+- `DCOnly` reads the directory only. Sessions, local groups set outside GPOs, and the CA registry
+  settings behind some ESC6, ESC9 and ESC10 edges are not collected, so those are not assessed.
+- SharpHound authenticates to LDAP as the scan identity's logon on the host. Over PowerShell
+  remoting without delegation, that works on a domain controller. On a member server it needs
+  Kerberos delegation for the scan identity, so collect through a domain controller.
+
 ## What is pinned, and what is not
 
 - **Scanner binaries and content** (the tool store) are pinned by SHA-256. The values come from

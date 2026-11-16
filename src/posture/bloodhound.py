@@ -151,13 +151,28 @@ def _config(ctx: Any) -> Any:
     return config
 
 
-def client(ctx: Any, use: str) -> Client:
-    """A client with the `read` or `upload` token."""
+def _who(api: Client) -> tuple[str, list[str]]:
+    """(principal, roles) of the token's user, as BloodHound says."""
+    me = ((api.request("GET", "/api/v2/self") or {}).get("data") or {}) if api else {}
+    me = me if isinstance(me, dict) else {}
+    roles = sorted(str(r.get("name", "")) for r in me.get("roles") or [] if isinstance(r, dict))
+    return "".join(c for c in str(me.get("principal_name", "")) if c.isprintable())[:128], roles
+
+
+def client(ctx: Any, use: str, *, verify: bool = True) -> Client:
+    """A client with the `read` or `upload` token; with `verify` (always, but for `check`, which
+    reports instead), only once BloodHound says the token's user holds exactly that role."""
     config = _config(ctx)
     path = config.read_token_file if use == "read" else config.upload_token_file
     if path is None:
         raise BloodHoundError(f"no {use} token configured (posture.yaml bloodhound.{use}_token_file)")
-    return Client(config.url, read_token(path), config.ca_cert, config.timeout_seconds)
+    api = Client(config.url, read_token(path), config.ca_cert, config.timeout_seconds)
+    if verify:
+        _, roles = _who(api)
+        if roles != [ROLES[use]]:
+            raise BloodHoundError(f"the {use} token's user has {', '.join(roles) or 'no role'}: posture uses a "
+                                  f"{ROLES[use]} user only (not used)")  # fmt: skip
+    return api
 
 
 def _token_status(ctx: Any, use: str, path: str | None) -> dict[str, Any]:
@@ -165,11 +180,9 @@ def _token_status(ctx: Any, use: str, path: str | None) -> dict[str, Any]:
     if path is None:
         return {**row, "status": "not_configured", "detail": f"bloodhound.{use}_token_file is not set"}
     try:
-        me = (client(ctx, use).request("GET", "/api/v2/self") or {}).get("data") or {}
+        principal, roles = _who(client(ctx, use, verify=False))
     except BloodHoundError as exc:
         return {**row, "status": "error", "detail": str(exc)}
-    roles = sorted(str(r.get("name", "")) for r in me.get("roles") or [] if isinstance(r, dict))
-    principal = "".join(c for c in str(me.get("principal_name", "")) if c.isprintable())[:128]
     if roles != [ROLES[use]]:
         detail = f"its user has {', '.join(roles) or 'no role'}: posture uses a {ROLES[use]} user only"
         return {**row, "principal": principal, "roles": roles, "status": "refused", "detail": detail}
@@ -185,7 +198,11 @@ def check(ctx: Any) -> dict[str, Any]:
               _token_status(ctx, "upload", config.upload_token_file)]  # fmt: skip
     version = None
     if tokens[0]["status"] == "ok":
-        answer = (client(ctx, "read").request("GET", "/api/version") or {}).get("data") or {}
+        try:
+            answer = (client(ctx, "read", verify=False).request("GET", "/api/version") or {}).get("data") or {}
+        except BloodHoundError:
+            answer = {}  # the tokens' report stands; the version is unknown
+        answer = answer if isinstance(answer, dict) else {}
         version = "".join(c for c in str(answer.get("server_version", "")) if c.isprintable())[:64] or None
     ready = tokens[0]["status"] == "ok" and tokens[1]["status"] in {"ok", "not_configured"}
     return {"url": config.url, "version": version, "tokens": tokens, "ready": ready}
@@ -211,6 +228,11 @@ def upload(ctx: Any, data: bytes, name: str) -> dict[str, Any]:
     try:
         api.request("POST", f"/api/v2/file-upload/{job}", raw=data, content_type="application/zip",
                     headers={"X-File-Upload-Name": upload_name})  # fmt: skip
-    finally:
-        api.request("POST", f"/api/v2/file-upload/{job}/end", {})
+    except BloodHoundError:
+        try:  # the job is ended all the same; a failure to end it must not hide why the post failed
+            api.request("POST", f"/api/v2/file-upload/{job}/end", {})
+        except BloodHoundError:
+            pass
+        raise
+    api.request("POST", f"/api/v2/file-upload/{job}/end", {})
     return {"job_id": job, "bytes": len(data)}

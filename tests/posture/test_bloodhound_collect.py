@@ -23,10 +23,31 @@ def _zip(members: dict[str, bytes]) -> bytes:
     return buffer.getvalue()
 
 
-def _collection(*domains: str) -> bytes:
-    data = [{"ObjectIdentifier": f"S-1-5-21-1-2-{n}", "Properties": {"name": d.upper()}} for n, d in enumerate(domains)]
-    return _zip({"20261116_domains.json": json.dumps({"data": data, "meta": {"type": "domains", "count": len(data)}}),
-                 "20261116_users.json": b'{"data": [], "meta": {"type": "users"}}'})  # fmt: skip
+SID = "S-1-5-21-1-2-3"
+
+
+def _file(kind: str, items: list) -> bytes:
+    return json.dumps({"data": items, "meta": {"type": kind, "count": len(items), "version": 6}}).encode()
+
+
+def _collection(*domains: str, users=None, extra=None) -> bytes:
+    """A SharpHound-shaped zip: <timestamp>_<type>.json files, objects named by SID or GUID."""
+    found = [{"ObjectIdentifier": SID if n == 0 else f"S-1-5-21-9-9-{n}", "Properties": {"name": d.upper(),
+              "domain": d.upper(), "domainsid": SID if n == 0 else f"S-1-5-21-9-9-{n}"}} for n, d in enumerate(domains)]  # fmt: skip
+    domain = (domains[0] if domains else "corp.example").upper()
+    users = users if users is not None else [{"ObjectIdentifier": f"{SID}-1105", "Properties": {"domain": domain}}]
+    groups = [
+        {"ObjectIdentifier": f"{domain}-S-1-5-32-544", "Properties": {"domain": domain}},
+        {"ObjectIdentifier": f"{SID}-513", "Properties": {"domain": domain, "domainsid": SID}},
+    ]
+    gpos = [{"ObjectIdentifier": "31B2F340-016D-11D2-945F-00C04FB984F9", "Properties": {"domain": domain}}]
+    members = {
+        "20261116120000_domains.json": _file("domains", found),
+        "20261116120000_users.json": _file("users", users),
+        "20261116120000_groups.json": _file("groups", groups),
+        "20261116120000_gpos.json": _file("gpos", gpos),
+    }
+    return _zip({**members, **(extra or {})})  # fmt: skip
 
 
 PACK = _zip({"SharpHound.exe": b"MZ-stand-in", "SharpHound.exe.config": b"<configuration/>", "SharpHound.ps1": b"x"})
@@ -85,18 +106,25 @@ def layer(configured_home, monkeypatch):
 
 
 class TestLayer:
-    def test_a_domain_is_collected_once_and_uploaded(self, layer):
+    def test_a_domain_is_collected_once_through_one_host_chosen_before_the_run(self, layer):
         run, sent, runs, ctx = layer
         rows, warning, ingested = run({"dc1": _collection("corp.example"), "dc2": _collection("corp.example")})
         assert rows["dc1"]["status"] == "scanned" and "upload job 7" in rows["dc1"]["detail"]
-        assert rows["dc2"]["status"] == "not_run" and "already collected" in rows["dc2"]["detail"]
+        assert "5 objects" in rows["dc1"]["detail"]
+        assert rows["dc2"]["status"] == "not_run" and "collected through dc1" in rows["dc2"]["detail"]
+        assert runs[0]["hosts"] == ["dc1"], "only one host per domain runs SharpHound"
         assert [name for _, name in sent] == ["posture-corp.example.zip"] and ingested == {} and warning is None
         assert runs[0]["playbook"] == "collect_bloodhound.yml"
         assert runs[0]["inputs"] == {"SharpHound.exe": b"MZ-stand-in", "SharpHound.exe.config": b"<configuration/>"}
         assert not (ctx.home.runs_dir / "20261116T000001Z-0000abcd" / "collected").exists(), "collections are removed"
 
-    @pytest.mark.parametrize("collection", [_collection("other.example"), _collection("corp.example", "x.example"),
-                                            _zip({"users.json": b"{}"}), b"PK\x03\x04 broken"])  # fmt: skip
+    @pytest.mark.parametrize("collection", [
+        _collection("other.example"),
+        _collection("corp.example", "x.example"),
+        _collection("corp.example", users=[{"ObjectIdentifier": "S-1-5-21-9-9-9-1105", "Properties": {}}]),
+        _zip({"users.json": b"{}"}),
+        b"PK\x03\x04 broken",
+    ])  # fmt: skip
     def test_a_collection_that_is_not_exactly_the_host_s_domain_is_not_uploaded(self, layer, collection):
         run, sent, _, _ = layer
         rows, _, _ = run({"dc1": collection})
@@ -184,11 +212,42 @@ def test_collector_files_refuses_an_oversized_member(monkeypatch):
         bloodhound_collect.collector_files(PACK)
 
 
-def test_collection_domain():
-    assert bloodhound_collect.collection_domain(_collection("Corp.Example")) == "corp.example"
-    assert bloodhound_collect.collection_domain(_collection()) is None
-    assert bloodhound_collect.collection_domain(_zip({"a_domains.json": b"not json"})) is None
-    assert bloodhound_collect.collection_domain(_zip({"a_domains.json": b"{}", "b_domains.json": b"{}"})) is None
+class TestCheckCollection:
+    def test_the_domain_s_own_objects_pass(self):
+        assert bloodhound_collect.check_collection(_collection("corp.example"), "CORP.example") == 5
+
+    @pytest.mark.parametrize(("collection", "reason"), [
+        # another domain's user, by SID or by its stated domain: it could rewrite that domain's graph
+        (_collection("corp.example", users=[{"ObjectIdentifier": "S-1-5-21-9-9-9-1105", "Properties": {}}]),
+         "users file holds objects of another domain"),
+        (_collection("corp.example", users=[{"ObjectIdentifier": f"{SID}-1105", "Properties": {"domain": "B.EXAMPLE"}}]),
+         "users file holds objects of another domain"),
+        (_collection("corp.example", extra={"20261116120000_ous.json": _file("ous", [
+            {"ObjectIdentifier": "AAAA-BBBB", "Properties": {}}])}), "ous file holds objects of another domain"),
+        (_collection("corp.example", extra={"evil.dll": b"MZ"}), "not one of SharpHound's"),
+        (_collection("corp.example", extra={"20261116120001_users.json": _file("users", [])}), "not one of SharpHound's"),
+        (_collection("corp.example", extra={"20261116120000_sites.json": _file("users", [])}), "not SharpHound's shape"),
+        (_collection("other.example"), "describes another domain"),
+        (_zip({"20261116120000_users.json": _file("users", [])}), "no domains file"),
+        (b"PK\x03\x04 broken", "cannot be read"),
+    ])  # fmt: skip
+    def test_what_is_refused(self, collection, reason):
+        with pytest.raises(bloodhound_collect.CollectionRefused, match=reason):
+            bloodhound_collect.check_collection(collection, "corp.example")
+
+    def test_the_cap_counts_every_file_together(self, monkeypatch):
+        collection = _collection("corp.example")
+        with zipfile.ZipFile(io.BytesIO(collection)) as bundle:
+            largest, total = max(i.file_size for i in bundle.infolist()), sum(i.file_size for i in bundle.infolist())
+        monkeypatch.setattr(bloodhound_collect, "MAX_UNCOMPRESSED_BYTES", total - 1)
+        assert largest < total - 1, "each file alone is under the cap"
+        with pytest.raises(bloodhound_collect.CollectionRefused, match="unpacks to more than"):
+            bloodhound_collect.check_collection(collection, "corp.example")
+
+    def test_the_uncompressed_cap(self, monkeypatch):
+        monkeypatch.setattr(bloodhound_collect, "MAX_UNCOMPRESSED_BYTES", 64)
+        with pytest.raises(bloodhound_collect.CollectionRefused, match="unpacks to more than"):
+            bloodhound_collect.check_collection(_collection("corp.example"), "corp.example")
 
 
 # ── the upload itself (BloodHound's file-upload job: start, post, end) ─────────────────────────

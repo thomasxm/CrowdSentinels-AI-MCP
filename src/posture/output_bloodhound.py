@@ -29,14 +29,21 @@ def _assess_table(data: dict[str, Any]) -> str:
     rows = [(r["rule"], r["found"], "yes" if r["complete"] else "no") for r in data["rules"]]
     counts = data["ingested"].get("counts") or {}
     tail = f"\n\ningested: {data['ingested'].get('status')} ({', '.join(f'{k} {v}' for k, v in counts.items())})"
-    return _table(("RULE", "FOUND", "COMPLETE"), rows) + tail
+    return (
+        f"domain {data['domain']}, collected {data['collected']}\n\n"
+        + _table(("RULE", "FOUND", "COMPLETE"), rows)
+        + tail
+    )
 
 
 def _assess_summary(data: dict[str, Any]) -> str:
     found = sum(r["found"] for r in data["rules"])
     state = "complete" if data["complete"] else "partial: nothing retired"
     counts = data["ingested"].get("counts") or {}
-    lines = [f"BloodHound assessment of {data['domain']}: {found} findings from {len(data['rules'])} queries ({state})"]
+    lines = [
+        f"BloodHound assessment of {data['domain']} (collected {data['collected']}): {found} findings from "
+        f"{len(data['rules'])} queries ({state})"
+    ]
     lines += [f"  {r['rule']}: {r['found']}" + ("" if r["complete"] else " (incomplete)") for r in data["rules"]]
     lines.append(f"  ingested: {data['ingested'].get('status')}; " + ", ".join(f"{v} {k}" for k, v in counts.items()))
     return "\n".join(lines)

@@ -4,6 +4,8 @@ findings for one inventory domain, complete only when every query answered in fu
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from src.posture import bloodhound, bloodhound_assess
@@ -98,23 +100,45 @@ class TestAssess:
         assert result["complete"] is False
         assert [r["complete"] for r in result["rules"] if r["rule"] == "bloodhound.everyone_controls"] == [False]
 
-    def test_a_reply_posture_cannot_read_is_partial(self, assess):
-        assert assess({"bloodhound.dcsync": {"data": "nonsense"}})[0]["complete"] is False
+    @pytest.mark.parametrize("reply", [
+        {"data": "nonsense"},
+        {"data": {}},
+        {"data": {"nodes": [], "edges": []}},
+        {"data": {"nodes": {}, "edges": []}},  # an empty success: BloodHound says "none" with 404
+        {"data": {"nodes": {"1": USERS}, "edges": [{"source": "1", "target": "404", "kind": "DCSync"}]}},
+        {"data": {"nodes": {"1": USERS, "2": DOMAIN}, "edges": ["not an edge"]}},
+    ])  # fmt: skip
+    def test_a_reply_posture_cannot_read_whole_is_partial(self, assess, reply):
+        result, _ = assess({"bloodhound.dcsync": reply})
+        assert result["complete"] is False
+
+    def test_a_node_rule_reply_with_a_node_posture_cannot_name_is_partial(self, assess):
+        reply = {"data": {"nodes": {"1": {"kind": "Computer"}}, "edges": []}}
+        assert assess({"bloodhound.unconstrained_delegation": reply})[0]["complete"] is False
 
     def test_a_later_complete_run_retires_only_bloodhound_s_findings(self, assess):
-        from src.posture.service import ServiceContext, findings_query, make_filters
+        from datetime import datetime, timedelta, timezone
 
+        from src.posture.service import ServiceContext, findings_query, ingest_batch, make_filters
+
+        ctx = ServiceContext.from_env()
+        own = {"batch_version": 1, "run_id": "r-ad", "scanner": {"name": "posture-ad", "version": "1"},
+               "observed_at": (datetime.now(timezone.utc) - timedelta(days=1)).isoformat(),
+               "coverage": [{"host_id": "ad:corp.example", "layer": "active_directory", "complete": True}],
+               "findings": [{"host_id": "ad:corp.example", "layer": "active_directory",
+                             "rule": {"id": "adcs.esc4", "severity": "critical"},
+                             "package": {"name": "Machine", "type": "adcs_template"}}]}  # fmt: skip
+        ingest_batch(ctx, json.dumps(own).encode(), "test", "t", sync=False)
         assess({"bloodhound.everyone_controls": _paths((USERS, "WriteDacl", MACHINE))})
         assess({})
-        fixed = findings_query(ServiceContext.from_env(), make_filters(states=("fixed",), limit=50))["findings"]
-        assert [f["rule"]["id"] for f in fixed] == ["bloodhound.everyone_controls"]
+        fixed = findings_query(ctx, make_filters(states=("fixed",), limit=50))["findings"]
+        assert [f["rule"]["id"] for f in fixed] == ["bloodhound.everyone_controls"], "posture-ad's finding stays"
 
     def test_names_from_the_graph_are_printable_in_titles(self):
         hostile = {**USERS, "label": "EVIL\u202eNAME\x1b[2J@CORP.EXAMPLE"}
         rule = next(r for r in bloodhound_assess.RULES if r.id == "bloodhound.adcs_escalation")
-        reply = _paths((hostile, "ADCSESC1", DOMAIN))["data"]
-        found = bloodhound_assess._findings(rule, "corp.example", reply["nodes"], {"edges": reply["edges"]})
-        assert found and "\u202e" not in found[0]["title"] and "\x1b" not in found[0]["title"]
+        found, whole = bloodhound_assess._findings(rule, "corp.example", _paths((hostile, "ADCSESC1", DOMAIN))["data"])
+        assert whole and found and "\u202e" not in found[0]["title"] and "\x1b" not in found[0]["title"]
 
 
 class TestRefused:
@@ -130,8 +154,11 @@ class TestRefused:
             assess({}, domain="other.example")
 
     def test_a_domain_bloodhound_does_not_hold(self, assess):
-        with pytest.raises(PostureError, match="holds no data"):
+        with pytest.raises(PostureError, match="holds no collected data"):
             assess({"held": None})
+
+    def test_only_a_collected_domain_counts_as_held(self):
+        assert "d.collected = true" in bloodhound_assess.HELD, "a domain known only through a trust is not held"
 
 
 def test_the_cli_assesses_in_every_format(ad_home, monkeypatch, tmp_path):
