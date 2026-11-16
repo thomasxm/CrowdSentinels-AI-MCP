@@ -57,7 +57,7 @@ LOOKUP_CHUNK = 200
 # fields posture checks: BloodHound's reader (Go) matches field names in any letter case, so a key
 # that is one of these in another spelling would be read as it while posture's check missed it
 CHECKED_FIELDS = ("ObjectIdentifier", "Properties", "DomainSID", "Trusts", "TargetDomainSid", "TargetDomainName",
-                  "GPOChanges", "AffectedComputers", *NOT_DCONLY)  # fmt: skip
+                  "GPOChanges", "AffectedComputers", "Results", "Collected", *NOT_DCONLY)  # fmt: skip
 _CANONICAL = {name.casefold(): name for name in CHECKED_FIELDS}
 
 
@@ -90,6 +90,12 @@ def _no_constant(name: str) -> Any:
     raise CollectionRefused(f"it holds {name}, which BloodHound's reader refuses")
 
 
+def _bounded_int(text: str) -> int:
+    if len(text.lstrip("-")) > 300:  # beyond a float64, which BloodHound's reader turns numbers into
+        raise CollectionRefused("it holds a number BloodHound's reader refuses")
+    return int(text)
+
+
 def _finite(text: str) -> float:
     value = float(text)
     if value != value or value in (float("inf"), float("-inf")):
@@ -99,12 +105,20 @@ def _finite(text: str) -> float:
 
 def _spelled(value: Any) -> bool:
     """Every key, at every level but inside Properties (a map BloodHound keeps as it is), that is a
-    checked field in some letter case is spelled exactly so (BloodHound's reader folds case)."""
-    if isinstance(value, list):
-        return all(_spelled(v) for v in value)
-    if not isinstance(value, dict):
-        return True
-    return all(_CANONICAL.get(k.casefold(), k) == k and (k == "Properties" or _spelled(v)) for k, v in value.items())
+    checked field in some letter case is spelled exactly so (BloodHound's reader folds case).
+    A loop, not recursion: a deep object is judged, never a crash."""
+    pending = [value]
+    while pending:
+        current = pending.pop()
+        if isinstance(current, list):
+            pending.extend(current)
+        elif isinstance(current, dict):
+            for key, child in current.items():
+                if _CANONICAL.get(key.casefold(), key) != key:
+                    return False
+                if key != "Properties":
+                    pending.append(child)
+    return True
 
 
 def _empty(value: Any) -> bool:
@@ -134,7 +148,8 @@ def _document(bundle: zipfile.ZipFile, info: zipfile.ZipInfo, kind: str, budget:
     budget[0] -= len(raw)
     if budget[0] < 0:
         raise CollectionRefused(f"it unpacks to more than {MAX_UNCOMPRESSED_BYTES} bytes")
-    document = json.loads(raw, object_pairs_hook=_no_repeats, parse_constant=_no_constant, parse_float=_finite)
+    document = json.loads(raw, object_pairs_hook=_no_repeats, parse_constant=_no_constant, parse_float=_finite,
+                          parse_int=_bounded_int)  # fmt: skip
     if not isinstance(document, dict) or set(document) != {"data", "meta"}:
         raise CollectionRefused(f"its {kind} file is not SharpHound's shape")
     meta, data = document["meta"], document["data"]
@@ -166,7 +181,8 @@ def _judge(item: Any, kind: str, collection: Collection) -> str:
     stated = [(props.get("domain"), collection.domain), (props.get("domainsid"), collection.sid),
               (item.get("DomainSID"), collection.sid)]  # fmt: skip
     if any(value is not None and str(value).upper() != expected for value, expected in stated):
-        return "leave_out" if kind in CONFIG_TYPES and _GUID.fullmatch(identifier) else "refuse"
+        forest_wide = kind in CONFIG_TYPES or ",CN=CONFIGURATION," in str(props.get("distinguishedname", "")).upper()
+        return "leave_out" if forest_wide and _GUID.fullmatch(identifier) else "refuse"
     if kind == "domains":
         return "keep" if identifier == collection.sid else "refuse"
     if kind in SID_TYPES:

@@ -284,3 +284,61 @@ class TestMoreIngestPaths:
         )
         with pytest.raises(CollectionRefused, match="number"):
             parse_collection(_zip(members), "corp.example")
+
+
+# ── review of c9f5c25/c976b24 ─────────────────────────────────────────────────────────────────────
+class TestFinalReview:
+    def test_a_lower_case_results_is_another_spelling(self):
+        computer = {"ObjectIdentifier": f"{SID}-1200", "Properties": {"domain": "CORP.EXAMPLE"},
+                    "Sessions": {"Collected": True, "results": [{"UserSID": f"{OTHER_SID}-500"}]}}  # fmt: skip
+        with pytest.raises(CollectionRefused, match="computers file holds objects of another domain"):
+            parse_collection(_with_object("computers", computer), "corp.example")
+
+    @pytest.mark.parametrize("depth", [2000, 200_000])
+    def test_a_very_deep_object_is_judged_or_refused_never_a_crash(self, depth):
+        nested = '{"x": ' * depth + "1" + "}" * depth
+        user = (
+            '{"ObjectIdentifier": "'
+            + SID
+            + '-1105", "Properties": {"domain": "CORP.EXAMPLE"}, "Aces": ['
+            + nested
+            + "]}"
+        )
+        collection = _collection("corp.example")
+        members = {
+            n: zipfile.ZipFile(io.BytesIO(collection)).read(n)
+            for n in zipfile.ZipFile(io.BytesIO(collection)).namelist()
+        }
+        members["20261116120000_users.json"] = ('{"data": [' + user + '], "meta": {"type": "users"}}').encode()
+        try:
+            parse_collection(_zip(members), "corp.example")
+        except CollectionRefused:
+            pass  # refusing it is fine too; anything else (RecursionError) is not
+
+    def test_a_configuration_partition_container_of_a_child_domain_is_left_out(self):
+        """The real lab collection holds 185 configuration-partition containers; a child domain's
+        collection names the forest root for them."""
+        container = {"ObjectIdentifier": "11111111-2222-3333-4444-555555555555",
+                     "Properties": {"domain": "ROOT.EXAMPLE",
+                                    "distinguishedname": "CN=AIA,CN=PUBLIC KEY SERVICES,CN=SERVICES,CN=CONFIGURATION,DC=ROOT,DC=EXAMPLE"}}  # fmt: skip
+        collection = parse_collection(_with_object("containers", container), "corp.example")
+        assert collection.left_out == 1 and collection.documents["containers"]["data"] == []
+
+    def test_a_domain_partition_container_of_another_domain_still_refuses(self):
+        container = {"ObjectIdentifier": "11111111-2222-3333-4444-555555555555",
+                     "Properties": {"domain": "ROOT.EXAMPLE", "distinguishedname": "CN=USERS,DC=ROOT,DC=EXAMPLE"}}  # fmt: skip
+        with pytest.raises(CollectionRefused, match="containers file holds objects of another domain"):
+            parse_collection(_with_object("containers", container), "corp.example")
+
+    def test_an_integer_beyond_a_float64_is_refused(self):
+        collection = _collection("corp.example")
+        members = {
+            n: zipfile.ZipFile(io.BytesIO(collection)).read(n)
+            for n in zipfile.ZipFile(io.BytesIO(collection)).namelist()
+        }
+        members["20261116120000_users.json"] = (
+            b'{"data": [{"ObjectIdentifier": "%s-1105", "Properties": {"x": %s}}], "meta": {"type": "users"}}'
+            % (SID.encode(), b"9" * 400)
+        )
+        with pytest.raises(CollectionRefused, match="number"):
+            parse_collection(_zip(members), "corp.example")

@@ -52,6 +52,15 @@ class TestPolicy:
         ("MATCH (n) RETURN `apoc`.`coll`.`sum`([1]) LIMIT 1", "namespaced functions"),
         ("MATCH (n) RETURN `apoc.coll.sum`([1]) LIMIT 1", "namespaced functions"),
         ("MATCH (n) RETURN `db`.labels() LIMIT 1", "namespaced functions"),
+        # review of c9f5c25 (critical): a quote inside a backtick-quoted name must not open a string
+        ('MATCH (n) WHERE n.`\'` = 1 OR apoc.load.json("http://192.0.2.9/x") IS NULL OR n.`\'` = 1 RETURN n LIMIT 1',
+         "not read-only|namespaced functions"),
+        ('MATCH (n) WHERE n.`\'` = 1 WITH n LOAD CSV FROM "http://192.0.2.9/x" AS r WITH n WHERE n.`\'` = 1 '
+         "RETURN n LIMIT 1", "LOAD is not read-only"),
+        ("MATCH (n) WHERE n.`'` = 1 SET n.owned = true WITH n WHERE n.`'` = 1 RETURN n LIMIT 1", "SET is not read-only"),
+        ('MATCH (n) WHERE n.`"` = 1 CALL dbms.killQueries([]) YIELD x WITH n WHERE n.`"` = 1 RETURN n LIMIT 1',
+         "CALL is not read-only"),
+        ("MATCH (n) RETURN date.apoc.x(1) LIMIT 1", "namespaced functions"),
         ("CALL db.labels() YIELD label RETURN label LIMIT 5", "starts with MATCH"),
         ("MATCH (n) WHERE n.name = 'open RETURN n LIMIT 1", "unterminated"),
         ("MATCH (n:`Base) RETURN n LIMIT 1", "unterminated"),
