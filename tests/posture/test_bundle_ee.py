@@ -271,7 +271,18 @@ class TestNormalise:
         assert "index.json" not in names and "oci-layout" not in names and "repositories" not in names
         assert len(names) == 3 and manifest[0]["RepoTags"] == [self.REF]
 
-    @pytest.mark.parametrize("damage", ["duplicate", "missing-layer", "unsafe-layer", "other-tag"])
+    @pytest.mark.parametrize(
+        "damage",
+        [
+            "duplicate",
+            "missing-layer",
+            "unsafe-layer",
+            "other-tag",
+            "config-as-layer",
+            "manifest-as-layer",
+            "too-many-members",
+        ],
+    )
     def test_anything_else_is_refused(self, tmp_path, damage):
         archive = tmp_path / "in.tar"
         if damage == "duplicate":
@@ -285,6 +296,12 @@ class TestNormalise:
             _hybrid_archive(archive, self.REF, {}, layers=["blobs/sha256/" + "f" * 64])
         elif damage == "unsafe-layer":
             _hybrid_archive(archive, self.REF, {"../escape": b"x"}, layers=["../escape"])
+        elif damage == "config-as-layer":
+            _hybrid_archive(archive, self.REF, {}, layers=["blobs/sha256/" + hashlib.sha256(CONFIG).hexdigest()])
+        elif damage == "manifest-as-layer":
+            _hybrid_archive(archive, self.REF, {}, layers=["manifest.json"])
+        elif damage == "too-many-members":
+            _hybrid_archive(archive, self.REF, {f"pad/{i}": b"" for i in range(bundle_ee.MAX_MEMBERS)})
         else:
             _hybrid_archive(archive, "localhost/victim:1", {})
         with pytest.raises(BundleError):

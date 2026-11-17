@@ -41,6 +41,7 @@ def _member(tar: tarfile.TarFile, name: str, limit: int) -> bytes:
 
 
 MAX_IMAGE_BYTES = 16 << 30  # one image's config and layers, unpacked into the load archive
+MAX_MEMBERS = 10_000  # a saved image holds a few dozen files
 
 
 def _safe_name(name: str) -> bool:
@@ -66,14 +67,19 @@ def _normalise(archive: Path, reference: str, out: Path) -> str:
     if tags != [reference]:
         raise BundleError(f"the bundle's image archive is tagged {tags}, not just {reference}: not loaded")
     with tarfile.open(archive) as tar:
-        members: dict[str, tarfile.TarInfo] = {}
+        members: dict[str, tarfile.TarInfo] = {}  # built in place: one pass, linear in the members
         for info in tar:
             if info.name in members:
                 raise BundleError(f"{archive.name}: {info.name} appears twice")
-            members = {**members, info.name: info}
+            if len(members) >= MAX_MEMBERS:
+                raise BundleError(f"{archive.name}: more than {MAX_MEMBERS} members: not a saved image")
+            members[info.name] = info
         entry = json.loads(_member(tar, "manifest.json", MAX_MANIFEST_BYTES))[0]
         layers = entry.get("Layers") or []
-        wanted = list(dict.fromkeys([str(entry["Config"]), *[str(layer) for layer in layers]]))
+        config = str(entry["Config"])
+        if config in layers or "manifest.json" in (config, *layers):
+            raise BundleError(f"{archive.name}: its manifest names the config or manifest.json as a layer")
+        wanted = list(dict.fromkeys([config, *[str(layer) for layer in layers]]))
         if not all(_safe_name(name) and name in members and members[name].isreg() for name in wanted):
             raise BundleError(f"{archive.name}: its manifest names a file it does not hold as a regular file")
         if sum(members[name].size for name in wanted) > MAX_IMAGE_BYTES:

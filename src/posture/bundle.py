@@ -385,7 +385,7 @@ def _parse_sums(raw: bytes) -> dict[str, str]:
         lines = raw.decode("ascii").splitlines()
     except UnicodeDecodeError:
         raise BundleError(f"{SUMS}: not ASCII") from None
-    listed: dict[str, str] = {}
+    listed: dict[str, str] = {}  # built in place: one pass, linear in the lines
     for line in lines:
         match = _SUM_LINE.fullmatch(line)
         relative = match.group(2) if match else ""
@@ -393,7 +393,7 @@ def _parse_sums(raw: bytes) -> dict[str, str]:
             raise BundleError(f"{SUMS}: a line posture does not accept: {line[:100]!r}")
         if relative in listed:
             raise BundleError(f"{SUMS}: {relative} listed twice")
-        listed = {**listed, relative: match.group(1)}
+        listed[relative] = match.group(1)
     if MANIFEST not in listed:
         raise BundleError(f"{SUMS}: does not list {MANIFEST}")
     return listed
