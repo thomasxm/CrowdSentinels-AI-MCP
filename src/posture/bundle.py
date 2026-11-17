@@ -57,6 +57,7 @@ SETUP_SCRIPT = """#!/bin/sh
 # by that key, that every file is as SHA256SUMS lists it, and that nothing else is in the bundle.
 # Check this script itself first (docs/POSTURE.md, "Offline controllers"): it is listed too.
 set -eu
+umask 022  # what this creates is writable by its owner only, so a re-run accepts its own environment
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 python=${{POSTURE_PYTHON:-python{python}}}
 venv=${{POSTURE_VENV:-$HOME/.local/share/crowdsentinel-posture/venv}}
@@ -96,14 +97,21 @@ files=$(cd "$here" && find . -type f -exec printf x \\; | wc -c)
 [ "$files" -eq $(($(wc -l < "$work/listed") + 2)) ] || refuse "the bundle holds files SHA256SUMS does not list"
 sha=$(grep '  wheels/{wheel}$' "$work/SHA256SUMS" | cut -c1-64)
 printf './{wheel} --hash=sha256:%s\\n' "$sha" > "$work/posture.txt"
-(cd "$work" && clean "$python" -I -m venv "$venv")
-(cd "$work" && clean "$venv/bin/python" -I -m pip install --quiet --only-binary=:all: --require-hashes \\
-  --find-links "$here/wheels" -r "$work/requirements-posture.lock.txt")
-(cd "$here/wheels" && clean "$venv/bin/python" -I -m pip install --quiet --only-binary=:all: --no-deps \\
-  --require-hashes -r "$work/posture.txt")
+# a fresh environment each time, in a directory only this user can write: an existing one is emptied
+# first (--clear), so nothing planted in it (a .pth file, a package pip would call satisfied) runs or stays
+if [ -e "$venv" ] || [ -h "$venv" ]; then
+  [ -d "$venv" ] && [ ! -h "$venv" ] && [ -n "$(find "$venv" -maxdepth 0 -user "$(id -u)" ! -perm /022)" ] \\
+    || refuse "$venv is not a directory only you can write to"
+fi
+(cd "$work" && clean "$python" -I -m venv --clear "$venv")
+(cd "$work" && clean "$venv/bin/python" -I -m pip install --isolated --no-index --disable-pip-version-check \\
+  --quiet --only-binary=:all: --require-hashes --find-links "$here/wheels" -r "$work/requirements-posture.lock.txt")
+(cd "$here/wheels" && clean "$venv/bin/python" -I -m pip install --isolated --no-index --disable-pip-version-check \\
+  --quiet --only-binary=:all: --no-deps --require-hashes -r "$work/posture.txt")
 rm -rf "$work"
-unset PYTHONPATH PYTHONHOME PYTHONSTARTUP PYTHONUSERBASE
-exec "$venv/bin/crowdsentinel" posture setup --bundle "$here" --bundle-pubkey "$pubkey" "$@"
+for name in $(env | sed -n 's/^\\(PYTHON[A-Za-z0-9_]*\\)=.*/\\1/p'); do unset "$name"; done
+unset LD_PRELOAD LD_LIBRARY_PATH
+exec "$venv/bin/python" -I "$venv/bin/crowdsentinel" posture setup --bundle "$here" --bundle-pubkey "$pubkey" "$@"
 """
 
 

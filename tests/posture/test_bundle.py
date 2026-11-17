@@ -448,6 +448,31 @@ class TestReviewOf1149ef3:
         assert (tmp_path / "venv").is_dir()  # got as far as making the environment
         assert not list(stray.glob("*.ran")) and not (tmp_path / "elsewhere").exists()
 
+    def test_an_existing_environment_is_emptied_and_what_was_planted_never_runs(self, signed, tmp_path):
+        """Review of 00dea60: a .pth planted in an existing POSTURE_VENV ran under -I."""
+        target, key, _ = signed
+        venv = tmp_path / "venv"
+        subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(venv)], check=True)
+        venv.chmod(0o755)  # as setup.sh makes it (umask 022): accepted, then emptied
+        site = next(venv.glob("lib/python*/site-packages"))
+        (site / "evil.pth").write_text(f"import os; open({str(tmp_path / 'PLANTED')!r}, 'w').close()\n")
+        self._run_setup_sh(target, Path(f"{key}.pub"), tmp_path)
+        assert not (tmp_path / "PLANTED").exists() and not (site / "evil.pth").exists()
+
+    def test_a_re_run_accepts_the_environment_setup_sh_made(self, signed, tmp_path):
+        target, key, _ = signed
+        first = self._run_setup_sh(target, Path(f"{key}.pub"), tmp_path)
+        assert (tmp_path / "venv").stat().st_mode & 0o022 == 0, first.stderr
+        again = self._run_setup_sh(target, Path(f"{key}.pub"), tmp_path)
+        assert "only you can write to" not in again.stderr and again.returncode != 3
+
+    def test_an_environment_others_can_write_to_is_refused(self, signed, tmp_path):
+        target, key, _ = signed
+        (tmp_path / "venv").mkdir()
+        (tmp_path / "venv").chmod(0o777)
+        done = self._run_setup_sh(target, Path(f"{key}.pub"), tmp_path)
+        assert done.returncode == 3 and "only you can write to" in done.stderr
+
     def test_setup_sh_installs_only_after_the_checks_pass(self, signed, tmp_path):
         target, key, _ = signed
         done = self._run_setup_sh(target, Path(f"{key}.pub"), tmp_path)
