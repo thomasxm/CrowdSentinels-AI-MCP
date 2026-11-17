@@ -81,7 +81,9 @@ def _lex(text: str) -> list[Token]:
             raise QueryRefused(_unreadable(text[pos]))
         kind, value, start, pos = match.lastgroup or "", match.group(), match.start(), match.end()
         if kind == "number" and text[max(0, start - 1) : start] == "." and text[max(0, start - 2) : start] != "..":
-            raise QueryRefused("query: a number right after a dot (n.5): Neo4j reads .5 as a number of its own")
+            raise QueryRefused(
+                "query: a number right after a dot (.5, n.5): Neo4j reads .5 as a number of its own; write 0.5"
+            )
         if kind == "number" and _AFTER_NUMBER.match(text, pos):
             raise QueryRefused(
                 "query: a number written against a name (1SET, 0x1F, 1_000): decimal numbers, then a space"

@@ -39,6 +39,8 @@ class TestPolicy:
         r"MATCH (n) WHERE n.p = 'C:\\Users\\bob' RETURN n LIMIT 1",
         r"MATCH (n:User) WHERE n.homedirectory = '\\\\server\\users\\bob' RETURN n LIMIT 1",
         "MATCH (n) RETURN n.x[1..5], n.y[..2] LIMIT 1",
+        "MATCH (n) WHERE n.x > 0.5 AND n.y IN [1.5, 2.5] RETURN n.z[2..] LIMIT 1",
+        r"MATCH (n) WHERE n.p = '\\\\users' RETURN n LIMIT 1",
         "MATCH (n:User) WHERE n.whencreated > 1e5 AND n.x < 2.5E-3 RETURN n LIMIT 1",
         "MATCH (n:Base) WHERE n.name = 'tab\\there \\\\ \\' \\\" ok' RETURN n LIMIT 1",
     ])  # fmt: skip
@@ -125,6 +127,10 @@ class TestPolicy:
         ("MATCH (n) WHERE n.x > 1E+5 RETURN n LIMIT 1", "against a name"),
         ("MATCH (n) WHERE n.x > 1.5e+3 RETURN n LIMIT 1", "against a name"),
         ("MATCH (n) WHERE n.x = n.5.9 RETURN n LIMIT 1", "right after a dot"),
+        # review of 30c47f3: .5 is refused (write 0.5); odd runs of 5 before u are escapes, even runs of 4 not
+        ("MATCH (n) WHERE n.x > .5 RETURN n LIMIT 1", "write 0.5"),
+        ("MATCH (n) RETURN -.5 LIMIT 1", "write 0.5"),
+        ("MATCH (n) WHERE n.p = 'a" + "\\" * 5 + "u0027' RETURN n LIMIT 1", "escapes"),
         (r"MATCH (n) WHERE n.p = 'C:\\\Users' RETURN n LIMIT 1", "escapes"),
         ("MATCH (n)\r RETURN n LIMIT 1", "printable"),
         ("CALL db.labels() YIELD label RETURN label LIMIT 5", "starts with MATCH"),
