@@ -632,13 +632,16 @@ crowdsentinel posture exception revoke ID --reason "..."   # the findings reopen
 
 Kinds: `accepted` (risk acceptance, the default), `not_affected`, `false_positive`.
 
-A request changes nothing. Once a person approves it, the findings it names take its kind as
+A request changes nothing. The approver is shown what it covers: its issues, its hosts ("every
+host" when no selector was given), its packages ("every package" when none was named), and how
+many findings it matches now. Once a person approves it, the findings it names take its kind as
 their state, until it ends:
 - they leave active views, remediation plans, SLA counts and webhooks' active counts;
 - a new finding the rule covers (a new host in the selector, say) is excepted when it arrives;
 - an excepted finding that a complete rescan no longer sees becomes `fixed`, as any other;
-- when the exception expires (checked after every command and every job) or is revoked, its
-  findings are `reopened`, and the ledger records it.
+- when the exception expires or is revoked, its findings are `reopened`, and the ledger records
+  it. Expiry is checked before and after every command, before every MCP tool call, after every
+  job, and by the store at every import.
 
 Exports mark them too:
 - ECS documents carry `posture.exception_id`, `posture.exception_until` and, for `not_affected`,
@@ -653,8 +656,11 @@ crowdsentinel posture vex import vendor.openvex.json --owner "security architect
 ```
 
 Posture reads OpenVEX, CycloneDX VEX and CSAF VEX (JSON):
-- each `not_affected` statement becomes a rule: that CVE, in that package (the purl's name), on
+- each `not_affected` statement whose product is a package URL (purl) becomes a rule: that CVE,
+  in that package of that ecosystem (`deb:openssl`), at that version when the purl names one, on
   every host or on the selector's hosts;
+- a statement without a CVE id, or whose product is not a purl with an ecosystem and a name, is
+  skipped and counted. It never widens to "every package";
 - statements of any other status change nothing, and are counted in the output;
 - the result is a `not_affected` exception request, approved like any other;
 - the document is kept verbatim with the request, as its evidence.

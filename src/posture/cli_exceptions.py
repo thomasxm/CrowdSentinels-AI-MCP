@@ -100,8 +100,8 @@ def _cmd_approve(args: argparse.Namespace) -> int:
         shown = exceptions.show(ctx, args.exception_id)
         exceptions.approval_core(ctx, args.exception_id, args.sha256, actor, "terminal")  # refusals before the prompt
         if not args.key and not exceptions._approver_keys(ctx):
-            _confirm_at_terminal({k: shown[k] for k in ("exception_id", "sha256", "kind", "until", "owner",
-                                                         "justification", "compensating", "rule_count", "matches_now")})  # fmt: skip
+            _confirm_at_terminal({k: shown[k] for k in ("exception_id", "sha256", "kind", "until", "owner", "justification",
+                                                         "compensating", "scope", "rule_count", "matches_now")})  # fmt: skip
         key = Path(args.key).expanduser() if args.key else None
         return exceptions.approve(ctx, args.exception_id, args.sha256, actor, key)
 

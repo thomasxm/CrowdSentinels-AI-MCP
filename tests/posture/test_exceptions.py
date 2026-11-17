@@ -19,7 +19,7 @@ pytestmark = pytest.mark.skipif(sys.version_info < (3, 11), reason="posture extr
 
 UNTIL = (datetime.now(timezone.utc) + timedelta(days=30)).date().isoformat()
 OPENVEX = {"@context": "https://openvex.dev/ns/v0.2.0", "@id": "https://vendor.example/vex/1", "author": "Vendor PSIRT",
-           "statements": [{"vulnerability": {"name": "CVE-2024-3094"}, "products": [{"@id": "pkg:deb/debian/xz-utils@5.6.0"}],
+           "statements": [{"vulnerability": {"name": "CVE-2024-3094"}, "products": [{"@id": "pkg:deb/debian/xz-utils@5.6.0-0.2"}],
                            "status": "not_affected", "justification": "vulnerable_code_not_in_execute_path"},
                           {"vulnerability": {"name": "CVE-2024-6387"}, "products": [{"@id": "pkg:deb/debian/openssh-server@1"}],
                            "status": "affected"}]}  # fmt: skip
@@ -31,10 +31,14 @@ def _ctx(days: int = 0):
     return ServiceContext.from_env(now=lambda: datetime.now(timezone.utc) + timedelta(days=days))
 
 
+def _xz(host: str, version: str = "5.6.0-0.2") -> dict:
+    return {**vuln(XZ_CVE, host=host), "package": {"name": "xz-utils", "version": version, "type": "deb"}}
+
+
 def _seed(ctx, tmp_path, run="r1", hosts=("web01", "db01")):
     from src.posture.service import findings_import
 
-    found = [vuln(SSH_CVE, host="web01"), *(vuln(XZ_CVE, package="xz-utils", host=h) for h in hosts)]
+    found = [vuln(SSH_CVE, host="web01"), *(_xz(h) for h in hosts)]
     findings_import(ctx, _write_batch(tmp_path, batch(run, found, hosts=hosts), f"{run}.json"), "t")
 
 
@@ -198,7 +202,9 @@ def test_vex_not_affected_statements_become_a_request(configured_home, tmp_path)
     _seed(ctx, tmp_path)
     requested = vex.vex_import(ctx, "analyst", json.dumps(OPENVEX).encode(), UNTIL, "security architecture")
     assert requested["kind"] == "not_affected" and requested["vex"]["other"] == 1
-    assert requested["rules"] == [{"issue_id": "CVE-2024-3094", "host": None, "package_name": "xz-utils"}]
+    assert requested["rules"] == [{"issue_id": "CVE-2024-3094", "host": None, "package_name": "xz-utils",
+                                   "package_type": "deb", "package_version": "5.6.0-0.2"}]  # fmt: skip
+    assert requested["scope"]["packages"] == ["deb:xz-utils@5.6.0-0.2"] and requested["scope"]["hosts"] == "every host"
     kept = ctx.home.state_dir / "exceptions" / requested["exception_id"] / "source.bin"
     assert json.loads(kept.read_bytes()) == OPENVEX, "the evidence is kept verbatim"
     exceptions.approve(ctx, requested["exception_id"], requested["sha256"], "manager")
@@ -213,22 +219,22 @@ def test_cyclonedx_and_csaf_vex_are_read():
                                       "affects": [{"ref": "x"}]},
                                      {"id": "CVE-2024-0001", "analysis": {"state": "exploitable"}}]}  # fmt: skip
     parsed = vex.parse(json.dumps(cyclonedx).encode())
-    assert parsed["format"] == "cyclonedx" and parsed["statements"] == [
-        ("CVE-2024-45491", "expat", "code_not_reachable")
-    ]
+    assert parsed["format"] == "cyclonedx"
+    assert parsed["statements"] == [("CVE-2024-45491", ("rpm", "expat", "2.5.0"), "code_not_reachable")]
     csaf = {"document": {"category": "csaf_vex", "csaf_version": "2.0", "publisher": {"name": "Vendor"}, "tracking": {"id": "V-1"}},
             "product_tree": {"branches": [{"branches": [{"product": {"product_id": "P1", "name": "openssl",
                                            "product_identification_helper": {"purl": "pkg:deb/debian/openssl@3"}}}]}]},
             "vulnerabilities": [{"cve": "CVE-2024-5535", "product_status": {"known_not_affected": ["P1"], "fixed": ["P2"]},
                                  "flags": [{"label": "vulnerable_code_not_present", "product_ids": ["P1"]}]}]}  # fmt: skip
     parsed = vex.parse(json.dumps(csaf).encode())
-    assert (
-        parsed["statements"] == [("CVE-2024-5535", "openssl", "vulnerable_code_not_present")] and parsed["other"] == 1
-    )
+    assert parsed["statements"] == [("CVE-2024-5535", ("deb", "openssl", "3"), "vulnerable_code_not_present")]
+    assert parsed["other"] == 1
     for bad, message in ((b"[]", "JSON object"), (b"{", "not JSON"), (b'{"a": 1}', "not a VEX document")):
         with pytest.raises(exceptions.ExceptionError, match=message):
             vex.parse(bad)
-    assert vex.purl_name("pkg:npm/%40scope/left-pad@1.0") == "left-pad" and vex.purl_name("not-a-purl") is None
+    assert vex.purl("pkg:npm/%40scope/left-pad@1.0") == ("npm", "left-pad", "1.0")
+    assert vex.purl("pkg:deb/debian/openssh-server@1%3A9.2p1-2") == ("deb", "openssh-server", "1:9.2p1-2")
+    assert vex.purl("not-a-purl") is None and vex.purl("pkg:foo") is None
 
 
 def test_exports_mark_excepted_findings(configured_home, tmp_path):
@@ -258,7 +264,7 @@ def test_an_existing_store_is_upgraded_in_place(configured_home, tmp_path):
     assert len(_states(ctx)) == 3, "a reader of the older store still works"
     requested = _accepted_xz(ctx)
     assert exceptions.approve(ctx, requested["exception_id"], requested["sha256"], "m")["applied"]["excepted"] == 2
-    assert sqlite3.connect(ctx.home.findings_db).execute("PRAGMA user_version").fetchone()[0] == 2
+    assert sqlite3.connect(ctx.home.findings_db).execute("PRAGMA user_version").fetchone()[0] == 3
 
 
 def test_cli_exceptions_in_every_format(configured_home, tmp_path):
@@ -299,7 +305,7 @@ def test_expiry_reopens_at_the_next_ingest_even_before_enforcement(configured_ho
     requested = _accepted_xz(ctx)
     exceptions.approve(ctx, requested["exception_id"], requested["sha256"], "manager")
     later = _ctx(days=31)  # expired; nothing has re-applied the rules yet
-    again = batch("r9", [vuln(XZ_CVE, package="xz-utils", host="web01")], hosts=("web01",), at=T0 + timedelta(days=2))
+    again = batch("r9", [_xz("web01")], hosts=("web01",), at=T0 + timedelta(days=2))
     findings_import(later, _write_batch(tmp_path, again, "r9.json"), "t")
     assert _states(ctx)[("web01", "CVE-2024-3094")] == "reopened", "the store compares the rule's end with now"
 
@@ -317,3 +323,84 @@ def test_a_tampered_request_cannot_be_approved(configured_home, tmp_path):
     assert current["state"] == "tampered" and "ledger" in current["problem"]
     with pytest.raises(exceptions.ExceptionError, match="tampered"):
         exceptions.approve(ctx, requested["exception_id"], current["sha256"], "manager")
+
+
+def test_vex_never_widens_beyond_its_statements(configured_home, tmp_path):
+    def statement(**over):
+        return {"vulnerability": {"name": "CVE-2024-3094"}, "status": "not_affected",
+                "products": [{"@id": "pkg:deb/debian/xz-utils@5.6.0-0.2"}], **over}  # fmt: skip
+
+    document = {**OPENVEX, "statements": [
+        statement(products=[]),                                     # no product: skipped, not "every package"
+        statement(products=[{"@id": "https://vendor.example/p"}]),  # not a purl: skipped
+        statement(products=[{"@id": "pkg:foo"}]),                   # no name: skipped
+        statement(vulnerability={}),                                # no CVE id: skipped (never the issue "None")
+        statement(products=[{"@id": "pkg:deb/debian/xz-utils@9.9"}]),  # another version
+    ]}  # fmt: skip
+    parsed = vex.parse(json.dumps(document).encode())
+    assert parsed["skipped"] == 4 and parsed["statements"] == [("CVE-2024-3094", ("deb", "xz-utils", "9.9"), "")]
+    ctx = _ctx()
+    _seed(ctx, tmp_path)
+    requested = vex.vex_import(ctx, "a", json.dumps(document).encode(), UNTIL, "arch")
+    assert requested["matches_now"]["findings"] == 0, "the hosts run 5.6.0-0.2: a statement about 9.9 covers none"
+    exceptions.approve(ctx, requested["exception_id"], requested["sha256"], "manager")
+    assert set(_states(ctx).values()) == {"new"}
+    with pytest.raises(exceptions.ExceptionError, match="no usable"):
+        vex.vex_import(ctx, "a", json.dumps({**OPENVEX, "statements": [statement(products=[])]}).encode(), UNTIL, "o")
+
+
+def test_hostile_vex_fails_cleanly():
+    deep = b"[" * 100000 + b"]" * 100000
+    for bad in (deep, b'{"document": {"csaf_version": "2.0"}, "vulnerabilities": [{"product_status": ["x"]}]}',
+                b'{"@context": "openvex", "statements": "nope"}', b'{"bomFormat": "CycloneDX", "vulnerabilities": [1, "x"]}'):  # fmt: skip
+        try:
+            vex.parse(bad)
+        except exceptions.ExceptionError:
+            pass  # a clean refusal; anything else is a crash and fails the test
+    nested: dict = {"product": {"product_id": "P", "product_identification_helper": {"purl": "pkg:deb/d/x@1"}}}
+    for _ in range(200):
+        nested = {"branches": [nested]}
+    parsed = vex.parse(json.dumps({"document": {"category": "csaf_vex"}, "product_tree": nested,
+                                   "vulnerabilities": [{"cve": "CVE-2024-1111", "product_status": {"known_not_affected": ["P"]}}]}).encode())  # fmt: skip
+    assert parsed["statements"] == [] and parsed["skipped"] == 1, "a product deeper than the cap is not read"
+
+
+def test_vex_text_is_cleaned_before_it_is_shown():
+    document = {**OPENVEX, "author": "Vendor\x1b[2J\x1b]0;owned\x07 PSIRT", "@id": "id‮"}
+    parsed = vex.parse(json.dumps(document).encode())
+    assert "\x1b" not in parsed["author"] and "‮" not in parsed["id"]
+
+
+def test_the_approver_sees_what_a_request_covers(approver, tmp_path):
+    ctx, _alice, _mallory = approver
+    _seed(ctx, tmp_path)
+    rules = exceptions.build_rules(ctx, [], "CVE-2024-3094", None, None)
+    requested = exceptions.request(ctx, "ai", kind="accepted", justification="j", owner="o", until=UNTIL, rules=rules)
+    shown = json.loads(
+        gated.exception_approve_request(ctx, requested["exception_id"], requested["sha256"], "ai")["message"]
+    )
+    assert shown["scope"]["hosts"] == "every host" and shown["scope"]["packages"] == "every package"
+    assert shown["matches_now"] == 2
+
+
+def test_enforcement_is_skipped_when_nothing_changed_and_runs_when_an_end_passes(configured_home, tmp_path):
+    ctx = _ctx()
+    _seed(ctx, tmp_path)
+    requested = _accepted_xz(ctx)
+    exceptions.approve(ctx, requested["exception_id"], requested["sha256"], "manager")
+    assert exceptions.enforce(ctx, force=False).get("skipped") is True
+    assert exceptions.enforce(_ctx(days=31), force=False)["reopened"] == 2
+
+
+def test_a_ledger_failure_cannot_keep_expired_findings_hidden(configured_home, tmp_path, monkeypatch):
+    ctx = _ctx()
+    _seed(ctx, tmp_path)
+    requested = _accepted_xz(ctx)
+    exceptions.approve(ctx, requested["exception_id"], requested["sha256"], "manager")
+
+    def full_disk(*_args, **_kwargs):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(exceptions, "append_entry", full_disk)
+    exceptions.enforce_quietly(_ctx(days=31))
+    assert _states(ctx)[("web01", "CVE-2024-3094")] == "reopened"

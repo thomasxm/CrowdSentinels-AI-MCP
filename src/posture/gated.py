@@ -375,8 +375,9 @@ def exception_approve_request(ctx: ServiceContext, exception_id: str, sha256: st
     record = exceptions.status(ctx, exception_id)["record"]
     shown = {"exception_id": exception_id, "sha256": core["sha256"], "kind": record["kind"], "until": record["until"],
              "owner": record["owner"], "justification": record["justification"][:500],
-             "compensating": record["compensating"][:500], "rules": len(record["rules"]),
-             "requested_by": record["requested_by"]}  # fmt: skip
+             "compensating": record["compensating"][:500], "scope": exceptions.scope(record["rules"]),
+             "rules": len(record["rules"]), "requested_by": record["requested_by"],
+             "matches_now": exceptions.show(ctx, exception_id)["matches_now"]["findings"]}  # fmt: skip
     return _ask(ctx, "exception_approve", exception_id, shown, actor)
 
 

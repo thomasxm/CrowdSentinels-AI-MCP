@@ -555,6 +555,9 @@ def _run(
         print(f"posture unavailable ({exc}): {EXTRA_HINT}", file=sys.stderr)
         return EXIT_USAGE
     try:
+        from src.posture.exceptions import enforce_quietly
+
+        enforce_quietly(service.ServiceContext.from_env())  # an exception that has ended hides nothing from here on
         data = action(service, service.ServiceContext.from_env())
     except service.PostureError as exc:
         print(f"Error: {exc}", file=sys.stderr)

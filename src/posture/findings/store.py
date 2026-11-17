@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Any
 
 from src.posture.errors import FindingsError
-from src.posture.findings.exceptions_store import MIGRATION_2, materialise, replace_rules
+from src.posture.findings.exceptions_store import MIGRATION_2, MIGRATION_3, materialise, replace_rules
 from src.posture.findings.exceptions_store import counts as exception_counts
 from src.posture.findings.models import (
     ACTIVE_STATES,
@@ -43,7 +43,7 @@ from src.posture.findings.models import (
 )
 from src.posture.home import ensure_private_dir
 
-SCHEMA_VERSION = 2  # 2: exceptions (src/posture/findings/exceptions_store.py)
+SCHEMA_VERSION = 3  # 2: exceptions; 3: their rules name a package type and version (exceptions_store.py)
 BUSY_TIMEOUT_SECONDS = 30
 MAX_CLOCK_SKEW = timedelta(minutes=5)  # a batch "observed" later than now + this is refused
 MAX_PAGE = 500
@@ -230,6 +230,9 @@ def _initialise(db: sqlite3.Connection) -> None:
                 db.execute(statement)
         if version < 2:
             for statement in MIGRATION_2:
+                db.execute(statement)
+        if version < 3:
+            for statement in MIGRATION_3:
                 db.execute(statement)
         # an int constant: PRAGMA takes no parameter
         db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")  # nosemgrep

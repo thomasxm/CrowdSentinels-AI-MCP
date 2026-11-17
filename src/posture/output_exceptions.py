@@ -11,7 +11,21 @@ def _rule(rule: dict[str, Any]) -> str:
     if rule.get("fingerprint"):
         return f"finding {rule['fingerprint'][:16]}"
     where = rule.get("host") or "every host"
-    return f"{rule['issue_id']}{' in ' + rule['package_name'] if rule.get('package_name') else ''} on {where}"
+    package = rule.get("package_name")
+    if package:
+        package = f"{rule['package_type'] + ':' if rule.get('package_type') else ''}{package}"
+        package += f"@{rule['package_version']}" if rule.get("package_version") else ""
+    return f"{rule['issue_id']} in {package or 'every package'} on {where}"
+
+
+def _scope(scope: dict[str, Any]) -> str:
+    parts = [f"{scope['fingerprints']} named finding(s)"] if scope["fingerprints"] else []
+    if scope["issue_count"]:
+        hosts = scope["hosts"] if isinstance(scope["hosts"], str) else ", ".join(scope["hosts"])
+        packages = scope["packages"] if isinstance(scope["packages"], str) else ", ".join(scope["packages"][:10])
+        parts.append(f"{scope['issue_count']} issue(s) ({', '.join(scope['issues'][:5])}{' ...' if scope['issue_count'] > 5 else ''}) "
+                     f"on {hosts}, in {packages}")  # fmt: skip
+    return "; ".join(parts)
 
 
 def _request(data: dict[str, Any]) -> str:
@@ -20,6 +34,7 @@ def _request(data: dict[str, Any]) -> str:
              f"  owner: {data['owner']}; requested by {data['requested_by']}",
              f"  justification: {data['justification']}",
              *([f"  compensating: {data['compensating']}"] if data.get("compensating") else []),
+             f"  covers: {_scope(data['scope'])}",
              f"  {data['rule_count']} rule(s): " + "; ".join(_rule(r) for r in data["rules"][:5])
              + (" ..." if data["rule_count"] > 5 else ""),
              f"  matches {matches.get('findings', 0)} finding(s) now",
@@ -37,7 +52,7 @@ def _request(data: dict[str, Any]) -> str:
 
 def _decision(data: dict[str, Any]) -> str:
     applied = data.get("applied") or {}
-    if "reason" in data:
+    if "by" in data and "reason" in data:
         head = f"Exception {data['exception_id']} revoked by {data['by']}: {data['reason']}"
     else:
         head = (

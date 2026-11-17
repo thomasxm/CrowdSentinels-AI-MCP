@@ -183,6 +183,11 @@ def _matching(ctx: Any, tenant: str, rules: list[dict[str, Any]], cap: int = 20)
                               package=rule["package_name"], states=states)  # fmt: skip
             found = list(store.iter_matching(tenant, filters, 5000))
         for document in found:
+            package = document.get("package") or {}
+            if rule.get("package_type") and package.get("type") != rule["package_type"]:
+                continue
+            if rule.get("package_version") and package.get("version") != rule["package_version"]:
+                continue
             seen[document["posture"]["fingerprint"]] = document
     sample = [{"fingerprint": fp, "host": d["host"].get("name"), "issue": (d.get("vulnerability") or d.get("rule") or {}).get("id"),
                "package": (d.get("package") or {}).get("name"), "state": d["posture"]["state"]}
@@ -223,10 +228,25 @@ def request(ctx: Any, actor: str, *, kind: str, justification: str, owner: str, 
     return {**_summary(record, digest), "state": "requested", "matches_now": _matching(ctx, tenant, rules)}
 
 
+def scope(rules: list[dict[str, Any]]) -> dict[str, Any]:
+    """What the rules cover, in words a person approving them reads: never just "1 rule"."""
+    issues = sorted({str(r["issue_id"]) for r in rules if r.get("issue_id")})
+    hosts = {r.get("host") for r in rules if r.get("issue_id")}
+    packages = {
+        (r.get("package_type"), r.get("package_name"), r.get("package_version")) for r in rules if r.get("issue_id")
+    }
+    return {"fingerprints": sum(1 for r in rules if r.get("fingerprint")), "issues": issues[:50],
+            "issue_count": len(issues),
+            "hosts": "every host" if None in hosts else sorted(h for h in hosts if h)[:50],
+            "packages": "every package" if any(p[1] is None for p in packages) else
+                        sorted(f"{t + ':' if t else ''}{n}{'@' + v if v else ''}" for t, n, v in packages)[:50]}  # fmt: skip
+
+
 def _summary(record: dict[str, Any], digest: str) -> dict[str, Any]:
     return {"exception_id": record["exception_id"], "sha256": digest, "kind": record["kind"],
             "until": record["until"], "owner": record["owner"], "justification": record["justification"],
             "compensating": record["compensating"], "rules": record["rules"][:50], "rule_count": len(record["rules"]),
+            "scope": scope(record["rules"]),
             "requested_by": record["requested_by"], "source": record.get("source")}  # fmt: skip
 
 
@@ -329,15 +349,15 @@ def in_force(ctx: Any) -> list[dict[str, Any]]:
     """The store rules of every approved exception that is neither expired, revoked nor tampered."""
     from src.posture.findings.store import ts
 
-    rules = []
+    rules, tenant = [], _tenant(ctx)
     for exception_id in exception_ids(ctx.home):
         try:
             current = status(ctx, exception_id)
         except PostureError:
             continue  # unreadable: applies nothing
-        if current["state"] != "approved":
-            continue
         record = current["record"]
+        if current["state"] != "approved" or record.get("tenant") != tenant:
+            continue
         until = ts(datetime.fromisoformat(record["until"]))
         rules += [
             {**rule, "exception_id": exception_id, "kind": record["kind"], "until": until} for rule in record["rules"]
@@ -345,36 +365,69 @@ def in_force(ctx: Any) -> list[dict[str, Any]]:
     return rules
 
 
-def enforce(ctx: Any, actor: str = "posture") -> dict[str, Any]:
-    """Set every finding's state from the exceptions in force now, and record expiries once."""
-    from src.posture.findings.store import FindingsStore
+def _marker(home: Any) -> Path:
+    return home.state_dir / "exceptions-enforced.json"
 
-    ids = exception_ids(ctx.home)
-    if not ids:
-        return {"rules": 0, "excepted": 0, "reopened": 0}
-    for exception_id in ids:
+
+def enforce(ctx: Any, actor: str = "posture", *, force: bool = True) -> dict[str, Any]:
+    """Set every finding's state from the exceptions in force now; then record expiries once.
+    Without `force`, skipped when the rules in force are those last applied and none has ended
+    since (the store also compares each rule's end with now when it ingests)."""
+    from src.posture.findings.store import FindingsStore, ts
+
+    store = FindingsStore(ctx.home.findings_db)
+    rules, now = in_force(ctx), ctx.now()
+    digest = hashlib.sha256(canonical({"rules": rules})).hexdigest()
+    marker = _read_marker(ctx.home)
+    if not force and marker.get("rules_sha256") == digest and ts(now) < str(marker.get("next_end") or "~"):
+        return {"rules": len(rules), "excepted": 0, "reopened": 0, "skipped": True}
+    result = {"rules": len(rules), "excepted": 0, "reopened": 0, "reopened_fingerprints": []}
+    if store.exists():
+        applied = store.apply_exceptions(_tenant(ctx), rules, now)
+        result = {k: applied[k] for k in ("rules", "excepted", "reopened")} | {
+            "reopened_fingerprints": applied["reopened_fingerprints"][:100]}  # fmt: skip
+    ends = [r["until"] for r in rules if r["until"] > ts(now)]
+    _write_marker(ctx.home, {"rules_sha256": digest, "next_end": min(ends) if ends else None, "at": ts(now)})
+    _record_expiries(ctx, actor)  # after the findings reopened: a ledger failure cannot keep them hidden
+    return result
+
+
+def _read_marker(home: Any) -> dict[str, Any]:
+    try:
+        value = json.loads(_marker(home).read_text())
+    except (OSError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _write_marker(home: Any, value: dict[str, Any]) -> None:
+    from src.posture.setup.files import atomic_write
+
+    try:
+        atomic_write(_marker(home), canonical(value))
+    except OSError:
+        pass  # only an optimisation: the next call applies the rules again
+
+
+def _record_expiries(ctx: Any, actor: str) -> None:
+    for exception_id in exception_ids(ctx.home):
         try:
             current = status(ctx, exception_id)
-        except PostureError:
+            ledger = _ledger(ctx.home, exception_id)
+            if current["state"] == "expired" and "exception_approved" in ledger and "exception_expired" not in ledger:
+                append_entry(ctx.home.ledger_file, actor=actor, action="exception_expired", subject=exception_id,
+                             detail={"sha256": current["sha256"], "until": current["record"]["until"]})  # fmt: skip
+        except (PostureError, OSError):
             continue
-        ledger = _ledger(ctx.home, exception_id)
-        if current["state"] == "expired" and "exception_approved" in ledger and "exception_expired" not in ledger:
-            append_entry(ctx.home.ledger_file, actor=actor, action="exception_expired", subject=exception_id,
-                         detail={"sha256": current["sha256"], "until": current["record"]["until"]})  # fmt: skip
-    store = FindingsStore(ctx.home.findings_db)
-    if not store.exists():
-        return {"rules": 0, "excepted": 0, "reopened": 0}
-    result = store.apply_exceptions(_tenant(ctx), in_force(ctx), ctx.now())
-    return {k: result[k] for k in ("rules", "excepted", "reopened")} | {
-        "reopened_fingerprints": result["reopened_fingerprints"][:100]}  # fmt: skip
 
 
 def enforce_quietly(ctx: Any) -> None:
-    """After every command and job: expiries take effect without anyone asking. Never fails."""
+    """Before and after commands, tool calls and jobs: expiries take effect without anyone asking.
+    Cheap when nothing changed; never fails."""
     try:
-        if exception_ids(ctx.home):
-            enforce(ctx)
-    except Exception:  # noqa: BLE001, S110 - best effort; the next command or job tries again
+        if exception_ids(ctx.home) or _read_marker(ctx.home).get("rules_sha256"):
+            enforce(ctx, force=False)
+    except Exception:  # noqa: BLE001, S110 - best effort; the next command, call or job tries again
         pass
 
 

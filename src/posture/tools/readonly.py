@@ -33,9 +33,17 @@ TAGS = {"posture", "read-only"}
 logger = logging.getLogger("crowdsentinel-posture.tools")
 
 
+_SERVER_CTX: list[Any] = []  # the server's context, set when its tools are registered
+
+
 def _guarded(action: Callable[[], dict[str, Any]]) -> dict[str, Any]:
     """Expected failures become tool errors. Tool output (`detail`) stays in the server log: it can
-    echo inventory plugin configuration and must not reach the LLM."""
+    echo inventory plugin configuration and must not reach the LLM. Before each call, exceptions
+    that have ended stop hiding their findings (cheap when nothing changed)."""
+    if _SERVER_CTX:
+        from src.posture.exceptions import enforce_quietly
+
+        enforce_quietly(_SERVER_CTX[0])
     try:
         return action()
     except PostureError as exc:
@@ -49,6 +57,8 @@ def _guarded(action: Callable[[], dict[str, Any]]) -> dict[str, Any]:
 
 
 def register_readonly_tools(mcp: FastMCP, ctx: ServiceContext) -> None:
+    _SERVER_CTX[:] = [ctx]
+
     @mcp.tool(name="posture_doctor", annotations=LOCAL_READ, tags=TAGS)
     def posture_doctor() -> dict[str, Any]:
         """Readiness of the posture toolset: Python and Ansible components, posture home permissions,
