@@ -231,26 +231,32 @@ def run_playbook(request: Any, home: Any, settings: Any, hosts: dict[str, Any]) 
         raise SemaphoreError(f"{request.playbook} needs files to or from the controller: it runs in-process")
     api, project = client(settings), settings.project_id
     template = by_name(api, project, "templates", TEMPLATE_PREFIX + request.playbook)
-    from src.posture.executors.semaphore_sync import drift
-
-    changed = drift(api, settings, template)
-    if changed:  # someone changed what posture runs: never run it with the organisation's key
-        raise SemaphoreError("the Semaphore project is not as posture's sync left it (" + "; ".join(changed)[:400]
-                             + "): review it, then run `crowdsentinel posture executor sync`")  # fmt: skip
     ssh_key = by_name(api, project, "keys", settings.ssh_key)
     become = by_name(api, project, "keys", settings.become_key or NONE_KEY)  # Semaphore takes no ssh key here
     targets = [(request.pins[h]["target"], dict(hosts[h].connect_vars).get("ansible_port")) for h in request.hosts]
     document = inventory_document(request, hosts, group_vars(request, known_hosts_lines(home.known_hosts, targets)))
-    inventory = api.call("POST", f"/project/{project}/inventory", {
-        "name": f"posture-run-{request.run_id}", "project_id": project, "inventory": document, "type": "static-yaml",
-        "ssh_key_id": ssh_key["id"], "become_key_id": become["id"]})  # fmt: skip
+    body = {"name": f"posture-run-{request.run_id}", "project_id": project, "inventory": document,
+            "type": "static-yaml", "ssh_key_id": ssh_key["id"], "become_key_id": become["id"]}  # fmt: skip
+    inventory = api.call("POST", f"/project/{project}/inventory", body)
     try:
+        _refuse_drift(api, settings, template, inventory["id"], body)  # last, so the task starts on what was checked
         return _run_task(api, project, template, inventory, request, settings)
     finally:
         try:
             api.call("DELETE", f"/project/{project}/inventory/{inventory['id']}")
         except SemaphoreError:
             pass  # a leftover inventory names hosts but holds no secret; the next sync reports it
+
+
+def _refuse_drift(api: Client, settings: Any, template: dict, inventory_id: int, body: dict[str, Any]) -> None:
+    """Refuse the run when the project is not as posture's sync left it, or the run's own
+    inventory is not what posture just wrote: never run anything else with the organisation's key."""
+    from src.posture.executors.semaphore_sync import drift, run_inventory_drift
+
+    changed = drift(api, settings, template) + run_inventory_drift(api, settings.project_id, inventory_id, body)
+    if changed:
+        raise SemaphoreError("the Semaphore project is not as posture's sync left it (" + "; ".join(changed)[:400]
+                             + "): review it, then run `crowdsentinel posture executor sync`")  # fmt: skip
 
 
 def _run_task(api: Client, project: int, template: dict, inventory: dict, request: Any, settings: Any) -> Any:

@@ -34,6 +34,7 @@ class FakeSemaphore:
         self.task_output: list[str] = []
         self.task_status = "success"
         self.fail_task_reads = 0  # the next N reads of a task fail (a flaky Semaphore)
+        self.on_run_inventory = None  # called with a run's inventory right after it is created
         self.next_id = 100
 
     def handle(self, method: str, path: str, body: object) -> tuple[int, object]:
@@ -69,6 +70,8 @@ class FakeSemaphore:
         if method == "POST":
             self.next_id += 1
             items.append({**body, "id": self.next_id})
+            if kind == "inventory" and body["name"].startswith("posture-run-") and self.on_run_inventory:
+                self.on_run_inventory(items[-1])
             return 201, items[-1]
         if method == "PUT":
             index = next(i for i, item in enumerate(items) if item["id"] == int(rest[1]))
@@ -457,3 +460,28 @@ def test_a_field_posture_does_not_know_is_drift_and_sync_clears_it(fake, tmp_pat
         not any(t.get("pre_run_hook") for t in fake.objects["templates"])
         and semaphore_sync.status(fake.settings)["in_sync"]
     )
+
+
+class TestReviewOf2d20705:
+    @pytest.mark.parametrize("kind", ["login_password", "none"])
+    def test_the_organisation_s_key_must_still_be_an_ssh_key(self, fake, tmp_path, kind):
+        _synced(fake)
+        next(k for k in fake.objects["keys"] if k["name"] == "posture-scan")["type"] = kind
+        with pytest.raises(SemaphoreError, match="'posture-scan' is"):
+            semaphore.run_playbook(
+                _request(), _home(tmp_path, {"192.0.2.1": KEY, "192.0.2.2": KEY}), fake.settings, _hosts()
+            )
+        assert not any(m == "POST" and p.endswith("/tasks") for m, p, _ in fake.calls)
+
+    @pytest.mark.parametrize("field", ["inventory", "ssh_key_id", "become_key_id"])
+    def test_a_run_inventory_changed_before_its_task_starts_is_refused(self, fake, tmp_path, field):
+        _synced(fake)
+        tampered = {"inventory": json.dumps({"all": {"hosts": {"elsewhere": {"ansible_host": "192.0.2.66"}}}}),
+                    "ssh_key_id": 999, "become_key_id": 999}[field]  # fmt: skip
+        fake.on_run_inventory = lambda item: item.update({field: tampered})
+        with pytest.raises(SemaphoreError, match="run inventory " + field):
+            semaphore.run_playbook(
+                _request(), _home(tmp_path, {"192.0.2.1": KEY, "192.0.2.2": KEY}), fake.settings, _hosts()
+            )
+        assert not any(m == "POST" and p.endswith("/tasks") for m, p, _ in fake.calls)
+        assert not [i for i in fake.objects["inventory"] if i["name"].startswith("posture-run-")]

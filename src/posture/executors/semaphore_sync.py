@@ -137,6 +137,19 @@ def drift(api: Client, settings: Any, template: dict[str, Any]) -> list[str]:
     itself, and the repository, environment and keys it uses. Checked before every run."""
     project = settings.project_id
     ids = {"ssh": _id_of(api, project, "keys", settings.ssh_key), "none": _id_of(api, project, "keys", NONE_KEY)}
+    kinds = {
+        settings.ssh_key: "ssh",
+        NONE_KEY: "none",
+        **({settings.become_key: "login_password"} if settings.become_key else {}),
+    }
+    keys = {k["name"]: k for k in api.call("GET", f"/project/{project}/keys") or [] if k.get("name") in kinds}
+    wrong = [
+        f"key {name!r} is {keys.get(name, {}).get('type')!r}, not {kind!r}"
+        for name, kind in kinds.items()
+        if keys.get(name, {}).get("type") != kind
+    ]  # its secret is write-only: its type is what can be checked
+    if wrong:
+        return wrong
     for kind, name, _body in _wanted(settings, project, {**ids, "inventory": 0}):
         ids[kind] = _id_of(api, project, kind, name)
     found = []
@@ -175,3 +188,9 @@ def sync(settings: Any, check: bool = False) -> dict[str, Any]:
 def status(settings: Any) -> dict[str, Any]:
     """Read-only: is the project ready (the key there, posture's objects as sync leaves them)?"""
     return sync(settings, check=True)
+
+
+def run_inventory_drift(api: Client, project: int, inventory_id: int, body: dict[str, Any]) -> list[str]:
+    """What differs in a run's own inventory from what posture wrote (checked just before its task)."""
+    current = _full(api, project, "inventory", {"id": inventory_id})
+    return [f"run inventory {f}" for f in _drifted(current, body)]
