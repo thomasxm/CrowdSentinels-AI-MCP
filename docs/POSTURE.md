@@ -146,6 +146,47 @@ sh posture-bundle/setup.sh --bundle-pubkey org.pub          # then any `posture 
   and `posture_bundle_verify` checks one against `remediation.approver_keys`. Signing is a person's
   step, as approving is: there is no signing tool.
 
+## Air-gapped sites: internal mirrors only
+
+A controller with no internet access can install tools, refresh vulnerability data and scan,
+using only the site's own mirrors. Point every source at them in `posture.yaml`:
+
+```yaml
+tool_store:
+  mirror: https://mirror.example.internal/tools        # laid out <tool>/<version>/<file>, as a bundle's mirror/
+  ca_bundle: /etc/ssl/certs/ca-certificates.crt         # the site CA, for posture's own downloads
+data_sources:
+  trivy_db: {repository: "registry.example.internal/trivy-db"}       # an OCI copy of ghcr.io/aquasecurity/trivy-db:2
+  grype_db: {url: "https://mirror.example.internal/grype/latest.json"} # Anchore's latest.json and the archive it names
+  feeds:
+    ca_bundle: /etc/ssl/certs/ca-certificates.crt
+    kev: {url: "https://mirror.example.internal/feeds/kev.json"}
+    epss: {url: "https://mirror.example.internal/feeds/epss.csv.gz"}
+    vulnrichment: {url: "https://mirror.example.internal/feeds/vulnrichment.tar.gz"}
+    endoflife: {url: "https://mirror.example.internal/feeds/endoflife/"}  # <product>.json per OS
+```
+
+What each mirror holds:
+- **Tools:** the `mirror/` directory of a bundle (`posture bundle build`). Every tool is still
+  checked against the lockfile's SHA-256, so a mirror cannot substitute one.
+- **The Trivy database:** an OCI copy of `ghcr.io/aquasecurity/trivy-db:2` in the site
+  registry.
+- **The Grype database:** Anchore's `latest.json` and the archive it names, side by side.
+- **The feeds:**
+  - the CISA KEV JSON;
+  - the EPSS CSV;
+  - the Vulnrichment tarball;
+  - one endoflife.date `<product>.json` per OS.
+- **Windows or FreeBSD hosts:** add `msrc` and `vuxml` mirrors too.
+
+Trivy and Grype read the system trust store, so install the site CA there as well
+(`update-ca-certificates`).
+
+Tested on an isolated Docker network with no route out. The controller installed Trivy and Grype
+from the mirror, refreshed both databases and every feed from the mirror and the registry, and
+scanned a Debian 12 host: 539 findings, 3 in CISA's KEV catalogue, every critical and high one
+with its due date.
+
 ## Running on Semaphore
 
 Posture can hand playbook runs to the organisation's Semaphore UI (v2.20). Posture still selects
