@@ -58,9 +58,14 @@ SETUP_SCRIPT = """#!/bin/sh
 # Check this script itself first (docs/POSTURE.md, "Offline controllers"): it is listed too.
 set -eu
 umask 022  # what this creates is writable by its owner only, so a re-run accepts its own environment
+# only absolute PATH entries: with "." or an empty entry, a planted sha256sum in the bundle would run
+set -f; IFS=:; kept=; for dir in $PATH; do case $dir in /*) kept=${{kept:+$kept:}}$dir ;; esac; done
+unset IFS; set +f; PATH=$kept; export PATH
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 python=${{POSTURE_PYTHON:-python{python}}}
 venv=${{POSTURE_VENV:-$HOME/.local/share/crowdsentinel-posture/venv}}
+case $venv in /*) ;; *) venv=$(pwd -P)/$venv ;; esac  # absolute: this script works from other directories
+while [ "$venv" != / ] && [ "${{venv%/}}" != "$venv" ]; do venv=${{venv%/}}; done  # link/ would follow the link
 if [ "${{1:-}}" != "--bundle-pubkey" ] || [ $# -lt 2 ]; then
   echo "usage: sh setup.sh --bundle-pubkey FILE [crowdsentinel posture setup options]" >&2
   exit 2
@@ -99,18 +104,23 @@ sha=$(grep '  wheels/{wheel}$' "$work/SHA256SUMS" | cut -c1-64)
 printf './{wheel} --hash=sha256:%s\\n' "$sha" > "$work/posture.txt"
 # a fresh environment each time, in a directory only this user can write: an existing one is emptied
 # first (--clear), so nothing planted in it (a .pth file, a package pip would call satisfied) runs or stays
+mine() {{ [ -d "$1" ] && [ ! -h "$1" ] && [ -n "$(find "$1" -maxdepth 0 -user "$(id -u)" ! -perm /022)" ]; }}
+parent=$(dirname -- "$venv")
+[ -z "$(find "$parent" -maxdepth 0 -perm -0002 ! -perm -1000 2>/dev/null)" ] \\
+  || refuse "$parent can be written by anyone (and is not sticky): choose another POSTURE_VENV"
 if [ -e "$venv" ] || [ -h "$venv" ]; then
-  [ -d "$venv" ] && [ ! -h "$venv" ] && [ -n "$(find "$venv" -maxdepth 0 -user "$(id -u)" ! -perm /022)" ] \\
-    || refuse "$venv is not a directory only you can write to"
+  mine "$venv" || refuse "$venv is not a directory only you can write to"
 fi
 (cd "$work" && clean "$python" -I -m venv --clear "$venv")
+mine "$venv" || refuse "$venv is not a directory only you can write to (it changed while it was made)"
 (cd "$work" && clean "$venv/bin/python" -I -m pip install --isolated --no-index --disable-pip-version-check \\
   --quiet --only-binary=:all: --require-hashes --find-links "$here/wheels" -r "$work/requirements-posture.lock.txt")
 (cd "$here/wheels" && clean "$venv/bin/python" -I -m pip install --isolated --no-index --disable-pip-version-check \\
   --quiet --only-binary=:all: --no-deps --require-hashes -r "$work/posture.txt")
 rm -rf "$work"
-for name in $(env | sed -n 's/^\\(PYTHON[A-Za-z0-9_]*\\)=.*/\\1/p'); do unset "$name"; done
-unset LD_PRELOAD LD_LIBRARY_PATH
+for name in $(env | sed -n -e 's/^\\(PYTHON[A-Za-z0-9_]*\\)=.*/\\1/p' -e 's/^\\(PIP_[A-Za-z0-9_]*\\)=.*/\\1/p' \\
+    -e 's/^\\(LD_[A-Za-z0-9_]*\\)=.*/\\1/p'); do unset "$name"; done
+unset GCONV_PATH OPENSSL_CONF
 exec "$venv/bin/python" -I "$venv/bin/crowdsentinel" posture setup --bundle "$here" --bundle-pubkey "$pubkey" "$@"
 """
 

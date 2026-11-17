@@ -101,7 +101,7 @@ class TestBuild:
         script = (target / bundle.SETUP).read_text()
         assert f"python{HOST_PYTHON}" in script and f"wheels/{WHEEL}" in script and "--require-hashes" in script
         assert "PIP_NO_INDEX=1" in script and "PIP_CONFIG_FILE=/dev/null" in script and "setup --bundle" in script
-        assert script.index("ssh-keygen -Y verify") < script.index("sha256sum") < script.index("-m venv")
+        assert script.index("ssh-keygen -Y verify") < script.index("sha256sum --strict") < script.index("-m venv")
         assert script.count("--only-binary=:all:") == 2
         assert subprocess.run(["sh", "-n", str(target / bundle.SETUP)], check=False).returncode == 0
         usage = subprocess.run(["sh", str(target / bundle.SETUP)], capture_output=True, text=True, check=False)
@@ -374,9 +374,10 @@ class TestSetupFromABundle:
         (change,) = packages.PythonEnvStep().plan(ctx)
         assert change.target == str(tmp_path) and "bundle's wheels" in change.detail
         argv = packages.PythonEnvStep()._argv(ctx, change)
-        assert argv[:4] == [sys.executable, "-m", "pip", "install"] and "--no-index" in argv
+        assert argv[:5] == [sys.executable, "-I", "-m", "pip", "install"] and "--no-index" in argv
         assert argv[argv.index("--find-links") + 1] == str(tmp_path / "wheels") and "--require-hashes" in argv
         assert argv[argv.index("-r") + 1] == str(packages.REQUIREMENTS) and "--only-binary=:all:" in argv
+        assert argv[1] == "-I" and "--isolated" in argv  # nothing from the current directory or PIP_* variables
 
     def test_the_data_step_says_what_a_bundle_does_not_carry(self, tmp_path):
         from src.posture.setup.steps.data import DataStep
@@ -465,6 +466,40 @@ class TestReviewOf1149ef3:
         assert (tmp_path / "venv").stat().st_mode & 0o022 == 0, first.stderr
         again = self._run_setup_sh(target, Path(f"{key}.pub"), tmp_path)
         assert "only you can write to" not in again.stderr and again.returncode != 3
+
+    def _sh(self, target, key, tmp_path, venv, cwd=None, **extra):
+        env = {**os.environ, "POSTURE_VENV": venv, "POSTURE_PYTHON": sys.executable, **extra}
+        return subprocess.run(["sh", str(target / bundle.SETUP), "--bundle-pubkey", f"{key}.pub"], env=env,
+                              cwd=cwd, capture_output=True, text=True, timeout=600, check=False)  # fmt: skip
+
+    def test_a_relative_environment_path_is_where_the_operator_stands(self, signed, tmp_path):
+        target, key, _ = signed
+        self._sh(target, key, tmp_path, "relvenv", cwd=tmp_path)
+        assert (tmp_path / "relvenv" / "pyvenv.cfg").is_file()
+
+    def test_a_link_written_with_a_slash_is_still_a_link(self, signed, tmp_path):
+        target, key, _ = signed
+        real = tmp_path / "real"
+        real.mkdir(mode=0o755)
+        (real / "keep").write_text("keep me")
+        (tmp_path / "link").symlink_to(real)
+        done = self._sh(target, key, tmp_path, f"{tmp_path / 'link'}//")
+        assert done.returncode == 3 and (real / "keep").read_text() == "keep me"
+
+    def test_a_parent_anyone_can_write_to_is_refused(self, signed, tmp_path):
+        target, key, _ = signed
+        (tmp_path / "open").mkdir()
+        (tmp_path / "open").chmod(0o777)
+        done = self._sh(target, key, tmp_path, str(tmp_path / "open" / "venv"))
+        assert done.returncode == 3 and "can be written by anyone" in done.stderr
+
+    def test_a_relative_path_entry_never_runs_a_planted_tool(self, signed, tmp_path):
+        target, key, _ = signed
+        planted = target / "sha256sum"
+        planted.write_text(f"#!/bin/sh\ntouch {tmp_path / 'PLANTED'}\nexit 0\n")
+        planted.chmod(0o755)
+        done = self._sh(target, key, tmp_path, str(tmp_path / "venv"), cwd=target, PATH=f".::{os.environ['PATH']}")
+        assert not (tmp_path / "PLANTED").exists() and done.returncode == 3  # and the extra file is refused
 
     def test_an_environment_others_can_write_to_is_refused(self, signed, tmp_path):
         target, key, _ = signed

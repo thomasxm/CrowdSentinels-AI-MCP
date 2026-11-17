@@ -90,7 +90,8 @@ class PythonEnvStep(Step):
     def _argv(self, ctx: SetupContext, change: Change) -> list[str]:
         bundle = ctx.settings.bundle
         if bundle is not None:  # no index; every wheel by the hash in posture's own (installed) lock
-            return [sys.executable, "-m", "pip", "install", "--no-index", "--only-binary=:all:", "--find-links",
+            return [sys.executable, "-I", "-m", "pip", "install", "--isolated", "--no-index", "--only-binary=:all:",
+                    "--find-links",
                     str(bundle / "wheels"), "--require-hashes", "-r", str(REQUIREMENTS)]  # fmt: skip
         uv = ctx.which("uv")
         if uv is None:
