@@ -27,7 +27,9 @@ import base64
 import binascii
 import fnmatch
 import hashlib
+import posixpath
 import re
+import shlex
 from typing import Any
 
 RULESET, SCANNER = "posture", "posture-triage"
@@ -38,7 +40,24 @@ RISKY_CAPS = ("cap_setuid", "cap_setgid", "cap_sys_admin", "cap_sys_ptrace", "ca
               "cap_bpf")  # fmt: skip
 TEMP_DIRS = ("/tmp", "/var/tmp", "/dev/shm")
 INTERPRETERS = re.compile(r"(?:ba|da|z|k|c|tc)?sh|python[0-9.]*|perl[0-9.]*|ruby[0-9.]*|php[0-9.]*|node|lua[0-9.]*")
-RUNNERS = {"sudo", "nohup", "exec", "env", "nice", "ionice", "timeout", "setsid", "stdbuf", "chroot", "busybox"}
+RUNNERS = {
+    "sudo",
+    "nohup",
+    "exec",
+    "env",
+    "nice",
+    "ionice",
+    "timeout",
+    "setsid",
+    "stdbuf",
+    "chroot",
+    "busybox",
+    "xargs",
+    "command",
+    "time",
+    "flock",
+    "su",
+}
 FETCH = r"\b(?:curl|wget|fetch|lwp-download|GET)\b"
 FETCH_RUN = re.compile(
     rf"{FETCH}[^|;&]*\|\s*(?:sudo\s+(?:-\S+\s+)*)?(?:\S*/)?(?:{INTERPRETERS.pattern})\b"  # curl ... | sh
@@ -63,24 +82,42 @@ def _text(value: Any, limit: int = 200) -> str:
 
 
 def files(stdout: str, marker: str) -> list[tuple[str, str, str, list[str] | None]]:
-    """(path, owner uid, mode, lines or None if unreadable) for each file a header introduced."""
+    """(path, owner uid, mode, lines or None if unreadable) for each file a header introduced (once
+    per path). Lines split on newlines only, as sudo, cron and sshd read them."""
+    return _framed(stdout, marker)[0]
+
+
+def stray(stdout: str, marker: str) -> int:
+    """Lines that are neither a header nor the content line after one (a file name with a line
+    break): something the family could not match to a file."""
+    return _framed(stdout, marker)[1]
+
+
+def _framed(stdout: str, marker: str) -> tuple[list[tuple[str, str, str, list[str] | None]], int]:
     header = re.compile(rf"^==> {re.escape(marker)} (?P<path>/[^\t]*)\t(?P<uid>\d+)\t(?P<mode>[0-7]+)$")
-    found: list[tuple[str, str, str, list[str] | None]] = []
-    expecting = False
-    for line in stdout.splitlines():  # a header with no content line after it: the file was not readable
+    found: dict[str, tuple[str, str, str, list[str] | None]] = {}
+    current, strays = None, 0
+    lines = stdout.split("\n")
+    if lines and lines[-1] == "":
+        lines = lines[:-1]  # what follows the last newline is not a content line
+    for line in lines:  # a header with no content line after it: the file was not readable
         match = header.match(line)
         if match:
-            found.append((match["path"], match["uid"], match["mode"], None))
-            expecting = True
-        elif expecting and found:
-            try:
-                content: str | None = base64.b64decode(line, validate=True).decode("utf-8", "replace")
-            except (binascii.Error, ValueError):
-                content = None
-            path, uid, mode, _ = found[-1]
-            found[-1] = (path, uid, mode, content.splitlines() if content is not None else None)
-            expecting = False
-    return found
+            current = match["path"]
+            found.setdefault(current, (current, match["uid"], match["mode"], None))
+            continue
+        if current is None:
+            strays += 1 if line.strip() else 0
+            continue
+        try:
+            content: str | None = base64.b64decode(line, validate=True).decode("utf-8", "replace")
+        except (binascii.Error, ValueError):
+            content = None
+        path, uid, mode, lines = found[current]
+        if lines is None and content is not None:
+            found[current] = (path, uid, mode, [x.rstrip("\r") for x in content.split("\n")])
+        current = None
+    return list(found.values()), strays
 
 
 def _rule(rule: str, severity: str, title: str, layer: str) -> dict[str, Any]:
@@ -136,6 +173,8 @@ def keys(host_id: str, listed: list[tuple[str, str, str, list[str] | None]], pas
     homes = _homes(passwd)
     found = []
     for path, _uid, _mode, lines in listed:
+        if path.rsplit("/", 1)[-1] not in ("authorized_keys", "authorized_keys2"):
+            continue  # a backup copy is not read by sshd
         owners = homes.get(path.rsplit("/.ssh/", 1)[0], [])
         root = any(uid == "0" for _, uid in owners)
         names = [name for name, uid in owners if uid == "0" or not root]
@@ -229,9 +268,10 @@ def sudo(host_id: str, listed: list[tuple[str, str, str, list[str] | None]]) -> 
             continue
         if re.match(r"^(?:Cmnd|User|Host|Runas)_Alias\s", line):
             continue
-        who, _, rest = line.partition(" ")
-        spec = rest.partition("=")[2]
-        if who in ("root", "%root") or not spec or not _nopasswd_all(spec, aliases):
+        parts = line.split(None, 1)
+        who, rest = (parts[0], parts[1]) if len(parts) == 2 else (line, "")
+        groups = re.split(r"\s+:\s*(?=[^\s=:,]+\s*=)", rest)  # `host=cmds : host=cmds`
+        if who in ("root", "%root") or not any(_nopasswd_all(g.partition("=")[2], aliases) for g in groups):
             continue
         found.append(_finding(host_id, _rule("triage.sudo_nopasswd_all", "high",
                                              f"{_text(who, 64)} may run everything as root without a password ({where})",
@@ -239,68 +279,117 @@ def sudo(host_id: str, listed: list[tuple[str, str, str, list[str] | None]]) -> 
     return found
 
 
-def _normal(text: str) -> str:
-    """Paths as the shell resolves them: //x and /./x are /x."""
-    previous = None
-    while previous != text:
-        previous, text = text, re.sub(r"/\./", "/", re.sub(r"/{2,}", "/", text))
-    return text
-
-
 def _in_temp(word: str) -> bool:
-    word = _normal(word.strip("'\""))
-    return any(word == d or word.startswith(d + "/") for d in TEMP_DIRS)
+    """A path under /tmp, /var/tmp or /dev/shm, as the kernel resolves it (//, /./ and .. too)."""
+    word = word.strip("'\"")
+    if not word.startswith("/"):
+        return False
+    resolved = posixpath.normpath("/" + word.lstrip("/"))
+    return any(resolved == d or resolved.startswith(d + "/") for d in TEMP_DIRS)
 
 
-def _runs_from_temp(command: str) -> bool:
-    """A command segment's program, or the script its interpreter runs, is under a temp dir; or it
-    changes into one and runs something relative (`cd /tmp && ./x`)."""
-    in_temp_dir = False
-    for segment in re.split(r"&&|\|\||[;|&]", command):
-        words = segment.split()
-        while words and (words[0] in RUNNERS or "=" in words[0] or words[0].startswith("-") or words[0].isdigit()):
+def _tokens(command: str) -> list[str]:
+    """Shell words and operators (quotes kept together); a line the shell lexer rejects is split plainly."""
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|()")
+    lexer.whitespace_split = True
+    try:
+        return list(lexer)
+    except ValueError:
+        return command.split()
+
+
+_RUNNER_ARGS = {"sudo": {"-u", "-g", "-C", "-h", "-p", "-r", "-t", "-U", "-D", "-R", "-T"},
+                "nice": {"-n"}, "ionice": {"-c", "-n", "-p"}, "timeout": {"-k", "-s"}, "xargs": {"-I", "-n", "-P", "-d", "-a"},
+                "env": {"-u", "-C", "-S"}, "stdbuf": {"-i", "-o", "-e"}}  # fmt: skip
+
+
+def _program(words: list[str]) -> list[str]:
+    """The words of a command from its program on: launchers (sudo, env, nohup, ...) and their
+    options, and variable assignments, are skipped."""
+    while words:
+        name = words[0].rsplit("/", 1)[-1]
+        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", words[0]):
             words = words[1:]
+        elif name in RUNNERS:
+            words = words[1:]
+            while words and words[0].startswith("-"):
+                takes = words[0] in _RUNNER_ARGS.get(name, set())
+                words = words[2:] if takes else words[1:]
+            if name in ("timeout", "chroot") and words:
+                words = words[1:]  # the duration, the new root
+        else:
+            return words
+    return words
+
+
+def _runs_from_temp(command: str, depth: int = 0) -> bool:
+    """A command's program, or the script its interpreter (or `source`) runs, is under a temp dir;
+    or it changes into one and runs something relative (`cd /tmp && ./x`, also in a subshell or
+    an `sh -c` script)."""
+    in_temp_dir, segment = False, []
+    for token in [*_tokens(command), ";"]:
+        if token not in (";", "&&", "||", "|", "&", "(", ")", ";;"):
+            segment.append(token)
+            continue
+        words, segment = _program(segment), []
         if not words:
             continue
-        program = words[0]
+        program, args = words[0], [w for w in words[1:] if not w.startswith("-")]
+        name = program.rsplit("/", 1)[-1]
         if program == "cd":
-            in_temp_dir = len(words) > 1 and _in_temp(words[1])
+            in_temp_dir = bool(args) and _in_temp(args[0])
             continue
         if _in_temp(program) or (in_temp_dir and program.startswith("./")):
             return True
-        name = program.rsplit("/", 1)[-1]
-        args = [w for w in words[1:] if not w.startswith("-")]
-        if (
-            INTERPRETERS.fullmatch(name)
-            and args
-            and (_in_temp(args[0]) or (in_temp_dir and not args[0].startswith("/")))
-        ):
-            return True
+        if INTERPRETERS.fullmatch(name) or program in (".", "source"):
+            if "-c" in words[1:] and depth < 3:
+                script = words[words.index("-c") + 1 :]
+                if script and _runs_from_temp(script[0], depth + 1):
+                    return True
+            elif args and (_in_temp(args[0]) or (in_temp_dir and not args[0].startswith("/"))):
+                return True
     return False
 
 
-def _command(line: str, system: bool) -> str:
-    """A crontab line's command: after the five time fields (or one @keyword) and, in /etc/crontab
-    and /etc/cron.d, the user."""
-    words = line.split(None, 7)
-    skip = (1 if words and words[0].startswith("@") else 5) + (1 if system else 0)
-    return line.split(None, skip)[skip] if len(line.split(None, skip)) > skip else ""
+def _command(line: str, kind: str) -> str:
+    """The command of a cron line: after the five time fields (or one @keyword) and the user in
+    /etc/crontab and /etc/cron.d; after period, delay and id in anacrontab; a run-parts script's
+    lines are commands already."""
+    if kind == "script":
+        return line
+    skip = 3 if kind == "anacron" else (1 if line.lstrip().startswith("@") else 5) + (1 if kind == "system" else 0)
+    parts = line.split(None, skip)
+    return parts[skip] if len(parts) > skip else ""
+
+
+def _cron_kind(path: str) -> str:
+    if path.startswith("/var/spool/cron"):
+        return "user"
+    if path == "/etc/anacrontab":
+        return "anacron"
+    if re.match(r"^/etc/cron\.(?:hourly|daily|weekly|monthly)/", path):
+        return "script"
+    return "system"
 
 
 def cron(host_id: str, listed: list[tuple[str, str, str, list[str] | None]]) -> list[dict[str, Any]]:
     found = []
     for path, _uid, _mode, lines in listed:
-        system = not path.startswith("/var/spool/cron")
+        kind = _cron_kind(path)
         for line in lines or []:
             text = line.strip()
-            if not text or text.startswith("#") or re.match(r"^[A-Za-z_][A-Za-z0-9_]*\s*=", text):
+            if (
+                not text
+                or text.startswith("#")
+                or (kind != "script" and re.match(r"^[A-Za-z_][A-Za-z0-9_]*\s*=", text))
+            ):
                 continue
             digest = hashlib.sha256(text.encode()).hexdigest()[:16]
             where = _text(path, 80)
             if FETCH_RUN.search(text):
                 base = _rule("triage.cron_fetch_and_run", "high",
                              f"a cron line in {where} downloads and runs code: {text[:150]}", INTEGRITY)  # fmt: skip
-            elif _runs_from_temp(_normal(_command(text, system))):
+            elif _runs_from_temp(_command(text, kind)):
                 base = _rule("triage.cron_temp_path", "high",
                              f"a cron line in {where} runs something from a temporary directory: {text[:150]}", INTEGRITY)  # fmt: skip
             else:
@@ -422,6 +511,10 @@ def sshd(host_id: str, listed: list[tuple[str, str, str, list[str] | None]]) -> 
               ("permitemptypasswords", "yes", "triage.sshd_empty_passwords", "high", "sshd accepts empty passwords"))  # fmt: skip
     defaults = {"permitrootlogin": "prohibit-password", "passwordauthentication": "yes", "permitemptypasswords": "no"}
     found = []
+    ca = values.get("trustedusercakeys")
+    if ca and ca != "none":  # certificate logins: who may log in is not in authorized_keys
+        found.append(_finding(host_id, _rule("triage.sshd_user_ca", "info", f"sshd trusts user certificates signed by "
+                                             f"the CA keys in {_text(ca, 100)}", TRIAGE), "sshd", ca))  # fmt: skip
     for key, bad, rule, severity, title in checks:
         if values.get(key, defaults[key]) == bad:
             found.append(_finding(host_id, _rule(rule, severity, title, HARDENING), "sshd", bad))
@@ -440,6 +533,9 @@ def keys_gap(sshd_listed: list[tuple[str, str, str, list[str] | None]]) -> str |
     configuration posture could not read: the keys posture lists may not be all of them."""
     if not any(p == "/etc/ssh/sshd_config" and lines is not None for p, _u, _m, lines in sshd_listed):
         return "sshd's configuration was not readable: keys it reads from elsewhere are unknown"
+    unread = sshd_gaps(sshd_listed)
+    if unread:
+        return f"sshd reads files posture did not ({unread[0]}): keys it names there are unknown"
     files: set[str] = set()
     for _p, _u, _m, lines in sshd_listed:
         for line in lines or []:
@@ -448,7 +544,7 @@ def keys_gap(sshd_listed: list[tuple[str, str, str, list[str] | None]]) -> str |
                 continue
             if match[1].lower() == "authorizedkeyscommand" and match[2].strip().lower() != "none":
                 return "sshd runs an AuthorizedKeysCommand: the keys it returns are not listed"
-            files |= set(match[2].split())
+            files |= {word.strip('"') for word in match[2].split()}
     if files - DEFAULT_KEYS_FILE:
         return "sshd reads keys from another AuthorizedKeysFile: those are not listed"
     return None

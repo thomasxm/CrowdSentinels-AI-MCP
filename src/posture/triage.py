@@ -53,7 +53,20 @@ def _row(host: Host, status: str, detail: str | None, counts: dict[str, int] | N
 _ABSENT = re.compile(r"^find: [‘'][^’']*[’']: No such file or directory$")  # a listed path that is not there
 
 
-def _gap(family: str, outputs: dict[str, Any], listed: dict[str, list]) -> str | None:
+def _unsearched_homes(passwd: str) -> list[str]:
+    """Homes of user id 0 accounts collect_triage.yml cannot search: `/` itself, or a path with
+    whitespace (the playbook passes only plain absolute paths to find)."""
+    homes = []
+    for line in passwd.splitlines():
+        parts = line.split(":")
+        if len(parts) >= 7 and parts[2] == "0" and parts[5] not in ("/root",):
+            home = parts[5]
+            if home == "/" or not re.fullmatch(r"/\S*", home):
+                homes.append(triage._text(home, 80) or "(empty)")
+    return homes
+
+
+def _gap(family: str, outputs: dict[str, Any], listed: dict[str, list], marker: str = "") -> str | None:
     """Why this family cannot claim complete coverage on this host, or None. Any error output
     (other than a listed path that does not exist) and any file that could not be read is a gap."""
     for name in FAMILIES[family][0]:
@@ -72,7 +85,15 @@ def _gap(family: str, outputs: dict[str, Any], listed: dict[str, list]) -> str |
             return f"{family}: {why}"
         if any(lines is None for _p, _u, _m, lines in listed.get(name, [])):
             return f"{family}: some files could not be read"
+        if name in _FILE_SETS and triage.stray(str(result.get("stdout") or ""), marker):
+            return f"{family}: output that matches no file (a file name with a line break?)"
     if family == "keys":
+        passwd = outputs.get("passwd") or {}
+        if passwd.get("rc") != 0 or passwd.get("truncated"):
+            return "keys: the account list was not complete"
+        skipped = _unsearched_homes(str(passwd.get("stdout") or ""))
+        if skipped:
+            return f"keys: the home of a user id 0 account was not searched ({skipped[0]})"
         return triage.keys_gap(listed.get("sshd", []))
     if family == "sshd":
         gaps = triage.sshd_gaps(listed.get("sshd", []))
@@ -95,7 +116,7 @@ def _judge(
              "sockets": triage.listening(hid, listed["sockets"]), "sshd": triage.sshd(hid, listed["sshd"])}  # fmt: skip
     families = {}
     for family, items in found.items():
-        gap = _gap(family, outputs, listed)
+        gap = _gap(family, outputs, listed, marker)
         if len(items) > triage.MAX_ITEMS:
             items, gap = triage.most_severe(items), gap or f"{family}: too many items, the most severe kept"
         families[family] = (items, gap)

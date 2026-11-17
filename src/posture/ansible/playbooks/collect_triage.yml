@@ -53,7 +53,8 @@
 
     - name: "collect: cron"
       ansible.builtin.command:
-        argv: "{{ ['find', '-L', '/etc/crontab', '/etc/cron.d', '/var/spool/cron', '-maxdepth', '2', '-type', 'f'] + posture_framed }}"
+        argv: "{{ ['find', '-L', '/etc/crontab', '/etc/anacrontab', '/etc/cron.d', '/etc/cron.hourly', '/etc/cron.daily',
+                   '/etc/cron.weekly', '/etc/cron.monthly', '/var/spool/cron', '-maxdepth', '2', '-type', 'f'] + posture_framed }}"
       environment: {PATH: /usr/bin:/bin:/usr/sbin:/sbin, LC_ALL: C}
       changed_when: false
       failed_when: false
