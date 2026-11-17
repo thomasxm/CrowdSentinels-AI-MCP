@@ -6,7 +6,7 @@ Formats:
 - `ocsf`: one OCSF event per line (src/posture/export_ocsf.py), for security data lakes.
 - `html`: a self-contained report (src/posture/export_html.py).
 
-Every finding carries its risk: KEV, EPSS, SSVC and the BOD 26-04 due date. The same filters as
+Every finding carries its risk: KEV, EPSS, SSVC and its due date (risk.sla_policy). The same filters as
 `findings list` select the findings, at most MAX_FINDINGS of them. The export is written to a
 file (0600; the default is `<home>/exports/`) or to standard output. Every export is recorded in
 the ledger with its format, count and SHA-256: findings leaving posture are an event.

@@ -319,7 +319,7 @@ crowdsentinel posture data refresh
 crowdsentinel posture check-access group:linux
 crowdsentinel posture scan group:linux --layer os_packages --layer config
 
-# 5. Findings, with KEV, EPSS and SSVC prioritisation and BOD 26-04 due dates
+# 5. Findings, with KEV, EPSS and SSVC prioritisation and due dates (BOD 26-04, PCI DSS or your own)
 crowdsentinel posture findings list -o table
 
 # 6. Remediation: plan (check mode), approve, apply, verify; roll back if needed
@@ -362,8 +362,8 @@ Every command takes `-o json|table|summary`.
 - **Selection:** the same filters as `findings list` choose the findings, for example
   `--severity critical --kev --host web01 --due-within 30`. By default the active findings are
   exported.
-- **Risk:** every finding carries its risk: CISA KEV, EPSS, the SSVC decision and the BOD 26-04
-  due date.
+- **Risk:** every finding carries its risk: CISA KEV, EPSS, the SSVC decision and its due date
+  under `risk.sla_policy`.
 - **Size:** one export holds at most 100,000 findings, and says so when more matched.
 - **Where it goes:** without `--file` the export goes to standard output, for pipes, with its
   summary on standard error. With `--file` it is written there with mode 600. The MCP tool
@@ -575,6 +575,39 @@ What setup's signature covers:
 - where setup writes.
 
 Setup over the gate is user mode only.
+
+## Due dates: SLA policy packs
+
+`risk.sla_policy` chooses how due dates are set. Fixed findings, and findings under an exception,
+have none. Choose one of:
+- `bod-26-04` (the default): CISA BOD 26-04 timelines, from KEV, public exposure and SSVC points.
+- `pci-dss-4`: PCI DSS v4.0.1, Requirement 6.3.3.
+  - Critical vulnerabilities are due one calendar month after the start. What counts as critical
+    follows your risk ranking (Requirement 6.3.1): `sla_pci.critical_severities` (default
+    `[critical]`), and a CISA KEV listing (`critical_kev`, on by default).
+  - Everything else is due after `sla_pci.other_days`: the time frame the standard leaves to you.
+    Until you set it, those findings have no due date; posture does not invent one.
+- `custom`: your own days by SSVC decision and by severity. The sooner applies, and a KEV
+  catalogue due date when that is sooner still.
+- `none`: no due dates.
+
+```yaml
+risk:
+  sla_policy: pci-dss-4
+  sla_pci: {critical_severities: [critical], critical_kev: true, other_days: 90}
+# or
+risk:
+  sla_policy: custom
+  sla_custom:
+    by_decision: {act: 2, attend: 14, "track*": 45, track: 120}
+    by_severity: {critical: 7, high: 30}
+```
+
+Posture does not know when a patch was released. The clock starts at the finding's first
+sighting, or at its KEV listing when that came first. Scan at least as often as your shortest
+window, so the two stay close.
+
+`findings list --due-within DAYS`, exports and the MCP findings query all use the chosen policy.
 
 ## Exceptions: risk acceptance, VEX and false positives
 

@@ -573,6 +573,27 @@ class BenchmarkConfig(_Strict):
 
 
 MissionImpact = Literal["low", "medium", "high"]
+SlaSeverity = Literal["critical", "high", "medium", "low", "info", "unknown"]
+SlaDays = Annotated[int, Field(ge=0, le=3650)]
+
+
+class PciSla(_Strict):
+    """PCI DSS v4.0.1 Req. 6.3.3 (src/posture/enrich/sla_packs.py): what the organisation's risk
+    ranking (Req. 6.3.1) calls critical is due one month after the start; the rest after
+    `other_days`, or without a due date when the organisation has not set its time frame."""
+
+    critical_severities: tuple[SlaSeverity, ...] = ("critical",)
+    critical_kev: bool = True  # a CISA KEV listing ranks critical
+    other_days: SlaDays | None = None
+
+
+class CustomSla(_Strict):
+    """The organisation's days by SSVC decision and by severity; the sooner applies, and a KEV
+    catalogue due date when sooner still."""
+
+    by_decision: dict[Literal["act", "attend", "track*", "track"], SlaDays] = Field(default_factory=dict)
+    by_severity: dict[SlaSeverity, SlaDays] = Field(default_factory=dict)
+    kev_due_date: bool = True
 
 
 class RiskConfig(_Strict):
@@ -584,7 +605,16 @@ class RiskConfig(_Strict):
 
     mission_impact_default: MissionImpact = "medium"
     mission_impact_by_asset_class: dict[str, MissionImpact] = Field(default_factory=dict)
-    sla_policy: Literal["bod-26-04", "none"] = "bod-26-04"
+    sla_policy: Literal["bod-26-04", "pci-dss-4", "custom", "none"] = "bod-26-04"
+    sla_pci: PciSla = Field(default_factory=PciSla)
+    sla_custom: CustomSla | None = None
+
+    @model_validator(mode="after")
+    def _custom_named(self) -> RiskConfig:
+        if self.sla_policy == "custom" and (self.sla_custom is None or not (self.sla_custom.by_decision or
+                                                                            self.sla_custom.by_severity)):  # fmt: skip
+            raise ValueError("sla_policy custom needs risk.sla_custom with by_decision and/or by_severity (days)")
+        return self
 
 
 class StoreRetention(_Strict):

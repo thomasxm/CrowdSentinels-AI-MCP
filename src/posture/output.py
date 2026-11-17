@@ -514,7 +514,7 @@ def _findings_table(data: dict[str, Any]) -> str:
 
 
 def _risk_cell(finding: dict[str, Any]) -> str:
-    """Compact: `KEV act due 2026-11-17` / `attend 60d` / `-` (SSVC decision, BOD 26-04 due)."""
+    """Compact: `KEV act due 2026-11-17` / `attend 60d` / `-` (SSVC decision, the SLA due date)."""
     risk = finding["posture"].get("risk") or {}
     parts = ["KEV"] if (risk.get("kev") or {}).get("listed") else []
     decision = (risk.get("ssvc") or {}).get("decision")
@@ -552,7 +552,7 @@ def _risk_lines(risk: dict[str, Any] | None) -> list[tuple[str, object]]:
             + (f"; missing {', '.join(ssvc_view['missing'])}" if ssvc_view.get("missing") else ""),
         ),
     ]
-    if sla:
+    if sla and "publicly_exposed" in sla:  # BOD 26-04: the exposure decides the timeline
         exposure = (
             "exposed (assumed: not stated)"
             if sla.get("exposure_assumed")
@@ -562,6 +562,8 @@ def _risk_lines(risk: dict[str, Any] | None) -> list[tuple[str, object]]:
         lines.append(
             ("due (bod-26-04)", f"{sla.get('due') or sla.get('timeline')} ({sla.get('timeline')}); {exposure}{assumed}")
         )
+    elif sla:  # pci-dss-4 or custom
+        lines.append((f"due ({sla['policy']})", f"{sla.get('due') or '-'} ({sla.get('timeline')})"))
     return lines
 
 

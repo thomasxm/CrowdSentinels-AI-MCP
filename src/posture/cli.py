@@ -691,7 +691,10 @@ def add_finding_filters(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--decision", action="append", default=[], metavar="LEVEL",
                         help="SSVC decision: track, track*, attend, act (repeatable)")  # fmt: skip
     parser.add_argument(
-        "--due-within", type=int, metavar="DAYS", help="BOD 26-04 due date within DAYS (overdue included)"
+        "--due-within",
+        type=int,
+        metavar="DAYS",
+        help="due date (risk.sla_policy: BOD 26-04, PCI DSS or custom) within DAYS (overdue included)",
     )
 
 
