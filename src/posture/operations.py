@@ -16,7 +16,7 @@ from src.posture.errors import PostureError
 from src.posture.service import ServiceContext
 
 KINDS = ("check_access", "tools_install", "data_refresh", "sbom_rematch", "network_discover", "findings_sync",
-         "bundle_build")  # fmt: skip
+         "bundle_build", "executor_sync")  # fmt: skip
 PLATFORMS = ("linux-x86_64", "linux-aarch64")
 PARTS = ("databases", "feeds")
 SCANNERS = ("trivy", "grype")
@@ -112,6 +112,11 @@ def run(ctx: ServiceContext, kind: str, request: dict[str, Any], actor: str) -> 
         from src.posture.discovery import discover
 
         return discover(ctx, actor)
+    if kind == "executor_sync":
+        from src.posture.config.loader import load_posture_config
+        from src.posture.executors import semaphore_sync
+
+        return semaphore_sync.sync(load_posture_config(ctx.home).config.executor.semaphore)
     if kind == "bundle_build":
         from src.posture import bundle
 

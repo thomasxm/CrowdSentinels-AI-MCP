@@ -788,6 +788,8 @@ class TestRegisterTools:
             "posture_findings_sync",
             "posture_bundle_build",
             "posture_bundle_verify",
+            "posture_executor_sync",
+            "posture_executor_status",
             "posture_setup_check",
             "posture_approval_cancel",
             "posture_approval_requests",

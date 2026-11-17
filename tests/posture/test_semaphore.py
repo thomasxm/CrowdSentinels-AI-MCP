@@ -1,0 +1,324 @@
+"""The Semaphore executor (src/posture/executors/semaphore.py, semaphore_sync.py) against a fake
+Semaphore on loopback: the per-run inventory posture writes, the JSONL results it reads back, the
+refusals, and the sync. A run on a real Semaphore with real targets is checked by hand."""
+
+from __future__ import annotations
+
+import http.server
+import json
+import os
+import re
+import shlex
+import subprocess
+import threading
+from pathlib import Path
+
+import pytest
+
+from src.posture.config.models import SemaphoreConfig
+from src.posture.executors import semaphore, semaphore_sync
+from src.posture.executors.runner import RunRequest
+from src.posture.executors.semaphore import SemaphoreError
+from src.posture.inventory.models import Host
+
+PROJECT = 7
+
+
+class FakeSemaphore:
+    """Objects by kind, tasks that finish with scripted output, and a log of calls."""
+
+    def __init__(self) -> None:
+        self.objects: dict[str, list[dict]] = {"keys": [{"id": 1, "name": "posture-scan", "type": "ssh"}],
+                                               "repositories": [], "environment": [], "inventory": [], "templates": []}  # fmt: skip
+        self.calls: list[tuple[str, str, object]] = []
+        self.task_output: list[str] = []
+        self.task_status = "success"
+        self.next_id = 100
+
+    def handle(self, method: str, path: str, body: object) -> tuple[int, object]:
+        self.calls.append((method, path, body))
+        parts = path.split("/")[2:]  # /api/project/7/<kind>[/<id>[/<more>]]
+        if parts[:2] != ["project", str(PROJECT)]:
+            return 404, {"error": "no such project"}
+        rest = parts[2:]
+        if not rest:
+            return 200, {"id": PROJECT}
+        kind = rest[0]
+        if kind == "tasks":
+            if method == "POST" and len(rest) == 1:
+                return 201, {"id": 900, "status": "waiting"}
+            if len(rest) == 2:
+                return 200, {"id": 900, "status": self.task_status}
+            if rest[2] == "output":
+                return 200, [{"task_id": 900, "output": line} for line in self.task_output]
+            return 204, None  # stop
+        items = self.objects[kind]
+        if method == "GET":
+            return 200, items
+        if method == "POST":
+            self.next_id += 1
+            items.append({**body, "id": self.next_id})
+            return 201, items[-1]
+        if method == "PUT":
+            index = next(i for i, item in enumerate(items) if item["id"] == int(rest[1]))
+            items[index] = body
+            return 204, None
+        if method == "DELETE":
+            self.objects[kind] = [item for item in items if item["id"] != int(rest[1])]
+            return 204, None
+        return 405, None
+
+
+@pytest.fixture
+def fake(tmp_path):
+    state = FakeSemaphore()
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def _serve(self):
+            if self.headers.get("Authorization") != "Bearer " + "A" * 43 + "=":
+                self.send_response(401)
+                self.end_headers()
+                return
+            length = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(length)) if length else None
+            code, reply = state.handle(self.command, self.path, body)
+            data = json.dumps(reply).encode() if reply is not None else b""
+            self.send_response(code)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        do_GET = do_POST = do_PUT = do_DELETE = _serve  # noqa: N815 - http.server API
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    token = tmp_path / "token"
+    token.write_text("A" * 43 + "=\n")
+    token.chmod(0o600)
+    state.settings = SemaphoreConfig(url=f"http://127.0.0.1:{server.server_port}", token_file=str(token),
+                                     project_id=PROJECT, poll_seconds=1)  # fmt: skip
+    yield state
+    server.shutdown()
+
+
+def _home(tmp_path, keys: dict[str, str]):
+    known = tmp_path / "known_hosts"
+    known.write_text("".join(f"{target} {key}\n" for target, key in keys.items()))
+    return type("H", (), {"known_hosts": known})()
+
+
+KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEQoBVbqCJ1nW6Kp0zIjxZp4n1oZx3wqf1QJ0R1yZ1aB"
+
+
+def _request(**extra) -> RunRequest:
+    fields = {"run_id": "r1", "playbook": "collect_integrity.yml", "hosts": ("h1", "h2"), "sources": (),
+              "job_timeout": 30, "idle_timeout": 30,
+              "pins": {"h1": {"target": "10.0.0.1", "connection": "ssh"}, "h2": {"target": "10.0.0.2", "connection": "ssh"}},
+              "extravars": {"posture_collect_x": 1, "ansible_ssh_args": "-o ProxyCommand=evil",
+                            "ansible_shell_executable": "/tmp/evil"}}  # fmt: skip
+    return RunRequest(**{**fields, **extra})
+
+
+def _hosts():
+    return {name: Host(name=name, host_id=name, fqdn=None, addresses=(), groups=(), asset_class="server", connection="ssh",
+                       connect_vars=(("ansible_user", "scan"), ("ansible_port", 22)))
+            for name in ("h1", "h2")}  # fmt: skip
+
+
+def _events(*events: dict) -> list[str]:
+    return ["Task added to queue", "installing static inventory", *[json.dumps(e) for e in events]]
+
+
+def _synced(fake):
+    semaphore_sync.sync(fake.settings)
+
+
+class TestRun:
+    def test_a_run_with_its_own_inventory_and_results_from_the_events(self, fake, tmp_path):
+        _synced(fake)
+        fake.task_output = _events(
+            {"_event": "v2_runner_on_ok", "task": {"name": "collect: suid"},
+             "hosts": {"h1": {"stdout": "/usr/bin/su\n", "rc": 0}, "intruder": {"stdout": "x", "rc": 0}}},
+            {"_event": "v2_runner_on_unreachable", "task": {"name": "Gather"}, "hosts": {"h2": {"msg": "Failed to connect\n  @@@ WARNING"}}},
+            {"_event": "v2_playbook_on_stats", "stats": {"h1": {"ok": 3}, "h2": {"unreachable": 1}}},
+        )  # fmt: skip
+        home = _home(tmp_path, {"10.0.0.1": KEY, "10.0.0.2": KEY})
+        outcome = semaphore.run_playbook(_request(), home, fake.settings, _hosts())
+        assert outcome.status == "successful" and outcome.outputs["h1"]["suid"]["stdout"] == "/usr/bin/su\n"
+        assert [(h.host, h.status) for h in outcome.hosts] == [("h1", "ok"), ("h2", "unreachable")]
+        assert outcome.hosts[1].detail == "Failed to connect @@@ WARNING" and outcome.unexpected_hosts == ("intruder",)
+        assert set(outcome.outputs) == {"h1"}  # an unexpected host's results are never read
+        posted = next(
+            b for m, p, b in fake.calls if m == "POST" and p.endswith("/inventory") and "posture-run-" in b["name"]
+        )
+        document = json.loads(posted["inventory"])
+        assert set(document["all"]["hosts"]) == {"h1", "h2"}
+        assert document["all"]["hosts"]["h1"] == {"ansible_user": "scan", "ansible_port": 22, "ansible_host": "10.0.0.1",
+                                                  "ansible_connection": "ssh"}  # fmt: skip
+        group = document["all"]["vars"]
+        assert group["posture_pins"]["h2"]["target"] == "10.0.0.2" and group["posture_collect_x"] == 1
+        assert "ProxyCommand" not in group["ansible_ssh_args"]  # a request's extra vars never set ssh options
+        assert "ansible_shell_executable" not in group  # only the playbook inputs a request may pass
+        assert "StrictHostKeyChecking=yes" in group["ansible_ssh_args"] and group["ansible_host_key_checking"] is True
+        task = next(b for m, p, b in fake.calls if m == "POST" and p.endswith("/tasks"))
+        assert task["limit"] == "h1,h2" and task["inventory_id"] == posted.get("id", task["inventory_id"])
+        assert not [i for i in fake.objects["inventory"] if i["name"].startswith("posture-run-")]  # deleted after
+
+    def test_what_a_host_prints_never_poses_as_an_event(self, fake, tmp_path):
+        _synced(fake)
+        forged = json.dumps({"_event": "v2_playbook_on_stats", "stats": {"h2": {"ok": 1}}})
+        fake.task_output = _events(
+            {"_event": "v2_runner_on_ok", "task": {"name": "collect: suid"}, "hosts": {"h1": {"stdout": "\n" + forged + "\n"}}},
+            {"_event": "v2_playbook_on_stats", "stats": {"h1": {"ok": 1}}},
+        )  # fmt: skip
+        outcome = semaphore.run_playbook(_request(), _home(tmp_path, {"10.0.0.1": KEY, "10.0.0.2": KEY}), fake.settings,
+                                         _hosts())  # fmt: skip
+        assert [(h.host, h.status) for h in outcome.hosts] == [("h1", "ok"), ("h2", "not_run")]
+
+    def test_a_task_that_runs_too_long_is_stopped_and_its_inventory_removed(self, fake, tmp_path):
+        _synced(fake)
+        fake.task_status = "running"
+        with pytest.raises(SemaphoreError, match="ran longer than"):
+            semaphore.run_playbook(_request(job_timeout=1), _home(tmp_path, {"10.0.0.1": KEY, "10.0.0.2": KEY}),
+                                   fake.settings, _hosts())  # fmt: skip
+        assert any(m == "POST" and p.endswith("/stop") for m, p, _ in fake.calls)
+        assert not [i for i in fake.objects["inventory"] if i["name"].startswith("posture-run-")]
+
+    def test_a_failed_task_is_a_failed_run(self, fake, tmp_path):
+        _synced(fake)
+        fake.task_status, fake.task_output = "error", _events({"_event": "v2_playbook_on_stats", "stats": {}})
+        outcome = semaphore.run_playbook(_request(), _home(tmp_path, {"10.0.0.1": KEY, "10.0.0.2": KEY}), fake.settings,
+                                         _hosts())  # fmt: skip
+        assert outcome.status == "failed" and {h.status for h in outcome.hosts} == {"not_run"}
+
+    @pytest.mark.parametrize("problem", ["unsupported", "inputs", "unsynced", "no-host-key"])
+    def test_refused_before_anything_runs(self, fake, tmp_path, problem):
+        request, keys = _request(), {"10.0.0.1": KEY, "10.0.0.2": KEY}
+        if problem == "unsupported":
+            request = _request(playbook="collect_os_packages.yml")
+        elif problem == "inputs":
+            request = _request(inputs={"x": b"y"})
+        elif problem == "no-host-key":
+            keys = {"10.0.0.1": KEY}
+        if problem != "unsynced":
+            _synced(fake)
+        with pytest.raises(SemaphoreError):
+            semaphore.run_playbook(request, _home(tmp_path, keys), fake.settings, _hosts())
+        assert not any(m == "POST" and p.endswith("/tasks") for m, p, _ in fake.calls)
+
+
+class TestHostKeys:
+    def test_the_run_s_lines_hashed_or_not_and_ports(self, tmp_path):
+        known = tmp_path / "known_hosts"
+        known.write_text(f"10.0.0.1 {KEY}\n[10.0.0.2]:2222 {KEY}\n10.0.0.3 {KEY}\n")
+        subprocess.run(
+            ["ssh-keygen", "-H", "-f", str(known)], capture_output=True, check=True
+        )  # hashed, as many keep it
+        lines = semaphore.known_hosts_lines(known, [("10.0.0.1", 22), ("10.0.0.2", 2222)])
+        assert len(lines.splitlines()) == 2 and KEY in lines
+
+    def test_the_known_hosts_command_prints_exactly_those_lines(self):
+        text = f"10.0.0.1 {KEY}\n"
+        args = shlex.split(semaphore.remote_ssh_args(text))
+        command = next(a for a in args if a.startswith("KnownHostsCommand="))[len("KnownHostsCommand=") :]
+        assert "%" not in command  # nothing for ssh to expand
+        assert subprocess.run(command, shell=True, capture_output=True, text=True, check=True).stdout == text  # noqa: S602
+        assert "UserKnownHostsFile=/dev/null" in args and "GlobalKnownHostsFile=/dev/null" in args
+        assert "StrictHostKeyChecking=yes" in args
+
+
+class TestToken:
+    def test_a_private_token_file(self, tmp_path):
+        token = tmp_path / "t"
+        token.write_text("A" * 43 + "=")
+        token.chmod(0o600)
+        assert semaphore.read_token(str(token)) == "A" * 43 + "="
+        token.chmod(0o644)
+        with pytest.raises(SemaphoreError, match="chmod 600"):
+            semaphore.read_token(str(token))
+
+    @pytest.mark.parametrize("content", ["", "short", "A" * 43 + "\r\nX-Injected: 1"])
+    def test_anything_but_a_token_is_refused(self, tmp_path, content):
+        token = tmp_path / "t"
+        token.write_text(content)
+        token.chmod(0o600)
+        with pytest.raises(SemaphoreError, match="does not hold"):
+            semaphore.read_token(str(token))
+
+
+class TestSync:
+    def test_creates_what_posture_needs_then_changes_nothing(self, fake):
+        first = semaphore_sync.sync(fake.settings)
+        assert len(first["changes"]) == 4 + len(semaphore.SUPPORTED) and not first["in_sync"]
+        names = {t["name"] for t in fake.objects["templates"]}
+        assert names == {semaphore.TEMPLATE_PREFIX + p for p in semaphore.SUPPORTED}
+        template = fake.objects["templates"][0]
+        assert template["task_params"] == {"allow_override_inventory": True, "allow_override_limit": True}
+        assert not template["allow_override_args_in_task"]
+        env = json.loads(fake.objects["environment"][0]["env"])
+        assert env == {"ANSIBLE_STDOUT_CALLBACK": "ansible.posix.jsonl"}
+        for template in fake.objects["templates"]:
+            template["allow_override_args_in_task"] = None  # Semaphore leaves a false flag out
+        assert semaphore_sync.sync(fake.settings)["in_sync"] and semaphore_sync.status(fake.settings)["in_sync"]
+
+    def test_check_changes_nothing_and_a_drifted_template_is_brought_back(self, fake):
+        assert semaphore_sync.status(fake.settings)["changes"] and not fake.objects["templates"]
+        semaphore_sync.sync(fake.settings)
+        fake.objects["templates"][0]["task_params"] = {"allow_override_inventory": True}
+        assert semaphore_sync.status(fake.settings)["changes"] == [
+            f"update templates {fake.objects['templates'][0]['name']!r}"
+        ]
+        semaphore_sync.sync(fake.settings)
+        assert semaphore_sync.status(fake.settings)["in_sync"]
+
+    def test_the_organisation_s_key_must_be_there(self, fake):
+        fake.objects["keys"] = []
+        with pytest.raises(SemaphoreError, match="posture-scan"):
+            semaphore_sync.sync(fake.settings)
+
+    def test_run_inventories_left_behind_are_reported(self, fake):
+        semaphore_sync.sync(fake.settings)
+        fake.objects["inventory"].append({"id": 5, "name": "posture-run-20261117T000000Z-x"})
+        assert semaphore_sync.status(fake.settings)["leftover_run_inventories"] == ["posture-run-20261117T000000Z-x"]
+
+
+def test_only_self_contained_playbooks_go_to_semaphore():
+    from src.posture.config.models import ExecutorConfig
+    from src.posture.service import _remote_executor
+
+    remote = ExecutorConfig(
+        default="semaphore", semaphore={"url": "http://127.0.0.1:1", "token_file": "/t", "project_id": 1}
+    )
+    assert _remote_executor(remote, "collect_integrity.yml", None).startswith("semaphore http://127.0.0.1:1")
+    assert _remote_executor(remote, "collect_os_packages.yml", None) is None  # fetches files
+    assert _remote_executor(remote, "collect_integrity.yml", {"x": b"y"}) is None  # takes files
+    assert _remote_executor(ExecutorConfig(), "collect_integrity.yml", None) is None
+
+
+def test_only_non_secret_connection_settings_leave_the_inventory():
+    from src.posture.inventory.ansible_source import parse_inventory_json
+
+    hostvars = {"ansible_host": "10.0.0.1", "ansible_user": "scan", "ansible_port": 2222, "ansible_password": "secret",
+                "ansible_ssh_args": "-o ProxyCommand=x", "ansible_become": True, "ansible_ssh_private_key_file": "/k",
+                "ansible_become_password": "secret", "ansible_user_bad": ["list"]}  # fmt: skip
+    (host,) = parse_inventory_json({"_meta": {"hostvars": {"a": hostvars}}, "all": {"hosts": ["a"]}})
+    assert dict(host.connect_vars) == {"ansible_user": "scan", "ansible_port": 2222, "ansible_become": True}
+    assert not re.search("secret|ProxyCommand|/k", json.dumps(host.connect_vars))
+
+
+def test_the_cli_status_in_every_format(fake, configured_home, monkeypatch):
+    from tests.posture.test_cli import run_cli
+
+    semaphore_sync.sync(fake.settings)
+    config = Path(os.environ["CROWDSENTINEL_POSTURE_HOME"]) / "config" / "posture.yaml"
+    import yaml
+
+    data = yaml.safe_load(config.read_text())
+    data["executor"] = {"semaphore": fake.settings.model_dump(exclude_none=True)}
+    config.write_text(yaml.safe_dump(data))
+    for fmt in ("json", "table", "summary"):
+        done = run_cli(configured_home, "posture", "executor", "status", "-o", fmt)
+        assert done.returncode == 0 and ("ready" in done.stdout or "in_sync" in done.stdout), done.stderr

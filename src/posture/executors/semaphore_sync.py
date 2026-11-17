@@ -1,0 +1,115 @@
+"""`posture executor sync|status`: what a Semaphore project needs before posture runs on it
+(src/posture/executors/semaphore.py), created or brought back by name, idempotently:
+
+- `posture-none`, a key of type none (the repository is a local path, it needs no credential);
+- `posture`, a repository at executor.semaphore.repository_path, where Semaphore sees posture's
+  ansible/ directory;
+- `posture`, an environment that selects ansible.posix.jsonl (one JSON event per output line);
+- `posture-placeholder`, an empty inventory (a template must name one; every run brings its own);
+- `posture <playbook>`, one template per supported playbook, allowing a task to override only the
+  inventory and the limit.
+
+The SSH key (executor.semaphore.ssh_key) is the organisation's: posture never creates or reads it.
+"""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+from src.posture.executors.semaphore import (
+    NONE_KEY,
+    RESULT_CALLBACK,
+    SUPPORTED,
+    TEMPLATE_PREFIX,
+    Client,
+    SemaphoreError,
+    by_name,
+    client,
+)
+
+REPOSITORY, ENVIRONMENT, PLACEHOLDER = "posture", "posture", "posture-placeholder"
+RUN_INVENTORY_PREFIX = "posture-run-"
+
+
+def _wanted(settings: Any, project: int, ids: dict[str, int]) -> list[tuple[str, str, dict[str, Any], tuple[str, ...]]]:
+    """(endpoint, name, body, fields compared) for every object posture owns, in creation order."""
+    found = [
+        ("repositories", REPOSITORY, {"name": REPOSITORY, "project_id": project, "git_url": settings.repository_path,
+                                      "git_branch": "", "ssh_key_id": ids["none"]}, ("git_url", "ssh_key_id")),
+        ("environment", ENVIRONMENT, {"name": ENVIRONMENT, "project_id": project, "json": "{}",
+                                      "env": json.dumps({"ANSIBLE_STDOUT_CALLBACK": RESULT_CALLBACK})}, ("env", "json")),
+        ("inventory", PLACEHOLDER, {"name": PLACEHOLDER, "project_id": project, "type": "static-yaml",
+                                    "inventory": json.dumps({"all": {"hosts": {}}}), "ssh_key_id": ids["ssh"],
+                                    "become_key_id": ids["none"]}, ("inventory", "type", "become_key_id")),
+    ]  # fmt: skip
+    return found
+
+
+def _template(project: int, playbook: str, ids: dict[str, int]) -> dict[str, Any]:
+    return {"name": TEMPLATE_PREFIX + playbook, "project_id": project, "playbook": f"playbooks/{playbook}",
+            "inventory_id": ids["inventory"], "repository_id": ids["repositories"], "environment_id": ids["environment"],
+            "app": "ansible", "type": "", "arguments": "[]", "allow_override_args_in_task": False,
+            "task_params": {"allow_override_inventory": True, "allow_override_limit": True}}  # fmt: skip
+
+
+TEMPLATE_FIELDS = ("playbook", "inventory_id", "repository_id", "environment_id", "arguments",
+                   "allow_override_args_in_task", "task_params")  # fmt: skip
+
+
+def _ensure(api: Client, project: int, kind: str, name: str, body: dict[str, Any], fields: tuple[str, ...],
+            changes: list[str], check: bool) -> int:  # fmt: skip
+    """The id of `kind` `name`, created or brought back to `body` (only `fields` compared)."""
+    existing = [item for item in api.call("GET", f"/project/{project}/{kind}") or [] if item.get("name") == name]
+    if len(existing) > 1:
+        raise SemaphoreError(
+            f"Semaphore project {project} has {len(existing)} {kind} named {name!r}: remove all but one"
+        )
+    if not existing:
+        changes.append(f"create {kind} {name!r}")
+        if check:
+            return -1
+        created = api.call("POST", f"/project/{project}/{kind}", body)
+        return int(created["id"]) if isinstance(created, dict) and "id" in created else _id_of(api, project, kind, name)
+    current = existing[0]
+    if any(_differs(current.get(field), body.get(field)) for field in fields):
+        changes.append(f"update {kind} {name!r}")
+        if not check:
+            api.call("PUT", f"/project/{project}/{kind}/{current['id']}", {**current, **body, "id": current["id"]})
+    return int(current["id"])
+
+
+def _differs(current: Any, wanted: Any) -> bool:
+    if isinstance(wanted, bool):  # Semaphore leaves a false flag out (null)
+        return bool(current) != wanted
+    if isinstance(wanted, dict):
+        return not isinstance(current, dict) or any(current.get(k) != v for k, v in wanted.items())
+    return current != wanted
+
+
+def _id_of(api: Client, project: int, kind: str, name: str) -> int:
+    return int(by_name(api, project, kind, name)["id"])
+
+
+def sync(settings: Any, check: bool = False) -> dict[str, Any]:
+    """Create or bring back everything posture needs in the project; `check`: only say what would change."""
+    api, project = client(settings), settings.project_id
+    api.call("GET", f"/project/{project}")  # reachable, and the token may see the project
+    changes: list[str] = []
+    ids = {"ssh": _id_of(api, project, "keys", settings.ssh_key)}  # the organisation's key: never created here
+    ids["none"] = _ensure(api, project, "keys", NONE_KEY, {"name": NONE_KEY, "type": "none", "project_id": project},
+                          ("type",), changes, check)  # fmt: skip
+    for kind, name, body, fields in _wanted(settings, project, ids):
+        ids[kind] = _ensure(api, project, kind, name, body, fields, changes, check)
+    for playbook in sorted(SUPPORTED):
+        _ensure(api, project, "templates", TEMPLATE_PREFIX + playbook, _template(project, playbook, ids),
+                TEMPLATE_FIELDS, changes, check)  # fmt: skip
+    leftovers = sorted(item["name"] for item in api.call("GET", f"/project/{project}/inventory") or []
+                       if str(item.get("name", "")).startswith(RUN_INVENTORY_PREFIX))  # fmt: skip
+    return {"url": settings.url, "project_id": project, "check": check, "changes": changes,
+            "in_sync": not changes, "templates": len(SUPPORTED), "leftover_run_inventories": leftovers}  # fmt: skip
+
+
+def status(settings: Any) -> dict[str, Any]:
+    """Read-only: is the project ready (the key there, posture's objects as sync leaves them)?"""
+    return sync(settings, check=True)

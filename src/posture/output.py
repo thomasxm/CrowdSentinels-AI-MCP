@@ -677,6 +677,16 @@ def setup_diffs(data: dict[str, Any]) -> str:
     return "\n".join(diffs) if diffs else "(no file diffs)"
 
 
+def _executor_summary(data: dict[str, Any]) -> str:
+    where = f"Semaphore {data['url']} project {data['project_id']}"
+    if data["in_sync"]:
+        state = "ready" if data["check"] else "in sync (nothing to change)"
+    else:
+        state = ("would change: " if data["check"] else "changed: ") + "; ".join(data["changes"])
+    left = data["leftover_run_inventories"]
+    return f"{where}: {state}" + (f"; run inventories left behind: {', '.join(left)}" if left else "")
+
+
 def _bundle_summary(step: str, data: dict[str, Any]) -> str:
     if step == "build":
         return (f"Bundle built: {data['bundle']} ({data['files']} files, {data['bytes'] / 1e6:.0f} MB, "
@@ -716,6 +726,8 @@ _RENDERERS: dict[str, dict[str, Renderer]] = {
         "summary": lambda d: _bundle_summary("build", d),
     },
     "bundle_sign": {"table": lambda d: _key_values(tuple(d.items())), "summary": lambda d: _bundle_summary("sign", d)},
+    "executor_sync": {"table": lambda d: _key_values(tuple(d.items())), "summary": lambda d: _executor_summary(d)},
+    "executor_status": {"table": lambda d: _key_values(tuple(d.items())), "summary": lambda d: _executor_summary(d)},
     "bundle_verify": {
         "table": lambda d: _key_values(tuple(d.items())),
         "summary": lambda d: _bundle_summary("verify", d),

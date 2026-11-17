@@ -202,9 +202,49 @@ class AnsibleRunnerConfig(_Strict):
     idle_timeout_seconds: int = Field(default=600, ge=30, le=86400)  # no output for this long = hung
 
 
+class SemaphoreConfig(_Strict):
+    """A Semaphore UI the organisation runs (plan P9, D1). Posture still selects, scope-checks, pins
+    and ledgers every run; Semaphore only runs the playbooks posture can hand it whole (no files to
+    or from the controller), in a project posture's `executor sync` prepares. The API token, from a
+    Semaphore user who can run tasks and manage inventories in that project, sits in a 0600 file."""
+
+    url: str | None = None  # https, or http to a loopback address only
+    ca_cert: str | None = None  # PEM bundle for the server's CA; null = the system trust store
+    token_file: str | None = None
+    project_id: int | None = Field(default=None, ge=1)
+    ssh_key: str = Field(default="posture-scan", pattern=r"^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}$")  # in Semaphore's store
+    become_key: str | None = Field(default=None, pattern=r"^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}$")
+    repository_path: str = "/posture/ansible"  # where Semaphore sees posture's ansible/ directory
+    timeout_seconds: int = Field(default=60, ge=1, le=600)  # one API call
+    poll_seconds: int = Field(default=2, ge=1, le=60)
+
+    @field_validator("url")
+    @classmethod
+    def _url(cls, value: str | None) -> str | None:
+        return None if value is None else _store_url(value)
+
+    @field_validator("ca_cert", "token_file", "repository_path")
+    @classmethod
+    def _absolute(cls, value: str | None) -> str | None:
+        if value is not None and not (value.startswith("/") or value.startswith("~")):
+            raise ValueError("must be an absolute path (or start with ~)")
+        return value
+
+
 class ExecutorConfig(_Strict):
-    default: Literal["ansible_runner"] = "ansible_runner"  # owner decision D1: the only v1 executor
+    # owner decision D1: ansible_runner first; Semaphore (P9) runs what it can and the rest runs here
+    default: Literal["ansible_runner", "semaphore"] = "ansible_runner"
     ansible_runner: AnsibleRunnerConfig = Field(default_factory=AnsibleRunnerConfig)
+    semaphore: SemaphoreConfig = Field(default_factory=SemaphoreConfig)
+
+    @model_validator(mode="after")
+    def _usable(self) -> ExecutorConfig:
+        settings = self.semaphore
+        if self.default == "semaphore" and (
+            settings.url is None or settings.token_file is None or settings.project_id is None
+        ):
+            raise ValueError("executor.default semaphore needs executor.semaphore.url, token_file and project_id")
+        return self
 
 
 Weekday = Literal["mon", "tue", "wed", "thu", "fri", "sat", "sun"]

@@ -31,7 +31,7 @@ def register(subparsers: Any, output_parent: argparse.ArgumentParser) -> None:
     commands = posture.add_subparsers(
         dest="posture_command",
         metavar="{setup,doctor,scope,inventory,check-access,scan,sbom,data,jobs,leads,holds,findings,token,network,"
-        "remediate,approvals,upstream,bloodhound,bundle,tools}",
+        "remediate,approvals,upstream,bloodhound,bundle,executor,tools}",
     )
 
     _register_setup(commands, output_parent)
@@ -108,6 +108,9 @@ def register(subparsers: Any, output_parent: argparse.ArgumentParser) -> None:
     from src.posture import cli_bundle
 
     cli_bundle.register(commands, output_parent)
+    from src.posture import cli_executor
+
+    cli_executor.register(commands, output_parent)
 
     tools = commands.add_parser("tools", help="Pinned, hash-verified scanner binaries (tool store)")
     tools.set_defaults(func=_print_help(tools))

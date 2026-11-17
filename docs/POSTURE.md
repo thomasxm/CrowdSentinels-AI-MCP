@@ -146,6 +146,51 @@ sh posture-bundle/setup.sh --bundle-pubkey org.pub          # then any `posture 
   and `posture_bundle_verify` checks one against `remediation.approver_keys`. Signing is a person's
   step, as approving is: there is no signing tool.
 
+## Running on Semaphore
+
+Posture can hand playbook runs to the organisation's Semaphore UI (v2.20). Posture still selects
+the hosts, checks the scope, pins each host to the address the scope admitted and records every
+run in its ledger. Semaphore only runs the playbook, so the runs show in Semaphore's own history.
+
+```yaml
+# posture.yaml
+executor:
+  default: semaphore
+  semaphore:
+    url: https://semaphore.example.org    # http only to a loopback address
+    token_file: ~/.crowdsentinel/posture/secrets/semaphore.token   # a Semaphore user's API token, chmod 600
+    project_id: 3
+    ssh_key: posture-scan                 # the key in that project's key store: the scan identity's
+    repository_path: /posture/ansible     # where Semaphore sees posture's ansible/ directory
+```
+
+```bash
+crowdsentinel posture executor sync          # repository, environment, placeholder inventory, templates
+crowdsentinel posture executor status        # ready? (read-only; MCP: posture_executor_status)
+```
+
+- Put the scan identity's private key in the project's key store yourself, under the name in
+  `ssh_key`. Posture never creates or reads it. Semaphore must see posture's `ansible/` directory
+  at `repository_path`, for example as a read-only mount, and must have the `ansible.posix`
+  collection.
+- `sync` creates or brings back, by name: a key of type none, a local-path repository, an
+  environment that selects `ansible.posix.jsonl`, a placeholder inventory, and one template per
+  playbook Semaphore runs. Each template allows a task to override only its inventory and limit.
+  The MCP tool `posture_executor_sync` queues the same operation.
+- Each run gets its own inventory, deleted afterwards. It holds exactly the admitted hosts, each
+  pinned to its address, with only non-secret connection settings (user, port, interpreter,
+  become, shell). Posture's own settings sit at group level, where nothing in that inventory can
+  override them: the scope pins, the playbook inputs, and strict host-key checking. Host keys come
+  only from posture's `known_hosts`: the run's lines reach SSH through `KnownHostsCommand`, with
+  `UserKnownHostsFile` and `GlobalKnownHostsFile` set to `/dev/null`. A target with no key there
+  is refused before the run starts. `status` reports any run inventory left behind.
+- Results come back as one JSON event per output line, so what a host prints cannot pose as a
+  result.
+- Semaphore runs the playbooks that need no file to or from the controller: the POSIX and FreeBSD
+  access checks, and the systemd, integrity, health and FreeBSD OS collectors. Everything else
+  (Windows, package lists, OpenSCAP, the kernel config, Lynis, BloodHound, remediation) runs in
+  posture's own process. The ledger's `run_started` entry names the executor of every run.
+
 ## A first run
 
 ```bash

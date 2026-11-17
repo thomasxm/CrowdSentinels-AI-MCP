@@ -166,6 +166,22 @@ def _connect_target(name: str, hostvars: Mapping[str, Any]) -> tuple[str, str | 
     return (values.pop() if values else name), None
 
 
+CONNECT_VARS = ("ansible_user", "ansible_port", "ansible_python_interpreter", "ansible_become", "ansible_become_method",
+                "ansible_become_user", "ansible_shell_type", "ansible_shell_executable")  # fmt: skip
+
+
+def _connect_vars(hostvars: Mapping[str, Any]) -> tuple[tuple[str, Any], ...]:
+    """The allowlisted, non-secret connection settings (scalars only) an external executor needs."""
+    found = []
+    for name in CONNECT_VARS:
+        value = hostvars.get(name)
+        if isinstance(value, bool) or (isinstance(value, int) and 0 < value < 65536):
+            found = [*found, (name, value)]
+        elif isinstance(value, str) and value.strip() and len(value) <= 256 and value.isprintable():
+            found = [*found, (name, value.strip())]
+    return tuple(found)
+
+
 def _host(name: str, hostvars: Mapping[str, Any], groups: tuple[str, ...]) -> Host:
     connect_target, target_problem = _connect_target(name, hostvars)
     connect_is_ip = canonical_ip(connect_target) is not None
@@ -190,6 +206,7 @@ def _host(name: str, hostvars: Mapping[str, Any], groups: tuple[str, ...]) -> Ho
         **_health_checks(hostvars.get("posture_health_checks")),
         ring=_ring(hostvars.get("posture_ring")),
         platform=_choice(hostvars.get("posture_platform"), PLATFORMS),
+        connect_vars=_connect_vars(hostvars),
         audit_user=_audit_user(hostvars.get("posture_audit_user")),
         audit_password=bool(str(hostvars.get("posture_audit_password_file") or "").strip()),
         ad_domain=_ad_domain(hostvars.get("posture_ad_domain")),

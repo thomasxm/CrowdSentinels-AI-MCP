@@ -12,10 +12,13 @@ from pathlib import Path
 from typing import Any
 
 from fastmcp import FastMCP
+from mcp.types import ToolAnnotations
 
 from src.posture import jobs
 from src.posture.service import ServiceContext
 from src.posture.tools.readonly import LOCAL_READ, _guarded
+
+EXTERNAL_READ = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=True)
 from src.posture.tools.scan import LOCAL_STATE, mcp_actor
 
 TAGS = {"posture", "operations"}
@@ -95,6 +98,22 @@ def register_operation_tools(mcp: FastMCP, ctx: ServiceContext) -> None:  # noqa
         from src.posture import bundle
 
         return _guarded(lambda: bundle.verify_with_approvers(ctx, bundle.home_bundle(ctx, name)))
+
+    @mcp.tool(name="posture_executor_sync", annotations=LOCAL_STATE, tags=TAGS)
+    def posture_executor_sync() -> dict[str, Any]:
+        """Queue bringing the Semaphore project posture runs on (posture.yaml executor.semaphore)
+        to what posture needs: its repository, environment, placeholder inventory and one template
+        per playbook Semaphore runs. The SSH key there is the organisation's, never created."""
+        return _guarded(lambda: _queue(ctx, "executor_sync"))
+
+    @mcp.tool(name="posture_executor_status", annotations=EXTERNAL_READ, tags=TAGS)
+    def posture_executor_status() -> dict[str, Any]:
+        """Read-only: is the Semaphore project ready for posture's runs (the key there, posture's
+        objects as a sync leaves them, run inventories left behind)?"""
+        from src.posture.config.loader import load_posture_config
+        from src.posture.executors import semaphore_sync
+
+        return _guarded(lambda: semaphore_sync.status(load_posture_config(ctx.home).config.executor.semaphore))
 
     @mcp.tool(name="posture_tools_install", annotations=LOCAL_STATE, tags=TAGS)
     def posture_tools_install(tools: list[str]) -> dict[str, Any]:

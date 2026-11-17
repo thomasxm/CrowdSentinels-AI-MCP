@@ -35,13 +35,14 @@ READ_ONLY_TOOLS = {
     "posture_bloodhound_query",  # read-only Cypher through posture's policy (Read-Only token)
     "posture_bloodhound_lookup",
     "posture_bundle_verify",  # checks a bundle under <home>/bundles against the approver keys
+    "posture_executor_status",  # reads the Semaphore project, changes nothing
 }
 # posture-local state only (a token, a queued job, the ledger); the scans they start read hosts
 SCAN_TOOLS = {"posture_scan_prepare", "posture_scan_start", "posture_run_cancel", "posture_leads_export"}
 # operations the CLI has, queued as jobs (src/posture/operations.py); none changes a host
 OPERATION_TOOLS = {"posture_check_access", "posture_tools_install", "posture_data_refresh", "posture_sbom_rematch",
                    "posture_network_discover", "posture_findings_sync", "posture_findings_import",
-                   "posture_bundle_build"}  # fmt: skip
+                   "posture_bundle_build", "posture_executor_sync"}  # fmt: skip
 # what changes what the AI may do: each needs a person's signature (request, then confirm), but revoke
 # and cancel (which withdraws the caller's own request)
 GATED_TOOLS = {"posture_scope_import_request", "posture_scope_import", "posture_hold_ack_request", "posture_hold_ack",

@@ -337,6 +337,16 @@ def _ee_run(ctx: ServiceContext, settings: AnsibleRunnerConfig) -> EeRun | None:
     return EeRun(choice.runtime, check.image_id, settings.ee.network, env)
 
 
+def _remote_executor(executor: Any, playbook: str, inputs: dict[str, bytes] | None) -> str | None:
+    """`semaphore <url> project <id>` when this run goes to Semaphore (D1), else None: only a
+    playbook that needs no file to or from the controller does; the rest run here."""
+    from src.posture.executors.semaphore import SUPPORTED
+
+    if executor.default != "semaphore" or playbook not in SUPPORTED or inputs:
+        return None
+    return f"semaphore {executor.semaphore.url} project {executor.semaphore.project_id}"
+
+
 def _recorded_run(
     ctx: ServiceContext,
     selection: Selection,
@@ -355,14 +365,15 @@ def _recorded_run(
     """
     run_id, settings = _new_run_id(ctx), selection.config.executor.ansible_runner
     names = tuple(h.name for h in hosts)
-    ee = _ee_run(ctx, settings)
+    remote = _remote_executor(selection.config.executor, playbook, inputs)
+    ee = None if remote else _ee_run(ctx, settings)
     append_entry(
         ctx.home.ledger_file,
         actor=actor,
         action="run_started",
         subject=run_id,
         detail={
-            "executor": f"ee {ee.image} ({Path(ee.runtime).name})" if ee else "process",
+            "executor": remote or (f"ee {ee.image} ({Path(ee.runtime).name})" if ee else "process"),
             "playbook": playbook,
             "identity": identity,
             "selector": selection.result.selector.raw,
@@ -385,7 +396,13 @@ def _recorded_run(
         inputs=inputs or {},
     )
     try:
-        outcome = run_playbook(request, ctx.home, ee)
+        if remote:
+            from src.posture.executors import semaphore
+
+            outcome = semaphore.run_playbook(request, ctx.home, selection.config.executor.semaphore,
+                                             {h.name: h for h in hosts})  # fmt: skip
+        else:
+            outcome = run_playbook(request, ctx.home, ee)
     except Exception as exc:
         error = f"{type(exc).__name__}: {' '.join(str(exc).split())[:300]}"
         append_entry(

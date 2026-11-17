@@ -38,6 +38,9 @@ class Host:
     platform: str | None = None  # posture_platform: freebsd (no Python: posture's raw-command collector)
     audit_user: str | None = None  # posture_audit_user: Windows administrator for read-only audit checks
     audit_password: bool = False  # whether posture_audit_password_file is set (the path is not kept)
+    # non-secret connection settings (CONNECT_VARS), scalars only: what an external executor's
+    # inventory needs besides the pinned target; never a password, key file or ssh argument
+    connect_vars: tuple[tuple[str, Any], ...] = ()
     ad_domain: str | None = None  # posture_ad_domain: the AD domain this host may speak for (the `ad` layer)
 
     @property
