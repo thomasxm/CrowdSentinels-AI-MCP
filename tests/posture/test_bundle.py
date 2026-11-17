@@ -393,7 +393,9 @@ class TestReviewOf1149ef3:
         return subprocess.run(["sh", str(target / bundle.SETUP), "--bundle-pubkey", str(pubkey)], env=env,
                               capture_output=True, text=True, timeout=600, check=False)  # fmt: skip
 
-    @pytest.mark.parametrize("change", ["wheel", "unlisted", "link", "fifo", "stranger", "unsigned", "lock"])
+    @pytest.mark.parametrize(
+        "change", ["wheel", "unlisted", "link", "fifo", "stranger", "unsigned", "lock", "newline-name", "fifo-sums"]
+    )
     def test_setup_sh_refuses_before_installing_anything(self, signed, tmp_path, change):
         target, key, _ = signed
         pubkey = Path(f"{key}.pub")
@@ -409,6 +411,11 @@ class TestReviewOf1149ef3:
             pubkey = Path(f"{_keypair(tmp_path, 'stranger')}.pub")
         elif change == "unsigned":
             (target / bundle.SIGNATURE).unlink()
+        elif change == "newline-name":  # reads as the two names the unlisted check leaves out
+            (target / "SHA256SUMS\nSHA256SUMS.sig").write_bytes(b"x")
+        elif change == "fifo-sums":  # a FIFO where SHA256SUMS should be: refused, never a hang
+            (target / bundle.SIGNATURE).rename(target / "sig.keep")
+            os.mkfifo(target / bundle.SIGNATURE)
         elif change == "lock":
             (target / "requirements-posture.lock.txt").write_text("evil==1.0 --hash=sha256:" + "0" * 64 + "\n")
         done = self._run_setup_sh(target, pubkey, tmp_path)
@@ -425,6 +432,21 @@ class TestReviewOf1149ef3:
                               capture_output=True, text=True, timeout=120, check=False)  # fmt: skip
         assert done.returncode == 3 and f"for Python {HOST_PYTHON}" in done.stderr and "is 3.99" in done.stderr
         assert not (tmp_path / "venv").exists()
+
+    def test_nothing_in_the_current_directory_or_the_environment_runs(self, signed, tmp_path):
+        """A stray venv.py/pip.py where the operator stands, or PYTHONPATH/PIP_* in their shell, never
+        reach the Python that setup.sh runs (review of 71a9fae)."""
+        target, key, _ = signed
+        stray = tmp_path / "downloads"
+        stray.mkdir()
+        for name in ("venv.py", "pip.py", "ensurepip.py"):
+            (stray / name).write_text("open(__file__ + '.ran', 'w').close()\n")
+        env = {**os.environ, "POSTURE_VENV": str(tmp_path / "venv"), "POSTURE_PYTHON": sys.executable,
+               "PYTHONPATH": str(stray), "PIP_TARGET": str(tmp_path / "elsewhere")}  # fmt: skip
+        subprocess.run(["sh", str(target / bundle.SETUP), "--bundle-pubkey", f"{key}.pub"], cwd=stray, env=env,
+                       capture_output=True, text=True, timeout=600, check=False)  # fmt: skip
+        assert (tmp_path / "venv").is_dir()  # got as far as making the environment
+        assert not list(stray.glob("*.ran")) and not (tmp_path / "elsewhere").exists()
 
     def test_setup_sh_installs_only_after_the_checks_pass(self, signed, tmp_path):
         target, key, _ = signed

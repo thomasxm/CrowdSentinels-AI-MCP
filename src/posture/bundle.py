@@ -57,7 +57,7 @@ SETUP_SCRIPT = """#!/bin/sh
 # by that key, that every file is as SHA256SUMS lists it, and that nothing else is in the bundle.
 # Check this script itself first (docs/POSTURE.md, "Offline controllers"): it is listed too.
 set -eu
-here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 python=${{POSTURE_PYTHON:-python{python}}}
 venv=${{POSTURE_VENV:-$HOME/.local/share/crowdsentinel-posture/venv}}
 if [ "${{1:-}}" != "--bundle-pubkey" ] || [ $# -lt 2 ]; then
@@ -68,32 +68,41 @@ pubkey=$2
 shift 2
 work=$(mktemp -d)
 refuse() {{ echo "setup.sh: $*: nothing installed" >&2; rm -rf "$work"; exit 3; }}
-have=$("$python" -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null) \\
+# Python and pip see only what this script sets: no PYTHON*/PIP_* from the caller, and with -I no
+# current directory or user site on the import path (a stray venv.py or pip.py there never runs)
+clean() {{ env -i PATH="$PATH" HOME="$HOME" ${{TMPDIR:+"TMPDIR=$TMPDIR"}} PIP_DISABLE_PIP_VERSION_CHECK=1 \\
+  PIP_NO_INDEX=1 PIP_CONFIG_FILE=/dev/null "$@"; }}
+have=$(cd "$work" && clean "$python" -I -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null) \\
   || refuse "no $python on this host (POSTURE_PYTHON names another)"
 [ "$have" = "{python}" ] || refuse "this bundle's wheels are for Python {python}; $python is $have"
-# private copies: what is checked is what pip reads, whatever happens to the bundle meanwhile
-cp "$here/SHA256SUMS" "$here/SHA256SUMS.sig" "$here/requirements-posture.lock.txt" "$work/" 2>/dev/null \\
-  || refuse "not a signed bundle"
+# private copies, regular files only: what is checked is what pip reads, whatever happens meanwhile
+for name in SHA256SUMS SHA256SUMS.sig requirements-posture.lock.txt; do
+  [ -f "$here/$name" ] && [ ! -h "$here/$name" ] || refuse "not a signed bundle (no regular $name)"
+  cp "$here/$name" "$work/$name"
+done
 printf 'bundle namespaces="{namespace}" %s\\n' "$(head -n 1 "$pubkey")" > "$work/allowed_signers"
 ssh-keygen -Y verify -f "$work/allowed_signers" -I bundle -n {namespace} -s "$work/SHA256SUMS.sig" \\
   < "$work/SHA256SUMS" > /dev/null 2>&1 || refuse "SHA256SUMS is not signed by $pubkey"
 (cd "$here" && sha256sum --strict --quiet -c "$work/SHA256SUMS") || refuse "a file is not what SHA256SUMS lists"
 (cd "$work" && grep '  requirements-posture.lock.txt$' SHA256SUMS | sha256sum --strict --quiet -c) \\
   || refuse "requirements-posture.lock.txt changed"
-[ -z "$(find "$here" ! -type f ! -type d | head -n 1)" ] || refuse "the bundle holds a link or a special file"
+[ -z "$(cd "$here" && find . ! -type f ! -type d | head -n 1)" ] || refuse "the bundle holds a link or a special file"
 (cd "$here" && find . -type f | sed 's|^\\./||' | grep -vxF -e SHA256SUMS -e SHA256SUMS.sig | LC_ALL=C sort) \\
   > "$work/found"
 cut -c67- "$work/SHA256SUMS" | LC_ALL=C sort > "$work/listed"
 cmp -s "$work/found" "$work/listed" || refuse "the bundle holds files SHA256SUMS does not list"
+# counted one by one too: a file name with a newline in it could otherwise read as listed names
+files=$(cd "$here" && find . -type f -exec printf x \\; | wc -c)
+[ "$files" -eq $(($(wc -l < "$work/listed") + 2)) ] || refuse "the bundle holds files SHA256SUMS does not list"
 sha=$(grep '  wheels/{wheel}$' "$work/SHA256SUMS" | cut -c1-64)
 printf './{wheel} --hash=sha256:%s\\n' "$sha" > "$work/posture.txt"
-export PIP_DISABLE_PIP_VERSION_CHECK=1 PIP_NO_INDEX=1 PIP_CONFIG_FILE=/dev/null
-"$python" -m venv "$venv"
-"$venv/bin/python" -m pip install --quiet --only-binary=:all: --require-hashes --find-links "$here/wheels" \\
-  -r "$work/requirements-posture.lock.txt"
-(cd "$here/wheels" && "$venv/bin/python" -m pip install --quiet --only-binary=:all: --no-deps --require-hashes \\
-  -r "$work/posture.txt")
+(cd "$work" && clean "$python" -I -m venv "$venv")
+(cd "$work" && clean "$venv/bin/python" -I -m pip install --quiet --only-binary=:all: --require-hashes \\
+  --find-links "$here/wheels" -r "$work/requirements-posture.lock.txt")
+(cd "$here/wheels" && clean "$venv/bin/python" -I -m pip install --quiet --only-binary=:all: --no-deps \\
+  --require-hashes -r "$work/posture.txt")
 rm -rf "$work"
+unset PYTHONPATH PYTHONHOME PYTHONSTARTUP PYTHONUSERBASE
 exec "$venv/bin/crowdsentinel" posture setup --bundle "$here" --bundle-pubkey "$pubkey" "$@"
 """
 
