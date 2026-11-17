@@ -412,3 +412,16 @@ def test_every_kind_of_job_renders(kind, result, table, summary):
     rendered = render("job", job, "summary")
     assert summary in rendered and "host(s) scanned" not in rendered
     assert " - " in render("jobs", {"jobs": [job]}, "table")
+
+
+@pytest.mark.parametrize(("fresh", "scan_ready", "says"), [
+    (True, True, "Vulnerability data fresh"),
+    (False, True, "scans run"),
+    (False, False, "scans refuse"),
+])  # fmt: skip
+def test_data_status_says_whether_scans_run(fresh, scan_ready, says):
+    from src.posture.output import render
+
+    rows = [{"db": "trivy", "age_hours": 3.0, "fresh": True}, {"db": "msrc", "age_hours": None, "fresh": False}]
+    text = render("data", {"fresh": fresh, "scan_ready": scan_ready, "databases": rows}, "summary")
+    assert says in text and ("scans refuse" in text) == (not scan_ready)

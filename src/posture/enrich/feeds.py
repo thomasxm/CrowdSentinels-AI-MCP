@@ -521,6 +521,11 @@ class Feeds:
         }
 
 
+def check_replacement(current: FeedStatus, feed: str, built: datetime | None, records: int, now: datetime) -> None:
+    """FeedError when data may not replace `current`: from the future, older, or much smaller."""
+    _refuse_replacement(current, feed, built, records, now)
+
+
 def _refuse_replacement(current: FeedStatus, feed: str, built: datetime | None, records: int, now: datetime) -> None:
     if built is not None and built > now + CLOCK_SKEW:
         raise FeedError(f"{feed}: published {built.isoformat()}, in the future: refusing it")

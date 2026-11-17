@@ -74,13 +74,18 @@ def register_operation_tools(mcp: FastMCP, ctx: ServiceContext) -> None:  # noqa
         return _guarded(lambda: service.tools_status(ctx))
 
     @mcp.tool(name="posture_bundle_build", annotations=LOCAL_STATE, tags=TAGS)
-    def posture_bundle_build(name: str, platform: str = "linux-x86_64", python: str = "3.13") -> dict[str, Any]:
+    def posture_bundle_build(
+        name: str, platform: str = "linux-x86_64", python: str = "3.13", data: bool = True,
+        feeds: list[str] | None = None,
+    ) -> dict[str, Any]:  # fmt: skip
         """Queue building an unsigned offline bundle under `<posture home>/bundles/<name>`: every
         locked wheel (for `python` on `platform`), posture's own wheel, the pinned scanners,
         content packs and collections, each checked against the lockfile, and a manifest of
         every file's SHA-256. A person signs it (`crowdsentinel posture bundle sign`); then it can
-        be carried to a controller with no internet."""
-        return _guarded(lambda: _queue(ctx, "bundle_build", name=name, platform=platform, python=python))
+        be carried to a controller with no internet. `data`: also fresh vulnerability databases and
+        feeds (about 1 GB); `feeds`: the opt-in feeds too (msrc for Windows, vuxml for FreeBSD)."""
+        return _guarded(lambda: _queue(ctx, "bundle_build", name=name, platform=platform, python=python, data=data,
+                                       feeds=feeds or []))  # fmt: skip
 
     @mcp.tool(name="posture_bundle_verify", annotations=LOCAL_READ, tags=TAGS)
     def posture_bundle_verify(name: str) -> dict[str, Any]:

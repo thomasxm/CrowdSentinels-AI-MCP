@@ -254,8 +254,10 @@ def _sums(root: Path, files: dict[str, dict[str, Any]]) -> str:
     return "".join(f"{digest}  {relative}\n" for relative, digest in sorted(lines.items()))
 
 
-def build(ctx: Any, output: Path, platform: str = "linux-x86_64", python: str | None = None) -> dict[str, Any]:
-    """Build an unsigned bundle into the empty (or new) directory `output`; sign it next."""
+def build(ctx: Any, output: Path, platform: str = "linux-x86_64", python: str | None = None, *,
+          data: bool = True, feeds: tuple[str, ...] = ()) -> dict[str, Any]:  # fmt: skip
+    """Build an unsigned bundle into the empty (or new) directory `output`; sign it next. `data`:
+    also fresh vulnerability data (bundle_data); `feeds`: the opt-in feeds (msrc, vuxml) too."""
     from src.posture.config.loader import load_posture_config
     from src.posture.service import active_lock
     from src.version import __version__
@@ -277,10 +279,13 @@ def build(ctx: Any, output: Path, platform: str = "linux-x86_64", python: str | 
             sources[relative] = upstream
         shutil.copyfile(requirements, root / requirements.name)
         wheel = _wheels(root, project, requirements, platform, python)
+        from src.posture import bundle_data
+
+        carried = bundle_data.collect(ctx, root, feeds) if data else None
         (root / SETUP).write_text(SETUP_SCRIPT.format(namespace=NAMESPACE, python=python, wheel=wheel))
         files = _listing(root, sources)
         manifest = {"bundle_version": BUNDLE_VERSION, "posture_version": __version__, "posture_wheel": wheel,
-                    "platform": platform, "python": python,
+                    "platform": platform, "python": python, "data": carried,
                     "created": datetime.now(timezone.utc).isoformat(timespec="seconds"), "files": files}  # fmt: skip
         (root / MANIFEST).write_text(json.dumps(manifest, indent=1, sort_keys=True) + "\n")
         (root / SUMS).write_text(_sums(root, files))

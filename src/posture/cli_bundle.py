@@ -20,6 +20,10 @@ def register(commands: Any, output_parent: argparse.ArgumentParser) -> None:
     build.add_argument("--dir", type=Path, required=True, help="where to build it: an empty or new directory")
     build.add_argument("--platform", choices=["linux-x86_64", "linux-aarch64"], default="linux-x86_64")
     build.add_argument("--python", default="3.13", help="the offline controller's Python (wheels are for it)")
+    build.add_argument("--no-data", dest="data", action="store_false",
+                       help="leave out the vulnerability databases and feeds (about 1 GB compressed)")  # fmt: skip
+    build.add_argument("--feed", action="append", choices=["msrc", "vuxml"], default=[],
+                       help="(repeatable) also this opt-in feed: msrc for Windows, vuxml for FreeBSD")  # fmt: skip
     build.set_defaults(func=_cmd_build)
     sign = sub.add_parser("sign", parents=[output_parent], help="Sign a bundle's manifest with your SSH key")
     sign.add_argument("bundle", type=Path)
@@ -36,7 +40,8 @@ def _cmd_build(args: argparse.Namespace) -> int:
     from src.posture import bundle
     from src.posture.cli import _run
 
-    return _run(args, "bundle_build", lambda _svc, ctx: bundle.build(ctx, args.dir, args.platform, args.python),
+    return _run(args, "bundle_build", lambda _svc, ctx: bundle.build(ctx, args.dir, args.platform, args.python, data=args.data,
+                                                                feeds=tuple(args.feed)),
                 lambda data: True)  # fmt: skip
 
 

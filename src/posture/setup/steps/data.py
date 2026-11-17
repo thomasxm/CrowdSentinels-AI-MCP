@@ -10,9 +10,12 @@ mirrors when set). Skipped until the tool store's scanners are installed. Severa
 from __future__ import annotations
 
 from datetime import datetime
+from pathlib import Path
 
+from src.posture import bundle_data
 from src.posture.data.vulndb import SCANNER_TOOLS, DataError, VulnDb, record_refresh
 from src.posture.enrich.feeds import FEEDS, FeedError, Feeds
+from src.posture.errors import PostureError
 from src.posture.setup.engine import Change, SetupContext, Step, StepError
 from src.posture.setup.steps.config import planned_config
 from src.posture.toolstore.store import ToolStore
@@ -37,14 +40,30 @@ class DataStep(Step):
         return all(states.get(tool) == "installed" for tool in SCANNER_TOOLS)
 
     def skip_reason(self, ctx: SetupContext) -> str | None:
-        if ctx.settings.bundle is not None:
-            return ("an offline bundle holds no vulnerability data yet: point data_sources at your mirrors, "
-                    "then `crowdsentinel posture data refresh`")  # fmt: skip
+        bundle = ctx.settings.bundle
+        if bundle is not None and not (bundle / bundle_data.DATA).is_dir():
+            return ("this bundle holds no vulnerability data (built with --no-data): point data_sources at your "
+                    "mirrors, then `crowdsentinel posture data refresh`")  # fmt: skip
         if not self._scanners_ready(ctx):  # the feeds only enrich what the scanners find
             return "the scanners are not installed (tool_store); `crowdsentinel posture data refresh` once they are"
         return None
 
+    def _bundle_plan(self, ctx: SetupContext, bundle: Path) -> tuple[Change, ...]:
+        """Whatever the (verified) bundle carries that is newer than what is installed, or missing."""
+        installed = {s.tool: s.built for s in self._db(ctx).status(ctx.run)}
+        installed |= {f"feed:{f.feed}": f.built for f in self._feeds(ctx).status()}
+        changes = []
+        for item, built in bundle_data.offered(bundle, bundle_data.manifest_of(bundle)):
+            current = installed.get(item)
+            if built is None or current is None or built > current:
+                when = built.isoformat() if built else "unknown"
+                changes.append(Change("import", item, f"from the bundle, built {when} (installed: "
+                                      f"{current.isoformat() if current else 'none'})"))  # fmt: skip
+        return tuple(changes)
+
     def plan(self, ctx: SetupContext) -> tuple[Change, ...]:
+        if ctx.settings.bundle is not None:
+            return self._bundle_plan(ctx, ctx.settings.bundle)
         now = ctx.now()
         changes = [
             Change("refresh", s.tool, s.problem(now) or f"older than {s.max_age}")
@@ -61,6 +80,14 @@ class DataStep(Step):
         return tuple(changes)
 
     def apply(self, ctx: SetupContext, changes: tuple[Change, ...]) -> None:
+        if ctx.settings.bundle is not None:
+            try:
+                done = bundle_data.import_items(ctx.home, ctx.settings.bundle, tuple(c.target for c in changes),
+                                                self._db(ctx), self._feeds(ctx), ctx.run, ctx.now())  # fmt: skip
+            except PostureError as exc:
+                raise StepError(str(exc)) from exc
+            record_refresh(ctx.home, ctx.actor, [d["item"] for d in done], detail={"source": "bundle", "items": done})
+            return
         targets = {change.target for change in changes}
         databases = tuple(t for t in SCANNER_TOOLS if t in targets)
         feeds = tuple(f for f in FEEDS if f in targets)

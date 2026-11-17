@@ -439,7 +439,13 @@ def _data_table(data: dict[str, Any]) -> str:
 
 
 def _data_summary(data: dict[str, Any]) -> str:
-    state = "fresh" if data["fresh"] else "STALE: scans refuse until `crowdsentinel posture data refresh`"
+    refresh = "`crowdsentinel posture data refresh`, or a newer offline bundle"
+    if data["fresh"]:
+        state = "fresh"
+    elif data.get("scan_ready"):  # only feeds are stale or missing: scans run, findings are less enriched
+        state = f"databases fresh, some feeds stale or missing: scans run; {refresh} enriches findings again"
+    else:
+        state = f"STALE: scans refuse until {refresh}"
     parts = [
         f"{d['db']} {d['age_hours']}h old" if d["age_hours"] is not None else f"{d['db']} missing"
         for d in data["databases"]

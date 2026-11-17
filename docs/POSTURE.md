@@ -89,7 +89,7 @@ the organisation's SSH key:
 
 ```bash
 # On a connected host, from a checkout:
-crowdsentinel posture bundle build --dir posture-bundle      # wheels, scanners, content packs, collections
+crowdsentinel posture bundle build --dir posture-bundle      # wheels, scanners, content, collections, data
 crowdsentinel posture bundle sign posture-bundle --key ~/.ssh/org_ed25519
 crowdsentinel posture bundle verify posture-bundle --pubkey ~/.ssh/org_ed25519.pub
 
@@ -105,6 +105,13 @@ sh posture-bundle/setup.sh --bundle-pubkey org.pub          # then any `posture 
   offline controller's Python, default 3.13). Every scanner, content pack and collection is checked
   against the lockfile as it is fetched, from `tool_store.mirror` or `local_mirror` when set.
   Posture's own wheel is built from the checkout.
+- The bundle also carries fresh vulnerability data: the Trivy and Grype databases and the KEV,
+  EPSS, Vulnrichment and endoflife feeds, about 1 GB compressed. This host's own scanners fetch
+  it, as `posture data refresh` does. `--feed msrc` and `--feed vuxml` add the opt-in feeds;
+  `--no-data` leaves the data out. On the offline controller, setup's data step imports whatever
+  is newer than what is installed, with the refresh's own refusals: nothing dated in the future,
+  older than the installed data, or a feed much smaller than before. A later bundle brings newer
+  data: run its `setup.sh`, or `posture setup --bundle DIR --bundle-pubkey FILE --steps data`.
 - `SHA256SUMS` lists every file in the bundle, `manifest.json` and `setup.sh` included, and is
   the file that is signed, so the offline host can check the bundle before posture is installed.
 - `setup.sh` repeats those checks itself before it installs anything, on private copies of
@@ -122,9 +129,9 @@ sh posture-bundle/setup.sh --bundle-pubkey org.pub          # then any `posture 
   `posture tools install` runs. Keep the bundle where it is, or point `local_mirror` at a copy.
 - An older signed bundle of the same posture release is still accepted: there is no rollback
   protection. Retire old bundles, or sign with a new key and stop trusting the old one.
-- A bundle does not yet carry vulnerability data or the execution-environment image. The data step
-  is skipped; point `data_sources` at your mirrors, then run `posture data refresh`. Without
-  podman, playbooks run in posture's own process.
+- A bundle does not yet carry the execution-environment image: without podman, playbooks run in
+  posture's own process. Data goes stale like any other copy (`posture data status`). Scans need
+  fresh databases, so bring a new bundle at least as often as the databases' age limit.
 - From an MCP client: `posture_bundle_build` queues a build under `<posture home>/bundles/<name>`,
   and `posture_bundle_verify` checks one against `remediation.approver_keys`. Signing is a person's
   step, as approving is: there is no signing tool.

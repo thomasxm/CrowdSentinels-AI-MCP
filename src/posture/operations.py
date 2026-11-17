@@ -78,7 +78,11 @@ def validate(kind: str, request: dict[str, Any]) -> dict[str, Any]:
             raise OperationError("name: letters, digits, . _ - (the bundle's name under <posture home>/bundles/)")
         if platform not in PLATFORMS or not re.fullmatch(r"3\.1[0-9]", python):
             raise OperationError("platform: linux-x86_64 or linux-aarch64; python: e.g. 3.13")
-        return {"name": name, "platform": platform, "python": python}
+        feeds = request.get("feeds") or []
+        if not isinstance(feeds, list) or not set(feeds) <= {"msrc", "vuxml"}:
+            raise OperationError("feeds: msrc and/or vuxml (the opt-in feeds)")
+        return {"name": name, "platform": platform, "python": python, "data": request.get("data") is not False,
+                "feeds": sorted(set(feeds))}  # fmt: skip
     return {}
 
 
@@ -112,5 +116,6 @@ def run(ctx: ServiceContext, kind: str, request: dict[str, Any], actor: str) -> 
         from src.posture import bundle
 
         target = bundle.home_bundle(ctx, checked["name"])
-        return bundle.build(ctx, target, checked["platform"], checked["python"])
+        return bundle.build(ctx, target, checked["platform"], checked["python"], data=checked.get("data", True),
+                            feeds=tuple(checked.get("feeds", ())))  # fmt: skip
     return service.findings_sync(ctx, actor, full=checked["full"])
