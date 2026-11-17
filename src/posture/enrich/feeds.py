@@ -367,7 +367,7 @@ class Feeds:
                         feed, _utc(meta.get("built")), max_age, int(meta.get("records", 0)), meta.get("sha256", "")
                     )
                 )
-            except (sqlite3.Error, ValueError) as exc:
+            except (sqlite3.Error, ValueError, TypeError) as exc:  # TypeError: a NULL where a value belongs
                 found.append(FeedStatus(feed, None, max_age, detail=f"unreadable ({type(exc).__name__}): refresh it"))
         return found
 

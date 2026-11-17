@@ -170,25 +170,45 @@ def _refuse(item: str, built: datetime | None, current: datetime | None, now: da
     return current is None or built > current
 
 
+def _present(path: Path) -> bool:
+    return path.exists() or path.is_symlink()
+
+
+def _remove(path: Path) -> None:
+    """A link or file is unlinked (a link is never followed); a directory removed with its contents."""
+    if path.is_symlink() or path.is_file():
+        path.unlink(missing_ok=True)
+    elif path.is_dir():
+        shutil.rmtree(path)
+
+
 def _swap(staging: Path, cache: Path) -> None:
-    """Each top-level entry of `staging` replaces its namesake in `cache`."""
+    """Each top-level entry of `staging` replaces its namesake in `cache`, the installed one moved
+    aside first and put back if the new one cannot go in."""
     from src.posture.home import ensure_private_dir
 
     ensure_private_dir(cache)
     for entry in staging.iterdir():
-        target = cache / entry.name
-        old = cache / f".old-{entry.name}"
-        shutil.rmtree(old, ignore_errors=True)
-        moved = target.exists() or target.is_symlink()
+        target, old = cache / entry.name, cache / f".old-{entry.name}"
+        if _present(old) and not _present(target):  # an earlier run stopped between its two moves
+            os.replace(old, target)
+        _remove(old)
+        moved = _present(target)
         if moved:
             os.replace(target, old)
         try:
             os.replace(entry, target)
         except OSError:
-            if moved:  # the installed database back where it was
-                os.replace(old, target)
+            if moved:
+                try:
+                    os.replace(old, target)
+                except OSError as again:
+                    raise BundleError(f"{target} could not be put back: the installed data is at {old}") from again
             raise
-        shutil.rmtree(old, ignore_errors=True)
+        try:
+            _remove(old)
+        except OSError:
+            pass  # left aside for the next import to clear; the new data is in place
 
 
 def _import_scanner(home: Any, db: Any, bundle: Path, tool: str, run: Any, now: datetime) -> dict[str, Any] | None:
@@ -228,6 +248,16 @@ def _feed_meta(path: Path) -> tuple[datetime | None, int, str]:
     return _when(meta.get("built")), rows, str(meta.get("sha256", ""))
 
 
+def _fetched_at(path: Path) -> datetime | None:
+    """When a feed database was fetched (its meta table), None when it cannot be read."""
+    try:
+        with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as db:
+            row = db.execute("SELECT value FROM meta WHERE key = 'fetched_at'").fetchone()
+    except sqlite3.Error:
+        return None
+    return _when(row[0]) if row else None
+
+
 def _import_feed(home: Any, feeds: Any, bundle: Path, feed: str, now: datetime) -> dict[str, Any] | None:
     from src.posture.enrich.feeds import check_replacement, db_path, feed_dir
     from src.posture.home import ensure_private_dir
@@ -241,7 +271,12 @@ def _import_feed(home: Any, feeds: Any, bundle: Path, feed: str, now: datetime) 
         current = next(s for s in feeds.status() if s.feed == feed)
         newer = _refuse(f"feed:{feed}", built, current.built, now)  # no time, the future, a replay: refused
         if not newer and sha256 == current.sha256:  # the same data
-            return None  # (the same build time with other content, e.g. amended endoflife data, is taken)
+            return None
+        if not newer:  # the same build time, other content (amended endoflife data): only a later fetch of it
+            offered, installed = _fetched_at(Path(temp)), _fetched_at(db_path(home, feed))
+            if offered is None or (installed is not None and offered <= installed):
+                raise BundleError(f"feed:{feed}: the same build time, fetched no later than the installed data: "
+                                  "refusing a replay")  # fmt: skip
         check_replacement(current, feed, built, records, now)  # and a much smaller feed
         os.chmod(temp, 0o600)
         os.replace(temp, db_path(home, feed))

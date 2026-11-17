@@ -346,8 +346,9 @@ class TestReviewOf6b29814:
         _kev_db(home, NOW - timedelta(hours=1))
         bundle = _bundle_with_kev(tmp_path, NOW - timedelta(hours=1))
         assert bundle_data.import_items(home, bundle, ("feed:kev",), None, _Feeds(home), None, NOW) == []
-        with sqlite3.connect(bundle / "data" / "feeds" / "kev.db") as db:
+        with sqlite3.connect(bundle / "data" / "feeds" / "kev.db") as db:  # amended, and fetched later
             db.execute("UPDATE meta SET value = ? WHERE key = 'sha256'", ("1" * 64,))
+            db.execute("UPDATE meta SET value = ? WHERE key = 'fetched_at'", (NOW.isoformat(),))
         done = bundle_data.import_items(home, bundle, ("feed:kev",), None, _Feeds(home), None, NOW)
         assert [d["item"] for d in done] == ["feed:kev"]
         assert next(s for s in _Feeds(home).status() if s.feed == "kev").sha256 == "1" * 64
@@ -390,3 +391,91 @@ def test_the_data_step_plans_what_is_newer_missing_or_amended(tmp_path, monkeypa
     assert [c.target for c in DataStep().plan(ctx)] == ["feed:kev"]  # trivy is the same: left alone
     feeds[0] = feeds_module.FeedStatus("kev", NOW, age, 3, "new")
     assert [c.target for c in DataStep().plan(ctx)] == []
+
+
+class TestReviewOf687e219:
+    def _tree(self, root: Path, text: str) -> Path:
+        (root / "db").mkdir(parents=True)
+        (root / "db" / "trivy.db").write_text(text)
+        return root
+
+    def test_a_linked_cache_entry_is_replaced_again_and_again_and_never_followed(self, tmp_path):
+        cache = tmp_path / "cache"
+        cache.mkdir()
+        elsewhere = self._tree(tmp_path / "bigger-disk", "theirs")
+        (cache / "db").symlink_to(elsewhere / "db")
+        for round_ in ("first", "second", "third"):
+            bundle_data._swap(self._tree(tmp_path / f"staging-{round_}", round_), cache)
+            assert (cache / "db" / "trivy.db").read_text() == round_ and not (cache / "db").is_symlink()
+        assert (elsewhere / "db" / "trivy.db").read_text() == "theirs"  # the link was unlinked, not followed
+        assert not list(cache.glob(".old-*"))
+
+    def test_a_run_stopped_between_its_two_moves_is_recovered(self, tmp_path, monkeypatch):
+        cache = tmp_path / "cache"
+        cache.mkdir()
+        (cache / ".old-db").mkdir()
+        (cache / ".old-db" / "trivy.db").write_text("installed")  # moved aside, the new one never arrived
+        staging = self._tree(tmp_path / "staging", "new")
+        real = bundle_data.os.replace
+
+        def replace(source, target):  # and this time too, the new one cannot go in
+            if Path(source).parent == staging:
+                raise OSError(28, "No space left on device")
+            return real(source, target)
+
+        monkeypatch.setattr(bundle_data.os, "replace", replace)
+        with pytest.raises(OSError):
+            bundle_data._swap(staging, cache)
+        assert (cache / "db" / "trivy.db").read_text() == "installed"  # recovered, never deleted
+        monkeypatch.setattr(bundle_data.os, "replace", real)
+        bundle_data._swap(staging, cache)
+        assert (cache / "db" / "trivy.db").read_text() == "new" and not (cache / ".old-db").exists()
+
+    def test_a_failed_put_back_says_where_the_installed_data_is(self, tmp_path, monkeypatch):
+        cache = self._tree(tmp_path / "cache", "installed")
+        staging = self._tree(tmp_path / "staging", "new")
+        real = bundle_data.os.replace
+
+        def replace(source, target):
+            if Path(target) == cache / "db":  # neither the new one nor the put-back can go in
+                raise OSError(28, "No space left on device")
+            return real(source, target)
+
+        monkeypatch.setattr(bundle_data.os, "replace", replace)
+        with pytest.raises(BundleError, match=r"installed data is at .*\.old-db"):
+            bundle_data._swap(staging, cache)
+        assert (cache / ".old-db" / "trivy.db").read_text() == "installed"
+
+    def test_the_same_build_time_from_an_earlier_fetch_is_a_replay(self, tmp_path):
+        import sqlite3
+
+        home = PostureHome(tmp_path / "home")
+        _kev_db(home, NOW - timedelta(hours=1))
+        bundle = _bundle_with_kev(tmp_path, NOW - timedelta(hours=1))
+        with sqlite3.connect(bundle / "data" / "feeds" / "kev.db") as db:
+            db.execute("UPDATE meta SET value = ? WHERE key = 'sha256'", ("1" * 64,))
+            db.execute("UPDATE meta SET value = ? WHERE key = 'fetched_at'", ((NOW - timedelta(days=3)).isoformat(),))
+        with pytest.raises(BundleError, match="replay"):
+            bundle_data.import_items(home, bundle, ("feed:kev",), None, _Feeds(home), None, NOW)
+
+    def test_a_malformed_manifest_does_not_break_the_plan(self, tmp_path, monkeypatch):
+        from src.posture.setup.steps.data import DataStep
+
+        bundle = _bundle_with_kev(tmp_path, NOW)
+        (bundle / "manifest.json").write_text(json.dumps({"data": {"feeds": ["kev"], "databases": "x"}}))
+        monkeypatch.setattr(DataStep, "_db", lambda self, ctx: type("D", (), {"status": lambda s, run: []})())
+        monkeypatch.setattr(DataStep, "_feeds", lambda self, ctx: type("F", (), {"status": lambda s: []})())
+        ctx = type("C", (), {"settings": type("S", (), {"bundle": bundle})(), "run": None})()
+        assert [c.target for c in DataStep().plan(ctx)] == [
+            "feed:kev"
+        ]  # no time known: offered for the import to judge
+
+    def test_a_null_in_a_feed_s_meta_reads_as_unreadable(self, tmp_path):
+        import sqlite3
+
+        home = PostureHome(tmp_path / "home")
+        path = _kev_db(home, NOW)
+        with sqlite3.connect(path) as db:
+            db.execute("UPDATE meta SET value = NULL WHERE key = 'records'")
+        kev = next(s for s in _Feeds(home).status() if s.feed == "kev")
+        assert kev.built is None and "unreadable" in kev.detail
