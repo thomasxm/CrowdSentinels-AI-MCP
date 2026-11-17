@@ -68,32 +68,53 @@ def _cards(title: str, counts: Counter, order: tuple[str, ...] = ()) -> str:
     return f'<h2>{_e(title)}</h2><div class="cards">{cards or "<div class=card>none<b>0</b></div>"}</div>'
 
 
+class Report:
+    """The report built a finding at a time: counts for all, rows for the first MAX_ROWS."""
+
+    def __init__(self, meta: dict[str, Any]) -> None:
+        self.meta = meta
+        self.severity: Counter = Counter()
+        self.state: Counter = Counter()
+        self.layer: Counter = Counter()
+        self.kev = 0
+        self.count = 0
+        self.rows: list[str] = []
+
+    def add(self, document: dict[str, Any]) -> None:
+        self.count += 1
+        self.severity[_issue(document)[1]] += 1
+        self.state[document["posture"]["state"]] += 1
+        self.layer[document["posture"]["layer"]] += 1
+        self.kev += bool(((document["posture"].get("risk") or {}).get("kev") or {}).get("listed"))
+        if len(self.rows) < MAX_ROWS:
+            self.rows.append(_row(document))
+
+    def html(self) -> str:
+        meta, more = self.meta, self.count - len(self.rows)
+        headers = ("Severity", "State", "Host", "Layer", "Issue", "Title", "Package", "Fixed in", "KEV", "EPSS",
+                   "SSVC", "Due")  # fmt: skip
+        notes = [f"{more} more findings are not shown here; the CSV or ECS export holds them all."] if more else []
+        if meta.get("truncated"):
+            notes.append("More findings matched than one export holds; narrow the filters.")
+        return "".join([
+            "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">",
+            "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'\">",
+            "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">",
+            f"<title>Posture findings</title><style>{_STYLE}</style></head><body>",
+            "<h1>CrowdSentinel posture findings</h1>",
+            f"<p class=\"meta\">Tenant {_e(meta['tenant'])} · generated {_e(meta['generated_at'])} · "
+            f"{self.count} findings · {self.kev} in CISA's known-exploited list · filters: {_e(meta['filters'])}</p>",
+            _cards("By severity", self.severity, SEVERITY_ORDER), _cards("By state", self.state),
+            _cards("By layer", self.layer), "".join(f'<p class="note">{_e(n)}</p>' for n in notes),
+            "<div class=\"scroll\"><table><thead><tr>", "".join(f"<th>{h}</th>" for h in headers),
+            "</tr></thead><tbody>", "".join(self.rows), "</tbody></table></div></body></html>\n",
+        ])  # fmt: skip
+
+
 def render(documents: list[dict[str, Any]], meta: dict[str, Any]) -> str:
     """The report for `documents` (ECS with posture.risk); `meta`: tenant, generated_at, filters,
     truncated."""
-    severity = Counter(_issue(d)[1] for d in documents)
-    state = Counter(d["posture"]["state"] for d in documents)
-    layer = Counter(d["posture"]["layer"] for d in documents)
-    kev = sum(1 for d in documents if ((d["posture"].get("risk") or {}).get("kev") or {}).get("listed"))
-    shown = documents[:MAX_ROWS]
-    more = len(documents) - len(shown)
-    headers = ("Severity", "State", "Host", "Layer", "Issue", "Title", "Package", "Fixed in", "KEV", "EPSS",
-               "SSVC", "Due")  # fmt: skip
-    notes = []
-    if more:
-        notes.append(f"{more} more findings are not shown here; the CSV or ECS export holds them all.")
-    if meta.get("truncated"):
-        notes.append("More findings matched than one export holds; narrow the filters.")
-    return "".join([
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">",
-        "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'\">",
-        "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">",
-        f"<title>Posture findings</title><style>{_STYLE}</style></head><body>",
-        "<h1>CrowdSentinel posture findings</h1>",
-        f"<p class=\"meta\">Tenant {_e(meta['tenant'])} · generated {_e(meta['generated_at'])} · "
-        f"{len(documents)} findings · {kev} in CISA's known-exploited list · filters: {_e(meta['filters'])}</p>",
-        _cards("By severity", severity, SEVERITY_ORDER), _cards("By state", state), _cards("By layer", layer),
-        "".join(f'<p class="note">{_e(n)}</p>' for n in notes),
-        "<div class=\"scroll\"><table><thead><tr>", "".join(f"<th>{h}</th>" for h in headers),
-        "</tr></thead><tbody>", "".join(_row(d) for d in shown), "</tbody></table></div></body></html>\n",
-    ])  # fmt: skip
+    report = Report(meta)
+    for document in documents:
+        report.add(document)
+    return report.html()

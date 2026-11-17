@@ -39,14 +39,20 @@ def _imported(tmp_path, findings: list[dict], layers=("os_packages",)):
 
 
 def _export(ctx, fmt, **kw):
+    """(summary, text): text is what went to the stream when `to_stdout`, else None."""
     from src.posture.enrich.views import risk_filters
     from src.posture.service import make_filters
 
-    return export_module.export(ctx, "tester@test", fmt, kw.pop("filters", make_filters()), risk_filters(), **kw)
+    filters = kw.pop("filters", make_filters())
+    if kw.pop("to_stdout", False):
+        buffer = io.BytesIO()
+        summary = export_module.export(ctx, "tester@test", fmt, filters, risk_filters(), stream=buffer, **kw)
+        return summary, buffer.getvalue().decode()
+    return export_module.export(ctx, "tester@test", fmt, filters, risk_filters(), **kw), None
 
 
 class TestUntrustedText:
-    @pytest.mark.parametrize("start", ["=", "+", "-", "@", "\t", "\r"])
+    @pytest.mark.parametrize("start", ["=", "+", "-", "@", "\t", "\r", " =", "\n=", "\ufeff=", "\x00@", "\xa0+"])
     def test_a_csv_cell_a_spreadsheet_would_run_gets_an_apostrophe(self, start):
         assert export_module._safe_cell(start + "1+1") == "'" + start + "1+1"
         assert export_module._safe_cell("openssh 1:9.2") == "openssh 1:9.2"
@@ -176,3 +182,62 @@ async def test_mcp_export_writes_a_file_and_returns_no_content(configured_home, 
         data = json.loads((await client.call_tool("posture_export", {"format": "ocsf", "kev_only": False}))[0].text)
     assert data["findings"] == 1 and data["destination"].startswith(str(configured_home / "exports"))
     assert "HYPERLINK" not in json.dumps(data)  # the content stays in the file, away from the model
+
+
+class TestReviewOfE48c080:
+    def test_an_existing_file_is_kept_unless_forced_and_the_ledger_says_so(self, configured_home, tmp_path):
+        ctx = _imported(tmp_path, [vuln(SSH_CVE)])
+        target = tmp_path / "out.csv"
+        target.write_text("keep me")
+        with pytest.raises(PostureError, match="exists: give another name, or --force"):
+            _export(ctx, "csv", target=target)
+        assert target.read_text() == "keep me"
+        summary, _ = _export(ctx, "csv", target=target, force=True)
+        assert summary["replaced"] and target.read_text().startswith("fingerprint,")
+        entry = [e for e in read_entries(ctx.home.ledger_file) if e["action"] == "findings_export"][-1]
+        assert entry["detail"]["replaced"] is True and entry["subject"] == str(target)
+
+    def test_a_directory_or_a_link_is_refused_cleanly(self, configured_home, tmp_path):
+        ctx = _imported(tmp_path, [vuln(SSH_CVE)])
+        (tmp_path / "d").mkdir()
+        with pytest.raises(PostureError, match="is a directory"):
+            _export(ctx, "csv", target=tmp_path / "d")
+        (tmp_path / "link.csv").symlink_to(tmp_path / "elsewhere.csv")
+        with pytest.raises(PostureError, match="symbolic link"):
+            _export(ctx, "csv", target=tmp_path / "link.csv", force=True)
+        assert not (tmp_path / "elsewhere.csv").exists() and not list(tmp_path.glob(".*.part"))
+
+    def test_findings_are_read_and_written_a_batch_at_a_time(self, configured_home, tmp_path, monkeypatch):
+        from src.posture.findings import store as store_module
+
+        many = [vuln({"id": f"CVE-2024-{1000 + i}", "severity": "low"}, package=f"p{i}") for i in range(30)]
+        ctx = _imported(tmp_path, many)
+        seen = []
+        original = store_module.FindingsStore.iter_matching
+
+        def spy(self, tenant, filters, cap, batch=500):
+            return original(self, tenant, filters, cap, batch=7)
+
+        monkeypatch.setattr(store_module.FindingsStore, "iter_matching", spy)
+
+        class Stream(io.BytesIO):
+            def write(self, data):
+                seen.append(len(data))
+                return super().write(data)
+
+        summary = export_module.export(ctx, "t", "ecs", __import__("src.posture.service", fromlist=["x"]).make_filters(),
+                                       __import__("src.posture.enrich.views", fromlist=["x"]).risk_filters(), stream=Stream())  # fmt: skip
+        assert summary["findings"] == 30 and len(seen) == 30  # one write per finding, never one big blob
+
+    def test_output_cut_short_is_ledgered_as_incomplete(self, configured_home, tmp_path):
+        ctx = _imported(tmp_path, [vuln(SSH_CVE), vuln(XZ_CVE, package="xz-utils", version="5.6.0")])
+
+        class Closed(io.BytesIO):
+            def write(self, data):
+                raise BrokenPipeError(32, "Broken pipe")
+
+        with pytest.raises(BrokenPipeError):
+            export_module.export(ctx, "t", "ecs", __import__("src.posture.service", fromlist=["x"]).make_filters(),
+                                 __import__("src.posture.enrich.views", fromlist=["x"]).risk_filters(), stream=Closed())  # fmt: skip
+        entry = [e for e in read_entries(ctx.home.ledger_file) if e["action"] == "findings_export"][-1]
+        assert entry["detail"]["complete"] is False and entry["subject"] == "stdout"

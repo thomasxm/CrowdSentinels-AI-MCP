@@ -548,17 +548,23 @@ class FindingsStore:
                 raise FindingsError(f"fingerprint prefix {prefix} is ambiguous; give more characters")
             return to_ecs(rows[0], self._sources(db, rows[0]["fingerprint"]))
 
-    def matching(self, tenant: str, filters: Filters, cap: int) -> tuple[list[dict[str, Any]], bool]:
-        """Every finding `filters` select (no paging), most severe first, at most `cap`;
-        (documents, whether more matched)."""
+    def count_matching(self, tenant: str, filters: Filters) -> int:
+        where, params = filters.where(tenant)
+        with self._reader() as db:  # nosemgrep - Filters.where: fixed clauses, every value a parameter
+            return int(db.execute(f"SELECT count(*) FROM findings f WHERE {where}", params).fetchone()[0])  # noqa: S608
+
+    def iter_matching(self, tenant: str, filters: Filters, cap: int, batch: int = 500) -> Iterator[dict[str, Any]]:
+        """Every finding `filters` select (no paging), most severe first, at most `cap`, read a
+        batch at a time: an export of many findings never holds them all."""
         where, params = filters.where(tenant)
         with self._reader() as db:
-            rows = db.execute(  # nosemgrep - Filters.where: fixed clauses, every value a parameter
+            cursor = db.execute(  # nosemgrep - Filters.where: fixed clauses, every value a parameter
                 f"SELECT f.* FROM findings f WHERE {where} "  # noqa: S608
                 "ORDER BY f.severity_rank DESC, f.last_seen DESC, f.fingerprint LIMIT ?",
-                [*params, cap + 1],
-            ).fetchall()
-            return [to_ecs(row, self._sources(db, row["fingerprint"])) for row in rows[:cap]], len(rows) > cap
+                [*params, cap],
+            )
+            while rows := cursor.fetchmany(batch):
+                yield from (to_ecs(row, self._sources(db, row["fingerprint"])) for row in rows)
 
     def documents(self, tenant: str) -> list[dict[str, Any]]:
         """Every finding of `tenant` as its ECS document, in fingerprint order (the store export)."""

@@ -689,6 +689,7 @@ def _executor_summary(data: dict[str, Any]) -> str:
 
 def _export_summary(data: dict[str, Any]) -> str:
     more = "; more matched than one export holds: narrow the filters" if data["truncated"] else ""
+    more += "; an existing file was replaced" if data.get("replaced") else ""
     return (f"Exported {data['findings']} finding(s) as {data['format']} to {data['destination']} "
             f"({data['bytes']} bytes, sha256 {data['sha256'][:16]}...; filters: {data['filters']}){more}")  # fmt: skip
 

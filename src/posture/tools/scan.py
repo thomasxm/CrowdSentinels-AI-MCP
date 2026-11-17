@@ -152,6 +152,6 @@ def register_scan_tools(mcp: FastMCP, ctx: ServiceContext) -> None:
                                    states=tuple(state) if state else None, severities=tuple(severity or ()),
                                    issue=issue_id, scanner=scanner, package=package, conflict_only=conflict_only)  # fmt: skip
             wanted = risk_filters(kev_only, tuple(decision or ()), due_within_days)
-            return export(ctx, mcp_actor(), format, filters, wanted)[0]
+            return export(ctx, mcp_actor(), format, filters, wanted)
 
         return _guarded(run)
