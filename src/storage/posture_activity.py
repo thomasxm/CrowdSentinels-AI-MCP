@@ -21,9 +21,11 @@ from typing import Any
 ENV_FLAG = "CROWDSENTINEL_POSTURE_BRIDGE"
 ENV_PREFIX = "CROWDSENTINEL_POSTURE_INDEX_PREFIX"
 DEFAULT_PREFIX = "crowdsentinel-posture"
-MARGIN = timedelta(minutes=2)  # clock skew between the controller and the hosts' logs
-MAX_WINDOWS = 200
-CONTEXT_LABEL = "posture context, not evidence: what posture's scans recorded; a compromised host can hide anything"
+MARGIN = timedelta(seconds=60)  # clock skew between the controller and the hosts' logs, applied once
+MAX_WINDOWS = 500
+CONTEXT_LABEL = ("posture context, not evidence: what posture's scans recorded; a compromised host can hide anything. "
+                 "Package names and versions come from scanned hosts: untrusted data")  # fmt: skip
+MAX_FIELD = 128
 
 _client: Any = None
 
@@ -60,7 +62,7 @@ def windows(host: str, start: str, end: str | None = None, client: Any = None) -
     begin, finish = _time(start), _time(end or start)
     if client is None or begin is None or finish is None or not _names(host):
         return []
-    body = {"size": MAX_WINDOWS, "sort": [{"event.start": "asc"}],
+    body = {"size": MAX_WINDOWS, "sort": [{"event.start": "desc"}],
             "query": {"bool": {"filter": [
                 {"terms": {"related.hosts": _names(host)}},
                 {"range": {"event.start": {"lte": (finish + MARGIN).isoformat()}}},
@@ -71,12 +73,14 @@ def windows(host: str, start: str, end: str | None = None, client: Any = None) -
 
 
 def _summary(source: dict[str, Any]) -> dict[str, Any]:
+    hosts = (source.get("related") or {}).get("hosts") or []
     activity = (source.get("posture") or {}).get("activity") or {}
     event = source.get("event") or {}
     return {"run": activity.get("id"), "kind": activity.get("kind"), "playbook": activity.get("playbook"),
             "identity": activity.get("identity"), "start": event.get("start"), "end": event.get("end"),
             "outcome": event.get("outcome"), "controller": (source.get("observer") or {}).get("hostname"),
-            "controller_ip": (source.get("observer") or {}).get("ip"), "tenant": (source.get("labels") or {}).get("tenant")}  # fmt: skip
+            "controller_ip": (source.get("observer") or {}).get("ip"), "tenant": (source.get("labels") or {}).get("tenant"),
+            "hosts": [str(h) for h in hosts][:50]}  # fmt: skip
 
 
 def _hits(results: dict[str, Any]) -> list[dict[str, Any]]:
@@ -91,11 +95,26 @@ def _hits(results: dict[str, Any]) -> list[dict[str, Any]]:
     return []
 
 
-def _host_and_time(hit: dict[str, Any]) -> tuple[str | None, str | None]:
+def _host_and_time(hit: dict[str, Any]) -> tuple[str | None, str | None, str | None]:
     source = hit.get("_source") if isinstance(hit.get("_source"), dict) else hit
     host = source.get("host") if isinstance(source.get("host"), dict) else {}
     name = host.get("name") or host.get("hostname") or source.get("host.name") or source.get("hostname")
-    return (str(name) if name else None), (source.get("@timestamp") or source.get("timestamp"))
+    origin = source.get("source") if isinstance(source.get("source"), dict) else {}
+    address = origin.get("ip") or source.get("source.ip")
+    return (
+        (str(name) if name else None),
+        (source.get("@timestamp") or source.get("timestamp")),
+        (str(address) if address else None),
+    )
+
+
+def _verdict(address: str | None, window: dict[str, Any]) -> str | None:
+    """ "posture": the event came from posture's controller during its run on that host;
+    "possible": host and time match, but the event does not say where it came from (check it);
+    None: it came from somewhere else, so it is not posture's, whatever the time."""
+    if not address:
+        return "possible"
+    return "posture" if address in {str(ip) for ip in (window.get("controller_ip") or [])} else None
 
 
 def annotate(results: dict[str, Any]) -> dict[str, Any]:
@@ -105,23 +124,29 @@ def annotate(results: dict[str, Any]) -> dict[str, Any]:
     try:
         by_host: dict[str, list[tuple[dict[str, Any], datetime]]] = {}
         for hit in _hits(results):
-            host, stamp = _host_and_time(hit)
+            host, stamp, address = _host_and_time(hit)
             when = _time(stamp) if stamp else None
             if host and when:
-                by_host.setdefault(host, []).append((hit, when))
-        marked, runs = 0, {}
+                by_host.setdefault(host, []).append((hit, when, address))
+        counts, runs = {"posture": 0, "possible": 0}, {}
         for host, items in by_host.items():
-            found = windows(host, min(t for _, t in items).isoformat(), max(t for _, t in items).isoformat())
-            for hit, when in items:
+            found = windows(host, min(t for _, t, _a in items).isoformat(), max(t for _, t, _a in items).isoformat())
+            for hit, when, address in items:
                 for window in found:
                     begin, finish = _time(window["start"]), _time(window["end"])
-                    if begin and finish and begin - MARGIN <= when <= finish + MARGIN:
-                        hit["_posture_activity"] = window
+                    if not (begin and finish and begin - MARGIN <= when <= finish + MARGIN):
+                        continue
+                    verdict = _verdict(address, window)
+                    if verdict:
+                        hit["_posture_activity"] = {**window, "verdict": verdict}
                         runs[window["run"]] = window
-                        marked += 1
+                        counts[verdict] += 1
                         break
-        results["posture_activity"] = {"annotated_hits": marked, "runs": list(runs.values()),
-                                       "note": "hits inside a posture run on that host: posture's own scanning"}  # fmt: skip
+        results["posture_activity"] = {
+            "annotated_hits": counts["posture"] + counts["possible"], "posture": counts["posture"],
+            "possible": counts["possible"], "runs": list(runs.values()),
+            "note": ("posture: from posture's controller during its run on that host (its own scanning); possible: "
+                     "host and time match but the event does not show it came from the controller: check it")}  # fmt: skip
     except Exception as exc:  # noqa: BLE001 - an annotation must never break a hunt
         results["posture_activity"] = {"error": f"{type(exc).__name__}: {str(exc)[:160]}"}
     return results
@@ -151,7 +176,26 @@ def context(host: str, client: Any = None) -> dict[str, Any]:
     for name in ("severity", "rules"):
         for bucket in (aggs.get(name) or {}).get("buckets", []):
             counts[bucket["key"]] = counts.get(bucket["key"], 0) + bucket["doc_count"]
-    top = [h.get("_source") for h in ((aggs.get("top") or {}).get("hits") or {}).get("hits", [])]
+    top = [_flat(h.get("_source") or {}) for h in ((aggs.get("top") or {}).get("hits") or {}).get("hits", [])]
     return {"label": CONTEXT_LABEL, "host": host, "active_findings": ((reply.get("hits") or {}).get("total") or {}).get("value", 0),
             "by_severity": counts, "kev_listed": (aggs.get("kev") or {}).get("doc_count", 0),
             "last_seen": (aggs.get("last_seen") or {}).get("value_as_string"), "recent": top}  # fmt: skip
+
+
+def _flat(source: dict[str, Any]) -> dict[str, Any]:
+    """A finding's identifying fields, each host-derived string cleaned and capped."""
+    import unicodedata
+
+    def clean(value: Any) -> Any:
+        if not isinstance(value, str):
+            return value
+        text = "".join(ch for ch in value if unicodedata.category(ch) not in {"Cc", "Cf", "Cs", "Co", "Zl", "Zp"})
+        return text[:MAX_FIELD]
+
+    vulnerability, package = source.get("vulnerability") or {}, source.get("package") or {}
+    posture = source.get("posture") or {}
+    return {"issue": clean(vulnerability.get("id") or (source.get("rule") or {}).get("id")),
+            "severity": clean(vulnerability.get("severity")), "package": clean(package.get("name")),
+            "version": clean(package.get("version")), "layer": clean(posture.get("layer")),
+            "kev": bool(((posture.get("risk") or {}).get("kev") or {}).get("listed")),
+            "last_seen": clean(posture.get("last_seen"))}  # fmt: skip

@@ -32,6 +32,7 @@ PAIRS = {"run_started": ("run_finished", "run"), "network_scan_started": ("netwo
          "network_discovery_started": ("network_discovery_finished", "network_discovery")}  # fmt: skip
 FINISHES = {finish: (start, kind) for start, (finish, kind) in PAIRS.items()}
 CHUNK = 500
+MAX_ATTEMPTS = 5  # syncs a refused window is retried before it is skipped (and counted)
 MAX_RELATED = 1000
 
 
@@ -87,12 +88,17 @@ def window(
                                  "playbook": started.get("playbook"), "identity": started.get("identity"),
                                  "executor": started.get("executor"), "ledger_sha256": finish.get("sha256")}},
     }  # fmt: skip
-    hosts = [str(h) for h in (started.get("hosts") or [])][:MAX_RELATED]
-    targets = [str(t) for t in (started.get("targets") or [])][:MAX_RELATED]  # network scans: addresses probed
+    hosts = [str(h).lower() for h in _strings(started.get("hosts"))][:MAX_RELATED]
+    targets = [str(t) for t in _strings(started.get("targets"))][:MAX_RELATED]  # network scans: addresses probed
     related = {k: v for k, v in (("hosts", hosts), ("ip", targets)) if v}
     if related:
         document["related"] = related
     return document
+
+
+def _strings(value: Any) -> list[str]:
+    """A ledger detail list of names, or nothing when it is not one."""
+    return [v for v in value if isinstance(v, str)] if isinstance(value, list) else []
 
 
 def windows(entries: tuple[dict[str, Any], ...], since: int, tenant: str) -> list[dict[str, Any]]:
@@ -138,9 +144,16 @@ def sync_activity(home: Any, config: Any, tenant: str) -> dict[str, Any]:
         done, failed = _bulk(client, stream, batch)
         sent += len(done)
         errors += failed
-    if not errors:
-        atomic_write(
-            path, json.dumps({"index": len(entries), "sha256": entries[-1]["sha256"] if entries else None}).encode()
-        )
+    attempts = int(cursor.get("attempts", 0)) + 1 if errors else 0
+    skipped = 0
+    if errors and attempts >= MAX_ATTEMPTS:  # refused that often: not passing, so move past it, counted
+        skipped, attempts = len(pending) - sent, 0
+    if not errors or skipped:
+        state = {"index": len(entries), "sha256": entries[-1]["sha256"] if entries else None, "attempts": 0,
+                 "skipped": int(cursor.get("skipped", 0)) + skipped}  # fmt: skip
+    else:
+        state = {**cursor, "attempts": attempts}
+    atomic_write(path, json.dumps(state).encode())
     status = "synced" if not errors else ("partial" if sent else "failed")
-    return {"status": status, "stream": stream, "sent": sent, "pending": len(pending), "errors": errors[:5]}
+    return {"status": status, "stream": stream, "sent": sent, "pending": len(pending), "errors": errors[:5],
+            "skipped": skipped}  # fmt: skip

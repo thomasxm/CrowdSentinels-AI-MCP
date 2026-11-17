@@ -153,3 +153,21 @@ def test_cli_and_mcp(configured_home, tmp_path):
     result = asyncio.run(mcp())
     assert result["listed"]["handoffs"][0]["selector"] == "handoff:INV-2026-0042"
     assert len(result["answered"]["hosts"]) == 3
+
+
+def test_a_short_name_never_selects_several_hosts(configured_home):
+    from types import SimpleNamespace
+
+    from src.posture.handoff import matched
+    from src.shared.handoff_schema import HandoffHost
+
+    host = lambda name, address: SimpleNamespace(name=name, host_id=name, fqdn=name, connect_name=None,  # noqa: E731
+                                                 addresses=(address,), resolved_addresses=())  # fmt: skip
+    inventory = [
+        host("web.a.example", "192.0.2.1"),
+        host("web.b.example", "192.0.2.2"),
+        host("db.a.example", "192.0.2.3"),
+    ]
+    assert matched(HandoffHost(name="web"), inventory) == []  # ambiguous: not both
+    assert [h.name for h in matched(HandoffHost(name="db"), inventory)] == ["db.a.example"]  # the only one
+    assert [h.name for h in matched(HandoffHost(fqdn="web.b.example"), inventory)] == ["web.b.example"]

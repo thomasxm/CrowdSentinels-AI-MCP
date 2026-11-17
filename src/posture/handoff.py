@@ -114,10 +114,30 @@ def list_handoffs(ctx: Any) -> dict[str, Any]:
     return {"handoffs": rows}
 
 
+def _exact(named: Any, host: Any) -> bool:
+    from src.posture.holds import _identifiers, _split
+
+    if named.id and named.id.lower() == host.host_id.lower():
+        return True
+    names, addresses = _split((named.name, named.fqdn, *named.addresses))
+    known_names, known_addresses = _identifiers(host)
+    return bool(names & known_names or addresses & known_addresses)
+
+
+def matched(named: Any, hosts: Any) -> list[Any]:
+    """The inventory hosts a named host is: exact matches (id, name, FQDN, address); else the one
+    host whose short name matches. Never several by short name: `web` must not select every web*."""
+    exact = [h for h in hosts if _exact(named, h)]
+    if exact:
+        return exact
+    loose = [h for h in hosts if identifies(named, h)]
+    return loose if len(loose) == 1 else []
+
+
 def members(home: Any, investigation_id: str, hosts: Any) -> frozenset[str]:
     """The inventory host names the handoff names (for the `handoff:` selector)."""
     handoff = load(home, investigation_id)
-    return frozenset(h.name for h in hosts if any(identifies(named, h) for named in handoff.hosts))
+    return frozenset(h.name for named in handoff.hosts for h in matched(named, hosts))
 
 
 def _findings(ctx: Any, tenant: str, host: Any, handoff: Handoff) -> dict[str, Any]:
@@ -167,10 +187,12 @@ def report(ctx: Any, investigation_id: str, actor: str, target: Path | None = No
     refused = {r.host.name: list(r.reasons) for r in selection.result.refused}
     rows = []
     for named in handoff.hosts:
-        matched = [h for h in selection.hosts if identifies(named, h)]
+        found = matched(named, selection.hosts)
         row: dict[str, Any] = {"as_named": named.model_dump(exclude={"reason"}), "reason": named.reason,
-                               "matched": [], "known_to_posture": bool(matched)}  # fmt: skip
-        for host in matched:
+                               "matched": [], "known_to_posture": bool(found)}  # fmt: skip
+        if not found and sum(1 for h in selection.hosts if identifies(named, h)) > 1:
+            row["ambiguous"] = "its short name matches several inventory hosts: name it fully"
+        for host in found:
             entry: dict[str, Any] = {"host": host.name, "host_id": host.host_id, "in_scope": host.name in admitted,
                                      "refused": refused.get(host.name, [])}  # fmt: skip
             entry.update(_findings(ctx, tenant, host, handoff))

@@ -22,11 +22,11 @@ File format (JSON, UTF-8):
 from __future__ import annotations
 
 import re
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import AwareDatetime, Field, field_validator, model_validator
+from pydantic import AfterValidator, AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from src.shared.holds_schema import _INVESTIGATION_ID, HeldHost, Text, _Strict
+from src.shared.holds_schema import _INVESTIGATION_ID, HeldHost, Text, _clean, _Strict
 
 HANDOFF_VERSION = 1
 MAX_HOSTS = 1000
@@ -97,3 +97,64 @@ class Handoff(_Strict):
         if len(set(keys)) != len(keys):
             raise ValueError("a host is listed twice")
         return self
+
+
+# -- posture -> IR: the report on a handoff (src/posture/handoff.py writes it, IR reads it) ----------
+# Read leniently (posture may add fields) but typed: a value of the wrong shape is refused, and
+# every string that came from a scanned host is untrusted data.
+
+MAX_TEXT = 256
+
+
+class _Lenient(BaseModel):
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+
+ShortText = Annotated[str, AfterValidator(_clean), Field(max_length=MAX_TEXT)]
+
+
+class ReportMatch(_Lenient):
+    host: ShortText
+    in_scope: bool = False
+    refused: tuple[ShortText, ...] = Field(default=(), max_length=50)
+    active: int = Field(default=0, ge=0)
+    integrity_leads: int = Field(default=0, ge=0)
+    hinted_cves: dict[str, tuple[dict[str, Any], ...]] = Field(default_factory=dict, max_length=MAX_HINTS)
+    packages: dict[ShortText, tuple[ShortText, ...] | None] = Field(default_factory=dict, max_length=MAX_HINTS)
+
+    @field_validator("hinted_cves")
+    @classmethod
+    def _cve_keys(cls, value: dict[str, Any]) -> dict[str, Any]:
+        bad = [k for k in value if not CVE.fullmatch(k)]
+        if bad:
+            raise ValueError(f"not a CVE id: {bad[0][:40]!r}")
+        return value
+
+
+class ReportHost(_Lenient):
+    as_named: HeldHost
+    reason: Text = Field(default="", max_length=1000)
+    known_to_posture: bool = False
+    matched: tuple[ReportMatch, ...] = Field(default=(), max_length=50)
+
+
+class HandoffReport(_Lenient):
+    report_version: Literal[1]
+    label: str
+    investigation_id: str
+    generated_at: AwareDatetime
+    hosts: tuple[ReportHost, ...] = Field(default=(), max_length=MAX_HOSTS)
+
+    @field_validator("label")
+    @classmethod
+    def _labelled(cls, value: str) -> str:
+        if not value.startswith("posture context, not evidence"):
+            raise ValueError("a posture handoff report is labelled as posture context, not evidence")
+        return value
+
+    @field_validator("investigation_id")
+    @classmethod
+    def _investigation(cls, value: str) -> str:
+        if not _INVESTIGATION_ID.fullmatch(value):
+            raise ValueError("investigation_id must be a plain identifier (letters, digits, . _ : -)")
+        return value

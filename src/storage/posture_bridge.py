@@ -12,16 +12,18 @@ contract and the report file are the whole interface.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
-import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from src.shared.handoff_schema import Handoff
+from src.shared.handoff_schema import Handoff, HandoffReport
+from src.shared.handoff_schema import ReportHost as HandoffReportHost
 
 MAX_REPORT_BYTES = 16 << 20
+MAX_FIELD = 128
 REPORT_LABEL = "posture context, not evidence"
 
 
@@ -70,47 +72,48 @@ def export_handoff(manager: Any, hosts: list[dict[str, Any]], *, investigation_i
             "next": f"on the posture controller: crowdsentinel posture handoff import {path.name}"}  # fmt: skip
 
 
-def _host_line(row: dict[str, Any]) -> str:
-    named = (
-        row["as_named"].get("name") or row["as_named"].get("fqdn") or ",".join(row["as_named"].get("addresses") or [])
-    )
-    if not row.get("matched"):
-        return f"{named}: not in posture's inventory"
+def _quoted(value: object) -> str:
+    """A host-derived value as quoted data, never as text the reader takes for instructions."""
+    return json.dumps(str(value)[:MAX_FIELD], ensure_ascii=True)
+
+
+def _host_line(row: HandoffReportHost) -> str:
+    named = row.as_named.name or row.as_named.fqdn or ",".join(row.as_named.addresses)
+    if not row.matched:
+        return f"host {_quoted(named)}: not in posture's inventory"
     parts = []
-    for m in row["matched"]:
-        cves = sorted(c for c, found in (m.get("hinted_cves") or {}).items() if found)
-        packages = sorted(f"{n} {v[0]}" for n, v in (m.get("packages") or {}).items() if v)
-        scope = "in scope" if m.get("in_scope") else "not admitted by posture's scope"
-        parts.append(f"{m.get('host')} ({scope}): {m.get('active', 0)} active findings; hinted CVEs present: "
-                     f"{', '.join(cves) or 'none'}; hinted packages: {', '.join(packages) or 'none'}; "
-                     f"integrity leads: {m.get('integrity_leads', 0)}")  # fmt: skip
-    return f"{named}: " + " | ".join(parts)
+    for m in row.matched:
+        cves = sorted(c for c, found in m.hinted_cves.items() if found)
+        packages = sorted(f"{_quoted(n)} {_quoted(v[0])}" for n, v in m.packages.items() if v)
+        scope = "in scope" if m.in_scope else "not admitted by posture's scope"
+        parts.append(f"{_quoted(m.host)} ({scope}): {m.active} active findings; hinted CVEs present: "
+                     f"{', '.join(cves) or 'none'}; hinted packages installed (name, version): "
+                     f"{', '.join(packages) or 'none'}; integrity leads: {m.integrity_leads}")  # fmt: skip
+    return f"host {_quoted(named)}: " + " | ".join(parts)
 
 
 def import_report(manager: Any, source: Path, keep_dir: Path) -> dict[str, Any]:
-    """Read posture's handoff report into its investigation: a note per host, labelled as context."""
-    raw = source.read_bytes()
-    if len(raw) > MAX_REPORT_BYTES:
+    """Read posture's handoff report into its investigation: a note per host, labelled as context,
+    every host-derived value quoted. The same report imported twice is refused."""
+    size = source.stat().st_size
+    if size > MAX_REPORT_BYTES:
         raise BridgeError(f"{source}: larger than {MAX_REPORT_BYTES} bytes")
+    raw = source.read_bytes()[: MAX_REPORT_BYTES + 1]
     try:
-        report = json.loads(raw)
+        report = HandoffReport.model_validate_json(raw)
     except ValueError as exc:
-        raise BridgeError(f"{source}: not JSON ({exc})") from None
-    if (
-        not isinstance(report, dict)
-        or report.get("report_version") != 1
-        or not str(report.get("label", "")).startswith(REPORT_LABEL)
-    ):
-        raise BridgeError(f"{source}: not a posture handoff report (report_version 1, labelled as posture context)")
-    identifier = str(report.get("investigation_id", ""))
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", identifier):
-        raise BridgeError(f"{source}: no valid investigation_id")
+        raise BridgeError(f"{source}: not a posture handoff report ({str(exc).splitlines()[0][:200]})") from None
+    identifier = report.investigation_id
     if manager._get_investigation(identifier) is None:
         raise BridgeError(f"{source}: investigation {identifier} is not in this IR store")
-    rows = [r for r in report.get("hosts", []) if isinstance(r, dict) and isinstance(r.get("as_named"), dict)]
-    kept = keep_dir / "reports" / f"{identifier}-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')}.json"
-    _private_write(kept, raw)
-    for row in rows:
-        manager.add_analyst_note(f"[{REPORT_LABEL}] {_host_line(row)}"[:2000], identifier)
-    return {"investigation_id": identifier, "hosts": len(rows), "kept": str(kept),
-            "generated_at": report.get("generated_at"), "notes_added": len(rows)}  # fmt: skip
+    digest = hashlib.sha256(raw).hexdigest()
+    kept = keep_dir / "reports" / f"{identifier}-{digest[:16]}.json"
+    try:
+        _private_write(kept, raw)
+    except FileExistsError:
+        raise BridgeError(f"{source}: this report was already imported ({kept})") from None
+    for row in report.hosts:
+        manager.add_analyst_note(f"[{REPORT_LABEL}; quoted values come from scanned hosts] {_host_line(row)}"[:2000],
+                                 identifier)  # fmt: skip
+    return {"investigation_id": identifier, "hosts": len(report.hosts), "kept": str(kept),
+            "generated_at": report.generated_at.isoformat(), "notes_added": len(report.hosts)}  # fmt: skip
