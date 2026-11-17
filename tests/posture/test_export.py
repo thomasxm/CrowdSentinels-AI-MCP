@@ -241,3 +241,44 @@ class TestReviewOfE48c080:
                                  __import__("src.posture.enrich.views", fromlist=["x"]).risk_filters(), stream=Closed())  # fmt: skip
         entry = [e for e in read_entries(ctx.home.ledger_file) if e["action"] == "findings_export"][-1]
         assert entry["detail"]["complete"] is False and entry["subject"] == "stdout"
+
+
+class TestDefectDojo:
+    # DefectDojo's generic JSON parser (dojo/tools/generic/json_parser.py): it refuses a finding
+    # without these, or with any field outside its list. Kept to fields older releases accept too.
+    REQUIRED = {"title", "severity", "description"}
+    LONG_ACCEPTED = REQUIRED | {"date", "cve", "cvssv3_score", "epss_score", "epss_percentile", "mitigation",
+                                "references", "active", "verified", "is_mitigated", "mitigated", "file_path",
+                                "component_name", "component_version", "unique_id_from_tool", "vuln_id_from_tool",
+                                "tags"}  # fmt: skip
+
+    def test_every_finding_is_one_defectdojo_accepts(self, configured_home, tmp_path):
+        rule = {"host_id": "web01", "layer": "config", "rule": {"id": "sshd_root_login", "severity": "unknown"}}
+        ctx = _imported(tmp_path, [vuln(SSH_CVE, title="regreSSHion"), vuln(XZ_CVE, package="xz-utils"), rule],
+                        layers=("os_packages", "config"))  # fmt: skip
+        summary, text = _export(ctx, "defectdojo", to_stdout=True)
+        data = json.loads(text)
+        assert data["name"] == "CrowdSentinel posture" and len(data["findings"]) == summary["findings"] == 3
+        for found in data["findings"]:
+            assert self.REQUIRED <= set(found) <= self.LONG_ACCEPTED, set(found) - self.LONG_ACCEPTED
+            assert found["severity"] in {"Critical", "High", "Medium", "Low", "Info"}
+        by_issue = {f["vuln_id_from_tool"]: f for f in data["findings"]}
+        assert (
+            by_issue["CVE-2024-3094"]["cve"] == "CVE-2024-3094" and by_issue["CVE-2024-3094"]["severity"] == "Critical"
+        )
+        assert (
+            by_issue["sshd_root_login"]["severity"] == "Info"
+            and "severity-unknown" in by_issue["sshd_root_login"]["tags"]
+        )
+        assert len({f["unique_id_from_tool"] for f in data["findings"]}) == 3  # re-imports update, never duplicate
+
+    def test_empty_and_fixed(self, configured_home, tmp_path):
+        from src.posture.export_dojo import finding
+
+        assert json.loads(export_module.render("defectdojo", [], {"version": "x"}))["findings"] == []
+        fixed = finding(_doc(vulnerability={"id": "CVE-2024-1", "severity": "high"},
+                             posture={"state": "fixed", "fixed_at": "2026-11-02T00:00:00+00:00",
+                                      "risk": {"kev": {"listed": True, "date_added": "2026-01-01"},
+                                               "ssvc": {"decision": "track*"}}}))  # fmt: skip
+        assert fixed["is_mitigated"] and not fixed["active"] and fixed["mitigated"].startswith("2026-11-02")
+        assert {"kev", "ssvc-track-star"} <= set(fixed["tags"]) and "CISA KEV" in fixed["description"]

@@ -138,7 +138,7 @@ def register_scan_tools(mcp: FastMCP, ctx: ServiceContext) -> None:
         or people, and return its path, size, SHA-256 and count (never the content).
         - `format`: `ecs` (ECS JSON lines, as Elasticsearch gets them), `csv` (spreadsheets),
           `ocsf` (OCSF 1.9.0 Vulnerability/Compliance Finding events, JSON lines), or `html` (a
-          self-contained report).
+          self-contained report), or `defectdojo` (Generic Findings Import JSON).
         - Filters are those of `posture_findings_query`: default, the active findings.
         - Every finding carries its risk (KEV, EPSS, SSVC, due date).
         - At most 100000 findings; `truncated` says more matched.

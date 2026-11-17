@@ -357,6 +357,7 @@ Every command takes `-o json|table|summary`.
 | `csv` | one row per finding: host, issue, package, fixed-in version, KEV, EPSS, SSVC, due date, scanners | spreadsheets |
 | `ocsf` | one OCSF 1.9.0 event per line: Vulnerability Finding for CVEs and advisories, Compliance Finding for failed checks | security data lakes |
 | `html` | a self-contained report: counts by severity, state and layer, then the findings table | people |
+| `defectdojo` | DefectDojo's Generic Findings Import JSON: import as scan type "Generic Findings Import". The fingerprint is `unique_id_from_tool`, so a re-import updates findings instead of duplicating them. KEV and SSVC go in as tags. | DefectDojo |
 
 - **Selection:** the same filters as `findings list` choose the findings, for example
   `--severity critical --kev --host web01 --due-within 30`. By default the active findings are

@@ -32,14 +32,15 @@ from typing import Any, BinaryIO
 
 from src.posture.config.loader import load_posture_config
 from src.posture.errors import PostureError
+from src.posture.export_dojo import finding as dojo_finding
 from src.posture.export_html import Report as HtmlReport
 from src.posture.export_ocsf import event as ocsf_event
 from src.posture.findings.store import Filters, FindingsStore
 from src.posture.home import ensure_private_dir
 from src.posture.ledger import append_entry
 
-FORMATS = ("ecs", "csv", "ocsf", "html")
-EXTENSIONS = {"ecs": "ndjson", "csv": "csv", "ocsf": "ndjson", "html": "html"}
+FORMATS = ("ecs", "csv", "ocsf", "html", "defectdojo")
+EXTENSIONS = {"ecs": "ndjson", "csv": "csv", "ocsf": "ndjson", "html": "html", "defectdojo": "json"}
 MAX_FINDINGS = 100_000
 _FORMULA_START = ("=", "+", "-", "@", "\t", "\r")
 CSV_COLUMNS = ("fingerprint", "state", "severity", "layer", "host_name", "host_id", "issue", "title", "package",
@@ -106,8 +107,14 @@ def _write(fmt: str, documents: Iterable[dict[str, Any]], meta: dict[str, Any], 
         report = HtmlReport(meta)
     elif fmt == "csv":
         sink.write(_csv_line(CSV_COLUMNS))
+    elif fmt == "defectdojo":  # one JSON document, written a finding at a time
+        sink.write(json.dumps({"name": "CrowdSentinel posture", "type": "CrowdSentinel posture",
+                               "version": meta.get("version")})[:-1].encode() + b', "findings": [')  # fmt: skip
     for document in documents:
         count += 1
+        if fmt == "defectdojo":
+            sink.write((b",\n" if count > 1 else b"\n") + json.dumps(dojo_finding(document), sort_keys=True).encode())
+            continue
         if fmt == "ecs":
             sink.write(_line(document))
         elif fmt == "ocsf":
@@ -118,6 +125,8 @@ def _write(fmt: str, documents: Iterable[dict[str, Any]], meta: dict[str, Any], 
             report.add(document)
     if report is not None:
         sink.write(report.html().encode("utf-8"))
+    if fmt == "defectdojo":
+        sink.write(b"\n]}\n")
     return count
 
 
