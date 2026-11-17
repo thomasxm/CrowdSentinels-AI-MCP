@@ -149,6 +149,12 @@ def _ledger(home: PostureHome, plan_id: str) -> dict[str, dict[str, Any]]:
     return found
 
 
+ITSM_ONLY = (
+    "remediation.approval_backend is itsm_webhook: plans are approved in their change ticket "
+    "(`posture remediate ticket` / `ticket-sync`)"
+)
+
+
 def _approval_problem(home: PostureHome, plan_id: str, approval: dict, digest: str, policy: Any) -> str | None:
     """Why an approval record does not count, or None."""
     ledger = _ledger(home, plan_id)
@@ -159,7 +165,12 @@ def _approval_problem(home: PostureHome, plan_id: str, approval: dict, digest: s
     approved = ledger.get("plan_approved") or {}
     if approved.get("sha256") != digest or approved.get("expires_at") != approval.get("expires_at"):
         return "the approval does not match the ledger's plan_approved entry"
-    if policy.approver_keys:
+    if getattr(policy, "approval_backend", "local") == "itsm_webhook":  # the ticket, whatever keys exist
+        ticket, opened = _record(home, plan_id, "ticket.json"), ledger.get("plan_ticket_opened") or {}
+        if (approval.get("method") != "itsm" or not ticket or ticket.get("sha256") != digest
+                or (opened.get("ticket"), opened.get("sha256")) != (ticket.get("ticket"), digest)):  # fmt: skip
+            return "the approval did not come from this plan's change ticket"
+    elif policy.approver_keys:
         try:
             signature = _read(_dir(home, plan_id) / "approval.sig")
         except FileNotFoundError:
@@ -167,10 +178,6 @@ def _approval_problem(home: PostureHome, plan_id: str, approval: dict, digest: s
         core = {k: approval.get(k) for k in APPROVAL_FIELDS}
         if approvals.signer_of(policy.approver_keys, signature, canonical(core)) != approval.get("signer"):
             return "the approval signature does not verify against remediation.approver_keys"
-    elif getattr(policy, "approval_backend", "local") == "itsm_webhook":
-        ticket = _record(home, plan_id, "ticket.json")
-        if approval.get("method") != "itsm" or not ticket or ticket.get("sha256") != digest:
-            return "the approval did not come from this plan's change ticket"
     elif approval.get("method") != "terminal":
         return "approval method unknown"
     return None
@@ -241,8 +248,7 @@ def approve(
     """Approve on the CLI. With approver keys, `key_file` signs the approval; without, the caller
     has confirmed at a terminal. With change tickets, the ticket is the authority: refused here."""
     if getattr(policy, "approval_backend", "local") == "itsm_webhook":
-        raise PlanError("remediation.approval_backend is itsm_webhook: plans are approved in their change ticket "
-                        "(`posture remediate ticket` / `ticket-sync`)")  # fmt: skip
+        raise PlanError(ITSM_ONLY)
     if policy.approver_keys and key_file is None:
         approval_core(home, plan_id, sha256, actor, now, policy)  # the plan's own refusals first
         raise PlanError("remediation.approver_keys is set: approve with --key <your approver key>")
@@ -267,6 +273,8 @@ def approve_signed(
 ) -> dict[str, Any]:
     """Record an approval an approver key signed outside posture (src/posture/approval_gate.py)
     over the record `approval_core` fixed when it was requested; the caller verified `signer`."""
+    if getattr(policy, "approval_backend", "local") == "itsm_webhook":
+        raise PlanError(ITSM_ONLY)
     plan_id = str(core.get("plan_id"))
     if set(core) != set(APPROVAL_FIELDS) or core.get("method") != "signature" or not PLAN_ID.fullmatch(plan_id):
         raise PlanError("the signed approval record is not one posture made")

@@ -575,9 +575,10 @@ class FindingsStore:
         that scan could claim complete coverage."""
         with self._reader() as db:
             rows = db.execute(
-                "SELECT layer, scanner, observed_at, complete FROM coverage WHERE tenant = ? AND host_id = ? "
+                "SELECT layer, scanner, observed_at, complete FROM coverage WHERE tenant = ? AND (host_id = ? OR "
+                "host_id IN (SELECT DISTINCT host_id FROM findings WHERE tenant = ? AND host_name = ? COLLATE NOCASE)) "
                 "ORDER BY layer, scanner",
-                (tenant, host.lower()),
+                (tenant, host.lower(), tenant, host),
             ).fetchall()
             return [{"layer": r["layer"], "scanner": r["scanner"], "observed_at": r["observed_at"],
                      "complete": bool(r["complete"])} for r in rows]  # fmt: skip

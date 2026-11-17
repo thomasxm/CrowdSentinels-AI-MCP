@@ -215,8 +215,7 @@ def _cmd_approve(args: argparse.Namespace) -> int:
 
         commands = _commands()
         if commands._policy(ctx).approval_backend == "itsm_webhook":  # before asking anyone to confirm
-            raise plans.PlanError("remediation.approval_backend is itsm_webhook: plans are approved in their change "
-                                  "ticket (`posture remediate ticket` / `ticket-sync`)")  # fmt: skip
+            raise plans.PlanError(plans.ITSM_ONLY)
         document, _ = plans.load(ctx.home, args.plan_id)
         if document.get("kind") == "config":  # the approver sees exactly what will run as root
             print(_scripts(document), file=sys.stderr)

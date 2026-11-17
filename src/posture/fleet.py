@@ -40,6 +40,7 @@ CATALOGUE: tuple[tuple[str, str, str, str, str | None], ...] = (
     ("network", "nmap", "controller", "controller package", None),
     ("network", "Nuclei + templates", "controller", "bundled", "nuclei"),
 )  # fmt: skip
+MAX_DOCUMENTS = 5000  # findings one view reads; beyond it the view says it is truncated
 DECISION_RANK = {"act": 3, "attend": 2, "track*": 1, "track": 0}
 
 
@@ -67,7 +68,7 @@ def _active(ctx: Any, filters: Any) -> tuple[list[dict[str, Any]], int, str]:
     documents, truncated = [], False
     total = store.count_matching(config.tenant, filters)
     with Enricher(ctx.home, config, ctx.now()) as enricher:
-        documents = [enricher.enrich(d) for d in store.iter_matching(config.tenant, filters, 5000)]
+        documents = [enricher.enrich(d) for d in store.iter_matching(config.tenant, filters, MAX_DOCUMENTS)]
     return documents, total, config.tenant
 
 
@@ -118,6 +119,7 @@ def exposure(ctx: Any, issue: str | None = None, package: str | None = None) -> 
         entry = hosts.setdefault(name, {"host": name, "host_id": document["host"]["id"], "findings": []})
         entry["findings"].append(_issue(document))
     return {"issue": issue, "package": package, "active_findings": total, "hosts": len(hosts),
+            "truncated": len(documents) < total,  # at most MAX_DOCUMENTS findings are read
             "affected": sorted(hosts.values(), key=lambda h: h["host"])}  # fmt: skip
 
 

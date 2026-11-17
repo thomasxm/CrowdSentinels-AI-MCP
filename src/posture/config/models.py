@@ -295,11 +295,11 @@ class RingPolicy(_Strict):
 class ItsmConfig(_Strict):
     """The organisation's ITSM tool, which approves remediation plans through change tickets
     (src/posture/remediation/itsm.py): its base URL, a bearer token in a private file, and the
-    shared secret it signs its replies with (strongly recommended)."""
+    shared secret it signs every reply with (required: an approval changes hosts as root)."""
 
     url: Annotated[str, AfterValidator(_store_url)]
     token_file: str
-    secret_file: str | None = None
+    secret_file: str
     ca_cert: str | None = None
     timeout_seconds: int = Field(default=20, ge=1, le=120)
 
@@ -321,7 +321,7 @@ class RemediationConfig(_Strict):
     @model_validator(mode="after")
     def _itsm_named(self) -> RemediationConfig:
         if self.approval_backend == "itsm_webhook" and self.itsm is None:
-            raise ValueError("approval_backend itsm_webhook needs remediation.itsm (url, token_file)")
+            raise ValueError("approval_backend itsm_webhook needs remediation.itsm (url, token_file, secret_file)")
         return self
 
     @field_validator("rings")

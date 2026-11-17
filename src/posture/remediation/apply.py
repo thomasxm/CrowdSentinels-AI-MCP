@@ -83,6 +83,11 @@ def _reasons(ctx: ServiceContext, plan_id: str, plan: dict[str, Any], policy: An
     reasons = []
     if state["state"] != "approved":
         reasons.append(f"plan is {state['state']}" + (f" ({state['problem']})" if state["problem"] else ""))
+    elif getattr(policy, "approval_backend", "local") == "itsm_webhook":  # does the ticket still say so?
+        from src.posture.remediation import itsm
+
+        if problem := itsm.recheck(ctx, plan_id, "posture"):
+            reasons.append(problem)
     if not in_window(ctx.now(), policy.windows):
         reasons.append("outside every remediation.windows maintenance window")
     if reason := frozen(ctx.now(), policy.freeze_periods):

@@ -76,6 +76,8 @@ def approval_request(ctx: ServiceContext, plan_id: str, sha256: str, actor: str)
     from src.posture import approval_gate
 
     policy = _policy(ctx)
+    if policy.approval_backend == "itsm_webhook":
+        raise plans.PlanError(plans.ITSM_ONLY)
     if not policy.approver_keys:
         raise plans.PlanError(
             "approval over MCP needs remediation.approver_keys (a person's signing key): without one, a "

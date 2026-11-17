@@ -175,3 +175,119 @@ def test_an_itsm_approval_without_its_ticket_reads_as_tampered(lab):
     (plans._dir(ctx.home, PLAN_ID) / "ticket.json").unlink()  # an approval record no ticket backs
     status = plans.status(ctx.home, PLAN_ID, ctx.now(), load_posture_config(ctx.home).config.remediation)
     assert status["state"] == "tampered" and "change ticket" in status["problem"]
+
+
+def _policy(ctx):
+    from src.posture.config.loader import load_posture_config
+
+    return load_posture_config(ctx.home).config.remediation
+
+
+def _gate_reasons(ctx):
+    """Why the apply gate refuses now (the scope file only needs to exist here)."""
+    from src.posture.remediation.apply import _reasons
+
+    if not ctx.home.scope_file.exists():
+        ctx.home.scope_file.write_text("placeholder\n")
+    plan, _ = plans.load(ctx.home, PLAN_ID)
+    return _reasons(
+        ctx, PLAN_ID, {**plan, "scope_sha256": "not-this-test"}, _policy(ctx)
+    )  # the scope is not tested here
+
+
+def _approved(ctx, fake, digest):
+    ticket = itsm.open_ticket(ctx, PLAN_ID, digest, "alice")["ticket"]
+    fake.decide(ticket, "approved")
+    assert itsm.sync(ctx, PLAN_ID, "alice")["state"] == "approved"
+    return ticket
+
+
+def test_approver_keys_never_bypass_the_ticket(lab, tmp_path, write_yaml):
+    from tests.posture.test_remediation_plan import _keypair
+
+    from src.posture.config.models import ApproverKey
+    from src.posture.remediation import commands
+
+    ctx, fake, digest = lab
+    key, public = _keypair(tmp_path, "alice@corp")
+    local = _policy(ctx).model_copy(update={"approval_backend": "local", "itsm": None,
+                                            "approver_keys": (ApproverKey(identity="alice@corp", key=public),)})  # fmt: skip
+    plans.approve(ctx.home, PLAN_ID, digest, "alice", ctx.now(), local, key)  # signed while the backend was local
+    itsm_with_keys = _policy(ctx).model_copy(update={"approver_keys": local.approver_keys})
+    status = plans.status(ctx.home, PLAN_ID, ctx.now(), itsm_with_keys)
+    assert status["state"] == "tampered" and "change ticket" in status["problem"]
+    with pytest.raises(plans.PlanError, match="change ticket"):
+        plans.approve_signed(ctx.home, {}, b"sig", "alice@corp", "alice", ctx.now(), itsm_with_keys)
+    with pytest.raises(plans.PlanError, match="change ticket"):
+        commands.approval_request(ctx, PLAN_ID, digest, "alice")
+
+
+def test_a_ticket_withdrawn_after_sync_stops_the_apply_and_rejects_the_plan(lab):
+    ctx, fake, digest = lab
+    ticket = _approved(ctx, fake, digest)
+    assert not [r for r in _gate_reasons(ctx) if "ticket" in r]
+    fake.decide(ticket, "rejected", comment="change freeze declared")
+    reasons = _gate_reasons(ctx)
+    assert any("withdrawn" in r and "change freeze declared" in r for r in reasons), reasons
+    assert plans.status(ctx.home, PLAN_ID, ctx.now(), _policy(ctx))["state"] == "rejected"
+
+
+def test_sync_records_a_withdrawal_and_a_reopened_ticket_blocks(lab):
+    ctx, fake, digest = lab
+    ticket = _approved(ctx, fake, digest)
+    fake.changes[ticket]["state"] = "pending"  # the change manager re-opened it
+    assert any("pending again" in r for r in _gate_reasons(ctx))
+    fake.decide(ticket, "rejected")
+    assert itsm.sync(ctx, PLAN_ID, "alice")["state"] == "rejected"
+
+
+def test_an_unreachable_itsm_blocks_an_approved_plan(lab):
+    ctx, fake, digest = lab
+    _approved(ctx, fake, digest)
+    fake.server.shutdown()
+    fake.server.server_close()
+    assert any("could not be confirmed" in r for r in _gate_reasons(ctx))
+
+
+def test_a_swapped_ticket_record_is_refused(lab):
+    ctx, fake, digest = lab
+    ticket = itsm.open_ticket(ctx, PLAN_ID, digest, "alice")["ticket"]
+    path = plans._dir(ctx.home, PLAN_ID) / "ticket.json"
+    record = json.loads(path.read_text())
+    path.chmod(0o600)
+    path.write_text(json.dumps({**record, "ticket": "CHG0000099"}))
+    with pytest.raises(itsm.ItsmError, match="does not match the ledger"):
+        itsm.sync(ctx, PLAN_ID, "alice")
+    path.unlink()
+    path.symlink_to(tmp := path.with_name("elsewhere.json"))
+    tmp.write_text(json.dumps({**record, "ticket": ticket}))
+    with pytest.raises(itsm.ItsmError, match="not one posture wrote"):
+        itsm.sync(ctx, PLAN_ID, "alice")
+
+
+def test_itsm_text_loses_control_characters(lab):
+    ctx, fake, digest = lab
+    ticket = itsm.open_ticket(ctx, PLAN_ID, digest, "alice")["ticket"]
+    fake.decide(ticket, "approved", decided_by="change.manager\x1b[2J@corp‮")
+    assert itsm.sync(ctx, PLAN_ID, "alice")["approver"] == "itsm:change.manager[2J@corp"
+
+
+def test_one_ticket_per_plan_when_two_open_at_once(lab):
+    ctx, fake, digest = lab
+    results = []
+    threads = [threading.Thread(target=lambda: results.append(itsm.open_ticket(ctx, PLAN_ID, digest, "alice")))
+               for _ in range(4)]  # fmt: skip
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert len(fake.changes) == 1 and {r["ticket"] for r in results} == {"CHG0000001"}
+
+
+def test_the_shared_secret_is_required():
+    from pydantic import ValidationError
+
+    from src.posture.config.models import ItsmConfig
+
+    with pytest.raises(ValidationError, match="secret_file"):
+        ItsmConfig(url="https://itsm.example.org/api", token_file="/x/token")

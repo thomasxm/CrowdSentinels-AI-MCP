@@ -610,7 +610,7 @@ remediation:
   itsm:
     url: https://itsm.example.org/api/posture   # https (http only to loopback)
     token_file: ~/.crowdsentinel/posture/secrets/itsm.token     # bearer token, mode 600
-    secret_file: ~/.crowdsentinel/posture/secrets/itsm.secret   # replies must be HMAC-signed with it
+    secret_file: ~/.crowdsentinel/posture/secrets/itsm.secret   # required: replies must be HMAC-signed with it
 ```
 
 ```sh
@@ -636,9 +636,15 @@ A plan is approved only when:
 - the decision is "approved", has a decider, and was made after the ticket opened and not in the
   future.
 
-The approval then lasts `approval_ttl_hours`. A rejection rejects the plan. With this backend,
-`remediate approve` is refused: the ticket is the authority. A stored approval that no ticket
-backs reads as tampered.
+The approval then lasts `approval_ttl_hours`. A rejection rejects the plan.
+
+With this backend the ticket is the only authority:
+- `remediate approve`, and approval over MCP with an approver key, are refused (approver keys
+  still guard the other gated actions);
+- a stored approval that no ticket backs reads as tampered;
+- the apply, and each later ring of a rollout, ask the ITSM again. If the ticket no longer says
+  approved, or the ITSM cannot be reached, nothing is changed. A ticket withdrawn after approval
+  (state `rejected`) rejects the plan, with the ITSM's comment as the reason.
 
 MCP: `remediate_ticket` and `remediate_ticket_sync`.
 
