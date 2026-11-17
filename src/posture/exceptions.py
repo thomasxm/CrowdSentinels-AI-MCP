@@ -402,9 +402,15 @@ def enforce(ctx: Any, actor: str = "posture", *, force: bool = True) -> dict[str
 
 def rule_rows(rules: list[dict[str, Any]]) -> list[tuple]:
     """Rules as the store keeps them, in a fixed order: what `enforce` compares."""
-    return sorted((r["exception_id"], r["kind"], r["until"], r.get("fingerprint"), r.get("issue_id"),
-                   (r.get("host") or None) and str(r["host"]).lower(), r.get("package_name"), r.get("package_type"),
-                   r.get("package_version")) for r in rules)  # fmt: skip
+    rows = [(r["exception_id"], r["kind"], r["until"], r.get("fingerprint"), r.get("issue_id"),
+             (r.get("host") or None) and str(r["host"]).lower(), r.get("package_name"), r.get("package_type"),
+             r.get("package_version")) for r in rules]  # fmt: skip
+    return sorted(rows, key=none_safe)
+
+
+def none_safe(row: tuple) -> tuple:
+    """A sort key for rows mixing None and text in a column: None sorts first, never compared to text."""
+    return tuple((value is not None, "" if value is None else str(value)) for value in row)
 
 
 def _record_expiries(ctx: Any, actor: str) -> None:

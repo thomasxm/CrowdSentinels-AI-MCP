@@ -30,7 +30,7 @@ def _description(document: dict[str, Any], issue: str, risk: dict[str, Any]) -> 
         lines.append(f"**SSVC:** {decision}")
     due = (risk.get("sla") or {}).get("due")
     if due:
-        lines.append(f"**Due (BOD 26-04):** {due}")
+        lines.append(f"**Due ({(risk.get('sla') or {}).get('policy') or 'SLA'}):** {due}")
     text = (posture.get("untrusted") or {}).get("description")
     if text:
         lines += ["", text]  # scanner database text: DefectDojo renders it as escaped Markdown

@@ -680,6 +680,8 @@ def findings_import(
     if fmt != "locksmith" and (domain is not None or complete or observed_at is not None):
         raise FindingsError("domain, complete and observed_at: only for the locksmith format")
     content = _read_batch(source)
+    if fmt == "batch":
+        _refuse_reserved_scanner(content, source)
     if fmt == "pingcastle":
         from src.posture.scanners import pingcastle
 
@@ -692,6 +694,17 @@ def findings_import(
             content, inventory_ad_domains(ctx), domain=domain or "", complete=complete, observed=observed
         )
     return ingest_batch(ctx, content, str(source), actor)
+
+
+RESERVED_SCANNERS = ("pingcastle", "locksmith", "bloodhound")  # and every `posture-*`: only posture writes them
+
+
+def _refuse_reserved_scanner(content: bytes, source: Path) -> None:
+    """A batch file may not claim to come from posture's own scanners or its report converters:
+    their findings are trusted further (AD guidance names objects from them)."""
+    name = str(parse_batch(content, str(source)).scanner.name or "").lower()
+    if name.startswith("posture-") or name in RESERVED_SCANNERS:
+        raise FindingsError(f"scanner {name!r} is posture's own: import its reports with --format, not as a batch")
 
 
 def ingest_batch(ctx: ServiceContext, content: bytes, source: str, actor: str, *, sync: bool = True) -> dict[str, Any]:

@@ -653,7 +653,9 @@ class FindingsStore:
                 "package_version FROM exception_rules WHERE tenant = ?",
                 (tenant,),
             ).fetchall()
-            return sorted(tuple(row) for row in rows)
+            from src.posture.exceptions import none_safe
+
+            return sorted((tuple(row) for row in rows), key=none_safe)
 
     def exception_counts(self, tenant: str) -> dict[str, int]:
         with self._reader() as db:

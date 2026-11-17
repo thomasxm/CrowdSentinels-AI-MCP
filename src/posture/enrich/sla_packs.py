@@ -26,6 +26,14 @@ from typing import Any
 PCI_POLICY, CUSTOM_POLICY = "pci-dss-4", "custom"
 
 
+def _day(value: Any) -> date | None:
+    """A feed's date, or None when it is not one (a bad feed value never breaks a listing)."""
+    try:
+        return date.fromisoformat(str(value)[:10]) if value else None
+    except ValueError:
+        return None
+
+
 def add_month(start: date) -> date:
     """The same day next month, or that month's last day (Jan 31 -> Feb 28)."""
     year, month = (start.year + 1, 1) if start.month == 12 else (start.year, start.month + 1)
@@ -52,8 +60,9 @@ def custom(settings: Any, severity: str, decision: str | None, kev: dict | None,
             candidates.append((start + timedelta(days=settings.by_decision[decision]), f"SSVC {decision}"))
         if severity in settings.by_severity:
             candidates.append((start + timedelta(days=settings.by_severity[severity]), f"severity {severity}"))
-    if settings.kev_due_date and kev is not None and kev.get("due_date"):
-        candidates.append((date.fromisoformat(str(kev["due_date"])[:10]), "KEV due date"))
+    kev_due = _day(kev.get("due_date")) if settings.kev_due_date and kev is not None else None
+    if kev_due is not None:
+        candidates.append((kev_due, "KEV due date"))
     due, basis = min(candidates) if candidates else (None, "no mapping applies (risk.sla_custom)")
     return {"policy": CUSTOM_POLICY, "timeline": basis, "start": start.isoformat() if start else None,
             "due": due.isoformat() if due else None}  # fmt: skip

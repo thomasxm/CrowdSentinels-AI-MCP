@@ -22,11 +22,15 @@ from src.posture.remediation.ad_guidance import GUIDANCE, quoted
 LOCKSMITH_DOCS = "https://github.com/jakehildreth/Locksmith (Mode 4 writes the fix script for each issue)"
 PINGCASTLE_DOCS = "https://www.pingcastle.com/PingCastleFiles/ad_hc_rules_list.html"
 BLOODHOUND_DOCS = "https://bloodhound.specterops.io/resources/edges/overview"
-_ACL = ("$n = {who}; (Get-Acl ('AD:' + (Get-ADObject -Filter 'Name -eq $n').DistinguishedName)).Access | "
-        "Format-Table IdentityReference, ActiveDirectoryRights, ObjectType")  # fmt: skip
+_ACL = ("$n = {who}; $o = Get-ADObject -Filter 'sAMAccountName -eq $n -or Name -eq $n'; "
+        "(Get-Acl ('AD:' + $o.DistinguishedName)).Access | Format-Table IdentityReference, ActiveDirectoryRights, "
+        "ObjectType")  # fmt: skip
+_DOMAIN_ACL = ("(Get-Acl ('AD:' + (Get-ADDomain).DistinguishedName)).Access | Format-Table IdentityReference, "
+               "ActiveDirectoryRights, ObjectType")  # fmt: skip
 _DCSYNC = ("(Get-Acl ('AD:' + (Get-ADDomain).DistinguishedName)).Access | Where-Object {{ $_.ObjectType -in "
-           "'1131f6aa-9c07-11d1-f79f-00c04fc2dcd2', '1131f6ad-9c07-11d1-f79f-00c04fc2dcd2' }} | "
-           "Format-Table IdentityReference, ActiveDirectoryRights")  # fmt: skip
+           "'1131f6aa-9c07-11d1-f79f-00c04fc2dcd2', '1131f6ad-9c07-11d1-f79f-00c04fc2dcd2', "
+           "'00000000-0000-0000-0000-000000000000' -or $_.ActiveDirectoryRights -match "
+           "'GenericAll|WriteDacl|WriteOwner' }} | Format-Table IdentityReference, ActiveDirectoryRights, ObjectType")  # fmt: skip
 
 # Locksmith's technique -> posture's own rule (the same issue), or a change and an example command
 LOCKSMITH_SAME = {f"locksmith.esc{n}": f"adcs.esc{n}" for n in (1, 2, 3, 4, 9, 15)}
@@ -72,11 +76,15 @@ PINGCASTLE_SAME = {"pingcastle.A-Krbtgt": "ad.krbtgt_password_old", "pingcastle.
 _DOMAIN_COMMANDS = ("ad.machine_account_quota", "ad.laps_absent")  # their commands need no account name
 
 
-def principal(label: str) -> str:
-    """BloodHound's NAME@DOMAIN (users, groups) or FQDN (computers) -> the account name AD expects."""
+def principal(label: str, domain: str) -> str:
+    """BloodHound's NAME@DOMAIN (users, groups) -> NAME; a computer's FQDN in the domain -> HOST$;
+    anything else (the domain itself, an unexpected label) unchanged."""
     if "@" in label:
         return label.split("@", 1)[0]
-    return label.split(".", 1)[0] + "$" if "." in label else label
+    lowered, suffix = label.lower(), "." + domain.lower()
+    if domain and lowered.endswith(suffix) and lowered != domain.lower():
+        return label[: -len(suffix)].split(".", 1)[0] + "$"
+    return label
 
 
 def _own(rule: str, who: str | None, domain: str) -> tuple[str, str | None]:
@@ -90,13 +98,15 @@ def item(finding: dict[str, Any]) -> dict[str, Any] | None:
     """Guidance for one imported finding, or None if it is not from PingCastle, Locksmith or BloodHound."""
     rule = str((finding.get("rule") or {}).get("id") or "")
     source = rule.split(".", 1)[0]
-    if source not in ("pingcastle", "locksmith", "bloodhound"):
-        return None
+    scanners = {str(s.get("scanner")) for s in (finding.get("posture") or {}).get("sources") or []}
+    if source not in ("pingcastle", "locksmith", "bloodhound") or source not in scanners:
+        return None  # only what posture's own importer for that tool filed (a batch cannot claim it)
     domain = str((finding.get("host") or {}).get("id") or "").removeprefix("ad:")
     subject = str((finding.get("package") or {}).get("name") or "")
     if source == "bloodhound":  # "source -> target": the object to fix is the target when the rule names one
-        parts = subject.split(" -> ", 1)
-        who = principal(parts[1] if rule in BLOODHOUND_TARGET and len(parts) == 2 else parts[0]) or None
+        named, _, target = subject.rpartition(" -> ")
+        label = (target if rule in BLOODHOUND_TARGET else named) if named else subject
+        who = principal(label, domain) or None
     else:
         who = subject or None
     same = {**LOCKSMITH_SAME, **BLOODHOUND_SAME, **PINGCASTLE_SAME}.get(rule)
@@ -106,6 +116,8 @@ def item(finding: dict[str, Any]) -> dict[str, Any] | None:
         change, command = GUIDANCE[same][0], None
     elif rule in LOCKSMITH or rule in BLOODHOUND:
         change, template = {**LOCKSMITH, **BLOODHOUND}[rule]
+        if template == _ACL and (who or "").lower() == domain.lower():
+            template = _DOMAIN_ACL  # the domain object itself
         command = template.format(who=quoted(who or domain), domain=quoted(domain)) if template else None
     else:
         change, command = (

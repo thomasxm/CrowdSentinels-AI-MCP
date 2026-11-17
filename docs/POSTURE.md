@@ -641,6 +641,9 @@ Posture does not know when a patch was released. The clock starts at the finding
 sighting, or at its KEV listing when that came first. Scan at least as often as your shortest
 window, so the two stay close.
 
+Under `pci-dss-4` and `custom`, vulnerabilities that are not CVEs (GitHub, OSV or distro advisories)
+get a due date from their severity too; BOD 26-04 is CVE-only.
+
 `findings list --due-within DAYS`, exports and the MCP findings query all use the chosen policy.
 
 ## Exceptions: risk acceptance, VEX and false positives
@@ -845,6 +848,9 @@ it with Claude Code for you (`mcp_clients` in the answers).
   - anything else shows the tool's own text (marked untrusted and cleaned, never a command) and where
     to read the tool's advice.
   Object names in commands are PowerShell single-quoted strings, kept in a variable or a parameter.
+  Only findings filed by posture's own importer for that tool get its guidance. A generic batch
+  (`findings import` without `--format`) may not claim posture's own scanner names (`posture-*`,
+  `pingcastle`, `locksmith`, `bloodhound`).
 
 ## BloodHound CE
 

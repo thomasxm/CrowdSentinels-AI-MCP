@@ -5,7 +5,7 @@ nothing in posture needs Kibana.
 The file holds:
 - data views over `<prefix>-findings-*` and `<prefix>-activity-*`;
 - saved searches: active critical and high findings, findings in CISA's KEV catalogue, findings
-  past their BOD 26-04 due date, and posture's own runs and scans;
+  past their due date (risk.sla_policy), and posture's own runs and scans;
 - a dashboard with them.
 
 Saved searches only (no Lens or visualisation state), so the objects import into any 8.x Kibana
@@ -48,7 +48,7 @@ def objects(prefix: str) -> list[dict[str, Any]]:
                 columns, "@timestamp"),
         _search(f"{prefix}-kev", "Posture: findings in CISA KEV", findings,
                 f"{ACTIVE} and posture.risk.kev.listed:true", columns, "@timestamp"),
-        _search(f"{prefix}-overdue", "Posture: past their BOD 26-04 due date", findings,
+        _search(f"{prefix}-overdue", "Posture: past their due date", findings,
                 f"{ACTIVE} and posture.risk.sla.due < now/d", columns, "posture.risk.sla.due"),
         _search(f"{prefix}-runs", "Posture: its own runs and scans", activity, "*",
                 ["event.action", "related.hosts", "posture.activity.playbook", "event.outcome", "observer.hostname",

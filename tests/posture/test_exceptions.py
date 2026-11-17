@@ -441,3 +441,17 @@ def test_the_ledger_is_read_once_per_change_not_once_per_exception(configured_ho
 def test_a_purl_version_with_control_characters_is_refused():
     assert vex.purl("pkg:deb/debian/openssl@1.0%0A%1B%5B2J%E2%80%AEevil") is None
     assert vex.purl("pkg:rpm/rocky/expat@2.5.0-6.el9_8.7") == ("rpm", "expat", "2.5.0-6.el9_8.7")
+
+
+def test_rules_mixing_missing_and_present_values_sort_without_error():
+    rows = exceptions.rule_rows([
+        {"exception_id": "exc-1", "kind": "not_affected", "until": "u", "issue_id": "CVE-1", "host": None,
+         "package_name": "p", "package_type": "deb", "package_version": None},
+        {"exception_id": "exc-1", "kind": "not_affected", "until": "u", "issue_id": "CVE-1", "host": None,
+         "package_name": "p", "package_type": "deb", "package_version": "1.0"},
+        {"exception_id": "exc-1", "kind": "not_affected", "until": "u", "fingerprint": "a" * 64}])  # fmt: skip
+    assert len(rows) == 3
+    document = {**OPENVEX, "statements": [
+        {"vulnerability": {"name": "CVE-2024-3094"}, "status": "not_affected", "products": [{"@id": "pkg:deb/d/xz-utils"}]},
+        {"vulnerability": {"name": "CVE-2024-3094"}, "status": "not_affected", "products": [{"@id": "pkg:deb/d/xz-utils@5"}]}]}  # fmt: skip
+    assert len(vex.parse(json.dumps(document).encode())["statements"]) == 2

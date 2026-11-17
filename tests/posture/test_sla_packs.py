@@ -77,3 +77,19 @@ def test_the_risk_lines_name_the_policy(installed):  # noqa: F811 - the imported
         risk = enricher.risk(_finding(PLAIN_CVE, "critical"))
     lines = dict(_risk_lines(risk))
     assert lines["due (pci-dss-4)"] == "2026-12-10 (1 month (critical, Req. 6.3.3))"
+
+
+def test_a_non_cve_vulnerability_gets_a_due_date_under_the_packs(installed):  # noqa: F811 - the imported fixture
+    with _enricher(installed[0], sla_policy="pci-dss-4") as enricher:
+        ghsa = enricher.risk(_finding("GHSA-xxxx-yyyy-zzzz", "critical"))
+    assert ghsa["sla"]["due"] == "2026-12-10" and ghsa["epss"] is None
+    with _enricher(installed[0]) as enricher:
+        assert enricher.risk(_finding("GHSA-xxxx-yyyy-zzzz", "critical")) is None, "BOD 26-04 is CVE-only"
+
+
+def test_a_bad_kev_due_date_never_breaks_a_listing():
+    from src.posture.enrich.sla_packs import custom
+
+    settings = CustomSla(by_severity={"high": 30})
+    for bad in ("TBD", "2026-13-01", None, 7):
+        assert custom(settings, "high", None, {"due_date": bad}, date(2026, 11, 10))["due"] == "2026-12-10"

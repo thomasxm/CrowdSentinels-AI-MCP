@@ -160,10 +160,16 @@ class Enricher:
         return sla_packs.custom(self.config.sla_custom, severity, decision.get("decision"), kev, start)
 
     def risk(self, document: dict[str, Any]) -> dict[str, Any] | None:
-        """`posture.risk` for one ECS finding document, or None if it is not about a CVE."""
+        """`posture.risk` for one ECS finding document; for a vulnerability that is not a CVE only
+        the due date of pci-dss-4 or custom; None otherwise."""
         cve = str((document.get("vulnerability") or {}).get("id", ""))
-        if not cve.startswith("CVE-"):
-            return None
+        if not cve.startswith("CVE-"):  # a GHSA, OSV or distro advisory: no KEV, EPSS or SSVC, but a due date
+            sla = self._pack(document, None, {}) if document.get("vulnerability") else None
+            return (
+                {"kev": {"listed": None, "as_of": self.kev_as_of}, "epss": None, "ssvc": {}, "sla": sla}
+                if sla
+                else None
+            )
         host_id = str((document.get("host") or {}).get("id", ""))
         kev, kev_view = self._kev(cve)
         epss = self.reader.lookup("epss", cve)

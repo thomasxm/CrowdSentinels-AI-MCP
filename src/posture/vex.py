@@ -174,9 +174,8 @@ def parse(content: bytes) -> dict[str, Any]:
     except (ValueError, TypeError, AttributeError):
         raise ExceptionError("the VEX document is not JSON in a shape posture reads") from None
     usable = [(cve, package, why) for cve, package, why in found if CVE.fullmatch(cve) and package is not None]
-    statements = sorted(
-        {(cve, package, _text(why, "justification", required=False)[:200]) for cve, package, why in usable}
-    )
+    unique = {(cve, package, _text(why, "justification", required=False)[:200]) for cve, package, why in usable}
+    statements = sorted(unique, key=lambda s: (s[0], s[1][0], s[1][1], s[1][2] is not None, s[1][2] or "", s[2]))
     return {"format": fmt, "author": _text(author, "author", required=False)[:200],
             "id": _text(doc_id, "id", required=False)[:200], "statements": statements, "other": other,
             "skipped": len(found) - len(usable)}  # fmt: skip

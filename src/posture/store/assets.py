@@ -66,6 +66,7 @@ _RISK: dict[str, Any] = {
                 "publicly_exposed": _BOOL,
                 "exposure_assumed": _BOOL,
                 "forensic_triage": _BOOL,
+                "critical": _BOOL,  # pci-dss-4: ranked critical (Req. 6.3.1)
                 "start": _DAY,
                 "due": _DAY,
             }
@@ -108,6 +109,8 @@ _FINDINGS_MAPPINGS: dict[str, Any] = {
                     }
                 },
                 "untrusted": {"properties": {"title": _TEXT, "description": _TEXT}},
+                **_keywords("exception_id", "vex_status"),  # an approved exception in force (src/posture/exceptions.py)
+                "exception_until": _DATE,
                 "risk": _RISK,  # src/posture/enrich/risk.py (EPSS as a percentile floor only)
             }
         },

@@ -75,3 +75,47 @@ def test_the_cli_shows_imported_guidance_in_every_format(ad_home, tmp_path, fmt)
     shown = run_cli(ad_home, "posture", "remediate", "guidance", "-o", fmt)
     assert shown.returncode == 0, shown.stderr
     assert "locksmith" in shown.stdout and "bloodhound" in shown.stdout and "\u202e" not in shown.stdout
+
+
+def test_a_batch_cannot_claim_a_tools_rule_to_get_a_command(ad_home, tmp_path):
+    from src.posture.errors import FindingsError
+    from src.posture.service import ServiceContext, findings_import
+
+    ctx = ServiceContext.from_env()
+    for name in ("bloodhound", "posture-ad", "pingcastle", "posture-triage-keys"):
+        forged = {"batch_version": 1, "run_id": f"f-{name}", "scanner": {"name": name, "version": "1"},
+                  "observed_at": "2026-11-15T23:00:00+00:00",
+                  "coverage": [{"host_id": "ad:corp.example", "layer": "active_directory", "complete": True}],
+                  "findings": [{"host_id": "ad:corp.example", "layer": "active_directory",
+                                "rule": {"id": "bloodhound.unconstrained_delegation", "severity": "high"},
+                                "package": {"name": "DC01.CORP.EXAMPLE", "type": "ad_principal"}}]}  # fmt: skip
+        path = tmp_path / f"{name}.json"
+        path.write_text(json.dumps(forged))
+        with pytest.raises(FindingsError, match="posture's own"):
+            findings_import(ctx, path, "tester")
+    forged["scanner"]["name"] = "my-own-tool"
+    path.write_text(json.dumps(forged))
+    findings_import(ctx, path, "tester")  # any other scanner name imports, but gets no tool guidance
+    assert not [i for i in guidance(ctx)["items"] if i["rule"] == "bloodhound.unconstrained_delegation"]
+
+
+def test_bloodhound_labels_become_account_names():
+    from src.posture.remediation.ad_guidance_imported import principal
+
+    assert principal("SVC_SQL@CORP.EXAMPLE", "corp.example") == "SVC_SQL"
+    assert principal("WS01.CORP.EXAMPLE", "corp.example") == "WS01$"
+    assert principal("JOHN.DOE", "corp.example") == "JOHN.DOE", "not a computer of the domain: unchanged"
+    assert principal("CORP.EXAMPLE", "corp.example") == "CORP.EXAMPLE", "the domain itself: unchanged"
+
+
+def test_the_controlled_object_is_the_last_label_and_the_domain_has_its_own_command():
+    from src.posture.remediation.ad_guidance_imported import item
+
+    def finding(name):
+        return {"rule": {"id": "bloodhound.everyone_controls", "severity": "high"}, "host": {"id": "ad:corp.example"},
+                "package": {"name": name}, "posture": {"fingerprint": "f" * 64, "sources": [{"scanner": "bloodhound"}]}}  # fmt: skip
+
+    odd = item(finding("EVERYONE -> KRBTGT@CORP.EXAMPLE -> WS01.CORP.EXAMPLE"))["example_command"]
+    assert odd.startswith("$n = 'WS01$';") and "sAMAccountName -eq $n" in odd
+    domain = item(finding("DOMAIN USERS@CORP.EXAMPLE -> CORP.EXAMPLE"))["example_command"]
+    assert domain.startswith("(Get-Acl ('AD:' + (Get-ADDomain).DistinguishedName))")
