@@ -78,11 +78,17 @@ class TestAssets:
         with pytest.raises(KeyError):
             _ = Asset("pipeline", "p", {}).api_path  # an unknown kind has no endpoint
 
-    def test_mapping_propagation_without_write_indices_only_puts_the_mapping(self):
+    def test_mapping_propagation_with_no_write_index_sends_nothing(self):
+        from src.posture.store.assets import mapping_propagation
+
+        # new indices take the template; Elasticsearch 8.17 fails a write_index_only update that matches nothing
+        assert mapping_propagation(ElasticsearchStoreConfig(), []) == []
+
+    def test_mapping_propagation_puts_the_mapping_then_reindexes(self):
         from src.posture.store.assets import desired_fields, field_paths, mapping_propagation
 
-        requests = mapping_propagation(ElasticsearchStoreConfig(), [])
-        assert len(requests) == 1
+        requests = mapping_propagation(ElasticsearchStoreConfig(), [".ds-x-000001"])
+        assert len(requests) == 2 and requests[1][0] == "POST" and "_update_by_query" in requests[1][1]
         method, path, body = requests[0]
         assert method == "PUT"
         assert path == f"/{PREFIX}-findings-*/_mapping?write_index_only=true&allow_no_indices=true"
@@ -378,7 +384,7 @@ class TestMappingGaps:
     def _full_properties(self) -> dict[str, Any]:
         from src.posture.store.assets import mapping_propagation
 
-        return mapping_propagation(ElasticsearchStoreConfig(), [])[0][2]["properties"]
+        return mapping_propagation(ElasticsearchStoreConfig(), [".ds-x-000001"])[0][2]["properties"]
 
     def test_no_findings_streams_means_no_gaps(self):
         from src.posture.store.probe import mapping_gaps
