@@ -14,7 +14,7 @@ import os
 import shutil
 from pathlib import Path
 
-from src.posture import ee
+from src.posture import bundle_ee, ee
 from src.posture.config.loader import load_posture_config
 from src.posture.ledger import append_entry, read_entries
 from src.posture.setup.engine import Change, SetupContext, Step, StepError
@@ -59,8 +59,24 @@ class EeImageStep(Step):
         if changes or check.state != "ok":
             reason = "not built" if check.state == "missing" else "not the image setup recorded"
             reference = ee.expected(ctx.active_lock).reference
-            changes.append(Change("build_image", reference, f"{reason}; with {Path(runtime).name}"))
+            if bundle_ee.archive_in(ctx.settings.bundle):
+                changes.append(Change("load_image", reference, f"{reason}; from the bundle, with {Path(runtime).name}"))
+            else:
+                changes.append(Change("build_image", reference, f"{reason}; with {Path(runtime).name}"))
         return tuple(changes)
+
+    def _load(self, ctx: SetupContext, runtime: str, env: dict[str, str], archive: Path) -> ee.BuildContext:
+        """The bundle's image, kept only if its label carries this release's digest."""
+        target = ee.expected(ctx.active_lock)
+        loaded = ctx.run([runtime, "load", "--input", str(archive)], timeout=BUILD_TIMEOUT, env=env)
+        if loaded.returncode != 0:
+            raise StepError(f"{Path(runtime).name} load failed: {(loaded.stderr or loaded.stdout).strip()[-400:]}")
+        label = ee.image_label(ctx.run, runtime, target.reference, self._env(ctx, runtime))
+        if label != target.digest:
+            ctx.run([runtime, "rmi", "--force", target.reference], env=env)  # never left under posture's name
+            raise StepError(f"the bundle's image is not this release's ({target.reference} labelled {label}, "
+                            f"this release wants {target.digest}): removed")  # fmt: skip
+        return target
 
     def _tarballs(self, ctx: SetupContext) -> dict[str, bytes]:
         settings = load_posture_config(ctx.home).config.tool_store
@@ -90,7 +106,8 @@ class EeImageStep(Step):
         if self._check(ctx, runtime).state == "ok":
             return
         env = {**os.environ, **self._env(ctx, runtime)}
-        context = self._build(ctx, runtime, env)
+        archive = bundle_ee.archive_in(ctx.settings.bundle)
+        context = self._load(ctx, runtime, env, archive) if archive else self._build(ctx, runtime, env)
         image = ee.image_id(ctx.run, runtime, context.reference, self._env(ctx, runtime))
         cat = [runtime, "run", "--rm", "--pull=never", "--entrypoint", "cat", context.reference, ee.PACKAGES_FILE]
         packages = ctx.run(cat, env=env)
@@ -103,6 +120,7 @@ class EeImageStep(Step):
                 "digest": context.digest,
                 "image_id": image,
                 "runtime": Path(runtime).name,
+                "source": "bundle" if archive else "build",
                 "apt_packages": [line for line in packages.stdout.splitlines() if line][:20]
                 if packages.returncode == 0
                 else [],

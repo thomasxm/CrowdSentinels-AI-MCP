@@ -89,7 +89,7 @@ the organisation's SSH key:
 
 ```bash
 # On a connected host, from a checkout:
-crowdsentinel posture bundle build --dir posture-bundle      # wheels, scanners, content, collections, data
+crowdsentinel posture bundle build --dir posture-bundle      # wheels, tools, collections, data, EE image
 crowdsentinel posture bundle sign posture-bundle --key ~/.ssh/org_ed25519
 crowdsentinel posture bundle verify posture-bundle --pubkey ~/.ssh/org_ed25519.pub
 
@@ -112,6 +112,12 @@ sh posture-bundle/setup.sh --bundle-pubkey org.pub          # then any `posture 
   is newer than what is installed, with the refresh's own refusals: nothing dated in the future,
   older than the installed data, or a feed much smaller than before. A later bundle brings newer
   data: run its `setup.sh`, or `posture setup --bundle DIR --bundle-pubkey FILE --steps data`.
+- The bundle carries the execution-environment image too, as `ee/image.tar`. It is built fresh on
+  this host with podman or docker, from the collection tarballs the bundle carries; `--no-ee`
+  leaves it out. On an offline controller with podman, setup's image step loads it instead of
+  building it. It keeps the image only when its label carries the digest this posture release
+  computes from its own lockfile; otherwise it removes it and fails. It then records the image in
+  the ledger as it records a build.
 - `SHA256SUMS` lists every file in the bundle, `manifest.json` and `setup.sh` included, and is
   the file that is signed, so the offline host can check the bundle before posture is installed.
 - `setup.sh` repeats those checks itself before it installs anything, on private copies of
@@ -129,9 +135,9 @@ sh posture-bundle/setup.sh --bundle-pubkey org.pub          # then any `posture 
   `posture tools install` runs. Keep the bundle where it is, or point `local_mirror` at a copy.
 - An older signed bundle of the same posture release is still accepted: there is no rollback
   protection. Retire old bundles, or sign with a new key and stop trusting the old one.
-- A bundle does not yet carry the execution-environment image: without podman, playbooks run in
-  posture's own process. Data goes stale like any other copy (`posture data status`). Scans need
-  fresh databases, so bring a new bundle at least as often as the databases' age limit.
+- Without podman on the controller, playbooks run in posture's own process and the image is not
+  loaded. Data goes stale like any other copy (`posture data status`). Scans need fresh databases,
+  so bring a new bundle at least as often as the databases' age limit.
 - From an MCP client: `posture_bundle_build` queues a build under `<posture home>/bundles/<name>`,
   and `posture_bundle_verify` checks one against `remediation.approver_keys`. Signing is a person's
   step, as approving is: there is no signing tool.

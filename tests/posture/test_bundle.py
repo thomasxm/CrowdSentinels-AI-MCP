@@ -64,7 +64,7 @@ def built(configured_home, tmp_path, monkeypatch):
     monkeypatch.setattr(bundle, "_wheels", fake_wheels)
     ctx = ServiceContext.from_env()
     target = tmp_path / "bundle"
-    return bundle.build(ctx, target, "linux-x86_64", HOST_PYTHON, data=False), target, fetched, ctx
+    return bundle.build(ctx, target, "linux-x86_64", HOST_PYTHON, data=False, ee=False), target, fetched, ctx
 
 
 @pytest.fixture
@@ -618,6 +618,11 @@ class TestReviewOf1149ef3:
         monkeypatch.setattr(bundle, "_wheels", lambda root, *a: ((root / "wheels").mkdir(), (root / "wheels" / WHEEL)
                             .write_bytes(b"p"), WHEEL)[-1])  # fmt: skip
         result = bundle.build(
-            ServiceContext.from_env(), tmp_path / "new" / "tree" / "b", "linux-x86_64", HOST_PYTHON, data=False
+            ServiceContext.from_env(),
+            tmp_path / "new" / "tree" / "b",
+            "linux-x86_64",
+            HOST_PYTHON,
+            data=False,
+            ee=False,
         )
         assert (tmp_path / "new" / "tree" / "b" / bundle.SUMS).is_file() and result["files"] > 3

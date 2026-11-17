@@ -82,7 +82,7 @@ def validate(kind: str, request: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(feeds, list) or not set(feeds) <= {"msrc", "vuxml"}:
             raise OperationError("feeds: msrc and/or vuxml (the opt-in feeds)")
         return {"name": name, "platform": platform, "python": python, "data": request.get("data") is not False,
-                "feeds": sorted(set(feeds))}  # fmt: skip
+                "feeds": sorted(set(feeds)), "ee": request.get("ee") is not False}  # fmt: skip
     return {}
 
 
@@ -117,5 +117,5 @@ def run(ctx: ServiceContext, kind: str, request: dict[str, Any], actor: str) -> 
 
         target = bundle.home_bundle(ctx, checked["name"])
         return bundle.build(ctx, target, checked["platform"], checked["python"], data=checked.get("data", True),
-                            feeds=tuple(checked.get("feeds", ())))  # fmt: skip
+                            feeds=tuple(checked.get("feeds", ())), ee=checked.get("ee", True))  # fmt: skip
     return service.findings_sync(ctx, actor, full=checked["full"])

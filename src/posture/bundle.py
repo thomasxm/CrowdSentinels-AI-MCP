@@ -255,9 +255,10 @@ def _sums(root: Path, files: dict[str, dict[str, Any]]) -> str:
 
 
 def build(ctx: Any, output: Path, platform: str = "linux-x86_64", python: str | None = None, *,
-          data: bool = True, feeds: tuple[str, ...] = ()) -> dict[str, Any]:  # fmt: skip
+          data: bool = True, feeds: tuple[str, ...] = (), ee: bool = True) -> dict[str, Any]:  # fmt: skip
     """Build an unsigned bundle into the empty (or new) directory `output`; sign it next. `data`:
-    also fresh vulnerability data (bundle_data); `feeds`: the opt-in feeds (msrc, vuxml) too."""
+    also fresh vulnerability data (bundle_data); `feeds`: the opt-in feeds (msrc, vuxml) too; `ee`:
+    the execution-environment image (bundle_ee), built here with podman or docker."""
     from src.posture.config.loader import load_posture_config
     from src.posture.service import active_lock
     from src.version import __version__
@@ -282,10 +283,13 @@ def build(ctx: Any, output: Path, platform: str = "linux-x86_64", python: str | 
         from src.posture import bundle_data
 
         carried = bundle_data.collect(ctx, root, feeds) if data else None
+        from src.posture import bundle_ee
+
+        image = bundle_ee.collect(ctx, root) if ee else None
         (root / SETUP).write_text(SETUP_SCRIPT.format(namespace=NAMESPACE, python=python, wheel=wheel))
         files = _listing(root, sources)
         manifest = {"bundle_version": BUNDLE_VERSION, "posture_version": __version__, "posture_wheel": wheel,
-                    "platform": platform, "python": python, "data": carried,
+                    "platform": platform, "python": python, "data": carried, "ee": image,
                     "created": datetime.now(timezone.utc).isoformat(timespec="seconds"), "files": files}  # fmt: skip
         (root / MANIFEST).write_text(json.dumps(manifest, indent=1, sort_keys=True) + "\n")
         (root / SUMS).write_text(_sums(root, files))

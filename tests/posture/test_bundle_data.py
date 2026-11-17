@@ -223,7 +223,7 @@ def test_a_build_carries_the_data_it_collected(configured_home, tmp_path, monkey
     monkeypatch.setattr(bundle, "_wheels", lambda root, *a: ((root / "wheels").mkdir(), (root / "wheels" / WHEEL)
                         .write_bytes(b"p"), WHEEL)[-1])  # fmt: skip
     target = tmp_path / "b"
-    bundle.build(ServiceContext.from_env(), target, "linux-x86_64", HOST_PYTHON, feeds=("msrc",))
+    bundle.build(ServiceContext.from_env(), target, "linux-x86_64", HOST_PYTHON, feeds=("msrc",), ee=False)
     manifest = json.loads((target / "manifest.json").read_text())
     assert manifest["data"]["databases"]["trivy"] and manifest["data"]["opt_in"] == ["msrc"]
     listed = bundle._parse_sums((target / "SHA256SUMS").read_bytes())
