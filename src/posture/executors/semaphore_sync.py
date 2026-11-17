@@ -36,10 +36,11 @@ def _wanted(settings: Any, project: int, ids: dict[str, int]) -> list[tuple[str,
     """(endpoint, name, body, fields compared) for every object posture owns, in creation order."""
     found = [
         ("repositories", REPOSITORY, {"name": REPOSITORY, "project_id": project, "git_url": settings.repository_path,
-                                      "git_branch": "", "ssh_key_id": ids["none"]}, ("git_url", "ssh_key_id")),
+                                      "git_branch": "", "ssh_key_id": ids["none"], "monorepo": False},
+         ("git_url", "git_branch", "ssh_key_id", "monorepo")),
         ("environment", ENVIRONMENT, {"name": ENVIRONMENT, "project_id": project, "json": "{}",
-                                      "env": json.dumps({"ANSIBLE_STDOUT_CALLBACK": RESULT_CALLBACK}), "secrets": []},
-         ("env", "json", "secrets")),
+                                      "env": json.dumps({"ANSIBLE_STDOUT_CALLBACK": RESULT_CALLBACK}), "secrets": [],
+                                      "password": ""}, ("env", "json", "secrets", "password")),
         ("inventory", PLACEHOLDER, {"name": PLACEHOLDER, "project_id": project, "type": "static-yaml",
                                     "inventory": json.dumps({"all": {"hosts": {}}}), "ssh_key_id": ids["ssh"],
                                     "become_key_id": ids["none"]}, ("inventory", "type", "ssh_key_id", "become_key_id")),
@@ -52,13 +53,15 @@ def _template(project: int, playbook: str, ids: dict[str, int]) -> dict[str, Any
             "inventory_id": ids["inventory"], "repository_id": ids["repositories"], "environment_id": ids["environment"],
             "app": "ansible", "type": "", "arguments": "[]", "allow_override_args_in_task": False,
             "task_params": {"allow_override_inventory": True, "allow_override_limit": True},
-            "survey_vars": [], "vaults": [],
+            "survey_vars": [], "vaults": [], "git_branch": "", "working_directory": "", "autorun": False,
+            "build_template_id": None, "start_version": "",
             "environment_ids": [ids["environment"]]}  # fmt: skip  # v2.20: this list wins over environment_id
 
 
 TEMPLATE_FIELDS = ("playbook", "inventory_id", "repository_id", "environment_id", "arguments",
                    "allow_override_args_in_task", "task_params", "survey_vars", "vaults", "environment_ids",
-                   "app")  # fmt: skip
+                   "app", "type", "git_branch", "working_directory", "autorun", "build_template_id",
+                   "start_version")  # fmt: skip
 
 
 def _ensure(api: Client, project: int, kind: str, name: str, body: dict[str, Any], fields: tuple[str, ...],
@@ -86,6 +89,8 @@ def _ensure(api: Client, project: int, kind: str, name: str, body: dict[str, Any
 def _differs(current: Any, wanted: Any) -> bool:
     if isinstance(wanted, bool):  # Semaphore leaves a false flag out (null)
         return bool(current) != wanted
+    if wanted in ("", None):  # unset: Semaphore reports "", null, or leaves it out
+        return bool(current)
     if isinstance(wanted, list) and not wanted:  # an empty list, or left out
         return bool(current)
     if isinstance(wanted, dict):  # exactly these keys set: an extra override is drift too

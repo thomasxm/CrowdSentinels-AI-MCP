@@ -333,7 +333,23 @@ def test_the_cli_status_in_every_format(fake, configured_home, monkeypatch):
 class TestReviewOf1da57d4:
     """Drift is refused at run time; a task is never left running unwatched; small things."""
 
-    @pytest.mark.parametrize("change", ["extra-vars", "override-args", "survey", "repository", "placeholder-key"])
+    @pytest.mark.parametrize(
+        "change",
+        [
+            "extra-vars",
+            "override-args",
+            "survey",
+            "repository",
+            "placeholder-key",
+            "repo-branch",
+            "monorepo",
+            "template-branch",
+            "build-type",
+            "autorun",
+            "working-dir",
+            "env-password",
+        ],
+    )
     def test_a_project_changed_since_the_sync_is_never_run(self, fake, tmp_path, change):
         _synced(fake)
         if change == "extra-vars":  # environment extra vars beat the inventory's group vars
@@ -346,9 +362,20 @@ class TestReviewOf1da57d4:
                 template["survey_vars"] = [{"name": "ansible_ssh_args", "type": ""}]
         elif change == "repository":
             fake.objects["repositories"][0]["git_url"] = "https://example.invalid/other.git"
-        else:
+        elif change == "placeholder-key":
             fake.objects["keys"].append({"id": 55, "name": "other", "type": "ssh"})
             fake.objects["inventory"][0]["ssh_key_id"] = 55
+        elif change in ("repo-branch", "monorepo"):  # review of 03e19ec: another branch's playbooks
+            fake.objects["repositories"][0].update(
+                {"git_branch": "evil"} if change == "repo-branch" else {"monorepo": True}
+            )
+        elif change == "env-password":
+            fake.objects["environment"][0]["password"] = "vault-pass"
+        else:
+            field, value = {"template-branch": ("git_branch", "evil"), "build-type": ("type", "build"),
+                            "autorun": ("autorun", True), "working-dir": ("working_directory", "../x")}[change]  # fmt: skip
+            for template in fake.objects["templates"]:
+                template[field] = value
         with pytest.raises(SemaphoreError, match="not as posture's sync left it"):
             semaphore.run_playbook(
                 _request(), _home(tmp_path, {"10.0.0.1": KEY, "10.0.0.2": KEY}), fake.settings, _hosts()

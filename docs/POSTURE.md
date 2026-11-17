@@ -181,7 +181,9 @@ crowdsentinel posture executor status        # ready? (read-only; MCP: posture_e
   the template's overrides, surveys, vaults and environments, the environment's extra vars, the
   repository, and the keys. If anything differs, the run is refused; review the change in
   Semaphore, then sync again. A project administrator can still change things between that check
-  and the task, so trust the project's administrators as you trust the controller's.
+  and the task, and environment secrets cannot be read back through Semaphore's API, so a secret
+  added to posture's environment goes unseen. Trust the project's administrators as you trust the
+  controller's.
 - Each run gets its own inventory, deleted afterwards. It holds exactly the admitted hosts, each
   pinned to its address, with only non-secret connection settings (user, port, interpreter,
   become, shell). Posture's own settings sit at group level, where nothing in that inventory can
