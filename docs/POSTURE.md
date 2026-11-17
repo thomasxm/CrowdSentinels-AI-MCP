@@ -440,6 +440,40 @@ moves it to the end of the ledger, and the ledger records what was skipped.
 
 MCP: `posture_webhooks_status`, `posture_webhooks_deliver` and `posture_webhook_test`.
 
+## Exercise triage
+
+In a cyber exercise, assume the hosts are already compromised and look first at what an attacker
+changes first. The `triage` layer reads it in seconds per host, read-only, as the scan identity:
+
+```sh
+crowdsentinel posture scan all --layer triage --layer integrity   # first
+crowdsentinel posture scan all --layer os_packages --layer config  # then the full layers
+```
+
+| What | Finding | Layer |
+|---|---|---|
+| An account other than root with user id 0 | `triage.uid0_account` (critical) | integrity (IR lead) |
+| A key that may log in to a user id 0 account (one finding per key) | `triage.root_ssh_key` | integrity |
+| A sudo rule giving everything without a password to anyone but root | `triage.sudo_nopasswd_all` | integrity |
+| A cron line that downloads and runs code, or runs from /tmp, /var/tmp, /dev/shm | `triage.cron_fetch_and_run`, `triage.cron_temp_path` | integrity |
+| A file capability with root powers (setuid, sys_admin, dac_override, ...) | `triage.risky_capability` | integrity |
+| Every other authorized key, member of sudo/wheel/admin/docker/lxd/disk, listening socket | `triage.ssh_key`, `triage.admin_group_member`, `triage.listening` | triage |
+| sshd allowing root logins, password logins or empty passwords | `triage.sshd_*` | hardening |
+
+Because everything that is there now is a finding, anything new shows as `new` on the next scan,
+and a webhook reports it.
+
+Each check is its own scanner (`posture-triage-accounts`, `-keys`, `-sudo`, `-cron`, `-caps`,
+`-sockets`, `-sshd`). One the scan identity cannot read leaves the others complete: a removed cron
+job is marked fixed even when root's home and the sudoers files are not readable. The usual
+unprivileged scan identity cannot read those, and the host is reported partial, naming what was
+not read. A file that could not be read gives no findings: posture never assumes sshd's defaults
+for a configuration it did not see.
+
+File contents arrive behind a header carrying a marker posture chose for that run, so a file
+cannot pass itself off as another. Listening sockets are read from the kernel's `/proc/net`
+tables, so no extra tool is needed. File capabilities need `getcap`, and its absence is reported.
+
 ## Several teams on one controller
 
 For exercises and shared controllers, each team (tenant) works in its own posture home, under

@@ -247,6 +247,7 @@ def _register_scan(commands: Any, output_parent: argparse.ArgumentParser) -> Non
             "lynis",
             "ad",
             "bloodhound",
+            "triage",
         ],
         help="os_packages (CVEs), integrity (integrity and hardening checks) and/or config (OpenSCAP benchmark"
         " with the host's own SCAP Security Guide content; on Windows hosts HardeningKitty's Microsoft security"

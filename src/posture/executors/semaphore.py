@@ -36,7 +36,8 @@ from typing import Any
 from src.posture.errors import ExecutorError
 
 SUPPORTED = frozenset({"check_access_posix.yml", "check_access_freebsd.yml", "collect_systemd.yml",
-                       "collect_integrity.yml", "collect_health.yml", "collect_freebsd_os.yml"})  # fmt: skip
+                       "collect_integrity.yml", "collect_health.yml", "collect_freebsd_os.yml",
+                       "collect_triage.yml"})  # fmt: skip
 TEMPLATE_PREFIX = "posture "
 NONE_KEY = "posture-none"  # a key of type none (sync creates it): no become password unless one is configured
 RESULT_CALLBACK = "ansible.posix.jsonl"
