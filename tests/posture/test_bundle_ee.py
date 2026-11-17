@@ -126,6 +126,7 @@ class TestCollect:
             ctx, root, run=fake.run, which=lambda n: "/usr/bin/docker" if n == "docker" else None
         )
         assert (root / "ee" / "image.tar").read_bytes() == b"image archive"
+        assert (root / "ee" / "image.tar").stat().st_mode & 0o777 == 0o644  # readable like the other files
         assert result["digest"] == ee.expected(lock).digest and result["built_with"] == "docker"
         build = next(argv for argv, _ in fake.calls if argv[1] == "build")
         assert build[:3] == ["/usr/bin/docker", "build", "--no-cache"]
