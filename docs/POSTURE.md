@@ -112,7 +112,9 @@ sh posture-bundle/setup.sh --bundle-pubkey org.pub          # then any `posture 
   interpreter that is not the bundle's Python. Only then does it create a virtual environment
   (`POSTURE_VENV`, default `~/.local/share/crowdsentinel-posture/venv`; `POSTURE_PYTHON` names the
   interpreter) and install wheels only, each by its hash and with no package index, posture's own
-  included. Last, it runs `posture setup --bundle DIR --bundle-pubkey FILE`.
+  included. An existing environment must be a directory only you can write to, and is emptied
+  first. Python and pip run isolated from the current directory and from `PYTHON*`/`PIP_*`
+  variables. Last, it runs `posture setup --bundle DIR --bundle-pubkey FILE`.
 - `setup --bundle` verifies the bundle again before any step runs, and refuses a bundle built for
   another posture release, platform or Python. It installs the Python environment by the hashes in
   posture's own installed lockfile. It sets `tool_store.local_mirror` to the bundle's `mirror/`, so
