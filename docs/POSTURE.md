@@ -645,6 +645,10 @@ With this backend the ticket is the only authority:
 - the apply, and each later ring of a rollout, ask the ITSM again. If the ticket no longer says
   approved, or the ITSM cannot be reached, nothing is changed. A ticket withdrawn after approval
   (state `rejected`) rejects the plan, with the ITSM's comment as the reason.
+- the ticket is asked again between batches too, so an ITSM outage in the middle of an apply
+  stops it there (the safe direction); the hosts already changed are listed, and the rest
+  need a new plan;
+- a rollback plan is approved in its own ticket, like any plan.
 
 MCP: `remediate_ticket` and `remediate_ticket_sync`.
 

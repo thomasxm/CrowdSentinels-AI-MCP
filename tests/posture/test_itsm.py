@@ -291,3 +291,13 @@ def test_the_shared_secret_is_required():
 
     with pytest.raises(ValidationError, match="secret_file"):
         ItsmConfig(url="https://itsm.example.org/api", token_file="/x/token")
+
+
+def test_a_ticket_named_like_a_withdrawal_is_not_one(lab):
+    ctx, fake, digest = lab
+    ticket = _approved(ctx, fake, digest)
+    fake.changes[ticket]["state"] = "pending"
+    path = plans._dir(ctx.home, PLAN_ID) / "ticket.json"
+    assert "withdrawn" not in path.read_text()
+    result = itsm.sync(ctx, PLAN_ID, "alice")
+    assert result["state"] == "approved" and result["changed"] is False and "pending again" in result["problem"]

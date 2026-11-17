@@ -165,8 +165,15 @@ class _Locked:
         self.path = folder / "ticket.lock"
 
     def __enter__(self) -> None:
-        self.fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-        fcntl.flock(self.fd, fcntl.LOCK_EX)
+        try:
+            self.fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        except OSError as exc:
+            raise ItsmError(f"{self.path}: {exc.strerror}: not opening a ticket") from None
+        try:
+            fcntl.flock(self.fd, fcntl.LOCK_EX)
+        except OSError:
+            os.close(self.fd)
+            raise
 
     def __exit__(self, *_exc: Any) -> None:
         fcntl.flock(self.fd, fcntl.LOCK_UN)
@@ -220,8 +227,8 @@ def sync(ctx: Any, plan_id: str, actor: str) -> dict[str, Any]:
         raise ItsmError(f"no change ticket for {plan_id}: `posture remediate ticket {plan_id} --sha256 ...`")
     current = plans.status(ctx.home, plan_id, now, policy)
     if current["state"] == "approved":  # still approved in the ticket? a withdrawal rejects the plan
-        problem = recheck(ctx, plan_id, actor)
-        state = "rejected" if problem and "withdrawn" in problem else current["state"]
+        problem, withdrawn = _recheck(ctx, plan_id, actor)
+        state = "rejected" if withdrawn else current["state"]
         return {"plan_id": plan_id, "ticket": record["ticket"], "state": state, "changed": state != current["state"],
                 **({"problem": problem} if problem else {})}  # fmt: skip
     if current["state"] != "pending_approval":
@@ -275,16 +282,21 @@ def _checked(reply: dict[str, Any], record: dict[str, Any], now: datetime) -> st
 def recheck(ctx: Any, plan_id: str, actor: str) -> str | None:
     """Before an apply or a ring: does the ticket still approve exactly this plan? None if so,
     else why not. An ITSM that cannot be reached is a no. A withdrawal rejects the plan."""
+    return _recheck(ctx, plan_id, actor)[0]
+
+
+def _recheck(ctx: Any, plan_id: str, actor: str) -> tuple[str | None, bool]:
+    """(why the ticket no longer approves the plan, or None; whether it was withdrawn)."""
     policy, now = _policy(ctx), ctx.now()
     try:
         record = ticket_record(ctx.home, plan_id)
         if record is None:
-            return "no change ticket for this plan"
+            return "no change ticket for this plan", False
         reply = _decision(policy, record)
     except PostureError as exc:
-        return f"the change ticket could not be confirmed ({exc})"
+        return f"the change ticket could not be confirmed ({exc})", False
     if reply["state"] == "approved":
-        return None
+        return None, False
     if reply["state"] == "rejected":
         who = _text(reply.get("decided_by"), 200) or "the ITSM"
         reason = f"withdrawn in change {record['ticket']} by {who}: {_text(reply.get('comment'), 300)}"
@@ -292,8 +304,8 @@ def recheck(ctx: Any, plan_id: str, actor: str) -> str | None:
             plans.reject(ctx.home, plan_id, reason, actor, now, policy)
         except plans.PlanError:
             pass  # already rejected
-        return f"change ticket {record['ticket']} {reason}"
-    return f"change ticket {record['ticket']} is {reply['state']} again, not approved"
+        return f"change ticket {record['ticket']} {reason}", True
+    return f"change ticket {record['ticket']} is {reply['state']} again, not approved", False
 
 
 def sync_all(ctx: Any, actor: str) -> dict[str, Any]:
