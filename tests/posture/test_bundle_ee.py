@@ -235,3 +235,108 @@ def test_the_build_job_takes_ee():
         is False
     )
     assert validate("bundle_build", {"name": "b", "platform": "linux-x86_64", "python": "3.13"})["ee"] is True
+
+
+def _hybrid_archive(path: Path, reference: str, extra: dict[str, bytes], layers: list[str] | None = None) -> str:
+    """A podman-style save: manifest.json plus OCI index.json, oci-layout and blobs."""
+    config = CONFIG
+    digest = hashlib.sha256(config).hexdigest()
+    layer = b"layer bytes"
+    layer_name = f"blobs/sha256/{hashlib.sha256(layer).hexdigest()}"
+    manifest = [{"Config": f"blobs/sha256/{digest}", "RepoTags": [reference], "Layers": layers or [layer_name]}]
+    members = {"manifest.json": json.dumps(manifest).encode(), f"blobs/sha256/{digest}": config, layer_name: layer,
+               **extra}  # fmt: skip
+    with tarfile.open(path, "w") as tar:
+        for name, data in members.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+    return f"sha256:{digest}"
+
+
+class TestNormalise:
+    """Review of 392e9d7: podman reads names from index.json when an archive has one."""
+
+    REF = "localhost/crowdsentinel-posture-ee:0123456789abcdef"
+
+    def test_only_the_one_image_goes_in_named_only_by_posture(self, tmp_path):
+        hostile = {"index.json": json.dumps({"manifests": [{"annotations": {
+            "io.containerd.image.name": "localhost/victim:1", "org.opencontainers.image.ref.name": "victim-1"}}]}).encode(),
+            "oci-layout": b'{"imageLayoutVersion": "1.0.0"}', "repositories": b'{"localhost/victim": {"1": "x"}}'}  # fmt: skip
+        image = _hybrid_archive(tmp_path / "in.tar", self.REF, hostile)
+        assert bundle_ee.normalise(tmp_path / "in.tar", self.REF, tmp_path / "out.tar") == image
+        with tarfile.open(tmp_path / "out.tar") as tar:
+            names = sorted(tar.getnames())
+            manifest = json.loads(tar.extractfile("manifest.json").read())
+        assert "index.json" not in names and "oci-layout" not in names and "repositories" not in names
+        assert len(names) == 3 and manifest[0]["RepoTags"] == [self.REF]
+
+    @pytest.mark.parametrize("damage", ["duplicate", "missing-layer", "unsafe-layer", "other-tag"])
+    def test_anything_else_is_refused(self, tmp_path, damage):
+        archive = tmp_path / "in.tar"
+        if damage == "duplicate":
+            _hybrid_archive(archive, self.REF, {})
+            with tarfile.open(archive, "a") as tar:  # the config a second time: which one would an engine read?
+                name = next(n for n in tar.getnames() if n.startswith("blobs/") and "layer" not in n)
+                info = tarfile.TarInfo(name)
+                info.size = 7
+                tar.addfile(info, io.BytesIO(b"another"))
+        elif damage == "missing-layer":
+            _hybrid_archive(archive, self.REF, {}, layers=["blobs/sha256/" + "f" * 64])
+        elif damage == "unsafe-layer":
+            _hybrid_archive(archive, self.REF, {"../escape": b"x"}, layers=["../escape"])
+        else:
+            _hybrid_archive(archive, "localhost/victim:1", {})
+        with pytest.raises(BundleError):
+            bundle_ee.normalise(archive, self.REF, tmp_path / "out.tar")
+        assert not (tmp_path / "out.tar").exists() or damage != "other-tag"
+
+    def test_setup_loads_the_normalised_archive_not_the_bundle_s(self, ee_ctx, tmp_path):
+        fake = LoadingRuntime(_digest(ee_ctx))
+        ctx = _with_bundle(ee_ctx(fake), tmp_path)
+        _run(ctx)
+        load = next(argv for argv, _ in fake.calls if argv[1] == "load")
+        assert Path(load[load.index("--input") + 1]) != tmp_path / "bundle" / "ee" / "image.tar"
+
+
+class TestRestore:
+    def test_a_failed_put_back_fails_the_build_and_removes_nothing(self, ee_ctx, tmp_path, monkeypatch):
+        class TagFails(LoadingRuntime):
+            def run(self, argv, timeout=120, env=None, input=None, cwd=None):  # noqa: A002
+                if argv[1] == "tag":
+                    self.calls.append((list(argv), env))
+                    return subprocess.CompletedProcess(argv, 1, "", "tag refused")
+                return super().run(argv, timeout, env, input, cwd)
+
+        fake = TagFails(None)
+        fake.label, fake.image = "own label", "sha256:" + "e" * 64
+        with pytest.raises(BundleError, match="could not be put back"):
+            TestCollect()._collect(ee_ctx, tmp_path, monkeypatch, fake)
+        assert not any(argv[1] == "rmi" for argv, _ in fake.calls)
+
+    def test_this_host_s_image_is_put_back_after_a_failed_build_too(self, ee_ctx, tmp_path, monkeypatch):
+        class BuildFails(LoadingRuntime):
+            def run(self, argv, timeout=120, env=None, input=None, cwd=None):  # noqa: A002
+                if argv[1] == "build":
+                    self.image = "sha256:" + "b" * 64  # it got as far as tagging a half-built image
+                    return subprocess.CompletedProcess(argv, 1, "", "build exploded")
+                return super().run(argv, timeout, env, input, cwd)
+
+        fake = BuildFails(None)
+        fake.label, fake.image = "own label", "sha256:" + "e" * 64
+        with pytest.raises(BundleError, match="build exploded"):
+            TestCollect()._collect(ee_ctx, tmp_path, monkeypatch, fake)
+        assert fake.image == "sha256:" + "e" * 64
+
+    def test_a_failing_check_never_hides_the_build_s_own_error(self, ee_ctx, tmp_path, monkeypatch):
+        class BuildFailsThenInspectRaises(LoadingRuntime):
+            def run(self, argv, timeout=120, env=None, input=None, cwd=None):  # noqa: A002
+                if argv[1] == "build":
+                    self.broken = True
+                    return subprocess.CompletedProcess(argv, 1, "", "build exploded")
+                if argv[1:3] == ["image", "inspect"] and getattr(self, "broken", False):
+                    raise subprocess.TimeoutExpired(argv, 1)
+                return super().run(argv, timeout, env, input, cwd)
+
+        with pytest.raises(BundleError, match="build exploded"):
+            TestCollect()._collect(ee_ctx, tmp_path, monkeypatch, BuildFailsThenInspectRaises(None))

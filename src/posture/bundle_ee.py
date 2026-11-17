@@ -12,6 +12,7 @@ ledger as setup records a build, so runs accept it as they accept a built one.
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -37,6 +38,60 @@ def _member(tar: tarfile.TarFile, name: str, limit: int) -> bytes:
         raise BundleError(f"{name}: cannot be read")
     with handle:
         return handle.read()
+
+
+MAX_IMAGE_BYTES = 16 << 30  # one image's config and layers, unpacked into the load archive
+
+
+def _safe_name(name: str) -> bool:
+    parts = name.split("/")
+    return bool(name) and not name.startswith("/") and all(p not in ("", ".", "..") for p in parts)
+
+
+def normalise(archive: Path, reference: str, out: Path) -> str:
+    """Write to `out` a docker-archive of exactly the one image the bundle's archive describes in
+    its manifest.json (its config and layers), tagged only `reference`; nothing else of the archive
+    (index.json, oci-layout, repositories, annotations) goes in, so no engine can read another name
+    or image from it. Returns the image id. BundleError for anything else."""
+    try:
+        return _normalise(archive, reference, out)
+    except BundleError:
+        raise
+    except (OSError, KeyError, tarfile.TarError, ValueError, TypeError) as exc:
+        raise BundleError(f"{archive.name}: not a saved image ({type(exc).__name__}: {exc})") from None
+
+
+def _normalise(archive: Path, reference: str, out: Path) -> str:
+    tags, image = archive_image(archive)
+    if tags != [reference]:
+        raise BundleError(f"the bundle's image archive is tagged {tags}, not just {reference}: not loaded")
+    with tarfile.open(archive) as tar:
+        members: dict[str, tarfile.TarInfo] = {}
+        for info in tar:
+            if info.name in members:
+                raise BundleError(f"{archive.name}: {info.name} appears twice")
+            members = {**members, info.name: info}
+        entry = json.loads(_member(tar, "manifest.json", MAX_MANIFEST_BYTES))[0]
+        layers = entry.get("Layers") or []
+        wanted = list(dict.fromkeys([str(entry["Config"]), *[str(layer) for layer in layers]]))
+        if not all(_safe_name(name) and name in members and members[name].isreg() for name in wanted):
+            raise BundleError(f"{archive.name}: its manifest names a file it does not hold as a regular file")
+        if sum(members[name].size for name in wanted) > MAX_IMAGE_BYTES:
+            raise BundleError(f"{archive.name}: larger than {MAX_IMAGE_BYTES} bytes")
+        manifest = json.dumps([{"Config": entry["Config"], "RepoTags": [reference], "Layers": layers}]).encode()
+        with tarfile.open(out, "w") as dest:
+            info = tarfile.TarInfo("manifest.json")
+            info.size = len(manifest)
+            dest.addfile(info, io.BytesIO(manifest))
+            for name in wanted:
+                source = tar.extractfile(members[name])
+                if source is None:
+                    raise BundleError(f"{archive.name}: {name} cannot be read")
+                with source:
+                    copy = tarfile.TarInfo(name)
+                    copy.size = members[name].size
+                    dest.addfile(copy, source)
+    return image
 
 
 def archive_image(archive: Path) -> tuple[list[str], str]:
@@ -90,13 +145,33 @@ def collect(ctx: Any, root: Path, run: Any = None, which: Any = shutil.which) ->
     env = {**os.environ, **(ee.runtime_env(runtime, ctx.home, run) if conf.is_file() else {})}
     previous = ee.image_id(run, runtime, context.reference, env)  # this host's own image under the name, if any
     try:
-        return _build_and_save(run, runtime, env, context, root)
-    finally:  # this host's own image back under the name; the one built for the bundle removed
-        built = ee.image_id(run, runtime, context.reference, env)
+        result = _build_and_save(run, runtime, env, context, root)
+    except BaseException:
+        _restore(run, runtime, env, context.reference, previous)  # best effort: the build's own error stands
+        raise
+    problem = _restore(run, runtime, env, context.reference, previous)
+    if problem:
+        raise BundleError(problem)
+    return result
+
+
+def _restore(run: Any, runtime: str, env: dict[str, str], reference: str, previous: str | None) -> str | None:
+    """This host's own image back under `reference` and the one built for the bundle removed; what
+    went wrong, or None. Never raises: a build's own error is the one to report."""
+    from src.posture import ee
+
+    try:
+        built = ee.image_id(run, runtime, reference, env)
         if previous and built != previous:
-            run([runtime, "tag", previous, context.reference], env=env)
+            tagged = run([runtime, "tag", previous, reference], env=env)
+            if tagged.returncode != 0:  # the built one stays too: nothing of this host's is lost
+                return (f"this host's own image {previous} could not be put back under {reference} "
+                        f"({(tagged.stderr or '').strip()[-200:]}): `{Path(runtime).name} tag {previous} {reference}`")  # fmt: skip
         if built and built != previous:
-            run([runtime, "rmi", built] if previous else [runtime, "rmi", context.reference], env=env)
+            run([runtime, "rmi", built] if previous else [runtime, "rmi", reference], env=env)
+    except Exception as exc:  # noqa: BLE001 - reported, never raised over the build's own error
+        return f"this host's images under {reference} could not be checked ({type(exc).__name__}: {exc})"
+    return None
 
 
 def _build_and_save(run: Any, runtime: str, env: dict[str, str], context: Any, root: Path) -> dict[str, Any]:
