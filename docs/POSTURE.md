@@ -381,6 +381,18 @@ Posture delivers after every command and every queued job. `posture webhooks del
 is waiting, and `posture webhooks status` shows what each webhook received, what waits, and its
 last error.
 
+Delivery has limits and controls:
+- After a command or job, delivery takes at most about 8 seconds, and skips a webhook another
+  delivery is already sending.
+- `posture webhooks deliver --now` retries without waiting.
+- An event a receiver always refuses (for example, too large) can be passed over with
+  `posture webhooks skip NAME`; the ledger records the skip.
+- A findings event lists each kind of change's 100 most severe findings, and says
+  `findings_complete: false` when there were more.
+- Only known detail fields are sent: error text and other host output stay in the ledger.
+- Delivery never uses the environment's `http_proxy` or `https_proxy`. Set `proxy:` on the
+  webhook for an egress proxy (no credentials in the URL).
+
 If the ledger is ever rewritten under a webhook, that webhook stops. `posture webhooks reset NAME`
 moves it to the end of the ledger, and the ledger records what was skipped.
 

@@ -84,6 +84,7 @@ CLI_ONLY = {
     "scope import": "a person at this terminal; MCP and scripts: approvals request scope-import + confirm",
     "token create": "an administrator at this terminal; MCP and scripts: approvals request token + confirm",
     "webhooks reset": "skipping undelivered events is the operator's decision, at this terminal",
+    "webhooks skip": "skipping an undelivered event is the operator's decision, at this terminal",
 }
 
 

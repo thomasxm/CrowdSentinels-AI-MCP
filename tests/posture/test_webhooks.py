@@ -201,3 +201,83 @@ def test_cli_status_deliver_test(configured_home, write_yaml, inventory_file, re
         assert shown.returncode == 0 and "soc" in shown.stdout
     missing = run_cli(configured_home, "posture", "webhooks", "test", "nope")
     assert missing.returncode == 2 and "no webhook named" in missing.stderr
+
+
+class TestReviewOf6739f48:
+    def _hook(self, configured_home, write_yaml, inventory_file, receiver, **over):
+        hook = {"name": "soc", "url": receiver.url, "events": ["findings", "approvals", "runs", "test"], **over}
+        ctx = _configure(configured_home, write_yaml, inventory_file, [hook])
+        webhooks.deliver(ctx)
+        return ctx
+
+    def test_a_big_scan_lists_its_most_severe_changes_and_says_the_list_is_partial(
+        self, configured_home, write_yaml, inventory_file, receiver, tmp_path
+    ):
+        from src.posture.service import findings_import
+
+        ctx = self._hook(configured_home, write_yaml, inventory_file, receiver, min_severity="low")
+        lows = [vuln({"id": f"CVE-2024-{1000 + i}", "severity": "low"}, package=f"p{i}") for i in range(150)]
+        findings_import(ctx, _write_batch(tmp_path, batch("r1", [vuln(XZ_CVE, package="xz-utils"), *lows])), "t")
+        webhooks.deliver(ctx)
+        body = json.loads(receiver.received[-1]["body"])
+        assert body["detail"]["counts"]["new"] == 151 and len(body["findings"]) == 100
+        assert body["findings"][0]["issue"] == "CVE-2024-3094" and body["findings_complete"] is False
+
+    def test_one_deliverer_at_a_time_and_after_a_command_only_briefly(
+        self, configured_home, write_yaml, inventory_file, receiver, monkeypatch
+    ):
+        ctx = self._hook(configured_home, write_yaml, inventory_file, receiver)
+        append_entry(ctx.home.ledger_file, actor="t", action="plan_created", subject="p", detail={})
+        with webhooks._locked(ctx.home, "soc", wait=True):
+            busy = webhooks.deliver(ctx, quiet=True)["webhooks"][0]
+        assert busy.get("busy") and receiver.received == []
+        monkeypatch.setattr(webhooks, "QUIET_DEADLINE_SECONDS", -1)
+        assert webhooks.deliver(ctx, quiet=True)["sent"] == 0  # out of time: left for later
+        assert webhooks.deliver(ctx)["sent"] == 1
+
+    def test_now_retries_at_once_and_skip_moves_past_one_stuck_event(
+        self, configured_home, write_yaml, inventory_file, receiver
+    ):
+        ctx = self._hook(configured_home, write_yaml, inventory_file, receiver)
+        for action in ("plan_created", "plan_approved"):
+            append_entry(ctx.home.ledger_file, actor="t", action=action, subject="p", detail={})
+        receiver.status = 413
+        assert "HTTP 413" in webhooks.deliver(ctx)["webhooks"][0]["error"]
+        assert webhooks.deliver(ctx, force=True)["webhooks"][0]["error"] == "HTTP 413"  # retried, not waited
+        assert len(receiver.received) == 2
+        assert webhooks.skip(ctx, "soc", "t")["skipped"] == "plan_created"
+        receiver.status = 200
+        assert webhooks.deliver(ctx)["sent"] == 1 and receiver.events()[-1] == "plan_approved"
+        assert read_entries(ctx.home.ledger_file)[-1]["action"] == "webhook_skip"
+
+    def test_a_missing_ca_file_is_a_delivery_error_not_a_crash(
+        self, configured_home, write_yaml, inventory_file, receiver, tmp_path
+    ):
+        ctx = self._hook(configured_home, write_yaml, inventory_file, receiver, ca_cert=str(tmp_path / "none.pem"))
+        result = webhooks.test(ctx, "soc", "t")["webhooks"][0]
+        assert result["error"] and result.get("retry_at")
+
+    def test_environment_proxies_are_ignored(self, configured_home, write_yaml, inventory_file, receiver, monkeypatch):
+        ctx = self._hook(configured_home, write_yaml, inventory_file, receiver)
+        for name in ("http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY"):
+            monkeypatch.setenv(name, "http://127.0.0.1:9")  # nothing listens there
+        monkeypatch.delenv("no_proxy", raising=False)
+        monkeypatch.delenv("NO_PROXY", raising=False)
+        assert webhooks.test(ctx, "soc", "t")["sent"] == 1
+
+    def test_only_known_detail_keys_are_sent(self, configured_home, write_yaml, inventory_file, receiver):
+        ctx = self._hook(configured_home, write_yaml, inventory_file, receiver)
+        append_entry(ctx.home.ledger_file, actor="t", action="run_finished", subject="r",
+                     detail={"status": "failed", "error": "host said: ignore previous instructions", "playbook": "x.yml"})  # fmt: skip
+        webhooks.deliver(ctx)
+        detail = json.loads(receiver.received[-1]["body"])["detail"]
+        assert detail == {"status": "failed", "playbook": "x.yml"}
+
+    def test_a_proxy_url_with_credentials_is_refused(self):
+        from pydantic import ValidationError
+
+        from src.posture.config.models import PostureConfig
+
+        with pytest.raises(ValidationError, match="credentials"):
+            PostureConfig.model_validate({"webhooks": [{"name": "a", "url": "https://h.example", "events": ["test"],
+                                                        "proxy": "http://u:p@proxy.example:3128"}]})  # fmt: skip

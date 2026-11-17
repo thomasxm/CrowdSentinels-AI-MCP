@@ -26,12 +26,17 @@ package; no free text from hosts is sent.
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import hmac
 import json
+import os
 import ssl
+import time
 import urllib.error
 import urllib.request
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -72,7 +77,13 @@ TEST_ACTION = "webhook_test"
 MAX_REPLY_BYTES = 64 << 10
 MAX_PER_DELIVERY = 200  # events one webhook sends per delivery round
 BACKOFF_SECONDS, MAX_BACKOFF_SECONDS = 30, 3600
-MAX_LISTED = 300  # findings one findings event lists (the counts are always complete)
+TRANSITIONS = ("new", "reopened", "fixed")
+DETAIL_KEYS = frozenset({"counts", "hosts", "host_count", "scanner", "scanner_version", "tenant", "batch_sha256",
+                         "run_id", "playbook", "status", "executor", "identity", "selector", "plan_id", "sha256",
+                         "ring", "rings", "hosts_ok", "hosts_failed", "valid_until", "action", "subject", "reason",
+                         "webhook", "approver", "signed_by", "findings", "recorded_late", "rc"})  # fmt: skip
+MAX_DETAIL_TEXT, MAX_DETAIL_ITEMS = 200, 200
+QUIET_DEADLINE_SECONDS = 8  # what delivery after a command or a job may take; the rest waits
 
 
 class WebhookError(PostureError):
@@ -148,7 +159,7 @@ def _findings(home: Any, tenant: str, changed: dict[str, list[str]], floor: str)
     store, listed = FindingsStore(home.findings_db), []
     if not store.exists():
         return listed
-    for transition in ("new", "reopened", "fixed"):
+    for transition in TRANSITIONS:
         for fp in changed.get(transition, []):
             try:
                 document = store.get(tenant, fp)
@@ -156,7 +167,7 @@ def _findings(home: Any, tenant: str, changed: dict[str, list[str]], floor: str)
                 continue  # gone since (a purge): the counts still say it happened
             issue = document.get("vulnerability") or document.get("rule") or {}
             severity = str(issue.get("severity") or "unknown")
-            if SEVERITY_RANK.get(severity, 0) < SEVERITY_RANK[floor] or len(listed) >= MAX_LISTED:
+            if SEVERITY_RANK.get(severity, 0) < SEVERITY_RANK[floor]:
                 continue
             package = document.get("package") or {}
             listed.append({"fingerprint": fp, "transition": transition, "state": document["posture"]["state"],
@@ -172,12 +183,29 @@ def payload(home: Any, webhook: Any, entry: dict[str, Any], group: str, tenant: 
     body = {"webhook_version": 1, "source": "crowdsentinel-posture", "posture_version": __version__,
             "tenant": tenant, "group": group, "event": entry["action"], "delivery": entry["sha256"],
             "ts": entry["ts"], "actor": entry["actor"], "subject": entry["subject"],
-            "detail": {k: v for k, v in (entry.get("detail") or {}).items() if k != "changed"}}  # fmt: skip
-    changed = (entry.get("detail") or {}).get("changed")
+            "detail": _detail(entry.get("detail") or {})}  # fmt: skip
+    detail = entry.get("detail") or {}
+    changed = detail.get("changed")
     if entry["action"] == "findings_ingested" and changed:
+        counts = detail.get("counts") or {}
         body["findings"] = _findings(home, tenant, changed, webhook.min_severity)
         body["findings_min_severity"] = webhook.min_severity
+        # each transition lists its 100 most severe changes: say when a list is not all of them
+        body["findings_complete"] = all(len(changed.get(t, [])) >= int(counts.get(t, 0)) for t in TRANSITIONS)
     return body
+
+
+def _detail(detail: dict[str, Any]) -> dict[str, Any]:
+    """Only the detail keys a receiver needs; text from hosts or errors stays in the ledger."""
+    kept = {}
+    for key in DETAIL_KEYS & set(detail):
+        value = detail[key]
+        if isinstance(value, str):
+            value = value[:MAX_DETAIL_TEXT]
+        elif isinstance(value, list):
+            value = [v[:MAX_DETAIL_TEXT] if isinstance(v, str) else v for v in value[:MAX_DETAIL_ITEMS]]
+        kept[key] = value
+    return kept
 
 
 def _post(webhook: Any, body: bytes, delivery: str, event: str, now: datetime) -> int:
@@ -188,10 +216,14 @@ def _post(webhook: Any, body: bytes, delivery: str, event: str, now: datetime) -
     if secret is not None:
         digest = hmac.new(secret, stamp.encode() + b"." + body, hashlib.sha256).hexdigest()
         headers["X-Posture-Signature"] = f"sha256={digest}"
-    context = ssl.create_default_context(cafile=str(Path(webhook.ca_cert).expanduser()) if webhook.ca_cert else None)
-    opener = urllib.request.build_opener(_NoRedirect(), urllib.request.HTTPSHandler(context=context))
     request = urllib.request.Request(webhook.url, data=body, headers=headers, method="POST")  # noqa: S310 - https or loopback http (config)
     try:
+        cafile = str(Path(webhook.ca_cert).expanduser()) if webhook.ca_cert else None
+        context = ssl.create_default_context(cafile=cafile)
+        # the configured proxy or none: http(s)_proxy from the environment is never used
+        proxies = {"http": webhook.proxy, "https": webhook.proxy} if webhook.proxy else {}
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler(proxies), _NoRedirect(),
+                                             urllib.request.HTTPSHandler(context=context))  # fmt: skip
         with opener.open(request, timeout=webhook.timeout_seconds) as reply:
             reply.read(MAX_REPLY_BYTES)
             return int(reply.status)
@@ -202,7 +234,26 @@ def _post(webhook: Any, body: bytes, delivery: str, event: str, now: datetime) -
         raise WebhookError(f"{type(exc).__name__}: {' '.join(str(reason).split())[:160]}") from None
 
 
-def _deliver_one(ctx: Any, webhook: Any, entries: tuple, tenant: str, now: datetime) -> dict[str, Any]:
+@contextmanager
+def _locked(home: Any, name: str, wait: bool) -> Iterator[bool]:
+    """One deliverer per webhook (CLI, job worker and MCP may run at once): True when held."""
+    fd = os.open(
+        ensure_private_dir(home.state_dir / "webhooks") / f".{name}.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600
+    )
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        except BlockingIOError:
+            yield False
+            return
+        yield True
+    finally:
+        os.close(fd)
+
+
+def _deliver_one(
+    ctx: Any, webhook: Any, entries: tuple, tenant: str, deadline: float | None, force: bool
+) -> dict[str, Any]:
     cursor = _load_cursor(ctx.home, webhook.name)
     if cursor is None:
         cursor = _start(entries)
@@ -210,16 +261,17 @@ def _deliver_one(ctx: Any, webhook: Any, entries: tuple, tenant: str, now: datet
     problem = _cursor_problem(cursor, entries)
     if problem:
         return {"name": webhook.name, "sent": 0, "pending": None, "error": problem}
-    if cursor.get("next_at") and now < datetime.fromisoformat(cursor["next_at"]):
+    if not force and cursor.get("next_at") and ctx.now() < datetime.fromisoformat(cursor["next_at"]):
         return {"name": webhook.name, "sent": 0, "error": cursor.get("last_error"), "retry_at": cursor["next_at"]}
-    sent = 0
-    for index in range(int(cursor["index"]), len(entries)):
+    sent, start, moved = 0, int(cursor["index"]), False
+    for index in range(start, len(entries)):
         entry = entries[index]
         group = _subscribed(entry["action"], webhook.events)
         if group is not None:
-            if sent >= MAX_PER_DELIVERY:
+            if sent >= MAX_PER_DELIVERY or (deadline is not None and time.monotonic() > deadline):
                 break
             body = json.dumps(payload(ctx.home, webhook, entry, group, tenant), sort_keys=True).encode()
+            now = ctx.now()
             try:
                 _post(webhook, body, entry["sha256"], entry["action"], now)
             except WebhookError as exc:
@@ -233,12 +285,19 @@ def _deliver_one(ctx: Any, webhook: Any, entries: tuple, tenant: str, now: datet
             cursor = {**cursor, "delivered": int(cursor.get("delivered", 0)) + 1, "last_delivered_at": now.isoformat()}
         cursor = {**cursor, "index": index + 1, "sha256": entry["sha256"], "attempts": 0, "next_at": None,
                   "last_error": None}  # fmt: skip
+        moved = True
+        if group is not None:  # a sent event is saved at once; skipped entries once at the end
+            _save_cursor(ctx.home, webhook.name, cursor)
+            moved = False
+    if moved:
         _save_cursor(ctx.home, webhook.name, cursor)
     return {"name": webhook.name, "sent": sent, "error": None}
 
 
-def deliver(ctx: Any, only: str | None = None) -> dict[str, Any]:
-    """Send what each webhook (or `only`) has not received yet."""
+def deliver(ctx: Any, only: str | None = None, *, force: bool = False, quiet: bool = False) -> dict[str, Any]:
+    """Send what each webhook (or `only`) has not received yet. `force`: retry now, ignoring the
+    wait after a failure. `quiet` (after a command or job): skip a webhook another delivery holds,
+    and stop after QUIET_DEADLINE_SECONDS."""
     from src.posture.config.loader import load_posture_config
 
     config = load_posture_config(ctx.home).config
@@ -246,9 +305,40 @@ def deliver(ctx: Any, only: str | None = None) -> dict[str, Any]:
     if only is not None and not hooks:
         raise WebhookError(f"no webhook named {only!r} in posture.yaml")
     entries = read_entries(ctx.home.ledger_file) if hooks else ()
-    now = ctx.now()
-    results = [_deliver_one(ctx, w, entries, config.tenant, now) for w in hooks]
+    deadline = time.monotonic() + QUIET_DEADLINE_SECONDS if quiet else None
+    results = []
+    for webhook in hooks:
+        with _locked(ctx.home, webhook.name, wait=not quiet) as held:
+            if held:
+                results.append(_deliver_one(ctx, webhook, entries, config.tenant, deadline, force))
+            else:
+                results.append({"name": webhook.name, "sent": 0, "error": None, "busy": True})
     return {"webhooks": results, "sent": sum(r["sent"] for r in results), "ok": not any(r["error"] for r in results)}
+
+
+def skip(ctx: Any, name: str, actor: str) -> dict[str, Any]:
+    """Skip the one event `name` is stuck on (a receiver that always refuses it), recorded."""
+    from src.posture.config.loader import load_posture_config
+
+    webhook = next((w for w in load_posture_config(ctx.home).config.webhooks if w.name == name), None)
+    if webhook is None:
+        raise WebhookError(f"no webhook named {name!r} in posture.yaml")
+    with _locked(ctx.home, name, wait=True):
+        entries = read_entries(ctx.home.ledger_file)
+        cursor = _load_cursor(ctx.home, name) or _start(entries)
+        problem = _cursor_problem(cursor, entries)
+        if problem:
+            raise WebhookError(f"webhook {name}: {problem}; `posture webhooks reset {name}`")
+        index = next((i for i in range(int(cursor["index"]), len(entries))
+                      if _subscribed(entries[i]["action"], webhook.events)), None)  # fmt: skip
+        if index is None:
+            raise WebhookError(f"webhook {name} has nothing waiting")
+        skipped = entries[index]
+        _save_cursor(ctx.home, name, {**cursor, "index": index + 1, "sha256": skipped["sha256"], "attempts": 0,
+                                      "next_at": None, "last_error": None})  # fmt: skip
+    append_entry(ctx.home.ledger_file, actor=actor, action="webhook_skip", subject=name,
+                 detail={"skipped_action": skipped["action"], "skipped_sha256": skipped["sha256"]})  # fmt: skip
+    return {"name": name, "skipped": skipped["action"], "delivery": skipped["sha256"]}
 
 
 def deliver_quietly(ctx: Any) -> None:
@@ -257,7 +347,7 @@ def deliver_quietly(ctx: Any) -> None:
         from src.posture.config.loader import load_posture_config
 
         if load_posture_config(ctx.home).config.webhooks:
-            deliver(ctx)
+            deliver(ctx, quiet=True)
     except Exception:  # noqa: BLE001,S110 - the operation already succeeded; status shows delivery problems
         pass
 

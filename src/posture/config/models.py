@@ -765,6 +765,15 @@ class ServiceConfig(_Strict):
         return [name for name in wanted if name and os.path.expanduser(name).startswith(hidden)]
 
 
+def _proxy_url(value: str) -> str:
+    parts = urlsplit(value)
+    if parts.scheme not in {"http", "https"} or not parts.hostname or parts.query or parts.fragment:
+        raise ValueError(f"{value!r} is not an http(s) proxy URL")
+    if parts.username or parts.password:
+        raise ValueError("a proxy URL must not carry credentials (posture.yaml is not a secret store)")
+    return value
+
+
 WEBHOOK_EVENTS = ("findings", "approvals", "rollouts", "runs", "scope", "holds", "test")
 
 
@@ -781,7 +790,9 @@ class WebhookConfig(_Strict):
     secret_file: str | None = None
     ca_cert: str | None = None
     min_severity: Literal["critical", "high", "medium", "low", "info", "unknown"] = "high"
-    timeout_seconds: int = Field(default=10, ge=1, le=120)
+    timeout_seconds: int = Field(default=10, ge=1, le=60)
+    # an explicit egress proxy (http or https URL); the environment's http(s)_proxy is never used
+    proxy: Annotated[str, AfterValidator(_proxy_url)] | None = None
 
 
 def _unique_webhooks(value: tuple[WebhookConfig, ...]) -> tuple[WebhookConfig, ...]:

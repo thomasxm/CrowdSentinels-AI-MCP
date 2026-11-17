@@ -85,11 +85,12 @@ def validate(kind: str, request: dict[str, Any]) -> dict[str, Any]:
                 "feeds": sorted(set(feeds)), "ee": request.get("ee") is not False}  # fmt: skip
     if kind in ("webhooks_deliver", "webhook_test"):
         name = request.get("name")
+        now = bool(request.get("now")) if kind == "webhooks_deliver" else False
         if name is None and kind == "webhooks_deliver":
-            return {"name": None}
+            return {"name": None, "now": now}
         if not isinstance(name, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,62}", name):
             raise OperationError("name: a webhook name from posture.yaml")
-        return {"name": name}
+        return {"name": name, "now": now}
     return {}
 
 
@@ -127,7 +128,7 @@ def run(ctx: ServiceContext, kind: str, request: dict[str, Any], actor: str) -> 
     if kind == "webhooks_deliver":
         from src.posture import webhooks
 
-        return webhooks.deliver(ctx, only=checked["name"])
+        return webhooks.deliver(ctx, only=checked["name"], force=checked.get("now", False))
     if kind == "webhook_test":
         from src.posture import webhooks
 

@@ -18,6 +18,7 @@ Every query uses bound parameters; column names are fixed in code.
 from __future__ import annotations
 
 import errno
+import heapq
 import json
 import os
 import sqlite3
@@ -162,12 +163,21 @@ class _Counts:
     fixed: int = 0
     conflicts: int = 0
     touched: set[str] = field(default_factory=set)
-    changed: dict[str, list[str]] = field(default_factory=lambda: {"new": [], "reopened": [], "fixed": []})
+    _changed: dict[str, list[tuple[int, str]]] = field(default_factory=lambda: {"new": [], "reopened": [], "fixed": []})
 
-    def change(self, state: str, fp: str) -> None:
-        """Note `fp` as changed to `state` (at most MAX_CHANGED of each: the counts are exact)."""
-        if len(self.changed[state]) < MAX_CHANGED:
-            self.changed[state].append(fp)
+    def change(self, state: str, fp: str, rank: int) -> None:
+        """Note `fp` (severity `rank`) as changed to `state`; the MAX_CHANGED most severe of each
+        are kept (the counts are exact)."""
+        kept = self._changed[state]
+        if len(kept) < MAX_CHANGED:
+            heapq.heappush(kept, (rank, fp))
+        elif (rank, fp) > kept[0]:
+            heapq.heapreplace(kept, (rank, fp))
+
+    @property
+    def changed(self) -> dict[str, list[str]]:
+        """Most severe first."""
+        return {state: [fp for _, fp in sorted(kept, reverse=True)] for state, kept in self._changed.items()}
 
     def to_dict(self) -> dict[str, int]:
         return {
@@ -405,7 +415,7 @@ class FindingsStore:
                 ),
             )
             counts.new += 1
-            counts.change("new", fp)
+            counts.change("new", fp, SEVERITY_RANK[observation.severity])
         elif row["state"] == "fixed" and observed < (row["fixed_at"] or ""):
             present = 0  # seen before a later complete rescan found it gone: history, not a reopen
             db.execute("UPDATE findings SET first_seen = min(first_seen, ?) WHERE fingerprint = ?", (observed, fp))
@@ -414,7 +424,7 @@ class FindingsStore:
             if state == "fixed":
                 state = "reopened"
                 counts.reopened += 1
-                counts.change("reopened", fp)
+                counts.change("reopened", fp, SEVERITY_RANK[observation.severity])
             elif state == "new" and observed > row["last_seen"]:
                 state = "open"
             if observed >= row["last_seen"] and _outranked(db, fp, row["observation"], batch.scanner.name, observed):
@@ -490,7 +500,7 @@ class FindingsStore:
         """Derive fixed and conflict from the sources of every finding this batch touched."""
         for fp in counts.touched:
             row = db.execute(
-                "SELECT f.state, sum(s.present) AS present, count(*) - sum(s.present) AS absent "
+                "SELECT f.state, f.severity_rank, sum(s.present) AS present, count(*) - sum(s.present) AS absent "
                 "FROM findings f JOIN sources s ON s.fingerprint = f.fingerprint WHERE f.fingerprint = ?",
                 (fp,),
             ).fetchone()
@@ -501,7 +511,7 @@ class FindingsStore:
                     (observed, fp),
                 )
                 counts.fixed += 1
-                counts.change("fixed", fp)
+                counts.change("fixed", fp, int(row["severity_rank"]))
                 continue
             db.execute("UPDATE findings SET conflict = ? WHERE fingerprint = ?", (conflict, fp))
             counts.conflicts += conflict

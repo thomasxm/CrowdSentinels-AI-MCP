@@ -784,6 +784,10 @@ _RENDERERS: dict[str, dict[str, Renderer]] = {
     "executor_sync": {"table": lambda d: _key_values(tuple(d.items())), "summary": lambda d: _executor_summary(d)},
     "webhooks": {"table": lambda d: _key_values(tuple(d.items())), "summary": _webhooks_summary},
     "webhooks_deliver": {"table": lambda d: _key_values(tuple(d.items())), "summary": _deliver_summary},
+    "webhook_skip": {
+        "table": lambda d: _key_values(tuple(d.items())),
+        "summary": lambda d: f"Webhook {d['name']}: skipped one {d['skipped']} event ({d['delivery'][:16]}...)",
+    },
     "webhook_reset": {
         "table": lambda d: _key_values(tuple(d.items())),
         "summary": lambda d: f"Webhook {d['name']}: skipped {d['skipped_entries']} ledger entries",

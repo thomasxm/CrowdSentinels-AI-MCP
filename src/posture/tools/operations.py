@@ -116,10 +116,10 @@ def register_operation_tools(mcp: FastMCP, ctx: ServiceContext) -> None:  # noqa
         return _guarded(lambda: webhooks.status(ctx))
 
     @mcp.tool(name="posture_webhooks_deliver", annotations=LOCAL_STATE, tags=TAGS)
-    def posture_webhooks_deliver(name: str | None = None) -> dict[str, Any]:
-        """Queue sending each webhook (or `name`) the ledger events it has not received yet.
-        Posture also does this after every command and job."""
-        return _guarded(lambda: _queue(ctx, "webhooks_deliver", name=name))
+    def posture_webhooks_deliver(name: str | None = None, now: bool = False) -> dict[str, Any]:
+        """Queue sending each webhook (or `name`) the ledger events it has not received yet;
+        `now`: without waiting after a failure. Posture also does this after every command and job."""
+        return _guarded(lambda: _queue(ctx, "webhooks_deliver", name=name, now=now))
 
     @mcp.tool(name="posture_webhook_test", annotations=LOCAL_STATE, tags=TAGS)
     def posture_webhook_test(name: str) -> dict[str, Any]:
