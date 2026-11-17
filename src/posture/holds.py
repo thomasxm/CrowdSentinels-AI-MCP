@@ -27,6 +27,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 from pydantic import ValidationError
 
@@ -190,13 +191,18 @@ def _identifiers(host: Host) -> tuple[set[str], set[str]]:
     return _split((host.name, host.fqdn, host.connect_name, *host.addresses, *host.resolved_addresses))
 
 
-def applies_to(hold: Hold, host: Host) -> bool:
-    held = hold.host
-    if held.id and held.id.lower() == host.host_id.lower():
+def identifies(named: Any, host: Host) -> bool:
+    """Whether a host as IR names it (id, name, FQDN, addresses: a hold's or a handoff's) is this
+    inventory host."""
+    if named.id and named.id.lower() == host.host_id.lower():
         return True
-    held_names, held_addresses = _split((held.name, held.fqdn, *held.addresses))
+    held_names, held_addresses = _split((named.name, named.fqdn, *named.addresses))
     names, addresses = _identifiers(host)
     return bool(held_addresses & addresses) or _names_agree(held_names, names)
+
+
+def applies_to(hold: Hold, host: Host) -> bool:
+    return identifies(hold.host, host)
 
 
 def decidable(hold: Hold, host: Host) -> bool:
