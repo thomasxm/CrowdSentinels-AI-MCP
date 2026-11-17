@@ -47,6 +47,7 @@ COMMON_ARGS_TEMPLATE = "{{ " + JUMP_ARGS_VAR + "[inventory_hostname] | default('
 _SAFE_PATH = re.compile(r"^/[A-Za-z0-9/._+-]{1,4000}$")
 NO_JUMP_CONNECTIONS = frozenset({"psrp", "winrm"})
 CONNECT_TIMEOUT_SECONDS = 30
+ALIVE_SECONDS, ALIVE_COUNT = 15, 4  # a jump host that stops answering ends the hop within a minute
 
 
 class SegmentError(PostureError):
@@ -62,19 +63,25 @@ def _in_networks(address: str, segment: Any) -> bool:
     return any(ip.version == net.version and ip in net for net in map(ipaddress.ip_network, segment.networks))
 
 
+def _suffix_length(name: str, segment: Any) -> int:
+    return max((len(x) for x in segment.fqdn_suffixes if name == x or name.endswith("." + x)), default=0)
+
+
 def matches(host: Host, segments: Sequence[Any]) -> tuple[Any, ...]:
-    """Every segment `host` falls in: its pinned target, or a DNS answer for it, in the segment's
-    networks, or its target name under one of the segment's suffixes."""
+    """Every segment `host` falls in. An address target: the segments whose networks hold it. A
+    name target: the segment with the longest suffix it falls under (the operator named it), else
+    the segments whose networks hold one of its DNS answers (the controller's view: answers in two
+    zones are two routes, and refused)."""
     target = _target(host)
     address = canonical_ip(target)
-    name = None if address else canonical_name(target)
-    addresses = [address] if address else [a for a in map(canonical_ip, host.resolved_addresses) if a]
-    found = []
-    for segment in segments:
-        by_name = bool(name) and any(name == x or name.endswith("." + x) for x in segment.fqdn_suffixes)
-        if by_name or any(_in_networks(a, segment) for a in addresses):
-            found.append(segment)
-    return tuple(found)
+    if address:
+        return tuple(s for s in segments if _in_networks(address, s))
+    name = canonical_name(target) or ""
+    by_suffix = [(n, s) for s in segments if (n := _suffix_length(name, s))]
+    if by_suffix:
+        return (max(by_suffix, key=lambda pair: pair[0])[1],)
+    answers = [a for a in map(canonical_ip, host.resolved_addresses) if a]
+    return tuple(s for s in segments if any(_in_networks(a, s) for a in answers))
 
 
 def jump_segment(host: Host, segments: Sequence[Any]) -> Any | None:
@@ -138,8 +145,10 @@ def proxy_command(segment: Any, home: Any, ssh: str) -> str:
         argv += shlex.split(option)
     argv += ["-o", f"UserKnownHostsFile={_safe(home.known_hosts, 'known_hosts')}", "-o", "BatchMode=yes",
              "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none", "-o", "PermitLocalCommand=no",
-             "-o", f"ConnectTimeout={CONNECT_TIMEOUT_SECONDS}", "-i", _identity(home, jump),
-             "-p", str(jump.port), "-l", jump.user, "-W", "%h:%p", "--", jump.host]  # fmt: skip
+             "-o", f"ConnectTimeout={CONNECT_TIMEOUT_SECONDS}", "-o", f"ServerAliveInterval={ALIVE_SECONDS}",
+             "-o", f"ServerAliveCountMax={ALIVE_COUNT}", "-i", _identity(home, jump),
+             "-p", str(jump.port), "-l", jump.user, "-W", "[%h]:%p", "--", jump.host]  # fmt: skip
+    # [%h]: ssh reads an IPv6 target's colons as the port separator without brackets
     return " ".join(shlex.quote(arg) for arg in argv)
 
 

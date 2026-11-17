@@ -244,6 +244,10 @@ What does not go through a jump host:
 Zones must not overlap. A jump host may sit inside its own zone, but not behind another zone's
 jump host: chained jump hosts are not supported.
 
+A host named by DNS belongs to the zone whose `fqdn_suffixes` it falls under; the longest suffix
+wins. Only a name under no suffix is placed by the controller's DNS answers, and answers in two
+zones are refused as two routes. IPv4, IPv6 and named targets all work through a jump host.
+
 Check the setup without connecting anywhere:
 - `crowdsentinel posture segments status` (MCP: `posture_segments_status`) lists each zone, its
   jump host, and anything that would stop a run: a jump host key not in known_hosts, a key file

@@ -101,15 +101,27 @@ class TestMembership:
         ] == ["dmz"]
         assert segments.matches(_host("c", "xcorp.example"), self.zones) == ()  # a suffix, not a substring
 
-    def test_screen_refuses_two_routes_and_winrm_behind_a_jump(self):
-        hosts = [_host("both", "app.corp.example", resolved=("192.0.2.10",)), _host("win", "192.0.2.11", "psrp"),
-                 _host("winssh", "192.0.2.12", "ssh"), _host("direct-win", "db.corp.example", "winrm")]  # fmt: skip
+    def test_a_name_s_suffix_beats_the_controller_s_dns_answer(self):  # review of 413d548
+        host = _host("a", "app.corp.example", resolved=("192.0.2.10",))  # corp by name, dmz by DNS
+        assert [s.name for s in segments.matches(host, self.zones)] == ["corp"]
+        nested = _segments({"name": "corp", "fqdn_suffixes": ["corp.example"]},
+                           {"name": "lab", "fqdn_suffixes": ["lab.corp.example"], "jump": JUMP})  # fmt: skip
+        assert [s.name for s in segments.matches(_host("b", "x.lab.corp.example"), nested)] == ["lab"]
+
+    def test_dns_answers_in_two_zones_are_two_routes(self):
+        zones = _segments({"name": "a", "networks": ["192.0.2.0/25"], "jump": JUMP},
+                          {"name": "b", "networks": ["192.0.2.128/25"]})  # fmt: skip
+        host = _host("h", "app.example", resolved=("192.0.2.1", "192.0.2.200"))
+        result = Resolution(Selector("all", None, "all"), 1, (Admission(host, ()),), ())
+        assert segments.screen(result, zones).refused[0].reasons == ("segment_ambiguous:a,b",)
+
+    def test_screen_refuses_winrm_behind_a_jump_only(self):
+        hosts = [_host("win", "192.0.2.11", "psrp"), _host("winssh", "192.0.2.12", "ssh"),
+                 _host("direct-win", "db.corp.example", "winrm")]  # fmt: skip
         result = Resolution(Selector("all", None, "all"), len(hosts), tuple(Admission(h, ()) for h in hosts), ())
         screened = segments.screen(result, self.zones)
         assert [a.host.name for a in screened.admitted] == ["winssh", "direct-win"]
-        reasons = {r.host.name: r.reasons[0] for r in screened.refused}
-        assert reasons["both"] == "segment_ambiguous:dmz,corp"
-        assert reasons["win"].startswith("segment_no_route:dmz:psrp")
+        assert [r.reasons[0].split(" ")[0] for r in screened.refused] == ["segment_no_route:dmz:psrp"]
 
     def test_forks_take_the_smallest_cap_of_the_segments_involved(self):
         dmz, corp, out = _host("a", "192.0.2.1"), _host("b", "x.corp.example"), _host("c", "203.0.113.1")
@@ -126,7 +138,7 @@ class TestProxyCommand:
         for wanted in ("-F /dev/null", "StrictHostKeyChecking=yes", "ForwardAgent=no", "ControlPath=none",
                        "IdentitiesOnly=yes", "IdentityAgent=none", "BatchMode=yes", "KnownHostsCommand=none",
                        f"UserKnownHostsFile={tmp_path}/home/ssh/known_hosts", "GlobalKnownHostsFile=/etc/ssh/ssh_known_hosts",
-                       f"-i {tmp_path}/home/ssh/jump_key", "-p 2222 -l jump -W %h:%p -- 198.51.100.5"):  # fmt: skip
+                       f"-i {tmp_path}/home/ssh/jump_key", "ServerAliveInterval=15", "-p 2222 -l jump -W '[%h]:%p' -- 198.51.100.5"):  # fmt: skip
             assert wanted in command
         assert command.endswith("-- 198.51.100.5")
 
@@ -330,6 +342,35 @@ class TestThroughARealJumpHost:
         row = check_access(ctx, "all", actor="tester@test")["results"][0]
         assert row["status"] == "unreachable", row
         assert "Accepted publickey" not in jump_lab.target.log.read_text()
+
+    def test_an_ipv6_target_is_reached_through_the_jump(self, tmp_path, posture_home, write_yaml, make_scope,
+                                                         jump_lab):  # fmt: skip  # review of 413d548
+        if not socket.has_ipv6:
+            pytest.skip("no IPv6 on this machine")
+        try:
+            target6 = _sshd(tmp_path / "target6", "::1", (tmp_path / "keys" / "client.pub").read_text())
+        except Exception as exc:  # noqa: BLE001 - no IPv6 loopback
+            pytest.skip(f"no IPv6 loopback: {exc}")
+        try:
+            known = (posture_home / "ssh" / "known_hosts").read_text() + target6.known
+            (posture_home / "ssh" / "known_hosts").write_text(known)
+            host = {"ansible_host": "::1", "ansible_port": target6.port, "ansible_user": getpass.getuser(),
+                    "ansible_ssh_private_key_file": str(jump_lab.client_key),
+                    "ansible_python_interpreter": sys.executable}  # fmt: skip
+            inventory = write_yaml(tmp_path / "inv6" / "hosts.yml", {"all": {"hosts": {"six": host}}})
+            write_yaml(posture_home / "config" / "posture.yaml", {
+                "config_version": 1, "inventory": {"sources": [str(inventory)]},
+                "segments": [{"name": "six", "networks": ["::1/128"], "jump": self._jump(jump_lab)}]})  # fmt: skip
+            scope = make_scope(datetime.now(timezone.utc), include={"cidrs": ["::1/128"]}, exclude={})
+            ctx = ServiceContext.from_env()
+            scope_import(ctx, write_yaml(tmp_path / "scope6.yaml", scope), actor="tester@test")
+            row = check_access(ctx, "all", actor="tester@test")["results"][0]
+            assert row["status"] == "ok", row
+            assert "Accepted publickey" in jump_lab.jump.log.read_text()
+        finally:
+            target6.process.terminate()
+            target6.process.wait(timeout=5)
+            target6.handle.close()
 
     def test_an_unknown_jump_host_key_stops_the_connection(
         self, jump_lab, posture_home, tmp_path, write_yaml, make_scope
