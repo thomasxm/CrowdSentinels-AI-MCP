@@ -115,9 +115,13 @@ sh posture-bundle/setup.sh --bundle-pubkey org.pub          # then any `posture 
 - The bundle carries the execution-environment image too, as `ee/image.tar`. It is built fresh on
   this host with podman or docker, from the collection tarballs the bundle carries; `--no-ee`
   leaves it out. On an offline controller with podman, setup's image step loads it instead of
-  building it. It keeps the image only when its label carries the digest this posture release
-  computes from its own lockfile; otherwise it removes it and fails. It then records the image in
-  the ledger as it records a build.
+  building it. The archive must hold exactly one image tagged only with this release's name.
+  Setup loads a private copy rebuilt from just that image's config and layers, so nothing else in
+  the archive (an OCI index, other names) reaches the container engine. It keeps the image only
+  when its label carries the digest this posture release computes from its own lockfile and its id
+  is the archive's; otherwise it removes it and fails. It then records the image in the ledger as
+  it records a build. Building the bundle leaves the build host's own image under that name as it
+  was.
 - `SHA256SUMS` lists every file in the bundle, `manifest.json` and `setup.sh` included, and is
   the file that is signed, so the offline host can check the bundle before posture is installed.
 - `setup.sh` repeats those checks itself before it installs anything, on private copies of
