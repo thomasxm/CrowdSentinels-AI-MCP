@@ -705,6 +705,40 @@ def _handoff_report_summary(data: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _scanners_table(data: dict[str, Any]) -> str:
+    rows = [(r["layer"], r["scanner"], r["platforms"], r["distribution"], r["version"] or "-", r["state"] or "-")
+            for r in data["scanners"]]  # fmt: skip
+    return _table(("LAYER", "SCANNER", "PLATFORMS", "DISTRIBUTION", "VERSION", "STATE"), rows)
+
+
+def _host_summary(data: dict[str, Any]) -> str:
+    layers = "; ".join(f"{layer}: {_counts(c)}" for layer, c in sorted(data["by_layer"].items())) or "none"
+    lines = [f"{data['host']}: {data['active_findings']} active findings ({layers}); {data['kev']} in CISA KEV; "
+             f"{data['integrity_leads']} integrity leads"]  # fmt: skip
+    lines += [f"  {a['issue']} {a['severity']}{' KEV' if a['kev'] else ''} {a['package'] or ''} {a['version'] or ''}"
+              f"{' -> ' + a['fixed_in'] if a['fixed_in'] else ''} (SSVC {a['ssvc'] or '-'}, due {a['due'] or '-'})"
+              for a in data["top_actions"]]  # fmt: skip
+    lines += [f"  last scanned: {c['layer']} by {c['scanner']} at {c['observed_at']}" for c in data["last_scanned"]]
+    return "\n".join(lines)
+
+
+def _exposure_summary(data: dict[str, Any]) -> str:
+    what = data["issue"] or data["package"]
+    lines = [f"{what}: {data['hosts']} host(s), {data['active_findings']} active finding(s)"]
+    lines += [f"  {h['host']}: " + ", ".join(sorted({f"{f['package'] or f['issue']} {f['version'] or ''}".strip() for f in h["findings"]}))
+              for h in data["affected"]]  # fmt: skip
+    return "\n".join(lines)
+
+
+def _vuln_summary(data: dict[str, Any]) -> str:
+    kev = data["kev"]
+    epss = data["epss"] or {}
+    return (f"{data['cve']}: KEV {'listed ' + str(kev.get('date_added')) if kev else 'not listed'}; "
+            f"EPSS {epss.get('score', '-')} (percentile {epss.get('percentile', '-')}); "
+            f"Vulnrichment {'present' if data['vulnrichment'] else 'none'}; "
+            f"fleet: {data['fleet']['active_findings']} active finding(s) on {', '.join(data['fleet']['hosts']) or 'no host'}")  # fmt: skip
+
+
 def _tenants_summary(data: dict[str, Any]) -> str:
     lines = [f"{len(data['tenants'])} home(s) under {data['base']}: " + ("ok" if data["ok"] else "PROBLEMS")]
     for r in data["tenants"]:
@@ -826,6 +860,16 @@ _RENDERERS: dict[str, dict[str, Renderer]] = {
         ),
     },
     "handoff_report": {"table": lambda d: _key_values(tuple(d.items())), "summary": _handoff_report_summary},
+    "scanners": {"table": _scanners_table, "summary": _scanners_table},
+    "host_summary": {"table": lambda d: _key_values(tuple(d.items())), "summary": _host_summary},
+    "exposure": {"table": lambda d: _key_values(tuple(d.items())), "summary": _exposure_summary},
+    "vuln": {"table": lambda d: _key_values(tuple(d.items())), "summary": _vuln_summary},
+    "kibana_objects": {
+        "table": lambda d: _key_values(tuple(d.items())),
+        "summary": lambda d: (
+            f"{d['objects']} Kibana saved objects for {d['index_prefix']}-*: {d['file']} ({d['import']})"
+        ),
+    },
     "tenants": {"table": lambda d: _key_values(tuple(d.items())), "summary": _tenants_summary},
     "webhooks": {"table": lambda d: _key_values(tuple(d.items())), "summary": _webhooks_summary},
     "webhooks_deliver": {"table": lambda d: _key_values(tuple(d.items())), "summary": _deliver_summary},

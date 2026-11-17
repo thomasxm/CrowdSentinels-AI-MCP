@@ -576,6 +576,29 @@ What setup's signature covers:
 
 Setup over the gate is user mode only.
 
+## Asking about the fleet
+
+Read-only views over what posture knows (CLI, and MCP for an AI client):
+
+| Question | CLI | MCP |
+|---|---|---|
+| Which scanner covers which layer and platform, and which version is installed? | `posture scanners` | `posture_scanners` |
+| What matters most on this host? Its findings by layer, top actions (KEV first, then SSVC, severity, EPSS), integrity leads, last scans | `posture host-summary HOST` | `posture_host_summary` |
+| Which hosts does this CVE, check or package affect (the blast radius)? | `posture exposure --issue ID` or `--package NAME` | `posture_exposure` |
+| What does posture's data say about this CVE (KEV, EPSS, SSVC points), and where is it? | `posture vuln CVE` | `posture_vuln_lookup` |
+
+## Kibana dashboards
+
+`posture kibana-objects` (MCP `posture_kibana_objects`) writes Kibana saved objects for
+posture's indices. Import them under Stack Management > Saved Objects. They contain:
+- data views over the findings and activity streams;
+- saved searches for active critical and high findings, findings in CISA KEV, findings past
+  their due date, and posture's own runs;
+- a "CrowdSentinel posture" dashboard with the four searches.
+
+They use saved searches only, so they import into any Kibana 8.x. Tested by importing into Kibana
+8.17.2 and opening the dashboard on the lab's findings.
+
 ## Change-ticket approvals (ITSM)
 
 When the organisation approves changes in its ITSM tool, remediation plans can be approved there

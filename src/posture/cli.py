@@ -129,12 +129,13 @@ def register(subparsers: Any, output_parent: argparse.ArgumentParser) -> None:
 
     cli_executor.register(commands, output_parent)
     cli_segments.register(commands, output_parent)
-    from src.posture import cli_export, cli_handoff, cli_tenants, cli_webhooks
+    from src.posture import cli_export, cli_fleet, cli_handoff, cli_tenants, cli_webhooks
 
     cli_export.register(commands, output_parent)
     cli_webhooks.register(commands, output_parent)
     cli_tenants.register(commands, output_parent)
     cli_handoff.register(commands, output_parent)
+    cli_fleet.register(commands, output_parent)
 
     tools = commands.add_parser("tools", help="Pinned, hash-verified scanner binaries (tool store)")
     tools.set_defaults(func=_print_help(tools))

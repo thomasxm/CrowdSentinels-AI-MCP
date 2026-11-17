@@ -750,6 +750,10 @@ class TestRegisterTools:
             "posture_ad_guidance",
             "posture_inventory_resolve",
             "posture_findings_query",
+            "posture_scanners",
+            "posture_host_summary",
+            "posture_exposure",
+            "posture_vuln_lookup",
         }
         assert all(t.annotations.readOnlyHint and not t.annotations.destructiveHint for t in tools.values())
         assert tools["posture_inventory_resolve"].annotations.openWorldHint is True, "inventory sources may be remote"
@@ -776,6 +780,7 @@ class TestRegisterTools:
             "posture_handoff_import",
             "posture_handoffs",
             "posture_handoff_report",
+            "posture_kibana_objects",
         }
         assert {n for n, t in tools.items() if t.annotations.readOnlyHint} == {
             "posture_run_status", "posture_runs", "posture_handoffs"}  # fmt: skip

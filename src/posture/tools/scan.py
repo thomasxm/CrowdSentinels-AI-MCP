@@ -148,6 +148,15 @@ def register_scan_tools(mcp: FastMCP, ctx: ServiceContext) -> None:
 
         return _guarded(lambda: report(ctx, investigation_id, mcp_actor()))
 
+    @mcp.tool(name="posture_kibana_objects", annotations=LOCAL_STATE, tags=TAGS)
+    def posture_kibana_objects() -> dict[str, Any]:
+        """Write Kibana saved objects for posture's indices (data views, saved searches for active
+        critical/high, KEV and overdue findings and posture's own runs, a dashboard) under the
+        posture home, and return the file's path and how to import it."""
+        from src.posture import kibana
+
+        return _guarded(lambda: kibana.write(ctx))
+
     @mcp.tool(name="posture_export", annotations=LOCAL_STATE, tags=TAGS)
     def posture_export(
         format: str,

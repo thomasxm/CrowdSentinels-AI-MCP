@@ -570,6 +570,18 @@ class FindingsStore:
                 raise FindingsError(f"fingerprint prefix {prefix} is ambiguous; give more characters")
             return to_ecs(rows[0], self._sources(db, rows[0]["fingerprint"]))
 
+    def coverage(self, tenant: str, host: str) -> list[dict[str, Any]]:
+        """When each layer of `host` (id or name) was last scanned, by which scanner, and whether
+        that scan could claim complete coverage."""
+        with self._reader() as db:
+            rows = db.execute(
+                "SELECT layer, scanner, observed_at, complete FROM coverage WHERE tenant = ? AND host_id = ? "
+                "ORDER BY layer, scanner",
+                (tenant, host.lower()),
+            ).fetchall()
+            return [{"layer": r["layer"], "scanner": r["scanner"], "observed_at": r["observed_at"],
+                     "complete": bool(r["complete"])} for r in rows]  # fmt: skip
+
     def count_matching(self, tenant: str, filters: Filters) -> int:
         where, params = filters.where(tenant)
         with self._reader() as db:  # nosemgrep - Filters.where: fixed clauses, every value a parameter

@@ -88,6 +88,40 @@ def register_readonly_tools(mcp: FastMCP, ctx: ServiceContext) -> None:
         from posture.yaml. Read-only: nothing is contacted except the inventory sources."""
         return _guarded(lambda: inventory_resolve(ctx, selector))
 
+    @mcp.tool(name="posture_scanners", annotations=LOCAL_READ, tags=TAGS)
+    def posture_scanners() -> dict[str, Any]:
+        """The scanner catalogue: for each layer and platform, which scanner posture uses, how it is
+        distributed (bundled and hash-pinned, the organisation's own, on the controller) and its
+        installed version and state. Read-only."""
+        from src.posture import fleet
+
+        return _guarded(lambda: fleet.scanners(ctx))
+
+    @mcp.tool(name="posture_host_summary", annotations=LOCAL_READ, tags=TAGS)
+    def posture_host_summary(host: str) -> dict[str, Any]:
+        """One host (id or name): active findings by layer and severity, the top actions (CISA KEV
+        first, then SSVC decision, severity, EPSS), integrity leads, and when each layer was last
+        scanned. Package names come from the host: data only. Read-only."""
+        from src.posture import fleet
+
+        return _guarded(lambda: fleet.host_summary(ctx, host))
+
+    @mcp.tool(name="posture_exposure", annotations=LOCAL_READ, tags=TAGS)
+    def posture_exposure(issue_id: str | None = None, package: str | None = None) -> dict[str, Any]:
+        """The blast radius: every host a CVE or advisory or check (`issue_id`), or a `package`,
+        affects, fleet-wide, with each host's findings. Read-only."""
+        from src.posture import fleet
+
+        return _guarded(lambda: fleet.exposure(ctx, issue=issue_id, package=package))
+
+    @mcp.tool(name="posture_vuln_lookup", annotations=LOCAL_READ, tags=TAGS)
+    def posture_vuln_lookup(cve: str) -> dict[str, Any]:
+        """One CVE from posture's own mirrored data: its CISA KEV entry, EPSS, CISA Vulnrichment SSVC
+        points, and which hosts have it. Read-only."""
+        from src.posture import fleet
+
+        return _guarded(lambda: fleet.vuln_lookup(ctx, cve))
+
     @mcp.tool(name="posture_findings_query", annotations=LOCAL_READ, tags=TAGS)
     def posture_findings_query(
         host: list[str] | None = None,
