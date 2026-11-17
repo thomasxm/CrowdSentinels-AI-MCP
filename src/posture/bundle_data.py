@@ -191,7 +191,10 @@ def _swap(staging: Path, cache: Path) -> None:
     for entry in staging.iterdir():
         target, old = cache / entry.name, cache / f".old-{entry.name}"
         if _present(old) and not _present(target):  # an earlier run stopped between its two moves
-            os.replace(old, target)
+            try:
+                os.replace(old, target)
+            except OSError as exc:
+                raise BundleError(f"{target} could not be put back: the installed data is at {old}") from exc
         _remove(old)
         moved = _present(target)
         if moved:
@@ -274,7 +277,9 @@ def _import_feed(home: Any, feeds: Any, bundle: Path, feed: str, now: datetime) 
             return None
         if not newer:  # the same build time, other content (amended endoflife data): only a later fetch of it
             offered, installed = _fetched_at(Path(temp)), _fetched_at(db_path(home, feed))
-            if offered is None or (installed is not None and offered <= installed):
+            from src.posture.data.vulndb import CLOCK_SKEW
+
+            if offered is None or offered > now + CLOCK_SKEW or (installed is not None and offered <= installed):
                 raise BundleError(f"feed:{feed}: the same build time, fetched no later than the installed data: "
                                   "refusing a replay")  # fmt: skip
         check_replacement(current, feed, built, records, now)  # and a much smaller feed

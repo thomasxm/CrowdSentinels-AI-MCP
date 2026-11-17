@@ -479,3 +479,31 @@ class TestReviewOf687e219:
             db.execute("UPDATE meta SET value = NULL WHERE key = 'records'")
         kev = next(s for s in _Feeds(home).status() if s.feed == "kev")
         assert kev.built is None and "unreadable" in kev.detail
+
+
+class TestReviewOf91070cc:
+    def test_an_amendment_fetched_in_the_future_is_refused(self, tmp_path):
+        import sqlite3
+
+        home = PostureHome(tmp_path / "home")
+        _kev_db(home, NOW - timedelta(hours=1))
+        bundle = _bundle_with_kev(tmp_path, NOW - timedelta(hours=1))
+        with sqlite3.connect(bundle / "data" / "feeds" / "kev.db") as db:
+            db.execute("UPDATE meta SET value = ? WHERE key = 'sha256'", ("1" * 64,))
+            db.execute("UPDATE meta SET value = ? WHERE key = 'fetched_at'", ((NOW + timedelta(days=30)).isoformat(),))
+        with pytest.raises(BundleError, match="replay"):
+            bundle_data.import_items(home, bundle, ("feed:kev",), None, _Feeds(home), None, NOW)
+
+    def test_a_stranded_copy_that_cannot_be_put_back_says_where_it_is(self, tmp_path, monkeypatch):
+        cache = tmp_path / "cache"
+        (cache / ".old-db").mkdir(parents=True)
+        (cache / ".old-db" / "trivy.db").write_text("installed")
+        (tmp_path / "staging" / "db").mkdir(parents=True)
+
+        def replace(source, target):
+            raise OSError(13, "Permission denied")
+
+        monkeypatch.setattr(bundle_data.os, "replace", replace)
+        with pytest.raises(BundleError, match=r"installed data is at .*\.old-db"):
+            bundle_data._swap(tmp_path / "staging", cache)
+        assert (cache / ".old-db" / "trivy.db").read_text() == "installed"
