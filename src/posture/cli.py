@@ -129,13 +129,14 @@ def register(subparsers: Any, output_parent: argparse.ArgumentParser) -> None:
 
     cli_executor.register(commands, output_parent)
     cli_segments.register(commands, output_parent)
-    from src.posture import cli_export, cli_fleet, cli_handoff, cli_tenants, cli_webhooks
+    from src.posture import cli_exceptions, cli_export, cli_fleet, cli_handoff, cli_tenants, cli_webhooks
 
     cli_export.register(commands, output_parent)
     cli_webhooks.register(commands, output_parent)
     cli_tenants.register(commands, output_parent)
     cli_handoff.register(commands, output_parent)
     cli_fleet.register(commands, output_parent)
+    cli_exceptions.register(commands, output_parent)
 
     tools = commands.add_parser("tools", help="Pinned, hash-verified scanner binaries (tool store)")
     tools.set_defaults(func=_print_help(tools))
@@ -566,8 +567,10 @@ def _run(
         return EXIT_USAGE
     print(render(kind, data, args.output))
     if not kind.startswith("webhook"):
+        from src.posture.exceptions import enforce_quietly
         from src.posture.webhooks import deliver_quietly
 
+        enforce_quietly(service.ServiceContext.from_env())  # expired exceptions reopen their findings
         deliver_quietly(service.ServiceContext.from_env())  # best effort: never changes the exit code
     return EXIT_OK if ok(data) else EXIT_NOT_READY
 
@@ -676,8 +679,9 @@ def add_finding_filters(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--host", action="append", default=[], help="host id or name (repeatable)")
     parser.add_argument("--layer", action="append", default=[], help="e.g. os_packages, config (repeatable)")
     states = parser.add_mutually_exclusive_group()
-    states.add_argument("--state", action="append", help="new, open, reopened, fixed (repeatable)")
-    states.add_argument("--all-states", action="store_true", help="include fixed findings")
+    states.add_argument("--state", action="append",
+                        help="new, open, reopened, fixed, accepted, not_affected, false_positive (repeatable)")  # fmt: skip
+    states.add_argument("--all-states", action="store_true", help="include fixed and excepted findings")
     parser.add_argument("--severity", action="append", default=[], help="critical, high, ... (repeatable)")
     parser.add_argument("--issue", help="CVE/advisory id or check id")
     parser.add_argument("--scanner", help="only findings this scanner reported")

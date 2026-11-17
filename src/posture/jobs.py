@@ -539,6 +539,7 @@ def _queued(ctx: ServiceContext) -> list[str]:
 
 def _run_guarded(ctx: ServiceContext, job_id: str) -> dict[str, Any]:
     """One job; a marker without a readable job is failed and removed, never blocks the queue."""
+    from src.posture.exceptions import enforce_quietly
     from src.posture.webhooks import deliver_quietly
 
     try:
@@ -547,6 +548,7 @@ def _run_guarded(ctx: ServiceContext, job_id: str) -> dict[str, Any]:
         (_dir(ctx, "queued") / job_id).unlink(missing_ok=True)
         return {"job_id": job_id, "exit": None, "error": f"not run: {exc}"}
     finally:
+        enforce_quietly(ctx)  # expired exceptions reopen their findings (every timer job is a chance)
         deliver_quietly(ctx)  # the job's ledger events, sent while they are fresh
 
 

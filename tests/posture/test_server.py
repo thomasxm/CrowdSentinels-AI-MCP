@@ -43,6 +43,8 @@ READ_ONLY_TOOLS = {
     "posture_host_summary",
     "posture_exposure",
     "posture_vuln_lookup",
+    "posture_exceptions",  # reads the exception records and the store
+    "posture_exception_show",
 }
 # posture-local state only (a token, a queued job, the ledger); the scans they start read hosts
 SCAN_TOOLS = {
@@ -54,6 +56,9 @@ SCAN_TOOLS = {
     "posture_handoff_import",
     "posture_handoff_report",
     "posture_kibana_objects",
+    "posture_exception_request",  # a request changes nothing until a person approves it
+    "posture_exception_revoke",  # reopens findings: hides nothing
+    "posture_vex_import",  # a not_affected request, approved like any other
 }  # write under the posture home
 # operations the CLI has, queued as jobs (src/posture/operations.py); none changes a host
 OPERATION_TOOLS = {"posture_check_access", "posture_tools_install", "posture_data_refresh", "posture_sbom_rematch",
@@ -64,7 +69,8 @@ OPERATION_TOOLS = {"posture_check_access", "posture_tools_install", "posture_dat
 # and cancel (which withdraws the caller's own request)
 GATED_TOOLS = {"posture_scope_import_request", "posture_scope_import", "posture_hold_ack_request", "posture_hold_ack",
                "posture_token_create_request", "posture_token_create", "posture_token_revoke",
-               "posture_setup_apply_request", "posture_setup_apply", "posture_approval_cancel"}  # fmt: skip
+               "posture_setup_apply_request", "posture_setup_apply", "posture_approval_cancel",
+               "posture_exception_approve_request", "posture_exception_approve"}  # fmt: skip
 # reads the organisation's BloodHound (Read-Only token) and files findings in posture's store; no host
 BLOODHOUND_TOOLS = {"posture_bloodhound_assess"}
 EXPECTED_TOOLS = READ_ONLY_TOOLS | SCAN_TOOLS | OPERATION_TOOLS | GATED_TOOLS | BLOODHOUND_TOOLS

@@ -910,6 +910,10 @@ def render(kind: str, data: dict[str, Any], fmt: str) -> str:
         from src.posture.output_bloodhound import RENDERERS as BLOODHOUND
 
         return BLOODHOUND[kind][fmt](data)
+    if kind.startswith("exception"):
+        from src.posture.output_exceptions import RENDERERS as EXCEPTIONS
+
+        return EXCEPTIONS[kind][fmt](data)
     if kind.startswith(("remediate_", "approval")):
         from src.posture.output_remediation import RENDERERS
 

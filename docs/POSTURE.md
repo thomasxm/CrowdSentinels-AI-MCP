@@ -576,6 +576,70 @@ What setup's signature covers:
 
 Setup over the gate is user mode only.
 
+## Exceptions: risk acceptance, VEX and false positives
+
+An exception says that certain findings are accepted, or do not apply, until a date. Each one
+records:
+- why (`--justification`);
+- who owns the risk (`--owner`);
+- what compensates for it (`--compensating`);
+- when it ends (`--until`, mandatory, at most 365 days ahead).
+
+```sh
+# exact findings
+crowdsentinel posture exception request --finding FINGERPRINT --justification "..." --owner "platform team" --until 2027-03-31
+# an issue on some hosts, in one package
+crowdsentinel posture exception request --issue CVE-2024-3094 --selector group:web --package xz-utils \
+    --justification "..." --owner "platform team" --compensating "egress filtered" --until 2027-03-31
+crowdsentinel posture exception show ID              # the record, its SHA-256 and the findings it matches now
+crowdsentinel posture exception approve ID --sha256 HASH   # a person at the terminal (or --key with approver keys)
+crowdsentinel posture exception list
+crowdsentinel posture exception revoke ID --reason "..."   # the findings reopen at once
+```
+
+Kinds: `accepted` (risk acceptance, the default), `not_affected`, `false_positive`.
+
+A request changes nothing. Once a person approves it, the findings it names take its kind as
+their state, until it ends:
+- they leave active views, remediation plans, SLA counts and webhooks' active counts;
+- a new finding the rule covers (a new host in the selector, say) is excepted when it arrives;
+- an excepted finding that a complete rescan no longer sees becomes `fixed`, as any other;
+- when the exception expires (checked after every command and every job) or is revoked, its
+  findings are `reopened`, and the ledger records it.
+
+Exports mark them too:
+- ECS documents carry `posture.exception_id`, `posture.exception_until` and, for `not_affected`,
+  `posture.vex_status`;
+- OCSF marks them suppressed;
+- DefectDojo imports them as inactive, tagged with the exception.
+
+### VEX
+
+```sh
+crowdsentinel posture vex import vendor.openvex.json --owner "security architecture" --until 2027-02-28 [--selector ...]
+```
+
+Posture reads OpenVEX, CycloneDX VEX and CSAF VEX (JSON):
+- each `not_affected` statement becomes a rule: that CVE, in that package (the purl's name), on
+  every host or on the selector's hosts;
+- statements of any other status change nothing, and are counted in the output;
+- the result is a `not_affected` exception request, approved like any other;
+- the document is kept verbatim with the request, as its evidence.
+
+### Over MCP
+
+An AI client can use:
+- `posture_exception_request`, `posture_vex_import`, `posture_exceptions`,
+  `posture_exception_show`;
+- `posture_exception_revoke`: revoking hides nothing, so it needs no approval.
+
+Approval goes through the approval gate:
+- the client calls `posture_exception_approve_request`;
+- a person signs with their approver key (`remediation.approver_keys`);
+- the client calls `posture_exception_approve`.
+
+Without approver keys, an exception cannot be approved over MCP.
+
 ## Asking about the fleet
 
 Read-only views over what posture knows (CLI, and MCP for an AI client):

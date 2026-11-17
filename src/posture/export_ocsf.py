@@ -15,7 +15,8 @@ FINDINGS_CATEGORY = 2
 VULNERABILITY_FINDING, COMPLIANCE_FINDING = 2002, 2003
 SEVERITY_ID = {"unknown": 0, "info": 1, "low": 2, "medium": 3, "high": 4, "critical": 5}
 SEVERITY_CAPTION = {0: "Unknown", 1: "Informational", 2: "Low", 3: "Medium", 4: "High", 5: "Critical"}
-STATUS_NEW, STATUS_RESOLVED = 1, 4
+STATUS_NEW, STATUS_SUPPRESSED, STATUS_RESOLVED = 1, 3, 4
+EXCEPTED = ("accepted", "not_affected", "false_positive")  # an approved exception is in force
 CREATE, UPDATE, CLOSE = 1, 2, 3
 COMPLIANCE_PASS, COMPLIANCE_FAIL = 1, 3
 DEVICE_UNKNOWN = 0
@@ -30,6 +31,12 @@ def _ms(text: str | None) -> int | None:
 def _severity(document: dict[str, Any]) -> int:
     issue = document.get("vulnerability") or document.get("rule") or {}
     return SEVERITY_ID.get(str(issue.get("severity", "unknown")), 0)
+
+
+def _status(state: str) -> int:
+    if state == "fixed":
+        return STATUS_RESOLVED
+    return STATUS_SUPPRESSED if state in EXCEPTED else STATUS_NEW
 
 
 def _activity(posture: dict[str, Any]) -> int:
@@ -115,7 +122,7 @@ def event(document: dict[str, Any], tenant: str, version: str) -> dict[str, Any]
         "type_uid": class_uid * 100 + activity,
         "severity_id": severity,
         "severity": SEVERITY_CAPTION[severity],
-        "status_id": STATUS_RESOLVED if posture["state"] == "fixed" else STATUS_NEW,
+        "status_id": _status(posture["state"]),
         "status": posture["state"],
         "time": _ms(document.get("@timestamp")) or _ms(posture["last_seen"]),
         "metadata": {"version": OCSF_VERSION, "uid": posture["fingerprint"], "tenant_uid": tenant,

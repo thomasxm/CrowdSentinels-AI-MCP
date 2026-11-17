@@ -31,8 +31,11 @@ from pathlib import Path
 from typing import Any
 
 from src.posture.errors import FindingsError
+from src.posture.findings.exceptions_store import MIGRATION_2, materialise, replace_rules
+from src.posture.findings.exceptions_store import counts as exception_counts
 from src.posture.findings.models import (
     ACTIVE_STATES,
+    EXCEPTED_STATES,
     SEVERITY_RANK,
     Batch,
     Observation,
@@ -40,7 +43,7 @@ from src.posture.findings.models import (
 )
 from src.posture.home import ensure_private_dir
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2  # 2: exceptions (src/posture/findings/exceptions_store.py)
 BUSY_TIMEOUT_SECONDS = 30
 MAX_CLOCK_SKEW = timedelta(minutes=5)  # a batch "observed" later than now + this is refused
 MAX_PAGE = 500
@@ -216,15 +219,20 @@ def _create_private(path: Path) -> None:
 
 
 def _initialise(db: sqlite3.Connection) -> None:
-    """Create the schema once, under a write lock (executescript would commit early)."""
+    """Create the schema, or bring an older one up to date, once, under a write lock
+    (executescript would commit early)."""
     db.execute("PRAGMA journal_mode = WAL")
     db.execute("BEGIN IMMEDIATE")
     try:
-        if db.execute("PRAGMA user_version").fetchone()[0] == 0:
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+        if version == 0:
             for statement in filter(str.strip, _SCHEMA.split(";")):
                 db.execute(statement)
-            # an int constant: PRAGMA takes no parameter
-            db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")  # nosemgrep
+        if version < 2:
+            for statement in MIGRATION_2:
+                db.execute(statement)
+        # an int constant: PRAGMA takes no parameter
+        db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")  # nosemgrep
     except BaseException:
         db.execute("ROLLBACK")
         raise
@@ -293,7 +301,7 @@ class FindingsStore:
         if version == 0 and read_only:
             db.close()
             raise FindingsError(f"{self.path}: not initialised")
-        if version == 0:
+        if version < SCHEMA_VERSION and not read_only:
             _initialise(db)
         return db
 
@@ -344,6 +352,7 @@ class FindingsStore:
             counts.observed = len(unique)
             self._retire_absent(db, tenant, batch, observed, set(unique), counts)
             self._settle(db, observed, counts)
+            excepted = materialise(db, tenant, ts(now), counts.touched)  # rules in force cover new findings too
             for c in batch.coverage:
                 db.execute(
                     "INSERT INTO coverage VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (tenant, host_id, layer, scanner) "
@@ -356,7 +365,8 @@ class FindingsStore:
                 "INSERT INTO batches VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (tenant, batch.run_id, batch.scanner.name, batch_sha256, observed, ts(now), json.dumps(summary)),
             )
-        return {"status": "ingested", "counts": summary, "changed": counts.changed}
+        return {"status": "ingested", "counts": summary, "changed": counts.changed,
+                "excepted": excepted["excepted"]}  # fmt: skip
 
     @staticmethod
     def _refuse_stale(db: sqlite3.Connection, tenant: str, batch: Batch, observed: str) -> None:
@@ -505,7 +515,7 @@ class FindingsStore:
                 (fp,),
             ).fetchone()
             conflict = int(bool(row["present"]) and bool(row["absent"]))
-            if not row["present"] and row["state"] in ACTIVE_STATES:
+            if not row["present"] and row["state"] in (*ACTIVE_STATES, *EXCEPTED_STATES):
                 db.execute(
                     "UPDATE findings SET state = 'fixed', fixed_at = ?, conflict = 0 WHERE fingerprint = ?",
                     (observed, fp),
@@ -623,6 +633,19 @@ class FindingsStore:
             for r in rows
         ]
 
+    def apply_exceptions(self, tenant: str, rules: list[dict[str, Any]], now: datetime) -> dict[str, Any]:
+        """Replace the tenant's exception rules and set every finding's state from them."""
+        with self._transaction() as db:
+            replace_rules(db, tenant, rules)
+            result = materialise(db, tenant, ts(now))
+            return {**result, "rules": len(rules), "by_exception": exception_counts(db, tenant)}
+
+    def exception_counts(self, tenant: str) -> dict[str, int]:
+        with self._reader() as db:
+            if db.execute("PRAGMA user_version").fetchone()[0] < 2:
+                return {}
+            return exception_counts(db, tenant)
+
     def stats(self) -> dict[str, Any]:
         with self._reader() as db:
             check = db.execute("PRAGMA quick_check").fetchone()[0]
@@ -633,6 +656,14 @@ class FindingsStore:
             ).fetchone()[0]
             batches = db.execute("SELECT count(*) FROM batches").fetchone()[0]
         return {"integrity": check, "findings": total, "active": active, "batches": batches}
+
+
+def _exception(row: sqlite3.Row) -> dict[str, Any]:
+    """posture.exception_id / exception_until / vex_status for an excepted finding (schema 2)."""
+    if "exception_id" not in row.keys() or row["state"] not in EXCEPTED_STATES or not row["exception_id"]:
+        return {}
+    found = {"exception_id": row["exception_id"], "exception_until": row["exception_until"]}
+    return found | ({"vex_status": "not_affected"} if row["state"] == "not_affected" else {})
 
 
 def to_ecs(row: sqlite3.Row, sources: list[dict[str, Any]]) -> dict[str, Any]:
@@ -656,6 +687,7 @@ def to_ecs(row: sqlite3.Row, sources: list[dict[str, Any]]) -> dict[str, Any]:
         "fixed_at": row["fixed_at"],
         "reopen_count": row["reopen_count"],
         "conflict": bool(row["conflict"]),
+        **_exception(row),
         "control_refs": observation.get("control_refs", []),
         "sources": sources,
         **({"check_id": rule["id"]} if rule else {}),

@@ -50,6 +50,8 @@ def finding(document: dict[str, Any]) -> dict[str, Any]:
         tags.append("severity-unknown")
     if (risk.get("kev") or {}).get("listed"):
         tags.append("kev")
+    if posture.get("exception_id"):  # accepted, not_affected or false_positive until it ends
+        tags += [f"posture-{posture['state'].replace('_', '-')}", f"exception-{posture['exception_id']}"]
     if (risk.get("ssvc") or {}).get("decision"):
         tags.append("ssvc-" + str(risk["ssvc"]["decision"]).replace("*", "-star"))  # track* -> ssvc-track-star
     found: dict[str, Any] = {
@@ -57,7 +59,7 @@ def finding(document: dict[str, Any]) -> dict[str, Any]:
         "severity": SEVERITY.get(severity, "Info"),
         "description": _description(document, issue, risk),
         "date": str(posture["first_seen"])[:10],
-        "active": posture["state"] != "fixed",
+        "active": posture["state"] in ("new", "open", "reopened"),  # not fixed, not excepted
         "verified": False,
         "unique_id_from_tool": posture["fingerprint"],
         "vuln_id_from_tool": issue[:500],

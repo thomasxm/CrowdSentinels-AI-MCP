@@ -37,7 +37,8 @@ LAYERS = (
 SEVERITIES = ("critical", "high", "medium", "low", "info", "unknown")
 SEVERITY_RANK = {name: rank for rank, name in enumerate(reversed(SEVERITIES))}
 ACTIVE_STATES = ("new", "open", "reopened")
-STATES = (*ACTIVE_STATES, "fixed")  # accepted / not_affected / false_positive arrive with exceptions and VEX
+EXCEPTED_STATES = ("accepted", "not_affected", "false_positive")  # while an approved exception is in force
+STATES = (*ACTIVE_STATES, "fixed", *EXCEPTED_STATES)
 Layer = Literal[
     "os_packages",
     "os_patches",
