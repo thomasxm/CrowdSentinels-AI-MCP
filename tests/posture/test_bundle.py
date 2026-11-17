@@ -496,10 +496,35 @@ class TestReviewOf1149ef3:
     def test_a_relative_path_entry_never_runs_a_planted_tool(self, signed, tmp_path):
         target, key, _ = signed
         planted = target / "sha256sum"
-        planted.write_text(f"#!/bin/sh\ntouch {tmp_path / 'PLANTED'}\nexit 0\n")
+        planted.write_text(f"#!/bin/sh\n: > {tmp_path / 'PLANTED'}\nexit 0\n")
         planted.chmod(0o755)
         done = self._sh(target, key, tmp_path, str(tmp_path / "venv"), cwd=target, PATH=f".::{os.environ['PATH']}")
         assert not (tmp_path / "PLANTED").exists() and done.returncode == 3  # and the extra file is refused
+
+    def test_a_path_with_no_absolute_entry_falls_back_to_the_system_s(self, signed, tmp_path):
+        """Review of ed98356: PATH=. left an empty PATH, and dash then ran ./dirname from the cwd."""
+        target, key, _ = signed
+        for tool in ("dirname", "sha256sum", "grep"):
+            (tmp_path / tool).write_text(f"#!/bin/sh\n: > {tmp_path / 'PLANTED'}\nexit 0\n")  # no PATH needed
+            (tmp_path / tool).chmod(0o755)
+        env = {"HOME": str(tmp_path), "PATH": ".", "POSTURE_VENV": str(tmp_path / "venv"),
+               "POSTURE_PYTHON": sys.executable}  # fmt: skip
+        subprocess.run(["/bin/sh", str(target / bundle.SETUP), "--bundle-pubkey", f"{key}.pub"], env=env,
+                       cwd=tmp_path, capture_output=True, text=True, timeout=600, check=False)  # fmt: skip
+        assert not (tmp_path / "PLANTED").exists()
+
+    @pytest.mark.parametrize("where", ["home", "holds-bundle", "inside-bundle"])
+    def test_a_directory_that_is_not_an_environment_is_never_emptied(self, signed, tmp_path, where):
+        target, key, _ = signed
+        venv = {"home": tmp_path / "home", "holds-bundle": target.parent, "inside-bundle": target / "venv"}[where]
+        venv.mkdir(mode=0o755, exist_ok=True)
+        venv.chmod(0o755)
+        (venv / "keep").write_text("keep me")
+        if where == "holds-bundle":  # looks like an environment: only the holds-the-bundle check refuses it
+            (venv / "pyvenv.cfg").write_text("home = /usr/bin\n")
+        done = self._sh(target, key, tmp_path, str(venv))
+        assert done.returncode == 3 and (venv / "keep").read_text() == "keep me", done.stderr
+        assert (target / bundle.SUMS).is_file()
 
     def test_an_environment_others_can_write_to_is_refused(self, signed, tmp_path):
         target, key, _ = signed

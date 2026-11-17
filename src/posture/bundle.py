@@ -60,7 +60,7 @@ set -eu
 umask 022  # what this creates is writable by its owner only, so a re-run accepts its own environment
 # only absolute PATH entries: with "." or an empty entry, a planted sha256sum in the bundle would run
 set -f; IFS=:; kept=; for dir in $PATH; do case $dir in /*) kept=${{kept:+$kept:}}$dir ;; esac; done
-unset IFS; set +f; PATH=$kept; export PATH
+unset IFS; set +f; PATH=${{kept:-/usr/local/bin:/usr/bin:/bin}}; export PATH  # none absolute: the system's
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 python=${{POSTURE_PYTHON:-python{python}}}
 venv=${{POSTURE_VENV:-$HOME/.local/share/crowdsentinel-posture/venv}}
@@ -108,8 +108,12 @@ mine() {{ [ -d "$1" ] && [ ! -h "$1" ] && [ -n "$(find "$1" -maxdepth 0 -user "$
 parent=$(dirname -- "$venv")
 [ -z "$(find "$parent" -maxdepth 0 -perm -0002 ! -perm -1000 2>/dev/null)" ] \\
   || refuse "$parent can be written by anyone (and is not sticky): choose another POSTURE_VENV"
+case "$venv/" in / | "$here"/*) refuse "POSTURE_VENV $venv is / or inside the bundle" ;; esac
+case "$here/" in "$venv"/*) refuse "POSTURE_VENV $venv holds the bundle: it would be emptied" ;; esac
 if [ -e "$venv" ] || [ -h "$venv" ]; then
   mine "$venv" || refuse "$venv is not a directory only you can write to"
+  # emptied below (--clear): only a Python environment or an empty directory, never $HOME or a share
+  [ -f "$venv/pyvenv.cfg" ] || [ -z "$(ls -A "$venv")" ] || refuse "$venv is not a Python environment: left as it is"
 fi
 (cd "$work" && clean "$python" -I -m venv --clear "$venv")
 mine "$venv" || refuse "$venv is not a directory only you can write to (it changed while it was made)"
