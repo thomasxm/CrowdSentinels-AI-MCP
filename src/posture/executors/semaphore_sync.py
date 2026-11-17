@@ -53,15 +53,17 @@ def _template(project: int, playbook: str, ids: dict[str, int]) -> dict[str, Any
             "inventory_id": ids["inventory"], "repository_id": ids["repositories"], "environment_id": ids["environment"],
             "app": "ansible", "type": "", "arguments": "[]", "allow_override_args_in_task": False,
             "task_params": {"allow_override_inventory": True, "allow_override_limit": True},
-            "survey_vars": [], "vaults": [], "git_branch": "", "working_directory": "", "autorun": False,
-            "build_template_id": None, "start_version": "",
+            # unset, as null: Semaphore refuses an empty working_directory; runner_tag unset = no
+            # project runner chosen for posture's runs
+            "survey_vars": [], "vaults": [], "git_branch": "", "working_directory": None, "autorun": False,
+            "build_template_id": None, "start_version": "", "runner_tag": None,
             "environment_ids": [ids["environment"]]}  # fmt: skip  # v2.20: this list wins over environment_id
 
 
 TEMPLATE_FIELDS = ("playbook", "inventory_id", "repository_id", "environment_id", "arguments",
                    "allow_override_args_in_task", "task_params", "survey_vars", "vaults", "environment_ids",
                    "app", "type", "git_branch", "working_directory", "autorun", "build_template_id",
-                   "start_version")  # fmt: skip
+                   "start_version", "runner_tag")  # fmt: skip
 
 
 def _ensure(api: Client, project: int, kind: str, name: str, body: dict[str, Any], fields: tuple[str, ...],

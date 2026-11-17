@@ -58,6 +58,8 @@ class FakeSemaphore:
             self.task_status = "stopped"  # stop
             return 204, None
         items = self.objects[kind]
+        if kind == "templates" and method in ("POST", "PUT") and body.get("working_directory") == "":
+            return 400, {"error": "template working directory can not be empty"}  # as v2.20.23 says
         if method == "GET":
             return 200, items
         if method == "POST":
@@ -348,6 +350,7 @@ class TestReviewOf1da57d4:
             "autorun",
             "working-dir",
             "env-password",
+            "runner-tag",
         ],
     )
     def test_a_project_changed_since_the_sync_is_never_run(self, fake, tmp_path, change):
@@ -373,7 +376,8 @@ class TestReviewOf1da57d4:
             fake.objects["environment"][0]["password"] = "vault-pass"
         else:
             field, value = {"template-branch": ("git_branch", "evil"), "build-type": ("type", "build"),
-                            "autorun": ("autorun", True), "working-dir": ("working_directory", "../x")}[change]  # fmt: skip
+                            "autorun": ("autorun", True), "working-dir": ("working_directory", "../x"),
+                            "runner-tag": ("runner_tag", "their-runner")}[change]  # fmt: skip
             for template in fake.objects["templates"]:
                 template[field] = value
         with pytest.raises(SemaphoreError, match="not as posture's sync left it"):
