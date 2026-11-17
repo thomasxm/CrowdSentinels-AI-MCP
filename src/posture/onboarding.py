@@ -1,0 +1,290 @@
+"""Target onboarding (plan §17.10): make Linux hosts scannable and patchable, on the same
+plan -> approval -> apply path as remediation. Setup prepares the controller only; this prepares
+targets, and changes them, so nothing happens without a person's approval.
+
+`posture onboard plan SELECTOR` connects as the organisation's own admin account
+(`posture_onboard_user` / `posture_onboard_private_key_file` in the inventory, sudo -n), reads
+what each host has (read-only, onboard_check.yml), and stores a plan of kind `onboard` with, per
+host, the exact script that would run as root and what it changes:
+- the scan and patch accounts (`onboarding.scan_user`, `patch_user`), created if missing, with no
+  password (`*`: key logins only) and exactly one authorized key each (from
+  `onboarding.scan_public_key_file` / `patch_public_key_file`, `restrict`; the patch key limited
+  to `onboarding.patch_key_from` when set);
+- `/etc/sudoers.d/crowdsentinel-scan`: the scan account may run exactly the OpenSCAP evaluation
+  posture runs (`oscap xccdf eval --progress --profile <profile> <datastream>`, for the configured
+  profiles and the host's SCAP Security Guide content), nothing else;
+- `/etc/sudoers.d/crowdsentinel-patch`: the patch account may run anything as root without a
+  password, because Ansible's privilege escalation needs it; its key is the guard;
+- the organisation's SSH user CA (`onboarding.ssh_user_ca_file`, `TrustedUserCAKeys`), where the
+  host's sshd includes sshd_config.d; `sshd -t` must accept it, or it is removed again.
+Every sudoers file is checked with `visudo -cf` before it is installed. The plan is approved like
+any (terminal, approver key, approval gate, change ticket), applied with `posture remediate
+apply` (the onboard identity runs onboard_apply.yml, which checks the script's SHA-256), and
+checked with `posture check-access` as the new scan account.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import re
+import shutil
+from datetime import timedelta
+from pathlib import Path
+from typing import Any
+
+from src.posture.config.loader import load_posture_config
+from src.posture.errors import PostureError
+from src.posture.inventory.models import Host
+from src.posture.remediation import plans
+from src.posture.remediation.planner import require_policy
+from src.posture.service import ServiceContext, _recorded_run, _sha256, read_limited
+
+CHECK_PLAYBOOK = "onboard_check.yml"
+PROFILE_PREFIX = "xccdf_org.ssgproject.content_profile_"
+PUBLIC_KEY = re.compile(
+    r"(?P<type>ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(?:256|384|521)|sk-ssh-ed25519@openssh\.com|"
+    r"sk-ecdsa-sha2-nistp256@openssh\.com) (?P<blob>[A-Za-z0-9+/]{40,}={0,2})(?: (?P<comment>[A-Za-z0-9@._+-]{1,100}))?"
+)
+DATASTREAM = re.compile(r"/usr/share/xml/scap/ssg/content/ssg-[a-z0-9.-]{1,40}-ds\.xml")
+PYTHON_MIN = (3, 8)
+SCAN_SUDOERS, PATCH_SUDOERS = "/etc/sudoers.d/crowdsentinel-scan", "/etc/sudoers.d/crowdsentinel-patch"
+CA_DROPIN, CA_FILE = "/etc/ssh/sshd_config.d/50-crowdsentinel-ca.conf", "/etc/ssh/crowdsentinel_user_ca.pub"
+
+
+class OnboardingError(PostureError):
+    pass
+
+
+def public_key(path_text: str | None, what: str) -> str:
+    """One OpenSSH public key line from a controller file, checked (it goes into a script as root)."""
+    if not path_text:
+        raise OnboardingError(f"onboarding.{what} is not set: the public key posture installs")
+    try:
+        text = read_limited(Path(path_text).expanduser()).decode("ascii").strip()
+    except (UnicodeDecodeError, PostureError, OSError) as exc:
+        raise OnboardingError(f"onboarding.{what}: {exc}") from None
+    if "\n" in text or not PUBLIC_KEY.fullmatch(text):
+        raise OnboardingError(f"onboarding.{what}: not one OpenSSH public key line (type, key, optional comment)")
+    return text
+
+
+def desired(config: Any) -> dict[str, Any]:
+    """What every host gets, from posture.yaml: shown in the plan, so the approver sees it."""
+    onboarding = config.onboarding
+    if onboarding.scan_user == onboarding.patch_user:
+        raise OnboardingError("onboarding.scan_user and patch_user must be different accounts")
+    patch_options = "restrict" + (f',from="{",".join(onboarding.patch_key_from)}"' if onboarding.patch_key_from else "")
+    return {
+        "scan_user": onboarding.scan_user,
+        "scan_key": "restrict " + public_key(onboarding.scan_public_key_file, "scan_public_key_file"),
+        "patch_user": onboarding.patch_user,
+        "patch_key": patch_options + " " + public_key(onboarding.patch_public_key_file, "patch_public_key_file"),
+        "ssh_user_ca": public_key(onboarding.ssh_user_ca_file, "ssh_user_ca_file")
+        if onboarding.ssh_user_ca_file
+        else None,
+        "profiles": [PROFILE_PREFIX + p for p in config.benchmarks.profiles],
+    }
+
+
+def facts(stdout: str) -> dict[str, Any]:
+    """onboard_check.yml's report, every value checked (it comes from the host)."""
+    found: dict[str, Any] = {"users": {}, "keys": {}, "files": {}, "python": [], "datastreams": []}
+    for line in stdout.splitlines():
+        words = line.split()
+        if len(words) >= 3 and words[0] == "user":
+            found["users"][words[1]] = {
+                "present": words[2] == "present",
+                "password": words[3] if len(words) > 3 else "",
+            }
+        elif len(words) == 3 and words[0] == "keys" and re.fullmatch(r"[0-9a-f]{64}|none", words[2]):
+            found["keys"][words[1]] = words[2]
+        elif len(words) == 3 and words[0] == "file" and re.fullmatch(r"[0-9a-f]{64}|none", words[2]):
+            found["files"][words[1]] = words[2]
+        elif len(words) == 2 and words[0] in ("sshd_include", "visudo"):
+            found[words[0]] = words[1] == "yes"
+        elif len(words) == 3 and words[0] == "python" and re.fullmatch(r"\d+\.\d+", words[2]):
+            found["python"].append((words[1], tuple(int(x) for x in words[2].split("."))))
+        elif len(words) == 2 and words[0] == "datastream" and DATASTREAM.fullmatch(words[1]):
+            found["datastreams"].append(words[1])
+    return found
+
+
+def _sha(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def _contents(want: dict[str, Any], datastreams: list[str]) -> dict[str, str]:
+    """Each file the script writes, exactly."""
+    scan = "".join(f"{want['scan_user']} ALL=(root) NOPASSWD: /usr/bin/oscap xccdf eval --progress --profile {p} {d}\n"
+                   for d in sorted(datastreams) for p in want["profiles"])  # fmt: skip
+    files = {SCAN_SUDOERS: scan, PATCH_SUDOERS: f"{want['patch_user']} ALL=(root) NOPASSWD: ALL\n",
+             f"keys:{want['scan_user']}": want["scan_key"] + "\n", f"keys:{want['patch_user']}": want["patch_key"] + "\n"}  # fmt: skip
+    if want["ssh_user_ca"]:
+        files |= {CA_FILE: want["ssh_user_ca"] + "\n", CA_DROPIN: f"TrustedUserCAKeys {CA_FILE}\n"}
+    return files
+
+
+def changes(want: dict[str, Any], seen: dict[str, Any]) -> list[str]:
+    """What the script would change on a host that has `seen` (empty: nothing to do)."""
+    found = []
+    for user in (want["scan_user"], want["patch_user"]):
+        state = seen["users"].get(user) or {}
+        if not state.get("present"):
+            found.append(f"create account {user}")
+        elif state.get("password") not in ("*",):
+            found.append(f"set account {user} to key logins only")
+    for name, content in _contents(want, seen["datastreams"]).items():
+        current = (
+            seen["keys"].get(name.split(":", 1)[1], "none")
+            if name.startswith("keys:")
+            else seen["files"].get(name, "none")
+        )
+        if name == SCAN_SUDOERS and not content:
+            continue
+        if current != _sha(content):
+            found.append(f"write {name.replace('keys:', 'the authorized key of ')}")
+    return found
+
+
+def _heredoc(content: str) -> str:
+    if "POSTURE_EOF" in content:
+        raise OnboardingError("a value contains the script's end marker")
+    return f"<<'POSTURE_EOF'\n{content}POSTURE_EOF\n"
+
+
+SCRIPT_HEAD = """#!/bin/bash
+# CrowdSentinel posture onboarding (plan {plan}) for {host}: run as root, once approved.
+set -euo pipefail
+umask 077
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+visudo -c >/dev/null || {{ echo "posture: the host's sudoers does not validate; nothing changed" >&2; exit 3; }}
+
+account() {{  # create the account if missing; no password: key logins only ("*", never a locked "!")
+  getent passwd "$1" >/dev/null || useradd --create-home --shell /bin/sh --comment "CrowdSentinel posture" "$1"
+  usermod -p '*' "$1"
+  local home group
+  home=$(getent passwd "$1" | cut -d: -f6)
+  group=$(id -gn "$1")
+  install -d -m 0700 -o "$1" -g "$group" "$home/.ssh"
+}}
+
+keys() {{  # the account's authorized_keys, exactly stdin
+  local home group tmp
+  home=$(getent passwd "$1" | cut -d: -f6)
+  group=$(id -gn "$1")
+  tmp=$(mktemp "$home/.ssh/.posture.XXXXXX")
+  cat > "$tmp"
+  chown "$1:$group" "$tmp"
+  chmod 0600 "$tmp"
+  mv -f "$tmp" "$home/.ssh/authorized_keys"
+}}
+
+sudoers() {{  # a sudoers drop-in, exactly stdin, installed only if visudo accepts it
+  local tmp
+  tmp=$(mktemp /etc/sudoers.d/.posture.XXXXXX)  # a name with a dot: sudo never reads it
+  cat > "$tmp"
+  chmod 0440 "$tmp"
+  visudo -cf "$tmp" >/dev/null || {{ rm -f "$tmp"; echo "posture: $1 did not validate; not installed" >&2; exit 3; }}
+  mv -f "$tmp" "$1"
+}}
+"""
+
+SCRIPT_CA = """
+# the organisation's SSH user CA, kept only if sshd accepts its configuration
+install -m 0644 /dev/stdin {ca_file} {ca}
+printf 'TrustedUserCAKeys {ca_file}\\n' > {dropin}.posture-new
+chmod 0644 {dropin}.posture-new
+mv -f {dropin}.posture-new {dropin}
+if ! sshd -t; then
+  rm -f {dropin}
+  echo "posture: sshd rejected the CA configuration; removed it" >&2
+  exit 4
+fi
+systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || true
+"""
+
+
+def script_for(plan_id: str, host: str, want: dict[str, Any], seen: dict[str, Any]) -> str:
+    contents = _contents(want, seen["datastreams"])
+    parts = [SCRIPT_HEAD.format(plan=plan_id, host=host)]
+    for user in (want["scan_user"], want["patch_user"]):
+        parts.append(f"\naccount '{user}'\nkeys '{user}' {_heredoc(contents['keys:' + user])}")
+    if contents[SCAN_SUDOERS]:
+        parts.append(f"\nsudoers {SCAN_SUDOERS} {_heredoc(contents[SCAN_SUDOERS])}")
+    parts.append(f"\nsudoers {PATCH_SUDOERS} {_heredoc(contents[PATCH_SUDOERS])}")
+    if want["ssh_user_ca"] and seen.get("sshd_include"):
+        parts.append(SCRIPT_CA.format(ca_file=CA_FILE, ca=_heredoc(contents[CA_FILE]).rstrip("\n"), dropin=CA_DROPIN))
+    parts.append('\nvisudo -c >/dev/null\necho "posture: onboarded"\n')
+    return "".join(parts)
+
+
+def _warnings(want: dict[str, Any], seen: dict[str, Any]) -> list[str]:
+    found = []
+    if not seen["datastreams"]:
+        found.append("no SCAP Security Guide content on the host: the scan account gets no OpenSCAP rule")
+    if want["ssh_user_ca"] and not seen.get("sshd_include"):
+        found.append("sshd does not include sshd_config.d: the SSH user CA is not configured here")
+    if not any(version >= PYTHON_MIN for _path, version in seen["python"]):
+        found.append(
+            f"no Python {PYTHON_MIN[0]}.{PYTHON_MIN[1]}+ for Ansible: install one (EL 8: an AppStream python3.11)"
+        )
+    return found
+
+
+def _entry(plan_id: str, host: Host, outputs: dict[str, Any], status: str, want: dict[str, Any]) -> dict[str, Any]:
+    base = {"name": host.name, "host_id": host.host_id, "connect_target": host.connect_target}
+    state = outputs.get("state") or {}
+    if status != "ok" or state.get("rc") != 0:
+        return {**base, "status": "failed", "apply": [], "reasons": [f"the check did not run ({status})"]}
+    seen = facts(str(state.get("stdout") or ""))
+    if not seen.get("visudo"):
+        return {**base, "status": "refused", "apply": [],
+                "reasons": ["visudo is not installed: sudoers rules cannot be checked"]}  # fmt: skip
+    todo = changes(want, seen)
+    if not todo:
+        return {**base, "status": "unchanged", "apply": [], "reasons": ["already onboarded"],
+                "warnings": _warnings(want, seen)}  # fmt: skip
+    script = script_for(plan_id, host.name, want, seen)
+    return {**base, "status": "ready", "changes": todo, "apply": todo, "reasons": [], "warnings": _warnings(want, seen),
+            "script": script, "script_sha256": _sha(script)}  # fmt: skip
+
+
+def make_plan(ctx: ServiceContext, selector: str, actor: str) -> dict[str, Any]:
+    """Check the selected hosts as the onboard identity and store an `onboard` plan."""
+    from src.posture import scanning
+
+    config = load_posture_config(ctx.home).config
+    require_policy(config)
+    want = desired(config)
+    selection = scanning._select(ctx, selector, frozenset())
+    posix, rows = scanning.scan_plan(ctx, selection, frozenset())
+    hosts = tuple(h for h in posix if h.onboard_user and h.onboard_key)
+    rows += [{"host": h.name, "status": "not_planned", "detail": "no onboard identity (posture_onboard_user and its key)"}
+             for h in posix if h not in hosts]  # fmt: skip
+    base = {
+        "selector": selection.result.selector.raw,
+        "not_planned": rows,
+        "refused": scanning._refused(selection.result),
+    }
+    if not hosts:
+        return {**base, "plan_id": None, "sha256": None, "status": "nothing to plan"}
+    extravars = {"posture_onboarding_scan_user": want["scan_user"], "posture_onboarding_patch_user": want["patch_user"]}
+    run, warning = _recorded_run(ctx, selection, CHECK_PLAYBOOK, hosts, actor, extravars, identity="onboard")
+    shutil.rmtree(ctx.home.runs_dir / run.run_id / "collected", ignore_errors=True)
+    plan_id = f"plan-{run.run_id}"
+    statuses = {r.host: r.status for r in run.hosts}
+    trusted = not run.unexpected_hosts and run.status != "scope_violation"
+    entries = [_entry(plan_id, h, run.outputs.get(h.name, {}), statuses.get(h.name, "missing") if trusted else "not trusted",
+                      want) for h in hosts]  # fmt: skip
+    now, policy = ctx.now(), config.remediation
+    plan = {
+        "plan_version": 1, "plan_id": plan_id, "kind": "onboard", "created_at": now.isoformat(), "created_by": actor,
+        "expires_at": (now + timedelta(hours=policy.plan_ttl_hours)).isoformat(), "selector": selection.result.selector.raw,
+        "scope_sha256": _sha256(read_limited(ctx.home.scope_file)), "check_run_id": run.run_id,
+        "onboarding": {k: want[k] for k in ("scan_user", "scan_key", "patch_user", "patch_key", "ssh_user_ca")},
+        "policy": {"max_fail_percentage": policy.max_fail_percentage}, "hosts": entries,
+    }  # fmt: skip
+    digest = plans.store(ctx.home, plan, actor)
+    ready = [e["name"] for e in entries if e["status"] == "ready"]
+    status = f"pending approval: {len(ready)} host(s) ready" if ready else "stored: no host needs onboarding"
+    return {**base, "plan_id": plan_id, "sha256": digest, "status": status, "warning": warning, "plan": plan}

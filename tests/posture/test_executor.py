@@ -423,6 +423,8 @@ class TestSecondReviewFixes:
             "collect_freebsd_os.yml",
             "collect_bloodhound.yml",
             "collect_triage.yml",
+            "onboard_check.yml",
+            "onboard_apply.yml",
         } == BUILTIN_PLAYBOOKS
         assert RUN_ID.fullmatch("20261112T224207Z-10044f5a")
         assert not RUN_ID.fullmatch("../../etc")

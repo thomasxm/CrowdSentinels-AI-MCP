@@ -33,9 +33,10 @@ def register(commands: Any, output_parent: argparse.ArgumentParser) -> None:
     plan.add_argument("selector", help="all | group:<name> | host:<name> | handoff:<id> (an IR handoff's hosts)")
     plan.add_argument(
         "--layer",
-        choices=["os_packages", "config"],
+        choices=["os_packages", "config", "onboard"],
         default="os_packages",
-        help="os_packages (package updates, default) or config (fix failed OpenSCAP rules with the host's bash fixes)",
+        help="os_packages (package updates, default), config (fix failed OpenSCAP rules with the host's bash fixes) "
+        "or onboard (prepare targets: scan and patch accounts, keys, sudo rules; as posture_onboard_user)",
     )
     plan.add_argument("--kev", action="store_true", help="only findings in CISA KEV")
     plan.add_argument("--decision", action="append", default=[], metavar="SSVC", help="act | attend | track* | track")
@@ -217,7 +218,7 @@ def _cmd_approve(args: argparse.Namespace) -> int:
         if commands._policy(ctx).approval_backend == "itsm_webhook":  # before asking anyone to confirm
             raise plans.PlanError(plans.ITSM_ONLY)
         document, _ = plans.load(ctx.home, args.plan_id)
-        if document.get("kind") == "config":  # the approver sees exactly what will run as root
+        if document.get("kind") in ("config", "onboard"):  # the approver sees exactly what will run as root
             print(_scripts(document), file=sys.stderr)
         if not commands.needs_key(ctx):
             _confirm_at_terminal(args.plan_id, args.sha256)

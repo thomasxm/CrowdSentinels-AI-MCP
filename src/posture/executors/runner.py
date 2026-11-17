@@ -32,7 +32,9 @@ from src.posture.toolstore.galaxy import ansible_env
 
 PLAYBOOK_DIR = Path(__file__).resolve().parent.parent / "ansible" / "playbooks"
 PIN_TASKS = "scope_pin.yml"
-TASK_FILES = frozenset({PIN_TASKS, "patch_identity.yml", "audit_identity.yml"})  # imported by plays, never run alone
+TASK_FILES = frozenset(
+    {PIN_TASKS, "patch_identity.yml", "audit_identity.yml", "onboard_identity.yml"}
+)  # imported by plays, never run alone
 BUILTIN_PLAYBOOKS = frozenset(p.name for p in PLAYBOOK_DIR.glob("*.yml")) - TASK_FILES
 RUN_ID = re.compile(r"[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}")
 MAX_DETAIL_CHARS = 300  # enough to explain a failure; full output stays in the run artefacts
@@ -221,13 +223,16 @@ def _validate(request: RunRequest) -> None:
         raise ValueError("the patch identity runs remediate_* playbooks only, and only it runs them")
     if (request.identity == "audit") != request.playbook.startswith(AUDIT_PLAYBOOK_PREFIX):
         raise ValueError("the audit identity runs audit_* playbooks only, and only it runs them")
+    if (request.identity == "onboard") != request.playbook.startswith(ONBOARD_PLAYBOOK_PREFIX):
+        raise ValueError("the onboard identity runs onboard_* playbooks only, and only it runs them")
 
 
-IDENTITIES = ("scan", "patch", "audit")
+IDENTITIES = ("scan", "patch", "audit", "onboard")
 AUDIT_PLAYBOOK_PREFIX = "audit_"
+ONBOARD_PLAYBOOK_PREFIX = "onboard_"
 INPUT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 PATCH_PLAYBOOK_PREFIX = "remediate_"
-INPUT_PREFIXES = ("posture_collect", "posture_remediate")  # playbook inputs a request may pass
+INPUT_PREFIXES = ("posture_collect", "posture_remediate", "posture_onboarding")  # playbook inputs a request may pass
 
 
 def _identity_extravars(identity: str) -> dict[str, Any]:
@@ -246,6 +251,16 @@ def _identity_extravars(identity: str) -> dict[str, Any]:
             "ansible_psrp_negotiate_delegate": False,
             "ansible_psrp_configuration_name": "Microsoft.PowerShell",
             "ansible_psrp_cert_validation": "validate",
+        }
+    if identity == "onboard":  # the organisation's own admin account, used only to prepare a host (onboarding)
+        return {
+            "ansible_user": "{{ posture_onboard_user }}",
+            "ansible_ssh_private_key_file": "{{ posture_onboard_private_key_file }}",
+            "ansible_become": True,
+            "ansible_become_method": "sudo",
+            "ansible_become_user": "root",
+            "ansible_become_password": "",
+            "ansible_become_flags": "-n",
         }
     return {
         "ansible_user": "{{ posture_patch_user }}",

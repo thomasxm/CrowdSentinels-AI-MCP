@@ -31,6 +31,8 @@ class Host:
     mission_impact: str | None = None  # posture_mission_impact: low | medium | high (SSVC)
     patch_user: str | None = None  # posture_patch_user: the patch identity (remediation only)
     patch_key: bool = False  # whether posture_patch_private_key_file is set (the path is not kept)
+    onboard_user: str | None = None  # posture_onboard_user: the organisation's admin account (onboarding only)
+    onboard_key: bool = False  # whether posture_onboard_private_key_file is set (the path is not kept)
     criticality: str | None = None  # posture_criticality: low | medium | high | critical
     health_checks: tuple[tuple[str, str], ...] = ()  # posture_health_checks: (type, target)
     health_problem: str | None = None  # why posture_health_checks could not be used (apply refuses the host)

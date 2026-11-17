@@ -39,6 +39,7 @@ from src.posture.service import PostureError, ServiceContext, _recorded_run, _sh
 
 PLAYBOOK = "remediate_apply.yml"
 CONFIG_PLAYBOOK = "remediate_config_apply.yml"
+ONBOARD_PLAYBOOK = "onboard_apply.yml"  # an `onboard` plan (src/posture/onboarding.py), as the onboard identity
 APPLY_TIMEOUT = 540  # per task (an install), under the run's idle timeout
 STRICT_CRITICALITY = ("high", "critical")  # these need health checks
 PRE_CHECKS = ("same_pkg_mgr", "health_pre_tcp", "health_pre_systemd", "health_pre_http", "refresh", "preflight",
@@ -109,11 +110,13 @@ def _gate(ctx: ServiceContext, plan_id: str, config: Any) -> tuple[dict[str, Any
     return plan, digest
 
 
-def _host_problem(entry: dict[str, Any], host: Host | None) -> str | None:
+def _host_problem(entry: dict[str, Any], host: Host | None, kind: str = "packages") -> str | None:
     if host is None:
         return "no longer in scope or not runnable (scope, IR hold, identity): re-plan"
     if host.host_id != entry["host_id"] or host.connect_target != entry["connect_target"]:
         return "is not the host the plan was made for (host id or address changed): re-plan"
+    if kind == "onboard":  # the organisation's admin account prepares the host; no service is changed
+        return None if host.onboard_user and host.onboard_key else "has no onboard identity any more"
     if not (host.patch_user and host.patch_key):
         return "has no patch identity any more"
     if host.health_problem:
@@ -129,7 +132,7 @@ def _current(ctx: ServiceContext, plan: dict[str, Any], names: list[str]) -> tup
     runnable, _ = scanning.scan_plan(ctx, selection, frozenset())
     by_name = {h.name: h for h in runnable}
     entries = {e["name"]: e for e in plan["hosts"]}
-    problems = [f"{n} {p}" for n in names if (p := _host_problem(entries[n], by_name.get(n)))]
+    problems = [f"{n} {p}" for n in names if (p := _host_problem(entries[n], by_name.get(n), plan["kind"]))]
     return selection, by_name, problems
 
 
@@ -194,6 +197,18 @@ def _host_result(entry: dict[str, Any], outputs: dict[str, Any], run_status: str
     return {**base, "status": "applied", "reasons": [], "installed": len(expected)}
 
 
+def _onboard_result(entry: dict[str, Any], outputs: dict[str, Any], run_status: str) -> dict[str, Any]:
+    """An onboard plan's host: applied when the approved script ran to its end (exit 0)."""
+    base = {"host": entry["name"], "reboot": "no"}
+    ran = outputs.get("onboard")
+    if ran is None:
+        return _not_installed(base, outputs, run_status)
+    if ran.get("rc") != 0 or ran.get("failed") or "posture: onboarded" not in str(ran.get("stdout") or ""):
+        why = " ".join(str(ran.get("stderr") or ran.get("msg") or "").split())[:300]
+        return {**base, "status": "failed", "reasons": [f"the script exited {ran.get('rc')}: {why}"]}
+    return {**base, "status": "applied", "reasons": [], "changes": entry.get("changes", [])}
+
+
 def _config_result(entry: dict[str, Any], outputs: dict[str, Any], run_status: str) -> dict[str, Any]:
     """A config plan's host: applied when the approved script ran to exit 0 with health intact."""
     base = {"host": entry["name"], "reboot": "unknown"}
@@ -215,6 +230,9 @@ def _config_result(entry: dict[str, Any], outputs: dict[str, Any], run_status: s
 
 def _batch_run(entries: list[dict[str, Any]], hosts: dict[str, Host], kind: str) -> tuple[str, dict, dict]:
     """(playbook, extravars, input files) for one batch of a plan of this kind."""
+    if kind == "onboard":
+        extravars = {"posture_onboarding_script_sha256": {e["name"]: e["script_sha256"] for e in entries}}
+        return ONBOARD_PLAYBOOK, extravars, {f"{e['name']}.sh": e["script"].encode() for e in entries}
     if kind != "config":
         return PLAYBOOK, _batch_extravars(entries, hosts, kind == "rollback"), {}
     extravars = {
@@ -262,10 +280,11 @@ def _batches(ctx: ServiceContext, plan: dict[str, Any], hosts: tuple[Host, ...],
             selection, current = state["selection"], state["hosts"]
         batch = tuple(current[n] for n in batch_names)
         playbook, extravars, inputs = _batch_run([entries[n] for n in batch_names], current, plan["kind"])
+        identity = "onboard" if plan["kind"] == "onboard" else "patch"
         outcome, warning = _recorded_run(
-            ctx, selection, playbook, batch, actor, extravars, identity="patch", inputs=inputs
+            ctx, selection, playbook, batch, actor, extravars, identity=identity, inputs=inputs
         )
-        judge = _config_result if plan["kind"] == "config" else _host_result
+        judge = {"config": _config_result, "onboard": _onboard_result}.get(plan["kind"], _host_result)
         state["runs"].append({"run_id": outcome.run_id, "hosts": batch_names, "warning": warning})
         statuses = {r.host: r.status for r in outcome.hosts}
         for name in batch_names:
@@ -279,8 +298,8 @@ def _batches(ctx: ServiceContext, plan: dict[str, Any], hosts: tuple[Host, ...],
 def apply_plan(ctx: ServiceContext, plan_id: str, actor: str) -> dict[str, Any]:
     config = load_posture_config(ctx.home).config
     require_policy(config)
-    plans.load(ctx.home, plan_id)  # validates the id before any path under it is used
-    if config.remediation.rings:
+    document, _ = plans.load(ctx.home, plan_id)  # validates the id before any path under it is used
+    if config.remediation.rings and document.get("kind") != "onboard":  # onboarding changes no service: no rings
         from src.posture.remediation.rings import apply_next_ring
 
         return apply_next_ring(ctx, plan_id, actor, config)

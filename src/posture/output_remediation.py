@@ -21,11 +21,20 @@ def _host_rows(plan: dict[str, Any]) -> list[tuple]:
     rows = []
     for host in plan.get("hosts", []):
         changes = host.get("transaction") or {}
-        upgrades = len(changes.get("upgrades", [])) + len(changes.get("installs", [])) + len(host.get("rules", []))
-        why = "; ".join(host.get("reasons", []) + host.get("notes", []))
+        upgrades = (len(changes.get("upgrades", [])) + len(changes.get("installs", [])) + len(host.get("rules", []))
+                    + len(host.get("changes", [])))  # fmt: skip
+        why = "; ".join(host.get("reasons", []) + host.get("notes", []) + host.get("warnings", []))
         reboot = "pending" if host.get("reboot_pending") else ("likely" if host.get("reboot_likely") else "-")
         rows.append(
-            (host["status"].upper(), host["name"], host.get("os", "-"), upgrades, len(host["findings"]), reboot, why)
+            (
+                host["status"].upper(),
+                host["name"],
+                host.get("os", "-"),
+                upgrades,
+                len(host.get("findings", [])),
+                reboot,
+                why,
+            )
         )
     return rows
 

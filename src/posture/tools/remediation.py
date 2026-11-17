@@ -66,7 +66,9 @@ def register_remediation_tools(mcp: FastMCP, ctx: ServiceContext) -> None:
     ) -> dict[str, Any]:
         """Plan fixes for the selected hosts. `layer`: `os_packages` (default: package updates for
         findings that have a fix) or `config` (failed OpenSCAP rules, with the bash remediation the
-        host's own OpenSCAP generates, failed rules only; the plan holds the exact script). Package plans: findings that have a fix (narrow with KEV,
+        host's own OpenSCAP generates, failed rules only; the plan holds the exact script) or `onboard` (prepare
+        targets as the organisation's admin account, posture_onboard_user: the scan and patch accounts, their
+        keys, sudo rules, the SSH user CA; the plan holds the exact script per host). Package plans: findings that have a fix (narrow with KEV,
         SSVC decisions, a due date, severities or finding fingerprints). Runs as a job: a check-mode
         run per host (only package metadata is refreshed; nothing is installed). The result has a
         `plan_id` and `sha256`: show the user the plan (`remediate_plan_show`), then ask for approval
@@ -81,8 +83,8 @@ def register_remediation_tools(mcp: FastMCP, ctx: ServiceContext) -> None:
             jobs._check_selector(selector, confirm_all)
             criteria = Criteria(kev_only, tuple(decisions or ()), due_within_days, tuple(severities or ()),
                                 tuple(fingerprints or ()))  # fmt: skip
-            if layer not in {"os_packages", "config"}:
-                raise jobs.JobError("layer: os_packages or config")
+            if layer not in {"os_packages", "config", "onboard"}:
+                raise jobs.JobError("layer: os_packages, config or onboard")
             actor = mcp_actor()
             held, until = grant_holds(ctx, hold_grant, selector, actor)
             return jobs.queue_remediation(ctx, "remediate_plan", actor, selector=selector, criteria=criteria.to_dict(),

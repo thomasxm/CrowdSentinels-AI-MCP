@@ -304,6 +304,29 @@ class ItsmConfig(_Strict):
     timeout_seconds: int = Field(default=20, ge=1, le=120)
 
 
+_POSIX_USER = r"^[a-z_][a-z0-9_.-]{0,31}$"
+
+
+class OnboardingConfig(_Strict):
+    """Preparing targets (src/posture/onboarding.py): the scan and patch accounts posture creates,
+    their public keys (files on the controller, one key each), an optional `from=` list for the
+    patch key (the controller's addresses), and the organisation's SSH user CA (optional)."""
+
+    scan_user: str = Field(default="posture-scan", pattern=_POSIX_USER)
+    scan_public_key_file: str | None = None
+    patch_user: str = Field(default="posture-patch", pattern=_POSIX_USER)
+    patch_public_key_file: str | None = None
+    patch_key_from: tuple[str, ...] = ()  # CIDRs the patch key may log in from; empty: anywhere
+    ssh_user_ca_file: str | None = None  # TrustedUserCAKeys, where the host's sshd includes sshd_config.d
+
+    @field_validator("patch_key_from")
+    @classmethod
+    def _cidrs(cls, values: tuple[str, ...]) -> tuple[str, ...]:
+        import ipaddress
+
+        return tuple(str(ipaddress.ip_network(v, strict=False)) for v in values)
+
+
 class RemediationConfig(_Strict):
     """Plan -> human approval -> apply. Remediation stays off until the org sets
     `enabled` and `max_fail_percentage`."""
@@ -936,6 +959,7 @@ class PostureConfig(_Strict):
     inventory: InventoryConfig = Field(default_factory=InventoryConfig)
     executor: ExecutorConfig = Field(default_factory=ExecutorConfig)
     remediation: RemediationConfig = Field(default_factory=RemediationConfig)
+    onboarding: OnboardingConfig = Field(default_factory=OnboardingConfig)
     tool_store: ToolStoreConfig = Field(default_factory=ToolStoreConfig)
     ir_bridge: IrBridgeConfig = Field(default_factory=IrBridgeConfig)
     stores: StoresConfig = Field(default_factory=StoresConfig)

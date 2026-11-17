@@ -758,6 +758,54 @@ posture's indices. Import them under Stack Management > Saved Objects. They cont
 They use saved searches only, so they import into any Kibana 8.x. Tested by importing into Kibana
 8.17.2 and opening the dashboard on the lab's findings.
 
+## Preparing targets (onboarding)
+
+Setup prepares the controller only. Making Linux hosts scannable and patchable changes them, so
+it is a plan like any remediation: planned, approved by a person, then applied.
+
+```yaml
+onboarding:
+  scan_user: posture-scan                # created if missing
+  scan_public_key_file: ~/.crowdsentinel/posture/ssh/scan.pub
+  patch_user: posture-patch
+  patch_public_key_file: ~/.crowdsentinel/posture/ssh/patch.pub
+  patch_key_from: ["192.0.2.10/32"]      # the controller's addresses (optional; recommended)
+  ssh_user_ca_file: ~/corp-user-ca.pub   # optional: the organisation's SSH user CA
+```
+
+The inventory names, per host or group, the organisation's own admin account posture uses to
+prepare the host: `posture_onboard_user` and `posture_onboard_private_key_file`. It must be able
+to run `sudo -n`.
+
+```sh
+crowdsentinel posture remediate plan group:linux --layer onboard   # a read-only check, as the admin account
+crowdsentinel posture remediate show PLAN                          # every host's exact script
+crowdsentinel posture remediate approve PLAN --sha256 HASH         # (or a change ticket, or the approval gate)
+crowdsentinel posture remediate apply PLAN
+crowdsentinel posture check-access group:linux                     # as the new scan account
+```
+
+What the script does, as root, on each host that needs it:
+- **Accounts:** creates the scan and patch accounts if missing, with no password (`*`), so only
+  key logins work. Each gets exactly one authorized key, with `restrict`; the patch key may also
+  be limited to `patch_key_from`.
+- **Scan account's sudo rule:** `/etc/sudoers.d/crowdsentinel-scan` lets it run exactly the
+  OpenSCAP evaluation posture runs, `oscap xccdf eval --progress --profile <profile>
+  <datastream>`, for the configured profiles and the host's own SCAP Security Guide content, and
+  nothing else.
+- **Patch account's sudo rule:** `/etc/sudoers.d/crowdsentinel-patch` lets it run anything as
+  root without a password. Ansible's privilege escalation needs that, so the patch key is the
+  guard. Keep it on the controller only, and limit it with `patch_key_from`.
+- **SSH user CA:** with `ssh_user_ca_file`, and where the host's sshd reads `sshd_config.d`, it
+  sets `TrustedUserCAKeys`. sshd must accept the result (`sshd -t`), or the change is removed.
+
+The script stops before changing anything if the host's existing sudoers does not validate
+(`visudo -c`). Each sudoers file is checked with `visudo -cf` before it is installed. The plan
+says what each host will change, and warns when a host has no SCAP content, no Python 3.8 or
+later, or no `sshd_config.d`. A host that already matches needs nothing.
+
+Over MCP: `remediate_plan` with `layer: onboard`, then the usual approval and `remediate_apply`.
+
 ## Change-ticket approvals (ITSM)
 
 When the organisation approves changes in its ITSM tool, remediation plans can be approved there

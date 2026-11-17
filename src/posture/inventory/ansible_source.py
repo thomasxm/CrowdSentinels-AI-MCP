@@ -204,6 +204,8 @@ def _host(name: str, hostvars: Mapping[str, Any], groups: tuple[str, ...]) -> Ho
         mission_impact=_choice(hostvars.get("posture_mission_impact"), MISSION_IMPACTS),
         patch_user=_patch_user(hostvars.get("posture_patch_user")),
         patch_key=bool(str(hostvars.get("posture_patch_private_key_file") or "").strip()),
+        onboard_user=_patch_user(hostvars.get("posture_onboard_user")),
+        onboard_key=bool(str(hostvars.get("posture_onboard_private_key_file") or "").strip()),
         criticality=_choice(hostvars.get("posture_criticality"), CRITICALITIES),
         **_health_checks(hostvars.get("posture_health_checks")),
         ring=_ring(hostvars.get("posture_ring")),

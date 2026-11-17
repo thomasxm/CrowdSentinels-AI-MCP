@@ -23,6 +23,10 @@ def plan(
         from src.posture.remediation.config_plan import make_config_plan
 
         return make_config_plan(ctx, selector, actor, criteria, acknowledged)
+    if layer == "onboard":  # prepare targets: accounts, keys, sudo rules (src/posture/onboarding.py)
+        from src.posture.onboarding import make_plan as make_onboard_plan
+
+        return make_onboard_plan(ctx, selector, actor)
     return make_plan(ctx, selector, actor, criteria, acknowledged)
 
 
