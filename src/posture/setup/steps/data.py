@@ -52,10 +52,15 @@ class DataStep(Step):
         """Whatever the (verified) bundle carries that is newer than what is installed, or missing."""
         installed = {s.tool: s.built for s in self._db(ctx).status(ctx.run)}
         installed |= {f"feed:{f.feed}": f.built for f in self._feeds(ctx).status()}
+        manifest = bundle_data.manifest_of(bundle)
+        shas = {f"feed:{f.feed}": f.sha256 for f in self._feeds(ctx).status()}
+        offered_shas = {f"feed:{name}": (entry or {}).get("sha256")
+                        for name, entry in ((manifest.get("data") or {}).get("feeds") or {}).items()}  # fmt: skip
         changes = []
-        for item, built in bundle_data.offered(bundle, bundle_data.manifest_of(bundle)):
+        for item, built in bundle_data.offered(bundle, manifest):
             current = installed.get(item)
-            if built is None or current is None or built > current:
+            amended = built == current and offered_shas.get(item) not in (None, shas.get(item))  # same time, new data
+            if built is None or current is None or built > current or amended:
                 when = built.isoformat() if built else "unknown"
                 changes.append(Change("import", item, f"from the bundle, built {when} (installed: "
                                       f"{current.isoformat() if current else 'none'})"))  # fmt: skip

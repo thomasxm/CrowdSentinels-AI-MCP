@@ -23,12 +23,14 @@ import shutil
 import sqlite3
 import tarfile
 import tempfile
+import zlib
 from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from src.posture.bundle import BundleError
+from src.posture.errors import PostureError
 
 DATA = "data"
 SCANNERS = ("trivy", "grype")
@@ -73,7 +75,6 @@ def collect(ctx: Any, root: Path, opt_in: tuple[str, ...] = ()) -> dict[str, Any
     from src.posture.config.loader import load_posture_config
     from src.posture.data.vulndb import DataError, VulnDb, cache_dir
     from src.posture.enrich.feeds import FEEDS, OPT_IN, FeedError, Feeds, db_path
-    from src.posture.errors import PostureError
     from src.posture.home import PostureHome, ensure_private_dir
     from src.posture.service import active_lock
     from src.posture.setup.engine import run_command
@@ -98,7 +99,8 @@ def collect(ctx: Any, root: Path, opt_in: tuple[str, ...] = ()) -> dict[str, Any
         for feed in installed:
             shutil.copyfile(db_path(home, feed["feed"]), out / "feeds" / f"{feed['feed']}.db")
         built = {s.tool: s.built.isoformat() if s.built else None for s in db.status(run_command)}
-    return {"databases": built, "feeds": {f["feed"]: {"built": f["built"], "records": f["records"]} for f in installed}}
+    return {"databases": built, "feeds": {f["feed"]: {"built": f["built"], "records": f["records"],
+                                                     "sha256": f["sha256"]} for f in installed}}  # fmt: skip
 
 
 def _when(value: Any) -> datetime | None:
@@ -129,7 +131,7 @@ def _unpack(archive: Path, staging: Path, members: re.Pattern[str]) -> list[str]
         return _unpack_members(archive, staging, members)
     except BundleError:
         raise
-    except (OSError, EOFError, tarfile.TarError, ValueError) as exc:  # truncated, damaged, a duplicate, disk full
+    except (OSError, EOFError, tarfile.TarError, ValueError, zlib.error) as exc:  # truncated, damaged, full disk
         raise BundleError(f"{archive.name}: cannot be unpacked ({type(exc).__name__}: {exc})") from None
 
 
@@ -177,9 +179,15 @@ def _swap(staging: Path, cache: Path) -> None:
         target = cache / entry.name
         old = cache / f".old-{entry.name}"
         shutil.rmtree(old, ignore_errors=True)
-        if target.exists() or target.is_symlink():
+        moved = target.exists() or target.is_symlink()
+        if moved:
             os.replace(target, old)
-        os.replace(entry, target)
+        try:
+            os.replace(entry, target)
+        except OSError:
+            if moved:  # the installed database back where it was
+                os.replace(old, target)
+            raise
         shutil.rmtree(old, ignore_errors=True)
 
 
@@ -206,7 +214,7 @@ def _import_scanner(home: Any, db: Any, bundle: Path, tool: str, run: Any, now: 
     return {"item": tool, "built": built.isoformat() if built else None}
 
 
-def _feed_meta(path: Path) -> tuple[datetime | None, int]:
+def _feed_meta(path: Path) -> tuple[datetime | None, int, str]:
     try:
         with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as db:
             if db.execute("PRAGMA quick_check").fetchone() != ("ok",):
@@ -217,7 +225,7 @@ def _feed_meta(path: Path) -> tuple[datetime | None, int]:
         raise BundleError(f"{path.name}: not a posture feed database ({exc})") from None
     if not rows or str(rows) != str(meta.get("records")):
         raise BundleError(f"{path.name}: its records do not match its meta table")
-    return _when(meta.get("built")), rows
+    return _when(meta.get("built")), rows, str(meta.get("sha256", ""))
 
 
 def _import_feed(home: Any, feeds: Any, bundle: Path, feed: str, now: datetime) -> dict[str, Any] | None:
@@ -229,10 +237,11 @@ def _import_feed(home: Any, feeds: Any, bundle: Path, feed: str, now: datetime) 
     os.close(fd)
     try:
         shutil.copyfile(bundle / DATA / "feeds" / f"{feed}.db", temp)
-        built, records = _feed_meta(Path(temp))
+        built, records, sha256 = _feed_meta(Path(temp))
         current = next(s for s in feeds.status() if s.feed == feed)
-        if not _refuse(f"feed:{feed}", built, current.built, now):  # no time, the future, a replay: refused
-            return None
+        newer = _refuse(f"feed:{feed}", built, current.built, now)  # no time, the future, a replay: refused
+        if not newer and sha256 == current.sha256:  # the same data
+            return None  # (the same build time with other content, e.g. amended endoflife data, is taken)
         check_replacement(current, feed, built, records, now)  # and a much smaller feed
         os.chmod(temp, 0o600)
         os.replace(temp, db_path(home, feed))
@@ -258,8 +267,8 @@ def import_items(home: Any, bundle: Path, items: tuple[str, ...], db: Any, feeds
                 result = _import_feed(home, feeds, bundle, item.removeprefix("feed:"), now)
             else:
                 raise BundleError(f"{item}: not something a bundle carries")
-        except BundleError as exc:
-            raise DataImportError(str(exc), tuple(done)) from exc
+        except (PostureError, OSError, zlib.error) as exc:  # whatever stopped it, what went in is reported
+            raise DataImportError(str(exc) or type(exc).__name__, tuple(done)) from exc
         done = [*done, result] if result else done
     return done
 

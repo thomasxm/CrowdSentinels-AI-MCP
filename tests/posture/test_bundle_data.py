@@ -305,3 +305,88 @@ class TestReviewOfA9fe89a:
         with pytest.raises(bundle_data.DataImportError) as caught:
             bundle_data.import_items(home, bundle, ("feed:kev", "trivy"), _Db(home), _Feeds(home), None, NOW)
         assert [d["item"] for d in caught.value.imported] == ["feed:kev"]
+
+
+class TestReviewOf6b29814:
+    def test_a_broken_deflate_stream_is_a_clear_refusal(self, tmp_path, monkeypatch):
+        import zlib
+
+        class Broken:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def __iter__(self):
+                raise zlib.error("invalid stored block lengths")
+
+        monkeypatch.setattr(bundle_data.tarfile, "open", lambda *a, **k: Broken())
+        (tmp_path / "out").mkdir()
+        with pytest.raises(BundleError, match="cannot be unpacked"):
+            bundle_data._unpack(tmp_path / "x.tar.gz", tmp_path / "out", bundle_data.MEMBERS["trivy"])
+
+    def test_any_failure_after_an_import_still_reports_what_went_in(self, tmp_path, monkeypatch):
+        home = PostureHome(tmp_path / "home")
+        bundle = _bundle_with_kev(tmp_path, NOW - timedelta(hours=1))
+
+        def fails(*args):
+            raise PermissionError(13, "Permission denied")
+
+        monkeypatch.setattr(bundle_data, "_import_scanner", fails)
+        with pytest.raises(bundle_data.DataImportError) as caught:
+            bundle_data.import_items(home, bundle, ("feed:kev", "trivy"), _Db(home), _Feeds(home), None, NOW)
+        assert [d["item"] for d in caught.value.imported] == ["feed:kev"]
+
+    def test_the_same_build_time_with_other_content_is_imported(self, tmp_path):
+        """endoflife's build time is its newest release date: an amended table keeps it."""
+        import sqlite3
+
+        home = PostureHome(tmp_path / "home")
+        _kev_db(home, NOW - timedelta(hours=1))
+        bundle = _bundle_with_kev(tmp_path, NOW - timedelta(hours=1))
+        assert bundle_data.import_items(home, bundle, ("feed:kev",), None, _Feeds(home), None, NOW) == []
+        with sqlite3.connect(bundle / "data" / "feeds" / "kev.db") as db:
+            db.execute("UPDATE meta SET value = ? WHERE key = 'sha256'", ("1" * 64,))
+        done = bundle_data.import_items(home, bundle, ("feed:kev",), None, _Feeds(home), None, NOW)
+        assert [d["item"] for d in done] == ["feed:kev"]
+        assert next(s for s in _Feeds(home).status() if s.feed == "kev").sha256 == "1" * 64
+
+    def test_a_swap_that_fails_puts_the_installed_database_back(self, tmp_path, monkeypatch):
+        cache, staging = tmp_path / "cache", tmp_path / "staging"
+        (cache / "db").mkdir(parents=True)
+        (cache / "db" / "trivy.db").write_text("installed")
+        (staging / "db").mkdir(parents=True)
+        (staging / "db" / "trivy.db").write_text("new")
+        real = bundle_data.os.replace
+
+        def replace(source, target):
+            if Path(source).parent == staging:
+                raise OSError(28, "No space left on device")
+            return real(source, target)
+
+        monkeypatch.setattr(bundle_data.os, "replace", replace)
+        with pytest.raises(OSError):
+            bundle_data._swap(staging, cache)
+        assert (cache / "db" / "trivy.db").read_text() == "installed"
+
+
+def test_the_data_step_plans_what_is_newer_missing_or_amended(tmp_path, monkeypatch):
+    from src.posture.data.vulndb import DbStatus
+    from src.posture.setup.steps.data import DataStep
+
+    bundle = _bundle_with_kev(tmp_path, NOW)
+    _trivy_archive(bundle / "data" / "trivy.tar.gz", "2026-11-17T06:00:00Z")
+    trivy_built = datetime(2026, 11, 17, 6, 0, tzinfo=timezone.utc)
+    manifest = {"data": {"databases": {"trivy": trivy_built.isoformat()},
+                         "feeds": {"kev": {"built": NOW.isoformat(), "records": 3, "sha256": "new"}}}}  # fmt: skip
+    (bundle / "manifest.json").write_text(json.dumps(manifest))
+    age = timedelta(hours=24)
+    dbs = [DbStatus("trivy", trivy_built, age), DbStatus("grype", None, age, "not downloaded")]
+    feeds = [feeds_module.FeedStatus("kev", NOW, age, 3, "old")]  # same time, other content
+    monkeypatch.setattr(DataStep, "_db", lambda self, ctx: type("D", (), {"status": lambda s, run: dbs})())
+    monkeypatch.setattr(DataStep, "_feeds", lambda self, ctx: type("F", (), {"status": lambda s: feeds})())
+    ctx = type("C", (), {"settings": type("S", (), {"bundle": bundle})(), "run": None})()
+    assert [c.target for c in DataStep().plan(ctx)] == ["feed:kev"]  # trivy is the same: left alone
+    feeds[0] = feeds_module.FeedStatus("kev", NOW, age, 3, "new")
+    assert [c.target for c in DataStep().plan(ctx)] == []
