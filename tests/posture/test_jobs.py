@@ -132,7 +132,7 @@ class TestStart:
     def test_the_http_service_leaves_the_queue_to_the_worker_unit(self, ctx, write_yaml, monkeypatch):
         import yaml
 
-        monkeypatch.setattr(jobs, "_worker_active", lambda: True)
+        monkeypatch.setattr(jobs, "_worker_active", lambda *_unit: True)
         config = ctx.home.config_dir / "posture.yaml"
         write_yaml(
             config,
@@ -179,7 +179,7 @@ class TestRunning:
             config,
             {**yaml.safe_load(config.read_text()), "service": {"transport": "streamable-http", "host": "127.0.0.1"}},
         )
-        monkeypatch.setattr(jobs, "_worker_active", lambda: False)
+        monkeypatch.setattr(jobs, "_worker_active", lambda *_unit: False)
         token = jobs.prepare(ctx, "group:linux", "tester")["prepare_token"]
         assert jobs.start(ctx, token, "tester")["runner"] == "detached runner" and ctx.spawned
 
