@@ -907,6 +907,8 @@ class TestRegisterTools:
             "remediate_approval_request",
             "remediate_approve",
             "remediate_reject",
+            "remediate_ticket",
+            "remediate_ticket_sync",
         }
         assert {n for n, t in tools.items() if t.annotations.destructiveHint} == {"remediate_apply"}
         async with Client(mcp) as client:

@@ -292,18 +292,37 @@ class RingPolicy(_Strict):
     soak_hours: int = Field(default=0, ge=0, le=24 * 30)
 
 
+class ItsmConfig(_Strict):
+    """The organisation's ITSM tool, which approves remediation plans through change tickets
+    (src/posture/remediation/itsm.py): its base URL, a bearer token in a private file, and the
+    shared secret it signs its replies with (strongly recommended)."""
+
+    url: Annotated[str, AfterValidator(_store_url)]
+    token_file: str
+    secret_file: str | None = None
+    ca_cert: str | None = None
+    timeout_seconds: int = Field(default=20, ge=1, le=120)
+
+
 class RemediationConfig(_Strict):
     """Plan -> human approval -> apply. Remediation stays off until the org sets
     `enabled` and `max_fail_percentage`."""
 
     enabled: bool = False
-    approval_backend: Literal["local"] = "local"
+    approval_backend: Literal["local", "itsm_webhook"] = "local"
+    itsm: ItsmConfig | None = None  # with approval_backend: itsm_webhook
     plan_ttl_hours: int = Field(default=72, ge=1, le=720)  # a plan is re-made after this, not applied
     approval_ttl_hours: int = Field(default=24, ge=1, le=720)  # an approval lapses after this
     max_fail_percentage: int | None = Field(default=None, ge=0, le=100)  # must be set to plan or apply
     batch_size: int = Field(default=1, ge=1, le=1000)  # hosts changed together before the halt check
     # ordered rollout rings; hosts without a listed ring go in the last one; empty: one rollout
     rings: tuple[RingPolicy, ...] = ()
+
+    @model_validator(mode="after")
+    def _itsm_named(self) -> RemediationConfig:
+        if self.approval_backend == "itsm_webhook" and self.itsm is None:
+            raise ValueError("approval_backend itsm_webhook needs remediation.itsm (url, token_file)")
+        return self
 
     @field_validator("rings")
     @classmethod

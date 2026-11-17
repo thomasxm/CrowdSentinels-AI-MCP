@@ -248,7 +248,8 @@ async def test_mcp_remediation_tools_exist_only_when_enabled_and_approve_only_si
         remediation = sorted(n for n in tools if n.startswith("remediate_"))
         assert remediation == ["remediate_apply", "remediate_approval_request", "remediate_approve", "remediate_list",
                                "remediate_plan", "remediate_plan_show", "remediate_reject", "remediate_rollback",
-                               "remediate_status", "remediate_verify"]  # fmt: skip
+                               "remediate_status", "remediate_ticket", "remediate_ticket_sync",
+                               "remediate_verify"]  # fmt: skip
         with pytest.raises(ToolError, match="needs remediation.approver_keys"):  # no keys: a person approves at a terminal
             await client.call_tool("remediate_approval_request", {"plan_id": "plan-20261114T140000Z-0000abcd",
                                                                   "sha256": "ab" * 32})  # fmt: skip

@@ -69,6 +69,8 @@ PARITY = {
     "remediate_status": "remediate status",
     "posture_ad_guidance": "remediate guidance",
     "remediate_reject": "remediate reject",
+    "remediate_ticket": "remediate ticket",
+    "remediate_ticket_sync": "remediate ticket-sync",
     "remediate_apply": "remediate apply",
     "remediate_verify": "remediate verify",
     "remediate_rollback": "remediate rollback",

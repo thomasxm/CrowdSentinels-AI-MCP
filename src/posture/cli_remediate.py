@@ -56,6 +56,15 @@ def register(commands: Any, output_parent: argparse.ArgumentParser) -> None:
     approve.add_argument("--sha256", required=True, help="the plan's SHA-256, as `remediate show` prints it")
     approve.add_argument("--key", help="your approver key (private key, or its .pub with ssh-agent / a FIDO key)")
     approve.set_defaults(func=_cmd_approve)
+    ticket = sub.add_parser("ticket", parents=[output_parent],
+                            help="Open the change ticket for exactly this plan (approval_backend: itsm_webhook)")  # fmt: skip
+    ticket.add_argument("plan_id")
+    ticket.add_argument("--sha256", required=True, help="the plan's SHA-256, as `remediate show` prints it")
+    ticket.set_defaults(func=_cmd_ticket)
+    ticket_sync = sub.add_parser("ticket-sync", parents=[output_parent],
+                                 help="Read change tickets' decisions (one plan, or every pending one)")  # fmt: skip
+    ticket_sync.add_argument("plan_id", nargs="?")
+    ticket_sync.set_defaults(func=_cmd_ticket_sync)
     reject = sub.add_parser("reject", parents=[output_parent], help="Reject a plan (it can never be applied)")
     reject.add_argument("plan_id")
     reject.add_argument("--reason", required=True)
@@ -205,6 +214,9 @@ def _cmd_approve(args: argparse.Namespace) -> int:
         from src.posture.remediation import plans
 
         commands = _commands()
+        if commands._policy(ctx).approval_backend == "itsm_webhook":  # before asking anyone to confirm
+            raise plans.PlanError("remediation.approval_backend is itsm_webhook: plans are approved in their change "
+                                  "ticket (`posture remediate ticket` / `ticket-sync`)")  # fmt: skip
         document, _ = plans.load(ctx.home, args.plan_id)
         if document.get("kind") == "config":  # the approver sees exactly what will run as root
             print(_scripts(document), file=sys.stderr)
@@ -236,6 +248,22 @@ def _cmd_guidance(args: argparse.Namespace) -> int:
 
     action = lambda _svc, ctx: guidance(ctx, tuple(args.host), tuple(args.severity))  # noqa: E731
     return _run(args, "remediate_guidance", action, lambda _data: True)
+
+
+def _cmd_ticket(args: argparse.Namespace) -> int:
+    from src.posture.cli import _actor, _run
+
+    actor = _actor()
+    return _run(args, "remediate_ticket", lambda _svc, ctx: _commands().ticket(ctx, args.plan_id, args.sha256, actor),
+                lambda _d: True)  # fmt: skip
+
+
+def _cmd_ticket_sync(args: argparse.Namespace) -> int:
+    from src.posture.cli import _actor, _run
+
+    actor = _actor()
+    return _run(args, "remediate_ticket_sync", lambda _svc, ctx: _commands().ticket_sync(ctx, args.plan_id, actor),
+                lambda d: not any("error" in p for p in d["plans"]))  # fmt: skip
 
 
 def _cmd_reject(args: argparse.Namespace) -> int:

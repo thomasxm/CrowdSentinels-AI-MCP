@@ -167,6 +167,10 @@ def _approval_problem(home: PostureHome, plan_id: str, approval: dict, digest: s
         core = {k: approval.get(k) for k in APPROVAL_FIELDS}
         if approvals.signer_of(policy.approver_keys, signature, canonical(core)) != approval.get("signer"):
             return "the approval signature does not verify against remediation.approver_keys"
+    elif getattr(policy, "approval_backend", "local") == "itsm_webhook":
+        ticket = _record(home, plan_id, "ticket.json")
+        if approval.get("method") != "itsm" or not ticket or ticket.get("sha256") != digest:
+            return "the approval did not come from this plan's change ticket"
     elif approval.get("method") != "terminal":
         return "approval method unknown"
     return None
@@ -235,7 +239,10 @@ def approve(
     key_file: Path | None = None,
 ) -> dict[str, Any]:
     """Approve on the CLI. With approver keys, `key_file` signs the approval; without, the caller
-    has confirmed at a terminal."""
+    has confirmed at a terminal. With change tickets, the ticket is the authority: refused here."""
+    if getattr(policy, "approval_backend", "local") == "itsm_webhook":
+        raise PlanError("remediation.approval_backend is itsm_webhook: plans are approved in their change ticket "
+                        "(`posture remediate ticket` / `ticket-sync`)")  # fmt: skip
     if policy.approver_keys and key_file is None:
         approval_core(home, plan_id, sha256, actor, now, policy)  # the plan's own refusals first
         raise PlanError("remediation.approver_keys is set: approve with --key <your approver key>")

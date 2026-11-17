@@ -234,6 +234,10 @@ def _cancelled(data: dict[str, Any]) -> str:
     )
 
 
+def _kv(data: dict[str, Any]) -> str:
+    return "\n".join(f"{k}: {v}" for k, v in data.items())
+
+
 RENDERERS = {
     "remediate_apply": {"table": _apply_table, "summary": _apply_summary},
     "remediate_verify": {"table": _verify_table, "summary": _verify_summary},
@@ -241,6 +245,22 @@ RENDERERS = {
     "remediate_list": {"table": _list_table, "summary": _list_summary},
     "remediate_show": {"table": _show_table, "summary": _show_summary},
     "remediate_decision": {"table": _decision, "summary": _decision},
+    "remediate_ticket": {
+        "table": lambda d: _kv(d),
+        "summary": lambda d: (
+            f"Plan {d['ticket']['plan_id']}: change ticket {d['ticket']['ticket']} ({d['ticket']['status']}); approve or reject it in the ITSM, then `posture remediate ticket-sync`"
+        ),
+    },
+    "remediate_ticket_sync": {
+        "table": lambda d: _kv(d),
+        "summary": lambda d: (
+            "\n".join(
+                f"- {p.get('plan_id')}: " + (p.get("error") or f"ticket {p.get('ticket')} -> {p.get('state')}")
+                for p in d["plans"]
+            )
+            or "No plans with change tickets."
+        ),
+    },
     "approvals": {"table": _requests_table, "summary": _requests_summary},
     "approval_signed": {"table": _signed, "summary": _signed},
     "approval_cancelled": {"table": _cancelled, "summary": _cancelled},

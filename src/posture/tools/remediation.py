@@ -171,6 +171,20 @@ def register_remediation_tools(mcp: FastMCP, ctx: ServiceContext) -> None:
         request is then used up. After this, `remediate_apply` can run the plan."""
         return _guarded(lambda: commands.approve_requested(ctx, request_id, signature, mcp_actor()))
 
+    @mcp.tool(name="remediate_ticket", annotations=LOCAL_STATE, tags=TAGS)
+    def remediate_ticket(plan_id: str, sha256: str) -> dict[str, Any]:
+        """With remediation.approval_backend itsm_webhook: open the change ticket for exactly this
+        plan and SHA-256 in the organisation's ITSM tool, which is where it is approved or rejected
+        (by people, never here). Once per plan; again returns the same ticket."""
+        return _guarded(lambda: commands.ticket(ctx, plan_id, sha256, mcp_actor()))
+
+    @mcp.tool(name="remediate_ticket_sync", annotations=LOCAL_STATE, tags=TAGS)
+    def remediate_ticket_sync(plan_id: str | None = None) -> dict[str, Any]:
+        """Read change tickets' decisions from the ITSM tool (one plan, or every pending plan with a
+        ticket): approved records the approval only if the ticket names the plan's exact hash;
+        rejected rejects the plan; pending changes nothing. `remediate_apply` reads it too."""
+        return _guarded(lambda: commands.ticket_sync(ctx, plan_id, mcp_actor()))
+
     @mcp.tool(name="remediate_reject", annotations=LOCAL_STATE, tags=TAGS)
     def remediate_reject(plan_id: str, reason: str) -> dict[str, Any]:
         """Reject a pending plan (it can never be approved or applied afterwards). `reason` is

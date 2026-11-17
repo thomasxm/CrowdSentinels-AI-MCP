@@ -576,6 +576,49 @@ What setup's signature covers:
 
 Setup over the gate is user mode only.
 
+## Change-ticket approvals (ITSM)
+
+When the organisation approves changes in its ITSM tool, remediation plans can be approved there
+instead of at posture's terminal:
+
+```yaml
+remediation:
+  approval_backend: itsm_webhook
+  itsm:
+    url: https://itsm.example.org/api/posture   # https (http only to loopback)
+    token_file: ~/.crowdsentinel/posture/secrets/itsm.token     # bearer token, mode 600
+    secret_file: ~/.crowdsentinel/posture/secrets/itsm.secret   # replies must be HMAC-signed with it
+```
+
+```sh
+crowdsentinel posture remediate ticket PLAN --sha256 HASH   # opens the change ticket for exactly this plan
+crowdsentinel posture remediate ticket-sync [PLAN]          # reads the decision (apply reads it too)
+crowdsentinel posture remediate apply PLAN
+```
+
+Posture speaks a small generic contract, which an adapter for any ITSM product can implement:
+
+    POST {url}/changes           {"source", "plan_id", "plan_sha256", "summary", "hosts", "expires_at", "requested_by"}
+                                 -> 201 {"ticket": "CHG0012345"}
+    GET  {url}/changes/{ticket}  -> {"ticket", "state": "pending"|"approved"|"rejected",
+                                     "plan_sha256", "decided_by", "decided_at", "comment"}
+
+Every request carries `Authorization: Bearer <token>`. Every reply must carry
+`X-Change-Signature: sha256=HMAC(secret, body)`. Posture only asks the ITSM; it never accepts an
+inbound call.
+
+A plan is approved only when:
+- the ticket is the one posture opened for it;
+- the ticket names the plan's exact SHA-256;
+- the decision is "approved", has a decider, and was made after the ticket opened and not in the
+  future.
+
+The approval then lasts `approval_ttl_hours`. A rejection rejects the plan. With this backend,
+`remediate approve` is refused: the ticket is the authority. A stored approval that no ticket
+backs reads as tampered.
+
+MCP: `remediate_ticket` and `remediate_ticket_sync`.
+
 ## The MCP server
 
 `crowdsentinel-posture-mcp-server` is a separate server from CrowdSentinel's IR server. It uses
