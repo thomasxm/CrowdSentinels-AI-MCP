@@ -26,7 +26,6 @@ from src.posture.service import PostureError, ServiceContext, _recorded_run, ing
 PLAYBOOK = "collect_triage.yml"
 LAYERS = (triage.INTEGRITY, triage.TRIAGE, triage.HARDENING)
 _DENIED = re.compile(r"Permission denied")
-_UNREADABLE = re.compile(r"^cat: (?P<path>/.*): Permission denied$", re.MULTILINE)
 _FILE_SETS = ("keys", "sudo", "cron", "sshd", "sockets")
 
 
@@ -51,18 +50,33 @@ def _row(host: Host, status: str, detail: str | None, counts: dict[str, int] | N
     return {"host": host.name, "layer": "triage", "status": status, "detail": detail, "findings": counts or {}}
 
 
-def _gap(family: str, outputs: dict[str, Any]) -> str | None:
-    """Why this family cannot claim complete coverage on this host, or None."""
+_ABSENT = re.compile(r"^find: [‘'][^’']*[’']: No such file or directory$")  # a listed path that is not there
+
+
+def _gap(family: str, outputs: dict[str, Any], listed: dict[str, list]) -> str | None:
+    """Why this family cannot claim complete coverage on this host, or None. Any error output
+    (other than a listed path that does not exist) and any file that could not be read is a gap."""
     for name in FAMILIES[family][0]:
         result = outputs.get(name) or {}
         if result.get("truncated"):
             return f"{family}: output was cut"
-        if _DENIED.search(str(result.get("stderr") or "")):
-            return f"{family}: some files are not readable by the scan identity"
+        stderr = [line for line in str(result.get("stderr") or "").splitlines() if line.strip()]
         if family == "caps" and result.get("rc") not in (0, 1) and not result.get("stdout"):
             return "caps: getcap is not available on the host"
-        if result.get("rc") not in ((0,) if family == "accounts" else (0, 1)):  # find: 1 when a path is absent
+        if result.get("rc") not in ((0,) if family == "accounts" else (0, 1)):
             return f"{family}: could not be read"
+        problems = [line for line in stderr if not _ABSENT.match(line)]
+        if problems:
+            why = "some files are not readable by the scan identity" if _DENIED.search(" ".join(problems)) else (
+                " ".join(problems[0].split())[:120])  # fmt: skip
+            return f"{family}: {why}"
+        if any(lines is None for _p, _u, _m, lines in listed.get(name, [])):
+            return f"{family}: some files could not be read"
+    if family == "keys":
+        return triage.keys_gap(listed.get("sshd", []))
+    if family == "sshd":
+        gaps = triage.sshd_gaps(listed.get("sshd", []))
+        return f"sshd: {gaps[0]}" if gaps else None
     return None
 
 
@@ -73,14 +87,7 @@ def _judge(
     text = {name: str((outputs.get(name) or {}).get("stdout") or "") for name in outputs}
     if not text.get("passwd"):
         return _row(host, "failed", "the account list could not be read"), {}
-    unreadable = {
-        m["path"]
-        for name in _FILE_SETS
-        for m in _UNREADABLE.finditer(str((outputs.get(name) or {}).get("stderr") or ""))
-    }
-    listed = {
-        name: [f for f in triage.files(text.get(name, ""), marker) if f[0] not in unreadable] for name in _FILE_SETS
-    }
+    listed = {name: triage.files(text.get(name, ""), marker) for name in _FILE_SETS}
     hid = host.host_id
     found = {"accounts": triage.accounts(hid, text["passwd"], text.get("group", "")),
              "keys": triage.keys(hid, listed["keys"], text["passwd"]), "sudo": triage.sudo(hid, listed["sudo"]),
@@ -88,9 +95,9 @@ def _judge(
              "sockets": triage.listening(hid, listed["sockets"]), "sshd": triage.sshd(hid, listed["sshd"])}  # fmt: skip
     families = {}
     for family, items in found.items():
-        gap = _gap(family, outputs)
+        gap = _gap(family, outputs, listed)
         if len(items) > triage.MAX_ITEMS:
-            items, gap = items[: triage.MAX_ITEMS], gap or f"{family}: too many items, the rest were not kept"
+            items, gap = triage.most_severe(items), gap or f"{family}: too many items, the most severe kept"
         families[family] = (items, gap)
     every = [f for items, _ in families.values() for f in items]
     counts = {layer: sum(1 for f in every if f["layer"] == layer) for layer in LAYERS}

@@ -696,7 +696,11 @@ def findings_import(
     return ingest_batch(ctx, content, str(source), actor)
 
 
-RESERVED_SCANNERS = ("pingcastle", "locksmith", "bloodhound")  # and every `posture-*`: only posture writes them
+# posture's own scanners and report converters (and every `posture-*`): only posture writes them;
+# Trivy and Grype batches from elsewhere may be imported
+RESERVED_SCANNERS = ("pingcastle", "locksmith", "bloodhound", "checksec", "hardeningkitty", "hardeningkitty-admin",
+                     "kernel-hardening-checker", "lynis", "msrc", "nmap", "nmap-discovery", "nuclei", "openscap",
+                     "systemd-analyze", "vuxml")  # fmt: skip
 
 
 def _refuse_reserved_scanner(content: bytes, source: Path) -> None:

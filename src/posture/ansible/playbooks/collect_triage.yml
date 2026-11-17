@@ -1,9 +1,11 @@
 ---
 # Exercise triage (plan §14): what an attacker changes first, read-only, as the scan identity.
 # Accounts and groups, authorized SSH keys, sudo rules, cron, sshd's settings, file capabilities
-# and listening sockets. File contents are printed behind a header carrying the marker posture
-# chose for this run (posture_collect_marker), so a file cannot pass itself off as another. What
-# the scan identity may not read (root's home, sudoers) is reported, and the host is partial.
+# and the kernel's socket tables. Each file is printed as a header line carrying the marker
+# posture chose for this run (posture_collect_marker), then its content in base64 on one line:
+# no file content can look like a header. Links are followed (-L), as sshd, sudo and cron follow
+# them. What the scan identity may not read (root's home, sudoers) is reported, and the family is
+# partial.
 - name: Posture exercise triage (read-only)
   hosts: all
   gather_facts: false
@@ -11,12 +13,14 @@
     - name: Posture scope pin
       ansible.builtin.import_tasks: scope_pin.yml
   vars:
-    posture_header: "\\n==> {{ posture_collect_marker }} %p\\t%U\\t%m\\t%T@\\n"
+    posture_header: "==> {{ posture_collect_marker }} %p\\t%U\\t%m\\n"
+    posture_framed: [-printf, "{{ posture_header }}", -exec, base64, -w0, --, "{}", ";", -printf, "\\n"]
   tasks:
     - name: "collect: passwd"
       ansible.builtin.command:
         argv: [getent, passwd]
       environment: {PATH: /usr/bin:/bin:/usr/sbin:/sbin}
+      register: posture_passwd
       changed_when: false
       failed_when: false
 
@@ -27,41 +31,43 @@
       changed_when: false
       failed_when: false
 
+    # /root and /home, and the home of every account with user id 0 wherever it is
     - name: "collect: keys"
+      vars:
+        posture_uid0_homes: >-
+          {{ posture_passwd.stdout_lines | default([]) | map('split', ':')
+             | selectattr('2', 'defined') | selectattr('2', 'equalto', '0')
+             | map(attribute='5') | select('match', '^/[^\\s]*$') | reject('in', ['/', '/root']) | unique | list }}
       ansible.builtin.command:
-        argv: [find, /root, /home, -maxdepth, "3", -type, f, -path, "*/.ssh/authorized_keys*",
-               -printf, "{{ posture_header }}", -exec, cat, --, "{}", ";"]
+        argv: "{{ ['find', '-L', '/root', '/home'] + posture_uid0_homes + ['-maxdepth', '3', '-type', 'f', '-path', '*/.ssh/authorized_keys*'] + posture_framed }}"
       environment: {PATH: /usr/bin:/bin:/usr/sbin:/sbin, LC_ALL: C}
       changed_when: false
       failed_when: false
 
     - name: "collect: sudo"
       ansible.builtin.command:
-        argv: [find, /etc/sudoers, /etc/sudoers.d, -maxdepth, "1", -type, f,
-               -printf, "{{ posture_header }}", -exec, cat, --, "{}", ";"]
+        argv: "{{ ['find', '-L', '/etc/sudoers', '/etc/sudoers.d', '-maxdepth', '1', '-type', 'f'] + posture_framed }}"
       environment: {PATH: /usr/bin:/bin:/usr/sbin:/sbin, LC_ALL: C}
       changed_when: false
       failed_when: false
 
     - name: "collect: cron"
       ansible.builtin.command:
-        argv: [find, /etc/crontab, /etc/cron.d, /var/spool/cron, -maxdepth, "2", -type, f,
-               -printf, "{{ posture_header }}", -exec, cat, --, "{}", ";"]
+        argv: "{{ ['find', '-L', '/etc/crontab', '/etc/cron.d', '/var/spool/cron', '-maxdepth', '2', '-type', 'f'] + posture_framed }}"
       environment: {PATH: /usr/bin:/bin:/usr/sbin:/sbin, LC_ALL: C}
       changed_when: false
       failed_when: false
 
     - name: "collect: sshd"
       ansible.builtin.command:
-        argv: [find, /etc/ssh/sshd_config, /etc/ssh/sshd_config.d, -maxdepth, "1", -type, f,
-               -printf, "{{ posture_header }}", -exec, cat, --, "{}", ";"]
+        argv: "{{ ['find', '-L', '/etc/ssh/sshd_config', '/etc/ssh/sshd_config.d', '-maxdepth', '1', '-type', 'f'] + posture_framed }}"
       environment: {PATH: /usr/bin:/bin:/usr/sbin:/sbin, LC_ALL: C}
       changed_when: false
       failed_when: false
 
     - name: "collect: caps"
       ansible.builtin.command:
-        argv: [getcap, -r, /usr/bin, /usr/sbin, /usr/local/bin, /usr/local/sbin, /opt]
+        argv: [getcap, -r, /usr, /opt, /srv, /tmp, /var/tmp, /dev/shm]
       environment: {PATH: /usr/bin:/bin:/usr/sbin:/sbin, LC_ALL: C}
       changed_when: false
       failed_when: false
@@ -69,8 +75,7 @@
     # the kernel's own socket tables: no tool needed, readable by anyone
     - name: "collect: sockets"
       ansible.builtin.command:
-        argv: [find, /proc/net/tcp, /proc/net/tcp6, /proc/net/udp, /proc/net/udp6, -maxdepth, "0",
-               -printf, "{{ posture_header }}", -exec, cat, --, "{}", ";"]
+        argv: "{{ ['find', '/proc/net/tcp', '/proc/net/tcp6', '/proc/net/udp', '/proc/net/udp6', '-maxdepth', '0'] + posture_framed }}"
       environment: {PATH: /usr/bin:/bin:/usr/sbin:/sbin, LC_ALL: C}
       changed_when: false
       failed_when: false

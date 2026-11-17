@@ -470,9 +470,22 @@ unprivileged scan identity cannot read those, and the host is reported partial, 
 not read. A file that could not be read gives no findings: posture never assumes sshd's defaults
 for a configuration it did not see.
 
-File contents arrive behind a header carrying a marker posture chose for that run, so a file
-cannot pass itself off as another. Listening sockets are read from the kernel's `/proc/net`
-tables, so no extra tool is needed. File capabilities need `getcap`, and its absence is reported.
+Each file arrives as a header carrying a marker posture chose for that run, then its content in
+base64, so no file content can pass for a header. Links are followed, as sshd, sudo and cron
+follow them. Keys are read under `/root`, `/home` and the home of every account with user id 0.
+When sshd reads keys from elsewhere (`AuthorizedKeysFile`, `AuthorizedKeysCommand`), or its
+configuration includes files posture did not read, that family is partial. Any read error makes
+a family partial, not only "permission denied". Listening sockets are read from the kernel's
+`/proc/net` tables, so no extra tool is needed. File capabilities need `getcap`, and its absence
+is reported.
+
+Sudo rules are read as sudo reads them: continuations, trailing comments, tags (`NOPASSWD:` before
+a list) and command aliases set to `ALL`. `Defaults !authenticate` and includes outside
+`/etc/sudoers.d` are leads too. Cron lines count when the program, or the script an interpreter
+runs, is under a temporary directory (`cd /tmp && ./x` included), or when they pipe a download into
+a shell or interpreter. A job that only cleans `/tmp` does not count. sshd settings are read
+in every spelling (`Key value`, `Key=value`, quoted), with Includes in place; a `Match` block
+that allows root, password or empty-password logins is reported as such.
 
 ## Several teams on one controller
 
