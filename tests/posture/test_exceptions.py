@@ -404,3 +404,40 @@ def test_a_ledger_failure_cannot_keep_expired_findings_hidden(configured_home, t
     monkeypatch.setattr(exceptions, "append_entry", full_disk)
     exceptions.enforce_quietly(_ctx(days=31))
     assert _states(ctx)[("web01", "CVE-2024-3094")] == "reopened"
+
+
+def test_a_store_restored_from_before_a_revocation_is_corrected(configured_home, tmp_path):
+    import shutil
+
+    ctx = _ctx()
+    _seed(ctx, tmp_path)
+    requested = _accepted_xz(ctx)
+    exceptions.approve(ctx, requested["exception_id"], requested["sha256"], "manager")
+    backup = tmp_path / "backup.db"
+    with sqlite3.connect(ctx.home.findings_db) as db:  # a consistent copy, as a backup tool takes it
+        db.execute("PRAGMA wal_checkpoint(FULL)")
+    shutil.copy(ctx.home.findings_db, backup)
+    exceptions.revoke(ctx, requested["exception_id"], "fixed upstream", "manager")
+    with sqlite3.connect(backup) as old, sqlite3.connect(ctx.home.findings_db) as live:
+        old.backup(live)  # the store goes back to before the revocation
+    assert _states(ctx)[("web01", "CVE-2024-3094")] == "accepted"
+    exceptions.enforce_quietly(ctx)
+    assert _states(ctx)[("web01", "CVE-2024-3094")] == "reopened", "the revoked exception hides nothing again"
+
+
+def test_the_ledger_is_read_once_per_change_not_once_per_exception(configured_home, tmp_path, monkeypatch):
+    ctx = _ctx()
+    _seed(ctx, tmp_path)
+    for _ in range(5):
+        _accepted_xz(ctx)
+    reads = []
+    original = exceptions.read_entries
+    monkeypatch.setattr(exceptions, "read_entries", lambda path: reads.append(path) or original(path))
+    exceptions.enforce_quietly(ctx)
+    exceptions.enforce_quietly(ctx)
+    assert len(reads) <= 1
+
+
+def test_a_purl_version_with_control_characters_is_refused():
+    assert vex.purl("pkg:deb/debian/openssl@1.0%0A%1B%5B2J%E2%80%AEevil") is None
+    assert vex.purl("pkg:rpm/rocky/expat@2.5.0-6.el9_8.7") == ("rpm", "expat", "2.5.0-6.el9_8.7")

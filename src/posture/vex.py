@@ -28,6 +28,7 @@ MAX_DEPTH = 32
 NOT_AFFECTED = ("not_affected", "known_not_affected")
 CVE = re.compile(r"CVE-\d{4}-\d{4,7}")
 PURL_TYPE = re.compile(r"[a-z][a-z0-9.+-]{0,31}")
+VERSION = re.compile(r"[A-Za-z0-9.+~:_!-]{1,256}")  # distro and language versions; nothing a terminal acts on
 Statement = tuple[str, "tuple[str, str, str | None] | None", str]  # (CVE, (type, name, version) or None, why)
 
 
@@ -62,7 +63,11 @@ def purl(value: Any) -> tuple[str, str, str | None] | None:
         return None
     kind, name = parts[0].lower(), unquote(parts[-1])
     version = unquote(version) or None
-    if not PURL_TYPE.fullmatch(kind) or not PACKAGE.fullmatch(name) or (version is not None and len(version) > 256):
+    if (
+        not PURL_TYPE.fullmatch(kind)
+        or not PACKAGE.fullmatch(name)
+        or (version is not None and not VERSION.fullmatch(version))
+    ):
         return None
     return kind, name, version
 

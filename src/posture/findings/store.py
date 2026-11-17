@@ -643,6 +643,18 @@ class FindingsStore:
             result = materialise(db, tenant, ts(now))
             return {**result, "rules": len(rules), "by_exception": exception_counts(db, tenant)}
 
+    def exception_rules(self, tenant: str) -> list[tuple]:
+        """The tenant's exception rules as stored, sorted (src/posture/exceptions.py compares them)."""
+        with self._reader() as db:
+            if db.execute("PRAGMA user_version").fetchone()[0] < SCHEMA_VERSION:
+                return [("not upgraded",)]  # never equal to real rules: the writer upgrades and applies
+            rows = db.execute(
+                "SELECT exception_id, kind, until, fingerprint, issue_id, host, package_name, package_type, "
+                "package_version FROM exception_rules WHERE tenant = ?",
+                (tenant,),
+            ).fetchall()
+            return sorted(tuple(row) for row in rows)
+
     def exception_counts(self, tenant: str) -> dict[str, int]:
         with self._reader() as db:
             if db.execute("PRAGMA user_version").fetchone()[0] < 2:

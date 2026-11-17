@@ -92,12 +92,26 @@ def _record(home: Any, exception_id: str, name: str) -> dict[str, Any] | None:
     return value
 
 
+_LEDGER_INDEX: dict[str, Any] = {}  # (path, size, mtime) -> {exception id: {action: detail}}
+
+
 def _ledger(home: Any, exception_id: str) -> dict[str, dict[str, Any]]:
-    found: dict[str, dict[str, Any]] = {}
-    for entry in read_entries(home.ledger_file):
-        if entry.get("subject") == exception_id and str(entry.get("action", "")).startswith("exception_"):
-            found[entry["action"]] = dict(entry.get("detail") or {})
-    return found
+    """The latest ledger detail per exception_* action for this exception. The ledger is read (and
+    its chain verified) once per change to it, not once per exception."""
+    path = home.ledger_file
+    try:
+        info = path.stat()
+        key = (str(path), info.st_size, info.st_mtime_ns)
+    except FileNotFoundError:
+        key = (str(path), 0, 0)
+    if _LEDGER_INDEX.get("key") != key:
+        index: dict[str, dict[str, dict[str, Any]]] = {}
+        for entry in read_entries(path):
+            if str(entry.get("action", "")).startswith("exception_"):
+                index.setdefault(str(entry.get("subject")), {})[entry["action"]] = dict(entry.get("detail") or {})
+        _LEDGER_INDEX.clear()
+        _LEDGER_INDEX.update({"key": key, "index": index})
+    return dict(_LEDGER_INDEX["index"].get(exception_id, {}))
 
 
 def _text(value: Any, what: str, required: bool = True) -> str:
@@ -237,7 +251,9 @@ def scope(rules: list[dict[str, Any]]) -> dict[str, Any]:
     }
     return {"fingerprints": sum(1 for r in rules if r.get("fingerprint")), "issues": issues[:50],
             "issue_count": len(issues),
+            "host_count": None if None in hosts else len(hosts),
             "hosts": "every host" if None in hosts else sorted(h for h in hosts if h)[:50],
+            "package_count": len(packages),
             "packages": "every package" if any(p[1] is None for p in packages) else
                         sorted(f"{t + ':' if t else ''}{n}{'@' + v if v else ''}" for t, n, v in packages)[:50]}  # fmt: skip
 
@@ -365,48 +381,30 @@ def in_force(ctx: Any) -> list[dict[str, Any]]:
     return rules
 
 
-def _marker(home: Any) -> Path:
-    return home.state_dir / "exceptions-enforced.json"
-
-
 def enforce(ctx: Any, actor: str = "posture", *, force: bool = True) -> dict[str, Any]:
     """Set every finding's state from the exceptions in force now; then record expiries once.
-    Without `force`, skipped when the rules in force are those last applied and none has ended
-    since (the store also compares each rule's end with now when it ingests)."""
-    from src.posture.findings.store import FindingsStore, ts
+    Without `force`, nothing is done when the store already holds exactly the rules in force (an
+    ended, revoked or deleted exception, or a store restored from a backup, makes them differ)."""
+    from src.posture.findings.store import FindingsStore
 
     store = FindingsStore(ctx.home.findings_db)
-    rules, now = in_force(ctx), ctx.now()
-    digest = hashlib.sha256(canonical({"rules": rules})).hexdigest()
-    marker = _read_marker(ctx.home)
-    if not force and marker.get("rules_sha256") == digest and ts(now) < str(marker.get("next_end") or "~"):
+    rules = in_force(ctx)
+    if not store.exists():
+        return {"rules": len(rules), "excepted": 0, "reopened": 0}
+    tenant = _tenant(ctx)
+    if not force and store.exception_rules(tenant) == rule_rows(rules):
         return {"rules": len(rules), "excepted": 0, "reopened": 0, "skipped": True}
-    result = {"rules": len(rules), "excepted": 0, "reopened": 0, "reopened_fingerprints": []}
-    if store.exists():
-        applied = store.apply_exceptions(_tenant(ctx), rules, now)
-        result = {k: applied[k] for k in ("rules", "excepted", "reopened")} | {
-            "reopened_fingerprints": applied["reopened_fingerprints"][:100]}  # fmt: skip
-    ends = [r["until"] for r in rules if r["until"] > ts(now)]
-    _write_marker(ctx.home, {"rules_sha256": digest, "next_end": min(ends) if ends else None, "at": ts(now)})
+    applied = store.apply_exceptions(tenant, rules, ctx.now())
     _record_expiries(ctx, actor)  # after the findings reopened: a ledger failure cannot keep them hidden
-    return result
+    return {k: applied[k] for k in ("rules", "excepted", "reopened")} | {
+        "reopened_fingerprints": applied["reopened_fingerprints"][:100]}  # fmt: skip
 
 
-def _read_marker(home: Any) -> dict[str, Any]:
-    try:
-        value = json.loads(_marker(home).read_text())
-    except (OSError, ValueError):
-        return {}
-    return value if isinstance(value, dict) else {}
-
-
-def _write_marker(home: Any, value: dict[str, Any]) -> None:
-    from src.posture.setup.files import atomic_write
-
-    try:
-        atomic_write(_marker(home), canonical(value))
-    except OSError:
-        pass  # only an optimisation: the next call applies the rules again
+def rule_rows(rules: list[dict[str, Any]]) -> list[tuple]:
+    """Rules as the store keeps them, in a fixed order: what `enforce` compares."""
+    return sorted((r["exception_id"], r["kind"], r["until"], r.get("fingerprint"), r.get("issue_id"),
+                   (r.get("host") or None) and str(r["host"]).lower(), r.get("package_name"), r.get("package_type"),
+                   r.get("package_version")) for r in rules)  # fmt: skip
 
 
 def _record_expiries(ctx: Any, actor: str) -> None:
@@ -423,10 +421,10 @@ def _record_expiries(ctx: Any, actor: str) -> None:
 
 def enforce_quietly(ctx: Any) -> None:
     """Before and after commands, tool calls and jobs: expiries take effect without anyone asking.
-    Cheap when nothing changed; never fails."""
+    When nothing changed this reads the ledger (once per change to it) and the store's rules;
+    never fails."""
     try:
-        if exception_ids(ctx.home) or _read_marker(ctx.home).get("rules_sha256"):
-            enforce(ctx, force=False)
+        enforce(ctx, force=False)
     except Exception:  # noqa: BLE001, S110 - best effort; the next command, call or job tries again
         pass
 
