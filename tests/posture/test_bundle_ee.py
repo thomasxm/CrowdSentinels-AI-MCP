@@ -1,54 +1,79 @@
 """The execution-environment image in an offline bundle (src/posture/bundle_ee.py) and setup's image
-step loading it: kept only when labelled with this release's digest, then recorded like a build.
-A real build and load with no network are checked by hand."""
+step loading it: an archive of exactly one image tagged only with this release's name, kept only
+when labelled with this release's digest and loaded with the archive's id, then recorded like a
+build. A real build and a load with no network are checked by hand."""
 
 from __future__ import annotations
 
+import hashlib
+import io
+import json
 import subprocess
+import tarfile
 from pathlib import Path
 
 import pytest
 from tests.posture import test_ee
 from tests.posture.test_ee import EE_STEPS, FakeRuntime
 
-ee_ctx = test_ee.ee_ctx  # the image step's setup-context fixture, shared
-
 from src.posture import bundle_ee, ee
 from src.posture.bundle import BundleError
 
+ee_ctx = test_ee.ee_ctx  # the image step's setup-context fixture, shared
+CONFIG = b'{"config": {"Labels": {}}}'
+
+
+def _docker_archive(path: Path, tags: list[str], images: int = 1, config: bytes = CONFIG) -> str:
+    """A `docker save`-shaped archive; returns the image id (the config's SHA-256)."""
+    digest = hashlib.sha256(config).hexdigest()
+    entries = [{"Config": f"{digest}.json", "RepoTags": tags, "Layers": []} for _ in range(images)]
+    with tarfile.open(path, "w") as tar:
+        for name, data in (("manifest.json", json.dumps(entries).encode()), (f"{digest}.json", config)):
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+    return f"sha256:{digest}"
+
 
 class LoadingRuntime(FakeRuntime):
-    """An engine that also loads an archive (setting the image it holds) and saves one."""
+    """An engine that also loads an archive (holding the image it names, with the archive's id),
+    saves one, tags and removes."""
 
-    def __init__(self, loaded_label: str | None, load_rc: int = 0) -> None:
+    def __init__(self, loaded_label: str | None, load_rc: int = 0, loaded_id: str | None = None) -> None:
         super().__init__()
-        self.loaded_label, self.load_rc = loaded_label, load_rc
+        self.loaded_label, self.load_rc, self.loaded_id = loaded_label, load_rc, loaded_id
 
     def run(self, argv, timeout=120, env=None, input=None, cwd=None):  # noqa: A002
-        if argv[1] == "load":
+        verb = argv[1]
+        if verb in {"load", "rmi", "save", "tag"}:
             self.calls.append((list(argv), env))
+        if verb == "load":
             if self.load_rc:
                 return subprocess.CompletedProcess(argv, 1, "", "not an image archive")
-            self.label, self.image = self.loaded_label, "sha256:" + "c" * 64
+            archive = Path(argv[argv.index("--input") + 1])
+            self.label, self.image = self.loaded_label, self.loaded_id or bundle_ee.archive_image(archive)[1]
             return subprocess.CompletedProcess(argv, 0, "Loaded image\n", "")
-        if argv[1] == "rmi":
-            self.calls.append((list(argv), env))
-            self.label = self.image = None
+        if verb == "rmi":
+            if not argv[-1].startswith("sha256:") or argv[-1] == self.image:  # by name, or by this image's id
+                self.label = self.image = None
             return subprocess.CompletedProcess(argv, 0, "", "")
-        if argv[1] == "save":
-            self.calls.append((list(argv), env))
-            Path(argv[argv.index("--output") + 1]).write_bytes(b"image archive")
+        if verb == "save":
+            _docker_archive(Path(argv[argv.index("--output") + 1]), [argv[-1]])
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        if verb == "tag":
+            self.image = argv[2]
             return subprocess.CompletedProcess(argv, 0, "", "")
         return super().run(argv, timeout, env, input, cwd)
 
 
-def _with_bundle(ctx, tmp_path: Path, archive: bool = True):
+def _with_bundle(ctx, tmp_path: Path, archive: bool = True, tags: list[str] | None = None, images: int = 1):
     from dataclasses import replace
 
     bundle = tmp_path / "bundle"
     (bundle / "ee").mkdir(parents=True, exist_ok=True)
     if archive:
-        (bundle / "ee" / "image.tar").write_bytes(b"image archive")
+        reference = ee.expected(ctx.active_lock).reference
+        _docker_archive(bundle / "ee" / "image.tar", [reference] if tags is None else tags, images)
     return replace(ctx, settings=replace(ctx.settings, bundle=bundle))
 
 
@@ -56,52 +81,84 @@ def _step(report):
     return next(s for s in report["steps"] if s["id"] == "ee_image")
 
 
+def _run(ctx):
+    from src.posture.setup.engine import run_setup
+    from src.posture.setup.steps import STEPS
+
+    return run_setup(ctx, STEPS, only=EE_STEPS)
+
+
+def _digest(ee_ctx) -> str:
+    return ee.expected(ee_ctx(LoadingRuntime(None)).active_lock).digest
+
+
 class TestLoadFromABundle:
     def test_loads_instead_of_building_records_it_then_converges(self, ee_ctx, tmp_path):
         from src.posture.ledger import read_entries
-        from src.posture.setup.engine import run_setup
-        from src.posture.setup.steps import STEPS
 
-        first = ee_ctx(LoadingRuntime(None))
-        digest = ee.expected(first.active_lock).digest
-        fake = LoadingRuntime(digest)
+        fake = LoadingRuntime(_digest(ee_ctx))
         ctx = _with_bundle(ee_ctx(fake), tmp_path)
-        step = _step(run_setup(ctx, STEPS, only=EE_STEPS))
+        step = _step(_run(ctx))
         assert step["status"] == "changed" and [c["action"] for c in step["changes"]][-1] == "load_image"
         assert any(argv[1] == "load" for argv, _ in fake.calls) and not any(
             argv[1] == "build" for argv, _ in fake.calls
         )
         recorded = [e["detail"] for e in read_entries(ctx.home.ledger_file) if e["action"] == ee.EE_IMAGE_BUILT]
-        assert recorded[-1]["source"] == "bundle" and recorded[-1]["digest"] == digest
-        assert run_setup(_with_bundle(ee_ctx(fake), tmp_path), STEPS, only=EE_STEPS)["changed"] == 0
+        assert recorded[-1]["source"] == "bundle" and recorded[-1]["image_id"] == fake.image
+        assert _run(_with_bundle(ee_ctx(fake), tmp_path))["changed"] == 0
 
     def test_an_image_for_another_release_is_removed_and_refused(self, ee_ctx, tmp_path):
         from src.posture.ledger import read_entries
-        from src.posture.setup.engine import run_setup
-        from src.posture.setup.steps import STEPS
 
         fake = LoadingRuntime("0" * 64)  # labelled with another release's digest
         ctx = _with_bundle(ee_ctx(fake), tmp_path)
-        step = _step(run_setup(ctx, STEPS, only=EE_STEPS))
-        assert step["status"] == "failed" and "not this release's" in step["detail"]
+        step = _step(_run(ctx))
+        assert step["status"] == "failed" and "not this release's" in step["detail"] and "removed" in step["detail"]
         assert any(argv[1] == "rmi" for argv, _ in fake.calls) and fake.image is None
         assert not [e for e in read_entries(ctx.home.ledger_file) if e["action"] == ee.EE_IMAGE_BUILT]
 
-    def test_a_load_that_fails_fails_the_step(self, ee_ctx, tmp_path):
-        from src.posture.setup.engine import run_setup
-        from src.posture.setup.steps import STEPS
+    def test_an_image_whose_id_is_not_the_archive_s_is_refused(self, ee_ctx, tmp_path):
+        fake = LoadingRuntime(_digest(ee_ctx), loaded_id="sha256:" + "d" * 64)
+        step = _step(_run(_with_bundle(ee_ctx(fake), tmp_path)))
+        assert step["status"] == "failed" and "not this release's" in step["detail"]
 
-        ctx = _with_bundle(ee_ctx(LoadingRuntime(None, load_rc=1)), tmp_path)
-        step = _step(run_setup(ctx, STEPS, only=EE_STEPS))
+    @pytest.mark.parametrize(("tags", "images"), [(["localhost/victim:1"], 1), (None, 2), ([], 1)])
+    def test_an_archive_that_could_retag_anything_else_is_never_loaded(self, ee_ctx, tmp_path, tags, images):
+        fake = LoadingRuntime(_digest(ee_ctx))
+        ctx = ee_ctx(fake)
+        reference = ee.expected(ctx.active_lock).reference
+        extra = [reference, *tags] if tags else ([] if tags == [] else None)
+        step = _step(_run(_with_bundle(ctx, tmp_path, tags=extra, images=images)))
+        assert step["status"] == "failed" and not any(argv[1] == "load" for argv, _ in fake.calls)
+
+    def test_a_load_that_fails_fails_the_step(self, ee_ctx, tmp_path):
+        step = _step(_run(_with_bundle(ee_ctx(LoadingRuntime(None, load_rc=1)), tmp_path)))
         assert step["status"] == "failed" and "load failed" in step["detail"]
 
     def test_a_bundle_without_an_image_builds_as_before(self, ee_ctx, tmp_path):
-        from src.posture.setup.engine import run_setup
-        from src.posture.setup.steps import STEPS
-
-        fake = LoadingRuntime(None)
-        step = _step(run_setup(_with_bundle(ee_ctx(fake), tmp_path, archive=False), STEPS, only=EE_STEPS))
+        step = _step(_run(_with_bundle(ee_ctx(LoadingRuntime(None)), tmp_path, archive=False)))
         assert [c["action"] for c in step["changes"]][-1] == "build_image"
+
+
+class TestArchive:
+    def test_one_image_its_tags_and_its_id(self, tmp_path):
+        image = _docker_archive(tmp_path / "a.tar", ["localhost/x:1"])
+        assert bundle_ee.archive_image(tmp_path / "a.tar") == (["localhost/x:1"], image)
+
+    @pytest.mark.parametrize("damage", ["two-images", "no-manifest", "not-a-tar", "huge-config"])
+    def test_anything_else_is_refused(self, tmp_path, damage):
+        path = tmp_path / "a.tar"
+        if damage == "two-images":
+            _docker_archive(path, ["localhost/x:1"], images=2)
+        elif damage == "no-manifest":
+            with tarfile.open(path, "w") as tar:
+                tar.addfile(tarfile.TarInfo("layer.tar"), io.BytesIO(b""))
+        elif damage == "not-a-tar":
+            path.write_bytes(b"plain bytes")
+        else:
+            _docker_archive(path, ["localhost/x:1"], config=b"x" * (bundle_ee.MAX_CONFIG_BYTES + 1))
+        with pytest.raises(BundleError):
+            bundle_ee.archive_image(path)
 
 
 class TestCollect:
@@ -115,21 +172,33 @@ class TestCollect:
             path.write_bytes(b"verified tarball")
         return lock, root
 
-    def test_builds_fresh_and_saves_the_image(self, ee_ctx, tmp_path, monkeypatch):
+    def _collect(
+        self, ee_ctx, tmp_path, monkeypatch, fake, which=lambda n: "/usr/bin/docker" if n == "docker" else None
+    ):
         from src.posture import service
 
         lock, root = self._lock_root(ee_ctx, tmp_path)
         monkeypatch.setattr(service, "active_lock", lambda ctx: lock)
-        fake = LoadingRuntime(None)
         ctx = type("C", (), {"home": ee_ctx(fake).home})()
-        result = bundle_ee.collect(
-            ctx, root, run=fake.run, which=lambda n: "/usr/bin/docker" if n == "docker" else None
-        )
-        assert (root / "ee" / "image.tar").read_bytes() == b"image archive"
-        assert (root / "ee" / "image.tar").stat().st_mode & 0o777 == 0o644  # readable like the other files
+        return lock, root, bundle_ee.collect(ctx, root, run=fake.run, which=which)
+
+    def test_builds_fresh_saves_one_image_and_cleans_up(self, ee_ctx, tmp_path, monkeypatch):
+        fake = LoadingRuntime(None)
+        lock, root, result = self._collect(ee_ctx, tmp_path, monkeypatch, fake)
+        archive = root / "ee" / "image.tar"
+        assert archive.stat().st_mode & 0o777 == 0o644  # readable like the other files
+        assert bundle_ee.archive_image(archive) == ([ee.expected(lock).reference], result["image_id"])
         assert result["digest"] == ee.expected(lock).digest and result["built_with"] == "docker"
         build = next(argv for argv, _ in fake.calls if argv[1] == "build")
         assert build[:3] == ["/usr/bin/docker", "build", "--no-cache"]
+        assert fake.image is None  # the image built for the bundle is not left in this host's engine
+
+    def test_this_host_s_own_image_is_put_back_under_its_name(self, ee_ctx, tmp_path, monkeypatch):
+        fake = LoadingRuntime(None)
+        fake.label, fake.image = "own label", "sha256:" + "e" * 64  # a controller's own, recorded image
+        self._collect(ee_ctx, tmp_path, monkeypatch, fake)
+        assert fake.image == "sha256:" + "e" * 64
+        assert any(argv[1] == "tag" and argv[2] == "sha256:" + "e" * 64 for argv, _ in fake.calls)
 
     def test_a_tarball_that_is_not_the_lockfile_s_is_refused(self, ee_ctx, tmp_path, monkeypatch):
         from src.posture import service
@@ -142,8 +211,6 @@ class TestCollect:
             bundle_ee.collect(ctx, root, run=LoadingRuntime(None).run, which=lambda n: "/usr/bin/podman")
 
     def test_an_image_that_does_not_carry_the_digest_is_never_saved(self, ee_ctx, tmp_path, monkeypatch):
-        from src.posture import service
-
         class Mislabelling(LoadingRuntime):
             def run(self, argv, timeout=120, env=None, input=None, cwd=None):  # noqa: A002
                 done = super().run(argv, timeout, env, input, cwd)
@@ -151,13 +218,9 @@ class TestCollect:
                     self.label = "0" * 64  # an engine that built something else
                 return done
 
-        lock, root = self._lock_root(ee_ctx, tmp_path)
-        monkeypatch.setattr(service, "active_lock", lambda ctx: lock)
-        fake = Mislabelling(None)
-        ctx = type("C", (), {"home": ee_ctx(fake).home})()
         with pytest.raises(BundleError, match="does not carry this release's digest"):
-            bundle_ee.collect(ctx, root, run=fake.run, which=lambda n: "/usr/bin/podman")
-        assert not (root / "ee").exists()
+            self._collect(ee_ctx, tmp_path, monkeypatch, Mislabelling(None))
+        assert not (tmp_path / "root" / "ee").exists()
 
     def test_no_engine_says_how_to_go_on(self, tmp_path):
         with pytest.raises(BundleError, match="--no-ee"):

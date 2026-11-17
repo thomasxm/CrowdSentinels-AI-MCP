@@ -16,6 +16,7 @@ from pathlib import Path
 
 from src.posture import bundle_ee, ee
 from src.posture.config.loader import load_posture_config
+from src.posture.errors import PostureError
 from src.posture.ledger import append_entry, read_entries
 from src.posture.setup.engine import Change, SetupContext, Step, StepError
 from src.posture.setup.files import atomic_write, read_regular
@@ -66,16 +67,28 @@ class EeImageStep(Step):
         return tuple(changes)
 
     def _load(self, ctx: SetupContext, runtime: str, env: dict[str, str], archive: Path) -> ee.BuildContext:
-        """The bundle's image, kept only if its label carries this release's digest."""
+        """The bundle's image: an archive of one image tagged only with this release's name (so a
+        load can retag nothing else), kept only if its label carries this release's digest and its
+        id is the archive's."""
         target = ee.expected(ctx.active_lock)
+        try:
+            tags, image = bundle_ee.archive_image(archive)
+        except PostureError as exc:
+            raise StepError(str(exc)) from exc
+        if tags != [target.reference]:
+            raise StepError(f"the bundle's image archive is tagged {tags}, not just {target.reference}: not loaded")
         loaded = ctx.run([runtime, "load", "--input", str(archive)], timeout=BUILD_TIMEOUT, env=env)
         if loaded.returncode != 0:
             raise StepError(f"{Path(runtime).name} load failed: {(loaded.stderr or loaded.stdout).strip()[-400:]}")
         label = ee.image_label(ctx.run, runtime, target.reference, self._env(ctx, runtime))
-        if label != target.digest:
-            ctx.run([runtime, "rmi", "--force", target.reference], env=env)  # never left under posture's name
-            raise StepError(f"the bundle's image is not this release's ({target.reference} labelled {label}, "
-                            f"this release wants {target.digest}): removed")  # fmt: skip
+        current = ee.image_id(ctx.run, runtime, target.reference, self._env(ctx, runtime))
+        if label != target.digest or current != image:
+            removed = ctx.run([runtime, "rmi", "--force", target.reference], env=env)  # never left under posture's name
+            outcome = (
+                "removed" if removed.returncode == 0 else f"and NOT removed ({(removed.stderr or '').strip()[-200:]})"
+            )
+            raise StepError(f"the bundle's image is not this release's ({target.reference} labelled {label}, id "
+                            f"{current}; this release wants {target.digest}, the archive {image}): {outcome}")  # fmt: skip
         return target
 
     def _tarballs(self, ctx: SetupContext) -> dict[str, bytes]:
