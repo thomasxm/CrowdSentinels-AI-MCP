@@ -483,6 +483,56 @@ Limits:
 - Uninstalling or purging works on the selected team's home only. Purging the controller's own
   home is refused while it still holds team homes.
 
+## Working with incident response
+
+Posture and CrowdSentinel's incident-response (IR) tools stay separate programs. They work together
+in four ways.
+
+**1. IR asks posture about hosts (handoffs).** During an investigation, IR writes a handoff: the
+organisation's hosts it wants examined, with why, and hints (CVE ids, ATT&CK techniques,
+package names). Raw IoCs are never part of it.
+
+```sh
+crowdsentinel handoff export --host ws-042="beaconing" --cve CVE-2024-3094 --package xz-utils   # IR side
+crowdsentinel posture handoff import ~/.crowdsentinel/handoffs/INV-...json                     # posture
+crowdsentinel posture scan handoff:INV-2026-0042            # those hosts only; scope and IR holds still apply
+crowdsentinel posture handoff report INV-2026-0042 --file report.json
+crowdsentinel handoff import-report report.json                                                # IR side
+```
+
+- **The report:** for each host IR named, whether posture knows it and the scope admits it, its
+  active findings, each hinted CVE found on it, the installed version of each hinted package,
+  and its integrity leads.
+- **Back in the investigation:** it arrives as analyst notes labelled "posture context, not
+  evidence".
+- **MCP:** on the posture server, `posture_handoff_import`, `posture_handoffs` and
+  `posture_handoff_report`. On the IR server, `export_posture_handoff`,
+  `posture_handoff_candidates` (the investigation's hostname IoCs, to choose from) and
+  `import_posture_report`.
+
+**2. Posture tells IR what it did (the activity index).** With the Elasticsearch store on,
+posture writes one document per finished run or network scan to
+`<prefix>-activity-<tenant>`. Each document records:
+- when it started and ended;
+- the hosts it worked on, or the addresses a network scan probed;
+- the controller's name and addresses;
+- the playbook, identity and outcome.
+
+It is sent with every findings sync.
+
+**3. IR hunts know posture's own activity.** With `CROWDSENTINEL_POSTURE_BRIDGE=1` on the IR
+server:
+- every hunt marks the hits that fall inside a posture run on their host (`_posture_activity`,
+  plus a summary), so hunts do not chase posture's own scanners;
+- `posture_activity_check` answers "was posture on this host at this time?";
+- `posture_context` gives what posture's findings say about a host, labelled as context, not
+  evidence.
+
+IR reads posture's indices with the reader role and never imports posture's code.
+
+**4. Posture tells IR what looks wrong (leads).** `posture leads export` writes integrity
+anomalies for IR to import. See the leads section.
+
 ## Approver keys and the approval gate
 
 Name the people who may approve in `posture.yaml`:

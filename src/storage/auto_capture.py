@@ -46,6 +46,9 @@ def auto_capture_elasticsearch_results(
     Returns:
         Updated results dict with capture_summary added
     """
+    from src.storage import posture_activity
+
+    results = posture_activity.annotate(results)  # behind CROWDSENTINEL_POSTURE_BRIDGE=1: posture's own runs
     client = get_client()
 
     # Check if there's an active investigation

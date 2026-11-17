@@ -293,7 +293,7 @@ class TestSetupStep:
         report = store_env.run()
         assert report["exit_code"] == EXIT_MANUAL, json.dumps(report, indent=1)
         actions = [c["action"] for c in _store_step(report)["changes"]]
-        assert actions.count("put") == 5 and "create_writer_key" in actions
+        assert actions.count("put") == 8 and "create_writer_key" in actions  # findings 5 + activity 3
         assert {path.split("/")[1] for path in es.assets} == {
             "_ilm",
             "_component_template",
@@ -613,13 +613,20 @@ class TestReviewFindings:
         from src.posture.store.assets import desired_assets, writer_role
 
         config = ElasticsearchStoreConfig(enabled=True, hosts=("https://es.corp.example",), api_key_file="/k")
-        # the writer: its own tenant's stream only (one team's key cannot write another's findings)
-        assert writer_role(config, "default")["indices"][0]["names"] == ["crowdsentinel-posture-findings-default"]
-        assert writer_role(config, "blue1")["indices"][0]["names"] == ["crowdsentinel-posture-findings-blue1"]
+        # the writer: its own tenant's streams only (one team's key cannot write another's findings)
+        assert writer_role(config, "default")["indices"][0]["names"] == [
+            "crowdsentinel-posture-findings-default",
+            "crowdsentinel-posture-activity-default",
+        ]
+        assert writer_role(config, "blue1")["indices"][0]["names"] == [
+            "crowdsentinel-posture-findings-blue1",
+            "crowdsentinel-posture-activity-blue1",
+        ]
         roles = {a.name: a for a in desired_assets(config, "blue1") if a.kind == "role"}
         assert set(roles) == {"crowdsentinel-posture-writer-blue1", "crowdsentinel-posture-reader"}
         names = {n for r in roles.values() for i in r.body["indices"] for n in i["names"]}
-        assert names == {"crowdsentinel-posture-findings-blue1", "crowdsentinel-posture-findings-*"}
+        assert names == {"crowdsentinel-posture-findings-blue1", "crowdsentinel-posture-activity-blue1",
+                         "crowdsentinel-posture-findings-*", "crowdsentinel-posture-activity-*"}  # fmt: skip
         for prefix in ("logs", "metrics-posture", "winlogbeat", "security"):
             with pytest.raises(ValueError, match="overlap another product"):
                 ElasticsearchStoreConfig(index_prefix=prefix)

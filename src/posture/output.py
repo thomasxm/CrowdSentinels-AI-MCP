@@ -687,6 +687,24 @@ def _executor_summary(data: dict[str, Any]) -> str:
     return f"{where}: {state}" + (f"; run inventories left behind: {', '.join(left)}" if left else "")
 
 
+def _handoff_report_summary(data: dict[str, Any]) -> str:
+    lines = [f"Handoff {data['investigation_id']} ({data['label'].split(':')[0]}): {len(data['hosts'])} host(s) named"]
+    for row in data["hosts"]:
+        named = (
+            row["as_named"].get("name") or row["as_named"].get("fqdn") or ",".join(row["as_named"].get("addresses", []))
+        )
+        if not row["matched"]:
+            lines.append(f"- {named}: not in posture's inventory")
+        for m in row["matched"]:
+            cves = [c for c, found in m["hinted_cves"].items() if found]
+            pkgs = {n: v for n, v in (m.get("packages") or {}).items() if v}
+            lines.append(f"- {named} -> {m['host']}: {'in scope' if m['in_scope'] else 'NOT admitted ' + ','.join(m['refused'])}; "
+                         f"{m['active']} active findings; hinted CVEs present: {', '.join(cves) or 'none'}; "
+                         f"hinted packages installed: {', '.join(f'{n} {v[0]}' for n, v in pkgs.items()) or 'none'}; "
+                         f"integrity leads: {m['integrity_leads']}")  # fmt: skip
+    return "\n".join(lines)
+
+
 def _tenants_summary(data: dict[str, Any]) -> str:
     lines = [f"{len(data['tenants'])} home(s) under {data['base']}: " + ("ok" if data["ok"] else "PROBLEMS")]
     for r in data["tenants"]:
@@ -791,6 +809,23 @@ _RENDERERS: dict[str, dict[str, Renderer]] = {
     },
     "bundle_sign": {"table": lambda d: _key_values(tuple(d.items())), "summary": lambda d: _bundle_summary("sign", d)},
     "executor_sync": {"table": lambda d: _key_values(tuple(d.items())), "summary": lambda d: _executor_summary(d)},
+    "handoff_import": {
+        "table": lambda d: _key_values(tuple(d.items())),
+        "summary": lambda d: (
+            f"Handoff {d['investigation_id']}: {d['status']}, {d['hosts']} host(s); select them with {d['selector']}"
+        ),
+    },
+    "handoff_list": {
+        "table": lambda d: _key_values(tuple(d.items())),
+        "summary": lambda d: (
+            "\n".join(
+                f"- {r['investigation_id']}: {r.get('hosts', '?')} host(s) {r.get('selector', r.get('problem', ''))}"
+                for r in d["handoffs"]
+            )
+            or "No handoffs imported."
+        ),
+    },
+    "handoff_report": {"table": lambda d: _key_values(tuple(d.items())), "summary": _handoff_report_summary},
     "tenants": {"table": lambda d: _key_values(tuple(d.items())), "summary": _tenants_summary},
     "webhooks": {"table": lambda d: _key_values(tuple(d.items())), "summary": _webhooks_summary},
     "webhooks_deliver": {"table": lambda d: _key_values(tuple(d.items())), "summary": _deliver_summary},

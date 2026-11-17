@@ -30,7 +30,7 @@ import time
 from pathlib import Path
 
 NETWORK = "posture-scale"
-SUBNET = "172.31.40.0/24"  # room for 250 hosts; the harness's scope covers exactly this
+SUBNET = "198.51.100.0/24"  # a documentation range (RFC 5737) as a local bridge; the scope covers exactly this
 PREFIX = "posture-scale-"
 COMMANDS = {
     "check_access": ["check-access", "all"],

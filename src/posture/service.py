@@ -10,7 +10,7 @@ import secrets
 import shutil
 import tempfile
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -234,6 +234,10 @@ def _select(ctx: ServiceContext, selector_text: str, acknowledged: frozenset[str
         workdir=PLAYBOOK_DIR,
         ansible_config=_managed_cfg(ctx),
     )
+    if selector.kind == "handoff":  # the hosts an IR handoff names; scope and holds still decide
+        from src.posture.handoff import members
+
+        selector = replace(selector, members=members(ctx.home, selector.value or "", hosts))
     result = segments.screen(
         resolve(
             selector, hosts, guard, resolver=ctx.resolver, holds=holds.active(ctx.now()), acknowledged=acknowledged
@@ -759,6 +763,12 @@ def _store_sync(ctx: ServiceContext, actor: str, *, full: bool = False) -> dict[
         with Enricher(ctx.home, config, ctx.now()) as enricher:
             enrich = lambda document: enricher.enrich(document, for_store=True)  # noqa: E731
             result = sync_findings(ctx.home, store, config.tenant, ctx.now(), full=full, enrich=enrich)
+        from src.posture.store.activity import sync_activity
+
+        try:  # posture's own runs, for IR to tell them from an attacker's (plan §15.3)
+            result = {**result, "activity": sync_activity(ctx.home, store, config.tenant)}
+        except (PostureError, OSError) as exc:
+            result = {**result, "activity": {"status": "failed", "errors": [str(exc)[:200]]}}
     except (PostureError, OSError) as exc:
         return {"status": "failed", "errors": [str(exc)], "hint": SYNC_RETRY_HINT}
     except Exception as exc:  # noqa: BLE001 - an odd reply must never undo a completed local import

@@ -570,6 +570,7 @@ class RiskConfig(_Strict):
 
 class StoreRetention(_Strict):
     findings_days: int = Field(default=365, ge=1, le=3650)
+    activity_days: int = Field(default=400, ge=1, le=3650)  # IR looks back over posture's own activity
 
 
 class ElasticsearchStoreConfig(_Strict):

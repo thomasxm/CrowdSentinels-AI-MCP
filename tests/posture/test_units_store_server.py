@@ -63,7 +63,8 @@ class TestAssets:
     def test_api_path_per_kind_ends_with_the_asset_name(self):
         from src.posture.store.assets import Asset, desired_assets
 
-        paths = {(a.kind, a.name): a.api_path for a in desired_assets(ElasticsearchStoreConfig(), "default")}
+        paths = {(a.kind, a.name): a.api_path for a in desired_assets(ElasticsearchStoreConfig(), "default")
+                 if "activity" not in a.name}  # fmt: skip
         assert paths == {
             ("ilm_policy", f"{PREFIX}-findings"): ("_ilm", "policy", f"{PREFIX}-findings"),
             ("component_template", f"{PREFIX}-findings@mappings"): (
@@ -322,11 +323,14 @@ class TestAssetStates:
 
         client = StubClient()
         states = asset_states(ElasticsearchStoreConfig(), client, roles=False, tenant="default")
-        assert [s.asset.kind for s in states] == ["ilm_policy", "component_template", "index_template"]
+        assert [s.asset.kind for s in states] == ["ilm_policy", "component_template", "index_template"] * 2
         assert client.calls == [
             ("GET", f"/_ilm/policy/{PREFIX}-findings"),
             ("GET", f"/_component_template/{PREFIX}-findings%40mappings"),
             ("GET", f"/_index_template/{PREFIX}-findings"),
+            ("GET", f"/_ilm/policy/{PREFIX}-activity"),
+            ("GET", f"/_component_template/{PREFIX}-activity%40mappings"),
+            ("GET", f"/_index_template/{PREFIX}-activity"),
         ]
         assert all(s.installed is None and not s.current for s in states), "404: absent"
 
@@ -336,7 +340,7 @@ class TestAssetStates:
         from src.posture.store.probe import asset_states
 
         config = ElasticsearchStoreConfig()
-        policy, component, template, writer, reader = desired_assets(config, "default")
+        policy, component, template, writer, reader = desired_assets(config, "default")[:5]
         stale_role = {writer.name: {**writer.body, "metadata": {"version": "0.old"}}}
         client = StubClient(
             {
@@ -345,8 +349,9 @@ class TestAssetStates:
                 ("GET", path(*writer.api_path)): stale_role,
             }
         )
-        states = asset_states(config, client, roles=True, tenant="default")
-        assert len(states) == 5 and len(client.calls) == 5, "both roles read with roles=True"
+        every = asset_states(config, client, roles=True, tenant="default")
+        assert len(every) == 8 and len(client.calls) == 8, "both roles read with roles=True"
+        states = [s for s in every if "activity" not in s.asset.name]  # the findings family's
         found = {(s.asset.kind, s.asset.name): (s.installed, s.current) for s in states}
         assert found == {
             ("ilm_policy", policy.name): (policy.version, True),
@@ -762,8 +767,12 @@ class TestRegisterTools:
             "posture_runs",
             "posture_leads_export",
             "posture_export",
+            "posture_handoff_import",
+            "posture_handoffs",
+            "posture_handoff_report",
         }
-        assert {n for n, t in tools.items() if t.annotations.readOnlyHint} == {"posture_run_status", "posture_runs"}
+        assert {n for n, t in tools.items() if t.annotations.readOnlyHint} == {
+            "posture_run_status", "posture_runs", "posture_handoffs"}  # fmt: skip
         assert not any(t.annotations.destructiveHint for t in tools.values()), "scans never change a host"
         async with Client(mcp) as client:
             with pytest.raises(ToolError, match="confirm_all"):
