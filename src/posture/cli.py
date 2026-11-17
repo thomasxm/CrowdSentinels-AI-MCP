@@ -69,7 +69,7 @@ def register(subparsers: Any, output_parent: argparse.ArgumentParser) -> None:
     inventory.set_defaults(func=_print_help(inventory))
     inventory_commands = inventory.add_subparsers(dest="inventory_command", metavar="{resolve}")
     resolve = inventory_commands.add_parser("resolve", parents=[output_parent], help="Which hosts a selector reaches")
-    resolve.add_argument("selector", help="all | group:<name> | host:<name>")
+    resolve.add_argument("selector", help="all | group:<name> | host:<name> | handoff:<id> (an IR handoff's hosts)")
     resolve.set_defaults(func=_cmd_inventory_resolve)
 
     access = commands.add_parser(
@@ -77,7 +77,7 @@ def register(subparsers: Any, output_parent: argparse.ArgumentParser) -> None:
         parents=[output_parent],
         help="Read-only reach/authenticate check on in-scope hosts (exit 1 unless every host is ok)",
     )
-    access.add_argument("selector", help="all | group:<name> | host:<name>")
+    access.add_argument("selector", help="all | group:<name> | host:<name> | handoff:<id> (an IR handoff's hosts)")
     access.add_argument(
         "--ack-hold",
         action="append",
@@ -231,7 +231,7 @@ def _register_scan(commands: Any, output_parent: argparse.ArgumentParser) -> Non
         help="Read-only scan of in-scope hosts (Linux, FreeBSD, Windows; Active Directory through a Windows "
         "host): OS package vulnerabilities, configuration, hardening, network and more (--layer)",
     )
-    scan.add_argument("selector", help="all | group:<name> | host:<name>")
+    scan.add_argument("selector", help="all | group:<name> | host:<name> | handoff:<id> (an IR handoff's hosts)")
     scan.add_argument("--scanner", action="append", choices=["trivy", "grype"], help="(repeatable; default both)")
     scan.add_argument(
         "--layer",

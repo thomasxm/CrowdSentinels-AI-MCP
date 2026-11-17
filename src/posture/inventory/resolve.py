@@ -1,4 +1,4 @@
-"""Selectors (`all`, `group:<name>`, `host:<name>`) resolved against inventory, through the guard.
+"""Selectors (`all`, `group:<name>`, `host:<name>`, `handoff:<id>`) resolved against inventory, through the guard.
 
 Hostname connection targets are DNS-resolved (only for the selected hosts, and only when a CIDR
 rule could apply) so the guard checks where Ansible would really connect. DNS can change before a

@@ -47,7 +47,7 @@ def validate(kind: str, request: dict[str, Any]) -> dict[str, Any]:
     if kind == "check_access":
         selector = str(request.get("selector") or "")
         if not selector or len(selector) > 256:
-            raise OperationError("selector: all | group:<name> | host:<name>")
+            raise OperationError("selector: all | group:<name> | host:<name> | handoff:<id>")
         held = _names(request.get("acknowledged"), "acknowledged", 50, _INVESTIGATION)
         until = request.get("acknowledged_until")
         if until is not None and not isinstance(until, str):

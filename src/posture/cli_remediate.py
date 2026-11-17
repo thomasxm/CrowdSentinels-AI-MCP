@@ -30,7 +30,7 @@ def register(commands: Any, output_parent: argparse.ArgumentParser) -> None:
     plan = sub.add_parser(
         "plan", parents=[output_parent], help="Plan package fixes for findings (check mode: nothing is installed)"
     )
-    plan.add_argument("selector", help="all | group:<name> | host:<name>")
+    plan.add_argument("selector", help="all | group:<name> | host:<name> | handoff:<id> (an IR handoff's hosts)")
     plan.add_argument(
         "--layer",
         choices=["os_packages", "config"],

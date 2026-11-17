@@ -48,7 +48,7 @@ def _register_request(sub: Any, output_parent: argparse.ArgumentParser) -> None:
     scope = actions.add_parser("scope-import", parents=[output_parent], help="Install this scope file")
     scope.add_argument("file", type=Path)
     hold = actions.add_parser("hold-ack", parents=[output_parent], help="Scan or check hosts IR holds, for an hour")
-    hold.add_argument("selector", help="all | group:<name> | host:<name>")
+    hold.add_argument("selector", help="all | group:<name> | host:<name> | handoff:<id> (an IR handoff's hosts)")
     hold.add_argument("--investigation", action="append", required=True, help="(repeatable) from `holds list`")
     token = actions.add_parser("token", parents=[output_parent], help="Issue an HTTP bearer token")
     token.add_argument("subject")

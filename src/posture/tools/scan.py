@@ -66,7 +66,7 @@ def register_scan_tools(mcp: FastMCP, ctx: ServiceContext) -> None:
         selected Windows host belongs to, read over LDAP as its scan identity, a domain account: Kerberoastable
         and AS-REP-roastable accounts, unconstrained delegation, krbtgt password age, machine account quota,
         LAPS; findings under host `ad:<domain>`). `selector`: `group:<name>`,
-        `host:<name>`, or `all` (needs `confirm_all=true`). Returns which hosts would be contacted (`will_scan`), which would not
+        `host:<name>`, `handoff:<id>` (the hosts an IR handoff names), or `all` (needs `confirm_all=true`). Returns which hosts would be contacted (`will_scan`), which would not
         and why (`not_run`, `refused`: scope, IR holds), whether the vulnerability data is fresh,
         `administrator_connects` (hosts where the `config` layer also connects as their audit identity, an
         administrator account), and a one-use `prepare_token` valid for 15 minutes. Show the user the host list before
