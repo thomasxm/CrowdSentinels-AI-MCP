@@ -538,11 +538,15 @@ def _queued(ctx: ServiceContext) -> list[str]:
 
 def _run_guarded(ctx: ServiceContext, job_id: str) -> dict[str, Any]:
     """One job; a marker without a readable job is failed and removed, never blocks the queue."""
+    from src.posture.webhooks import deliver_quietly
+
     try:
         return _run_child(ctx, job_id)
     except (JobError, ValueError, KeyError, OSError) as exc:
         (_dir(ctx, "queued") / job_id).unlink(missing_ok=True)
         return {"job_id": job_id, "exit": None, "error": f"not run: {exc}"}
+    finally:
+        deliver_quietly(ctx)  # the job's ledger events, sent while they are fresh
 
 
 def _run_child(ctx: ServiceContext, job_id: str) -> dict[str, Any]:

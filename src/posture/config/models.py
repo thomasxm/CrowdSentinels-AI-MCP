@@ -765,6 +765,31 @@ class ServiceConfig(_Strict):
         return [name for name in wanted if name and os.path.expanduser(name).startswith(hidden)]
 
 
+WEBHOOK_EVENTS = ("findings", "approvals", "rollouts", "runs", "scope", "holds", "test")
+
+
+class WebhookConfig(_Strict):
+    """A system posture tells about what happens (src/posture/webhooks.py): each ledger event of
+    the groups in `events` is POSTed to `url` as JSON, in ledger order, signed with HMAC-SHA256
+    when `secret_file` is set. `min_severity` limits the findings listed in a findings event."""
+
+    name: str = Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,62}$")
+    url: Annotated[str, AfterValidator(_store_url)]
+    events: tuple[Literal["findings", "approvals", "rollouts", "runs", "scope", "holds", "test"], ...] = Field(
+        min_length=1
+    )
+    secret_file: str | None = None
+    ca_cert: str | None = None
+    min_severity: Literal["critical", "high", "medium", "low", "info", "unknown"] = "high"
+    timeout_seconds: int = Field(default=10, ge=1, le=120)
+
+
+def _unique_webhooks(value: tuple[WebhookConfig, ...]) -> tuple[WebhookConfig, ...]:
+    if len({w.name for w in value}) != len(value):
+        raise ValueError("webhook names must be unique")
+    return value
+
+
 _DNS_NAME = r"^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"
 
 
@@ -828,9 +853,13 @@ def _segments_coherent(segments: tuple[Segment, ...]) -> tuple[Segment, ...]:
         jump = segment.jump.host if segment.jump else None
         address = canonical_ip(jump) if jump else None
         for other in segments:  # its own zone is fine: the controller may reach only the jump host there
-            behind = other is not segment and other.jump is not None and (
-                (address and any(ipaddress.ip_address(address) in ipaddress.ip_network(n) for n in other.networks))
-                or (jump and any(jump.lower() == x or jump.lower().endswith("." + x) for x in other.fqdn_suffixes))
+            behind = (
+                other is not segment
+                and other.jump is not None
+                and (
+                    (address and any(ipaddress.ip_address(address) in ipaddress.ip_network(n) for n in other.networks))
+                    or (jump and any(jump.lower() == x or jump.lower().endswith("." + x) for x in other.fqdn_suffixes))
+                )
             )
             if behind:
                 raise ValueError(f"segment {segment.name!r}: its jump host {jump} is itself in segment "
@@ -858,6 +887,7 @@ class PostureConfig(_Strict):
     upstreams: tuple[UpstreamConfig, ...] = ()
     bloodhound: BloodHoundConfig = Field(default_factory=BloodHoundConfig)
     segments: Annotated[tuple[Segment, ...], AfterValidator(_segments_coherent)] = ()
+    webhooks: Annotated[tuple[WebhookConfig, ...], AfterValidator(_unique_webhooks)] = ()
 
     @field_validator("upstreams")
     @classmethod

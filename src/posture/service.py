@@ -733,6 +733,7 @@ def ingest_batch(ctx: ServiceContext, content: bytes, source: str, actor: str, *
                         "host_count": len(hosts),
                         "hosts": hosts[:MAX_LEDGER_HOSTS],
                         "counts": result["counts"],
+                        **({"changed": result["changed"]} if any((result.get("changed") or {}).values()) else {}),
                         **({"recorded_late": True} if result["status"] != "ingested" else {}),
                     },
                 )

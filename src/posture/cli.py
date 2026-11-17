@@ -112,9 +112,10 @@ def register(subparsers: Any, output_parent: argparse.ArgumentParser) -> None:
 
     cli_executor.register(commands, output_parent)
     cli_segments.register(commands, output_parent)
-    from src.posture import cli_export
+    from src.posture import cli_export, cli_webhooks
 
     cli_export.register(commands, output_parent)
+    cli_webhooks.register(commands, output_parent)
 
     tools = commands.add_parser("tools", help="Pinned, hash-verified scanner binaries (tool store)")
     tools.set_defaults(func=_print_help(tools))
@@ -544,6 +545,10 @@ def _run(
         print(f"Error: {exc.strerror or exc}{f' ({exc.filename})' if exc.filename else ''}", file=sys.stderr)
         return EXIT_USAGE
     print(render(kind, data, args.output))
+    if not kind.startswith("webhook"):
+        from src.posture.webhooks import deliver_quietly
+
+        deliver_quietly(service.ServiceContext.from_env())  # best effort: never changes the exit code
     return EXIT_OK if ok(data) else EXIT_NOT_READY
 
 

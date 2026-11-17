@@ -106,6 +106,27 @@ def register_operation_tools(mcp: FastMCP, ctx: ServiceContext) -> None:  # noqa
         per playbook Semaphore runs. The SSH key there is the organisation's, never created."""
         return _guarded(lambda: _queue(ctx, "executor_sync"))
 
+    @mcp.tool(name="posture_webhooks_status", annotations=LOCAL_READ, tags=TAGS)
+    def posture_webhooks_status() -> dict[str, Any]:
+        """Read-only: each webhook in posture.yaml (the organisation's systems posture tells
+        about findings, approvals, rollouts, runs, scope and IR-hold events), how many events it
+        received, how many wait, and its last error or next retry."""
+        from src.posture import webhooks
+
+        return _guarded(lambda: webhooks.status(ctx))
+
+    @mcp.tool(name="posture_webhooks_deliver", annotations=LOCAL_STATE, tags=TAGS)
+    def posture_webhooks_deliver(name: str | None = None) -> dict[str, Any]:
+        """Queue sending each webhook (or `name`) the ledger events it has not received yet.
+        Posture also does this after every command and job."""
+        return _guarded(lambda: _queue(ctx, "webhooks_deliver", name=name))
+
+    @mcp.tool(name="posture_webhook_test", annotations=LOCAL_STATE, tags=TAGS)
+    def posture_webhook_test(name: str) -> dict[str, Any]:
+        """Queue a test event to webhook `name` (it must subscribe to `test`), recorded in the
+        ledger, to check its URL, TLS and signature."""
+        return _guarded(lambda: _queue(ctx, "webhook_test", name=name))
+
     @mcp.tool(name="posture_executor_status", annotations=EXTERNAL_READ, tags=TAGS)
     def posture_executor_status() -> dict[str, Any]:
         """Read-only: is the Semaphore project ready for posture's runs (the key there, posture's

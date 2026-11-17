@@ -340,6 +340,52 @@ crowdsentinel posture export -f html --severity critical --severity high --file 
 crowdsentinel posture export -f ocsf --all-states | your-lake-loader
 ```
 
+## Webhooks
+
+Posture can tell the organisation's own systems (chat, ticketing, SOAR) what happens:
+
+```yaml
+webhooks:
+  - name: soc
+    url: https://hooks.example.org/posture      # http only to a loopback address
+    events: [findings, approvals, rollouts, runs, scope, holds, test]
+    secret_file: ~/.crowdsentinel/posture/secrets/soc-hook   # mode 600, at least 16 bytes
+    min_severity: high                           # which changed findings a findings event lists
+```
+
+Event groups:
+
+| Group | Sent when |
+|---|---|
+| `findings` | a scan's findings are stored: the counts, plus the new, reopened and fixed findings at or above `min_severity` (fingerprint, host, issue, severity, package; no free text from hosts) |
+| `approvals` | a plan is created, approved or rejected; an approval is requested, signed or cancelled |
+| `rollouts` | a rollout or ring starts or finishes, or is stopped |
+| `runs` | a run finishes, a network scan finishes, a queued job fails, a scan is refused |
+| `scope` | a scope is imported |
+| `holds` | an IR hold is acknowledged |
+| `test` | `posture webhooks test NAME` |
+
+How delivery works:
+- The events are the activity ledger's own entries, sent in order, one POST each, so nothing
+  posture records can be missed.
+- A new webhook starts at the end of the ledger; it never receives history.
+- A failed delivery is retried with a growing wait (30 s doubling, up to an hour). Later events
+  wait behind it.
+- The `X-Posture-Delivery` header (the entry's SHA-256) stays the same across retries, so a
+  receiver can drop duplicates.
+- With `secret_file`, each POST carries
+  `X-Posture-Signature: sha256=HMAC-SHA256(secret, X-Posture-Timestamp + "." + body)`.
+- Redirects are not followed.
+
+Posture delivers after every command and every queued job. `posture webhooks deliver` sends what
+is waiting, and `posture webhooks status` shows what each webhook received, what waits, and its
+last error.
+
+If the ledger is ever rewritten under a webhook, that webhook stops. `posture webhooks reset NAME`
+moves it to the end of the ledger, and the ledger records what was skipped.
+
+MCP: `posture_webhooks_status`, `posture_webhooks_deliver` and `posture_webhook_test`.
+
 ## Approver keys and the approval gate
 
 Name the people who may approve in `posture.yaml`:

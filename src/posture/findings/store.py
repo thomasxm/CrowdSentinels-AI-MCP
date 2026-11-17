@@ -151,6 +151,9 @@ class Filters:
         return " AND ".join(clauses), params
 
 
+MAX_CHANGED = 100  # fingerprints per transition a batch reports (webhooks, the ledger); counts stay exact
+
+
 @dataclass
 class _Counts:
     observed: int = 0
@@ -159,6 +162,12 @@ class _Counts:
     fixed: int = 0
     conflicts: int = 0
     touched: set[str] = field(default_factory=set)
+    changed: dict[str, list[str]] = field(default_factory=lambda: {"new": [], "reopened": [], "fixed": []})
+
+    def change(self, state: str, fp: str) -> None:
+        """Note `fp` as changed to `state` (at most MAX_CHANGED of each: the counts are exact)."""
+        if len(self.changed[state]) < MAX_CHANGED:
+            self.changed[state].append(fp)
 
     def to_dict(self) -> dict[str, int]:
         return {
@@ -337,7 +346,7 @@ class FindingsStore:
                 "INSERT INTO batches VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (tenant, batch.run_id, batch.scanner.name, batch_sha256, observed, ts(now), json.dumps(summary)),
             )
-        return {"status": "ingested", "counts": summary}
+        return {"status": "ingested", "counts": summary, "changed": counts.changed}
 
     @staticmethod
     def _refuse_stale(db: sqlite3.Connection, tenant: str, batch: Batch, observed: str) -> None:
@@ -396,6 +405,7 @@ class FindingsStore:
                 ),
             )
             counts.new += 1
+            counts.change("new", fp)
         elif row["state"] == "fixed" and observed < (row["fixed_at"] or ""):
             present = 0  # seen before a later complete rescan found it gone: history, not a reopen
             db.execute("UPDATE findings SET first_seen = min(first_seen, ?) WHERE fingerprint = ?", (observed, fp))
@@ -404,6 +414,7 @@ class FindingsStore:
             if state == "fixed":
                 state = "reopened"
                 counts.reopened += 1
+                counts.change("reopened", fp)
             elif state == "new" and observed > row["last_seen"]:
                 state = "open"
             if observed >= row["last_seen"] and _outranked(db, fp, row["observation"], batch.scanner.name, observed):
@@ -490,6 +501,7 @@ class FindingsStore:
                     (observed, fp),
                 )
                 counts.fixed += 1
+                counts.change("fixed", fp)
                 continue
             db.execute("UPDATE findings SET conflict = ? WHERE fingerprint = ?", (conflict, fp))
             counts.conflicts += conflict

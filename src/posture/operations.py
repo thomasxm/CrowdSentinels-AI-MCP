@@ -16,7 +16,7 @@ from src.posture.errors import PostureError
 from src.posture.service import ServiceContext
 
 KINDS = ("check_access", "tools_install", "data_refresh", "sbom_rematch", "network_discover", "findings_sync",
-         "bundle_build", "executor_sync")  # fmt: skip
+         "bundle_build", "executor_sync", "webhooks_deliver", "webhook_test")  # fmt: skip
 PLATFORMS = ("linux-x86_64", "linux-aarch64")
 PARTS = ("databases", "feeds")
 SCANNERS = ("trivy", "grype")
@@ -83,6 +83,13 @@ def validate(kind: str, request: dict[str, Any]) -> dict[str, Any]:
             raise OperationError("feeds: msrc and/or vuxml (the opt-in feeds)")
         return {"name": name, "platform": platform, "python": python, "data": request.get("data") is not False,
                 "feeds": sorted(set(feeds)), "ee": request.get("ee") is not False}  # fmt: skip
+    if kind in ("webhooks_deliver", "webhook_test"):
+        name = request.get("name")
+        if name is None and kind == "webhooks_deliver":
+            return {"name": None}
+        if not isinstance(name, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,62}", name):
+            raise OperationError("name: a webhook name from posture.yaml")
+        return {"name": name}
     return {}
 
 
@@ -117,6 +124,14 @@ def run(ctx: ServiceContext, kind: str, request: dict[str, Any], actor: str) -> 
         from src.posture.executors import semaphore_sync
 
         return semaphore_sync.sync(load_posture_config(ctx.home).config.executor.semaphore)
+    if kind == "webhooks_deliver":
+        from src.posture import webhooks
+
+        return webhooks.deliver(ctx, only=checked["name"])
+    if kind == "webhook_test":
+        from src.posture import webhooks
+
+        return webhooks.test(ctx, checked["name"], actor)
     if kind == "bundle_build":
         from src.posture import bundle
 

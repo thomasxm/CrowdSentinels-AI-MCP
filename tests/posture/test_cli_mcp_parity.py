@@ -35,6 +35,9 @@ PARITY = {
     "posture_executor_status": "executor status",
     "posture_segments_status": "segments status",
     "posture_export": "export",
+    "posture_webhooks_status": "webhooks status",
+    "posture_webhooks_deliver": "webhooks deliver",
+    "posture_webhook_test": "webhooks test",
     "posture_findings_sync": "findings sync",
     "posture_tools_list": "tools list",
     "posture_tools_install": "tools install",
@@ -80,6 +83,7 @@ CLI_ONLY = {
     "remediate approve": "a person at this terminal; MCP and scripts: approvals request remediate + confirm",
     "scope import": "a person at this terminal; MCP and scripts: approvals request scope-import + confirm",
     "token create": "an administrator at this terminal; MCP and scripts: approvals request token + confirm",
+    "webhooks reset": "skipping undelivered events is the operator's decision, at this terminal",
 }
 
 

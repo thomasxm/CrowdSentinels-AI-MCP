@@ -687,6 +687,31 @@ def _executor_summary(data: dict[str, Any]) -> str:
     return f"{where}: {state}" + (f"; run inventories left behind: {', '.join(left)}" if left else "")
 
 
+def _webhooks_summary(data: dict[str, Any]) -> str:
+    rows = data["webhooks"]
+    if not rows:
+        return "No webhooks configured (posture.yaml webhooks)."
+    lines = [f"{len(rows)} webhook(s): " + ("ok" if data["ok"] else "PROBLEMS")]
+    for r in rows:
+        state = f"{r['delivered']} delivered, {r['pending']} waiting" if r["pending"] is not None else "stopped"
+        problem = (
+            f" - {r['last_error']}" + (f" (retry {r['retry_at']})" if r.get("retry_at") else "")
+            if r["last_error"]
+            else ""
+        )
+        lines.append(
+            f"- {r['name']} -> {r['url']} [{', '.join(r['events'])}]{' signed' if r['signed'] else ''}: {state}{problem}"
+        )
+    return "\n".join(lines)
+
+
+def _deliver_summary(data: dict[str, Any]) -> str:
+    parts = [
+        f"{r['name']}: {r['sent']} sent" + (f", error: {r['error']}" if r["error"] else "") for r in data["webhooks"]
+    ]
+    return f"Webhooks: {data['sent']} event(s) sent" + (" (" + "; ".join(parts) + ")" if parts else ", none configured")
+
+
 def _export_summary(data: dict[str, Any]) -> str:
     more = "; more matched than one export holds: narrow the filters" if data["truncated"] else ""
     more += "; an existing file was replaced" if data.get("replaced") else ""
@@ -757,6 +782,12 @@ _RENDERERS: dict[str, dict[str, Renderer]] = {
     },
     "bundle_sign": {"table": lambda d: _key_values(tuple(d.items())), "summary": lambda d: _bundle_summary("sign", d)},
     "executor_sync": {"table": lambda d: _key_values(tuple(d.items())), "summary": lambda d: _executor_summary(d)},
+    "webhooks": {"table": lambda d: _key_values(tuple(d.items())), "summary": _webhooks_summary},
+    "webhooks_deliver": {"table": lambda d: _key_values(tuple(d.items())), "summary": _deliver_summary},
+    "webhook_reset": {
+        "table": lambda d: _key_values(tuple(d.items())),
+        "summary": lambda d: f"Webhook {d['name']}: skipped {d['skipped_entries']} ledger entries",
+    },
     "export": {"table": lambda d: _key_values(tuple(d.items())), "summary": _export_summary},
     "segments_status": {"table": _segments_table, "summary": _segments_summary},
     "executor_status": {"table": lambda d: _key_values(tuple(d.items())), "summary": lambda d: _executor_summary(d)},
