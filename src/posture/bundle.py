@@ -105,15 +105,21 @@ printf './{wheel} --hash=sha256:%s\\n' "$sha" > "$work/posture.txt"
 # a fresh environment each time, in a directory only this user can write: an existing one is emptied
 # first (--clear), so nothing planted in it (a .pth file, a package pip would call satisfied) runs or stays
 mine() {{ [ -d "$1" ] && [ ! -h "$1" ] && [ -n "$(find "$1" -maxdepth 0 -user "$(id -u)" ! -perm /022)" ]; }}
+[ "$venv" != / ] || refuse "POSTURE_VENV is /"
 parent=$(dirname -- "$venv")
+if [ -d "$parent" ]; then  # compared as resolved paths: no .. or symlinked parent leads back to the bundle
+  venv=$(cd -P -- "$parent" && pwd -P)/$(basename -- "$venv")
+  parent=$(dirname -- "$venv")
+fi
 [ -z "$(find "$parent" -maxdepth 0 -perm -0002 ! -perm -1000 2>/dev/null)" ] \\
   || refuse "$parent can be written by anyone (and is not sticky): choose another POSTURE_VENV"
-case "$venv/" in / | "$here"/*) refuse "POSTURE_VENV $venv is / or inside the bundle" ;; esac
+case "$venv/" in "$here"/*) refuse "POSTURE_VENV $venv is inside the bundle" ;; esac
 case "$here/" in "$venv"/*) refuse "POSTURE_VENV $venv holds the bundle: it would be emptied" ;; esac
 if [ -e "$venv" ] || [ -h "$venv" ]; then
   mine "$venv" || refuse "$venv is not a directory only you can write to"
   # emptied below (--clear): only a Python environment or an empty directory, never $HOME or a share
-  [ -f "$venv/pyvenv.cfg" ] || [ -z "$(ls -A "$venv")" ] || refuse "$venv is not a Python environment: left as it is"
+  entries=$(ls -A "$venv") || refuse "$venv cannot be read: left as it is"
+  [ -f "$venv/pyvenv.cfg" ] || [ -z "$entries" ] || refuse "$venv is not a Python environment: left as it is"
 fi
 (cd "$work" && clean "$python" -I -m venv --clear "$venv")
 mine "$venv" || refuse "$venv is not a directory only you can write to (it changed while it was made)"

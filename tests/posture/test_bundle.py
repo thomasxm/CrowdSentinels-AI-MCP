@@ -513,6 +513,21 @@ class TestReviewOf1149ef3:
                        cwd=tmp_path, capture_output=True, text=True, timeout=600, check=False)  # fmt: skip
         assert not (tmp_path / "PLANTED").exists()
 
+    def test_a_path_through_a_link_back_to_the_bundle_s_parent_is_refused(self, signed, tmp_path):
+        """Review of eb2503f: compared as text, <linked parent>/<name> passed though it was the bundle's parent."""
+        target, key, _ = signed
+        (tmp_path / "pyvenv.cfg").write_text("home = /usr/bin\n")  # the bundle's parent, dressed as an environment
+        tmp_path.chmod(0o755)
+        (tmp_path.parent / f"{tmp_path.name}-link").symlink_to(tmp_path.parent)
+        venv = tmp_path.parent / f"{tmp_path.name}-link" / tmp_path.name
+        done = self._sh(target, key, tmp_path, str(venv))
+        assert done.returncode == 3 and "holds the bundle" in done.stderr and (target / bundle.SUMS).is_file()
+
+    def test_slash_is_never_the_environment(self, signed, tmp_path):
+        target, key, _ = signed
+        done = self._sh(target, key, tmp_path, "//")
+        assert done.returncode == 3 and "POSTURE_VENV is /" in done.stderr
+
     @pytest.mark.parametrize("where", ["home", "holds-bundle", "inside-bundle"])
     def test_a_directory_that_is_not_an_environment_is_never_emptied(self, signed, tmp_path, where):
         target, key, _ = signed
