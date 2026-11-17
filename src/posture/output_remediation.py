@@ -189,17 +189,24 @@ def _guidance_table(data: dict[str, Any]) -> str:
     if not data["items"]:
         return "No open Active Directory findings."
     table, _ = _helpers()
-    rows = [(i["severity"].upper(), i["domain"], i["rule"].removeprefix("ad."), i["object"], i["example_command"] or "-")
-            for i in data["items"]]  # fmt: skip
+    rows = [(i["severity"].upper(), i["domain"], i.get("source", "posture"), i["rule"].removeprefix("ad."), i["object"],
+             i["example_command"] or "-") for i in data["items"]]  # fmt: skip
     return (
-        table(("SEVERITY", "DOMAIN", "RULE", "OBJECT", "EXAMPLE COMMAND (review, run yourself)"), rows)
+        table(("SEVERITY", "DOMAIN", "FROM", "RULE", "OBJECT", "EXAMPLE COMMAND (review, run yourself)"), rows)
         + f"\n{data['note']}"
     )
 
 
 def _guidance_summary(data: dict[str, Any]) -> str:
     lines = [f"{data['returned']} Active Directory fixes to review ({data['note']})"]
-    lines += [f"  [{i['severity']}] {i['domain']} {i['object']}: {i['change']}" for i in data["items"]]
+    for i in data["items"]:
+        lines.append(
+            f"  [{i['severity']}] {i['domain']} {i['object']} ({i.get('source', 'posture')} {i['rule']}): {i['change']}"
+        )
+        if i.get("tool_says"):
+            lines.append(f"      the report says (untrusted text): {i['tool_says']}")
+        if i.get("reference"):
+            lines.append(f"      more: {i['reference']}")
     return "\n".join(lines)
 
 

@@ -798,8 +798,19 @@ it with Claude Code for you (`mcp_clients` in the answers).
   which only a person (or a shell) can write to. For a Locksmith report it supplies the forest, the
   time and `complete` like the CLI does, so ask the person who ran it; an empty report names no
   forest of its own.
-- AD remediation is guidance only (`crowdsentinel posture remediate guidance`). Posture never
-  writes to the directory.
+- AD remediation is guidance only (`crowdsentinel posture remediate guidance`, MCP
+  `posture_ad_guidance`). Posture never writes to the directory. The guidance covers posture's own
+  AD findings and those imported from PingCastle, Locksmith and BloodHound:
+  - where the tool reports an issue posture's own checks know (Locksmith's ESC1-4, ESC9 and ESC15,
+    BloodHound's unconstrained delegation and Kerberoastable Tier Zero accounts, PingCastle's
+    krbtgt, machine account quota, LAPS, Kerberoasting, delegation, schema admins and custom-subject
+    template rules), it gives the same change;
+  - Locksmith's other techniques (ESC5-8, ESC11, ESC13, ESC16, auditing) and BloodHound's DCSync,
+    AD CS escalation and "everyone controls" paths have their own change and, where safe, a command
+    to review;
+  - anything else shows the tool's own text (marked untrusted and cleaned, never a command) and where
+    to read the tool's advice.
+  Object names in commands are PowerShell single-quoted strings, kept in a variable or a parameter.
 
 ## BloodHound CE
 

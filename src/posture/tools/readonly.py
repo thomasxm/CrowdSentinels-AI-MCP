@@ -76,8 +76,8 @@ def register_readonly_tools(mcp: FastMCP, ctx: ServiceContext) -> None:
 
     @mcp.tool(name="posture_ad_guidance", annotations=LOCAL_READ, tags=TAGS)
     def posture_ad_guidance(hosts: list[str] | None = None, severities: list[str] | None = None) -> dict[str, Any]:
-        """Active Directory fixes for the open `active_directory` findings (from `posture_scan_start`
-        with layer `ad`), most severe first: per account or setting, the change to make and an example
+        """Active Directory fixes for the open `active_directory` findings (posture's own AD scan, and
+        PingCastle, Locksmith and BloodHound reports imported into posture), most severe first: per account or setting, the change to make and an example
         PowerShell command for an administrator to review and run. Guidance only: posture never writes
         to the directory and this contacts no host. `hosts`: `ad:<domain>` ids; `severities` to narrow."""
 
