@@ -51,7 +51,7 @@ def _home(tmp_path: Path, mode: int = 0o600) -> SimpleNamespace:
 class TestConfig:
     def test_overlapping_networks_are_refused(self):
         with pytest.raises(ValidationError, match="overlap"):
-            _segments({"name": "a", "networks": ["10.0.0.0/16"]}, {"name": "b", "networks": ["10.0.5.0/24"]})
+            _segments({"name": "a", "networks": ["198.51.100.0/24"]}, {"name": "b", "networks": ["198.51.100.128/25"]})
 
     def test_one_suffix_in_two_segments_is_refused(self):
         with pytest.raises(ValidationError, match="two segments"):
