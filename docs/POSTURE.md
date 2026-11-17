@@ -177,13 +177,21 @@ crowdsentinel posture executor status        # ready? (read-only; MCP: posture_e
   environment that selects `ansible.posix.jsonl`, a placeholder inventory, and one template per
   playbook Semaphore runs. Each template allows a task to override only its inventory and limit.
   The MCP tool `posture_executor_sync` queues the same operation.
+- Before every run, posture checks that these objects are still as `sync` left them. That covers
+  the template's overrides, surveys, vaults and environments, the environment's extra vars, the
+  repository, and the keys. If anything differs, the run is refused; review the change in
+  Semaphore, then sync again. A project administrator can still change things between that check
+  and the task, so trust the project's administrators as you trust the controller's.
 - Each run gets its own inventory, deleted afterwards. It holds exactly the admitted hosts, each
   pinned to its address, with only non-secret connection settings (user, port, interpreter,
   become, shell). Posture's own settings sit at group level, where nothing in that inventory can
   override them: the scope pins, the playbook inputs, and strict host-key checking. Host keys come
   only from posture's `known_hosts`: the run's lines reach SSH through `KnownHostsCommand`, with
   `UserKnownHostsFile` and `GlobalKnownHostsFile` set to `/dev/null`. A target with no key there
-  is refused before the run starts. `status` reports any run inventory left behind.
+  is refused before the run starts. SSH runs with `-F /dev/null`, so the Semaphore host's
+  `ssh_config` does not apply. A task that fails to report, or runs past its time, is stopped
+  before its inventory goes. `status` reports any run inventory left behind (a failed delete);
+  remove it in Semaphore.
 - Results come back as one JSON event per output line, so what a host prints cannot pose as a
   result.
 - Semaphore runs the playbooks that need no file to or from the controller: the POSIX and FreeBSD

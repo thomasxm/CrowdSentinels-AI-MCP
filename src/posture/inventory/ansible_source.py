@@ -175,6 +175,8 @@ def _connect_vars(hostvars: Mapping[str, Any]) -> tuple[tuple[str, Any], ...]:
     found = []
     for name in CONNECT_VARS:
         value = hostvars.get(name)
+        if isinstance(value, str) and name == "ansible_port" and value.strip().isdigit():
+            value = int(value)  # "22" and 22 are one port
         if isinstance(value, bool) or (isinstance(value, int) and 0 < value < 65536):
             found = [*found, (name, value)]
         elif isinstance(value, str) and value.strip() and len(value) <= 256 and value.isprintable():

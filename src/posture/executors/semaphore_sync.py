@@ -38,10 +38,11 @@ def _wanted(settings: Any, project: int, ids: dict[str, int]) -> list[tuple[str,
         ("repositories", REPOSITORY, {"name": REPOSITORY, "project_id": project, "git_url": settings.repository_path,
                                       "git_branch": "", "ssh_key_id": ids["none"]}, ("git_url", "ssh_key_id")),
         ("environment", ENVIRONMENT, {"name": ENVIRONMENT, "project_id": project, "json": "{}",
-                                      "env": json.dumps({"ANSIBLE_STDOUT_CALLBACK": RESULT_CALLBACK})}, ("env", "json")),
+                                      "env": json.dumps({"ANSIBLE_STDOUT_CALLBACK": RESULT_CALLBACK}), "secrets": []},
+         ("env", "json", "secrets")),
         ("inventory", PLACEHOLDER, {"name": PLACEHOLDER, "project_id": project, "type": "static-yaml",
                                     "inventory": json.dumps({"all": {"hosts": {}}}), "ssh_key_id": ids["ssh"],
-                                    "become_key_id": ids["none"]}, ("inventory", "type", "become_key_id")),
+                                    "become_key_id": ids["none"]}, ("inventory", "type", "ssh_key_id", "become_key_id")),
     ]  # fmt: skip
     return found
 
@@ -50,11 +51,14 @@ def _template(project: int, playbook: str, ids: dict[str, int]) -> dict[str, Any
     return {"name": TEMPLATE_PREFIX + playbook, "project_id": project, "playbook": f"playbooks/{playbook}",
             "inventory_id": ids["inventory"], "repository_id": ids["repositories"], "environment_id": ids["environment"],
             "app": "ansible", "type": "", "arguments": "[]", "allow_override_args_in_task": False,
-            "task_params": {"allow_override_inventory": True, "allow_override_limit": True}}  # fmt: skip
+            "task_params": {"allow_override_inventory": True, "allow_override_limit": True},
+            "survey_vars": [], "vaults": [],
+            "environment_ids": [ids["environment"]]}  # fmt: skip  # v2.20: this list wins over environment_id
 
 
 TEMPLATE_FIELDS = ("playbook", "inventory_id", "repository_id", "environment_id", "arguments",
-                   "allow_override_args_in_task", "task_params")  # fmt: skip
+                   "allow_override_args_in_task", "task_params", "survey_vars", "vaults", "environment_ids",
+                   "app")  # fmt: skip
 
 
 def _ensure(api: Client, project: int, kind: str, name: str, body: dict[str, Any], fields: tuple[str, ...],
@@ -82,9 +86,31 @@ def _ensure(api: Client, project: int, kind: str, name: str, body: dict[str, Any
 def _differs(current: Any, wanted: Any) -> bool:
     if isinstance(wanted, bool):  # Semaphore leaves a false flag out (null)
         return bool(current) != wanted
-    if isinstance(wanted, dict):
-        return not isinstance(current, dict) or any(current.get(k) != v for k, v in wanted.items())
+    if isinstance(wanted, list) and not wanted:  # an empty list, or left out
+        return bool(current)
+    if isinstance(wanted, dict):  # exactly these keys set: an extra override is drift too
+        present = {k: v for k, v in (current or {}).items() if v} if isinstance(current, dict) else None
+        return present != {k: v for k, v in wanted.items() if v}
     return current != wanted
+
+
+def drift(api: Client, settings: Any, template: dict[str, Any]) -> list[str]:
+    """What differs, now, from what posture's sync leaves for this template's run: the template
+    itself, and the repository, environment and keys it uses. Checked before every run."""
+    project = settings.project_id
+    ids = {"ssh": _id_of(api, project, "keys", settings.ssh_key), "none": _id_of(api, project, "keys", NONE_KEY)}
+    for kind, name, _body, _fields in _wanted(settings, project, {**ids, "inventory": 0}):
+        ids[kind] = _id_of(api, project, kind, name)
+    found = []
+    for kind, name, body, fields in _wanted(settings, project, ids):
+        current = by_name(api, project, kind, name)
+        found += [f"{kind} {name!r} {f}" for f in fields if _differs(current.get(f), body.get(f))]
+    playbook = str(template.get("name", ""))[len(TEMPLATE_PREFIX) :]
+    wanted = _template(project, playbook, ids)
+    found += [
+        f"template {template.get('name')!r} {f}" for f in TEMPLATE_FIELDS if _differs(template.get(f), wanted.get(f))
+    ]
+    return found
 
 
 def _id_of(api: Client, project: int, kind: str, name: str) -> int:

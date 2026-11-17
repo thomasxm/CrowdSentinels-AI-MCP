@@ -33,6 +33,7 @@ class FakeSemaphore:
         self.calls: list[tuple[str, str, object]] = []
         self.task_output: list[str] = []
         self.task_status = "success"
+        self.fail_task_reads = 0  # the next N reads of a task fail (a flaky Semaphore)
         self.next_id = 100
 
     def handle(self, method: str, path: str, body: object) -> tuple[int, object]:
@@ -48,10 +49,14 @@ class FakeSemaphore:
             if method == "POST" and len(rest) == 1:
                 return 201, {"id": 900, "status": "waiting"}
             if len(rest) == 2:
+                if self.fail_task_reads:
+                    self.fail_task_reads -= 1
+                    return 500, {"error": "database is locked"}
                 return 200, {"id": 900, "status": self.task_status}
             if rest[2] == "output":
                 return 200, [{"task_id": 900, "output": line} for line in self.task_output]
-            return 204, None  # stop
+            self.task_status = "stopped"  # stop
+            return 204, None
         items = self.objects[kind]
         if method == "GET":
             return 200, items
@@ -258,6 +263,7 @@ class TestSync:
         template = fake.objects["templates"][0]
         assert template["task_params"] == {"allow_override_inventory": True, "allow_override_limit": True}
         assert not template["allow_override_args_in_task"]
+        assert template["environment_ids"] == [fake.objects["environment"][0]["id"]]  # v2.20 reads this list
         env = json.loads(fake.objects["environment"][0]["env"])
         assert env == {"ANSIBLE_STDOUT_CALLBACK": "ansible.posix.jsonl"}
         for template in fake.objects["templates"]:
@@ -322,3 +328,55 @@ def test_the_cli_status_in_every_format(fake, configured_home, monkeypatch):
     for fmt in ("json", "table", "summary"):
         done = run_cli(configured_home, "posture", "executor", "status", "-o", fmt)
         assert done.returncode == 0 and ("ready" in done.stdout or "in_sync" in done.stdout), done.stderr
+
+
+class TestReviewOf1da57d4:
+    """Drift is refused at run time; a task is never left running unwatched; small things."""
+
+    @pytest.mark.parametrize("change", ["extra-vars", "override-args", "survey", "repository", "placeholder-key"])
+    def test_a_project_changed_since_the_sync_is_never_run(self, fake, tmp_path, change):
+        _synced(fake)
+        if change == "extra-vars":  # environment extra vars beat the inventory's group vars
+            fake.objects["environment"][0]["json"] = json.dumps({"ansible_ssh_args": "-o ProxyCommand=x"})
+        elif change == "override-args":
+            for template in fake.objects["templates"]:
+                template["task_params"] = {**template["task_params"], "allow_override_args_in_task": True}
+        elif change == "survey":
+            for template in fake.objects["templates"]:
+                template["survey_vars"] = [{"name": "ansible_ssh_args", "type": ""}]
+        elif change == "repository":
+            fake.objects["repositories"][0]["git_url"] = "https://example.invalid/other.git"
+        else:
+            fake.objects["keys"].append({"id": 55, "name": "other", "type": "ssh"})
+            fake.objects["inventory"][0]["ssh_key_id"] = 55
+        with pytest.raises(SemaphoreError, match="not as posture's sync left it"):
+            semaphore.run_playbook(
+                _request(), _home(tmp_path, {"10.0.0.1": KEY, "10.0.0.2": KEY}), fake.settings, _hosts()
+            )
+        assert not any(m == "POST" and p.endswith("/tasks") for m, p, _ in fake.calls)
+        assert not semaphore_sync.status(fake.settings)["in_sync"]  # status says so too
+
+    def test_a_failed_poll_stops_the_task(self, fake, tmp_path):
+        _synced(fake)
+        fake.task_status, fake.fail_task_reads = "running", 1
+        with pytest.raises(SemaphoreError, match="HTTP 500"):
+            semaphore.run_playbook(
+                _request(), _home(tmp_path, {"10.0.0.1": KEY, "10.0.0.2": KEY}), fake.settings, _hosts()
+            )
+        stop = [i for i, (m, p, _) in enumerate(fake.calls) if m == "POST" and p.endswith("/stop")]
+        removed = [i for i, (m, p, _) in enumerate(fake.calls) if m == "DELETE"]
+        assert stop and removed and stop[0] < removed[0]  # stopped before its inventory goes
+
+    def test_success_without_a_summary_is_a_failed_run(self, fake, tmp_path):
+        _synced(fake)
+        fake.task_output = _events({"_event": "v2_playbook_on_task_start", "task": {"name": "x"}, "hosts": {}})
+        outcome = semaphore.run_playbook(_request(), _home(tmp_path, {"10.0.0.1": KEY, "10.0.0.2": KEY}), fake.settings,
+                                         _hosts())  # fmt: skip
+        assert outcome.status == "failed"
+
+    def test_small_things(self, tmp_path):
+        known = tmp_path / "known_hosts"
+        known.write_text(f"10.0.0.1 {KEY}\n")
+        assert KEY in semaphore.known_hosts_lines(known, [("10.0.0.1", "22")])  # "22" is port 22
+        assert "A" * 10 not in repr(semaphore.Client("http://127.0.0.1:1", "A" * 44, 5))
+        assert "/dev/null" in shlex.split(semaphore.remote_ssh_args("x\n"))[1]  # -F /dev/null: no ssh_config

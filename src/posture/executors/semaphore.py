@@ -29,7 +29,7 @@ import subprocess
 import time
 import urllib.error
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -44,7 +44,8 @@ MAX_REPLY_BYTES = 64 << 20
 MAX_TOKEN_BYTES = 4096
 _TOKEN = re.compile(r"[A-Za-z0-9+/_-]{16,1024}={0,2}")  # base64 (Semaphore's tokens), never a header break
 FINISHED = {"success", "error", "stopped", "rejected"}
-REMOTE_SSH_OPTIONS = ("-C", "-o ControlMaster=no", "-o ControlPath=none", "-o StrictHostKeyChecking=yes",
+STOP_WAIT_SECONDS = 60  # after a stop, how long to wait for the task to end before its inventory goes
+REMOTE_SSH_OPTIONS = ("-F /dev/null", "-C", "-o ControlMaster=no", "-o ControlPath=none", "-o StrictHostKeyChecking=yes",
                       "-o UpdateHostKeys=no", "-o VerifyHostKeyDNS=no", "-o UserKnownHostsFile=/dev/null",
                       "-o GlobalKnownHostsFile=/dev/null", "-o ForwardAgent=no", "-o ForwardX11=no")  # fmt: skip
 
@@ -81,7 +82,7 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 @dataclass(frozen=True)
 class Client:
     url: str
-    token: str
+    token: str = field(repr=False)
     timeout: int
     ca_cert: str | None = None
 
@@ -128,7 +129,8 @@ def known_hosts_lines(known_hosts: Path, targets: list[tuple[str, int | None]]) 
     """The lines of posture's known_hosts for exactly these targets (hashed entries included)."""
     lines: list[str] = []
     for target, port in targets:
-        name = target if port in (None, 22) else f"[{target}]:{port}"
+        number = int(port) if str(port).isdigit() else None
+        name = target if number in (None, 22) else f"[{target}]:{number}"
         done = subprocess.run(["ssh-keygen", "-F", name, "-f", str(known_hosts)], capture_output=True, text=True,  # noqa: S603, S607
                               timeout=30, check=False)  # fmt: skip
         found = [line for line in done.stdout.splitlines() if line and not line.startswith("#")]
@@ -202,6 +204,8 @@ def outcome_from_events(request: Any, lines: list[str], task_status: str) -> Any
         for h in request.hosts
     )
     status = {"success": "successful", "stopped": "canceled"}.get(task_status, "failed")
+    if status == "successful" and not stats:  # no summary: nothing says any host ran
+        status = "failed"
     return RunOutcome(run_id=request.run_id, playbook=request.playbook, status=status,
                       rc=0 if task_status == "success" else 2, hosts=hosts,
                       unexpected_hosts=tuple(sorted(seen - set(request.hosts))), outputs=outputs)  # fmt: skip
@@ -215,7 +219,7 @@ def group_vars(request: Any, known_hosts_text: str) -> dict[str, Any]:
         "ansible_host_key_checking": True, "ansible_ssh_host_key_checking": True,
         "ansible_ssh_args": remote_ssh_args(known_hosts_text), "ansible_ssh_common_args": "",
         "ansible_ssh_extra_args": "", "ansible_scp_extra_args": "", "ansible_sftp_extra_args": "",
-        "ansible_ssh_use_tty": False,
+        "ansible_ssh_use_tty": False, "ansible_ssh_executable": "ssh",
         **_identity_extravars(request.identity),
         "posture_pins": {k: dict(v) for k, v in request.pins.items()},
     }  # fmt: skip
@@ -227,6 +231,12 @@ def run_playbook(request: Any, home: Any, settings: Any, hosts: dict[str, Any]) 
         raise SemaphoreError(f"{request.playbook} needs files to or from the controller: it runs in-process")
     api, project = client(settings), settings.project_id
     template = by_name(api, project, "templates", TEMPLATE_PREFIX + request.playbook)
+    from src.posture.executors.semaphore_sync import drift
+
+    changed = drift(api, settings, template)
+    if changed:  # someone changed what posture runs: never run it with the organisation's key
+        raise SemaphoreError("the Semaphore project is not as posture's sync left it (" + "; ".join(changed)[:400]
+                             + "): review it, then run `crowdsentinel posture executor sync`")  # fmt: skip
     ssh_key = by_name(api, project, "keys", settings.ssh_key)
     become = by_name(api, project, "keys", settings.become_key or NONE_KEY)  # Semaphore takes no ssh key here
     targets = [(request.pins[h]["target"], dict(hosts[h].connect_vars).get("ansible_port")) for h in request.hosts]
@@ -248,15 +258,28 @@ def _run_task(api: Client, project: int, template: dict, inventory: dict, reques
         "template_id": template["id"], "inventory_id": inventory["id"], "limit": ",".join(request.hosts)})  # fmt: skip
     deadline = time.monotonic() + request.job_timeout
     status = str(task.get("status") or "")
-    while status not in FINISHED:
-        if time.monotonic() > deadline:
-            try:
-                api.call("POST", f"/project/{project}/tasks/{task['id']}/stop", {"force": True})
-            except SemaphoreError:
-                pass
-            raise SemaphoreError(f"Semaphore task {task['id']} ran longer than {request.job_timeout}s: stopped")
-        time.sleep(settings.poll_seconds)
-        status = str(api.call("GET", f"/project/{project}/tasks/{task['id']}").get("status") or "")
+    try:
+        while status not in FINISHED:
+            if time.monotonic() > deadline:
+                raise SemaphoreError(f"Semaphore task {task['id']} ran longer than {request.job_timeout}s: stopped")
+            time.sleep(settings.poll_seconds)
+            status = str(api.call("GET", f"/project/{project}/tasks/{task['id']}").get("status") or "")
+    except BaseException:  # a timeout, a failed poll, an interruption: the task never runs on unwatched
+        _stop(api, project, task["id"], settings)
+        raise
     lines = [str(item.get("output") or "") for item in api.call("GET", f"/project/{project}/tasks/{task['id']}/output") or []
              if isinstance(item, dict)]  # fmt: skip
     return outcome_from_events(request, lines, status)
+
+
+def _stop(api: Client, project: int, task_id: int, settings: Any) -> None:
+    """Stop a task and wait (a bounded while) until Semaphore says it ended. Never raises."""
+    try:
+        api.call("POST", f"/project/{project}/tasks/{task_id}/stop", {"force": True})
+        ends = time.monotonic() + STOP_WAIT_SECONDS
+        while time.monotonic() < ends:
+            if str(api.call("GET", f"/project/{project}/tasks/{task_id}").get("status") or "") in FINISHED:
+                return
+            time.sleep(settings.poll_seconds)
+    except Exception:  # noqa: BLE001 - the run's own error is the one to report
+        return
