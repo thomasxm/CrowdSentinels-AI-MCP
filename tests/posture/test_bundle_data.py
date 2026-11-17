@@ -238,3 +238,70 @@ def test_the_build_job_takes_data_and_opt_in_feeds():
     assert checked["data"] is False and checked["feeds"] == ["msrc", "vuxml"]
     with pytest.raises(OperationError, match="feeds"):
         validate("bundle_build", {"name": "b", "platform": "linux-x86_64", "python": "3.13", "feeds": ["kev"]})
+
+
+class TestReviewOfA9fe89a:
+    """Defence in depth behind the signature: complete, well-formed, dated data only."""
+
+    @pytest.mark.parametrize("built", ["2020-01-01T00:00:00", ""])  # naive, or no time at all
+    def test_a_feed_without_a_usable_build_time_is_refused(self, tmp_path, built):
+        import sqlite3
+
+        home = PostureHome(tmp_path / "home")
+        _kev_db(home, NOW - timedelta(hours=1))
+        bundle = _bundle_with_kev(tmp_path, NOW - timedelta(hours=1))
+        with sqlite3.connect(bundle / "data" / "feeds" / "kev.db") as db:
+            db.execute("UPDATE meta SET value = ? WHERE key = 'built'", (built,))
+        before = feeds_module.db_path(home, "kev").read_bytes()
+        with pytest.raises(BundleError, match="no build time"):
+            bundle_data.import_items(home, bundle, ("feed:kev",), None, _Feeds(home), None, NOW)
+        assert feeds_module.db_path(home, "kev").read_bytes() == before
+
+    def test_an_incomplete_scanner_archive_never_replaces_a_working_database(self, tmp_path):
+        home = PostureHome(tmp_path / "home")
+        bundle = tmp_path / "bundle"
+        (bundle / "data").mkdir(parents=True)
+        _trivy_archive(bundle / "data" / "trivy.tar.gz", "2026-11-17T06:00:00Z")
+        bundle_data.import_items(home, bundle, ("trivy",), _Db(home), None, None, NOW)
+        with tarfile.open(bundle / "data" / "trivy.tar.gz", "w:gz") as tar:  # a newer one, without trivy.db
+            data = json.dumps({"UpdatedAt": "2026-11-17T09:00:00Z"}).encode()
+            info = tarfile.TarInfo("db/metadata.json")
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+        with pytest.raises(BundleError, match="no db/trivy.db"):
+            bundle_data.import_items(home, bundle, ("trivy",), _Db(home), None, None, NOW)
+        assert (home.root / "cache" / "trivy" / "db" / "trivy.db").read_bytes() == b"sqlite-ish"
+
+    @pytest.mark.parametrize("damage", ["truncated", "duplicate", "not-gzip"])
+    def test_a_damaged_archive_is_a_clear_refusal(self, tmp_path, damage):
+        archive = tmp_path / "trivy.tar.gz"
+        if damage == "duplicate":
+            _trivy_archive(archive, "2026-11-17T06:00:00Z", {"db/trivy.db": b"again"})
+            with tarfile.open(archive, "w:gz") as tar:  # the same name twice
+                for _ in range(2):
+                    info = tarfile.TarInfo("db/trivy.db")
+                    info.size = 1
+                    tar.addfile(info, io.BytesIO(b"x"))
+        else:
+            _trivy_archive(archive, "2026-11-17T06:00:00Z")
+            raw = archive.read_bytes()
+            archive.write_bytes(raw[: len(raw) // 2] if damage == "truncated" else b"plain bytes" * 50)
+        (tmp_path / "out").mkdir()
+        with pytest.raises(BundleError, match="cannot be unpacked"):
+            bundle_data._unpack(archive, tmp_path / "out", bundle_data.MEMBERS["trivy"])
+
+    def test_too_little_disk_space_is_refused(self, tmp_path, monkeypatch):
+        archive = tmp_path / "trivy.tar.gz"
+        _trivy_archive(archive, "2026-11-17T06:00:00Z")
+        monkeypatch.setattr(bundle_data.shutil, "disk_usage", lambda p: type("U", (), {"free": 1 << 20})())
+        (tmp_path / "out").mkdir()
+        with pytest.raises(BundleError, match="too little disk space"):
+            bundle_data._unpack(archive, tmp_path / "out", bundle_data.MEMBERS["trivy"])
+
+    def test_what_was_imported_before_a_refusal_is_reported(self, tmp_path):
+        home = PostureHome(tmp_path / "home")
+        bundle = _bundle_with_kev(tmp_path, NOW - timedelta(hours=1))
+        _trivy_archive(bundle / "data" / "trivy.tar.gz", "2026-11-19T00:00:00Z")  # from the future: refused
+        with pytest.raises(bundle_data.DataImportError) as caught:
+            bundle_data.import_items(home, bundle, ("feed:kev", "trivy"), _Db(home), _Feeds(home), None, NOW)
+        assert [d["item"] for d in caught.value.imported] == ["feed:kev"]

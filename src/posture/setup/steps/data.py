@@ -84,6 +84,10 @@ class DataStep(Step):
             try:
                 done = bundle_data.import_items(ctx.home, ctx.settings.bundle, tuple(c.target for c in changes),
                                                 self._db(ctx), self._feeds(ctx), ctx.run, ctx.now())  # fmt: skip
+            except bundle_data.DataImportError as exc:  # what was put in place before the refusal is ledgered
+                record_refresh(ctx.home, ctx.actor, [d["item"] for d in exc.imported],
+                               detail={"source": "bundle", "items": list(exc.imported)})  # fmt: skip
+                raise StepError(str(exc)) from exc
             except PostureError as exc:
                 raise StepError(str(exc)) from exc
             record_refresh(ctx.home, ctx.actor, [d["item"] for d in done], detail={"source": "bundle", "items": done})

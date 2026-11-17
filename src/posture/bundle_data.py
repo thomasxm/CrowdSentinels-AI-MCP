@@ -33,12 +33,23 @@ from src.posture.bundle import BundleError
 DATA = "data"
 SCANNERS = ("trivy", "grype")
 MAX_MEMBER_BYTES = 16 << 30
+MAX_TOTAL_BYTES = 32 << 30  # all of one scanner's archive, unpacked
+SPARE_BYTES = 1 << 30  # left free on the cache's file system after an unpack
 # what a scanner's archive may hold, relative to that scanner's cache directory
 MEMBERS = {
     "trivy": re.compile(r"db/(trivy\.db|metadata\.json)"),
     "grype": re.compile(r"[0-9]{1,3}/(vulnerability\.db|import\.json)"),
 }
-REQUIRED = {"trivy": "db/trivy.db", "grype": "vulnerability.db"}
+REQUIRED = {"trivy": "db/trivy.db", "grype": "vulnerability.db"}  # packed only with this
+COMPLETE = {"trivy": ("db/trivy.db", "db/metadata.json"), "grype": ("vulnerability.db",)}  # imported only with these
+
+
+class DataImportError(BundleError):
+    """An import stopped; `imported` names what was already put in place (for the ledger)."""
+
+    def __init__(self, message: str, imported: tuple[dict[str, Any], ...] = ()) -> None:
+        super().__init__(message)
+        self.imported = imported
 
 
 def _pack(cache: Path, archive: Path, members: re.Pattern[str], required: str) -> None:
@@ -112,12 +123,26 @@ def offered(bundle: Path, manifest: dict[str, Any]) -> list[tuple[str, datetime 
 
 
 def _unpack(archive: Path, staging: Path, members: re.Pattern[str]) -> list[str]:
-    """Only the names a scanner's cache holds, regular files of bounded size; nothing else."""
-    names = []
+    """Only the names a scanner's cache holds, regular files of bounded size, each once, while the
+    file system keeps SPARE_BYTES free; nothing else. Any failure is a BundleError."""
+    try:
+        return _unpack_members(archive, staging, members)
+    except BundleError:
+        raise
+    except (OSError, EOFError, tarfile.TarError, ValueError) as exc:  # truncated, damaged, a duplicate, disk full
+        raise BundleError(f"{archive.name}: cannot be unpacked ({type(exc).__name__}: {exc})") from None
+
+
+def _unpack_members(archive: Path, staging: Path, members: re.Pattern[str]) -> list[str]:
+    names: list[str] = []
+    total = 0
     with tarfile.open(archive, "r:gz") as tar:
         for info in tar:
             if not info.isreg() or not members.fullmatch(info.name) or info.size > MAX_MEMBER_BYTES:
                 raise BundleError(f"{archive.name}: {info.name[:80]!r} is not a file a scanner database holds")
+            total += info.size
+            if total > MAX_TOTAL_BYTES or info.size + SPARE_BYTES > shutil.disk_usage(staging).free:
+                raise BundleError(f"{archive.name}: unpacking it would leave too little disk space")
             target = staging / info.name
             target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             source = tar.extractfile(info)
@@ -167,11 +192,17 @@ def _import_scanner(home: Any, db: Any, bundle: Path, tool: str, run: Any, now: 
     with tempfile.TemporaryDirectory(prefix=f".import-{tool}-", dir=cache.parent) as scratch:
         staging = Path(scratch) / tool
         staging.mkdir(mode=0o700)
-        _unpack(bundle / DATA / f"{tool}.tar.gz", staging, MEMBERS[tool])
+        names = _unpack(bundle / DATA / f"{tool}.tar.gz", staging, MEMBERS[tool])
+        missing = [part for part in COMPLETE[tool] if not any(n.endswith(part) for n in names)]
+        if missing:
+            raise BundleError(f"{tool}.tar.gz: no {', '.join(missing)}: an incomplete database is never put in place")
         built = db.built_in(tool, staging, run)
         if not _refuse(tool, built, current, now):
             return None
-        _swap(staging, cache)
+        try:
+            _swap(staging, cache)
+        except OSError as exc:
+            raise BundleError(f"{tool}: could not put the database in place ({exc.strerror or exc})") from None
     return {"item": tool, "built": built.isoformat() if built else None}
 
 
@@ -200,9 +231,9 @@ def _import_feed(home: Any, feeds: Any, bundle: Path, feed: str, now: datetime) 
         shutil.copyfile(bundle / DATA / "feeds" / f"{feed}.db", temp)
         built, records = _feed_meta(Path(temp))
         current = next(s for s in feeds.status() if s.feed == feed)
-        if current.built is not None and built is not None and built == current.built:
+        if not _refuse(f"feed:{feed}", built, current.built, now):  # no time, the future, a replay: refused
             return None
-        check_replacement(current, feed, built, records, now)
+        check_replacement(current, feed, built, records, now)  # and a much smaller feed
         os.chmod(temp, 0o600)
         os.replace(temp, db_path(home, feed))
     except BundleError:
@@ -218,14 +249,17 @@ def import_items(home: Any, bundle: Path, items: tuple[str, ...], db: Any, feeds
                  now: datetime) -> list[dict[str, Any]]:  # fmt: skip
     """Import `items` (from offered()) from a verified bundle; what was replaced (an item the
     same as the installed one is left as it is)."""
-    done = []
+    done: list[dict[str, Any]] = []
     for item in items:
-        if item in SCANNERS:
-            result = _import_scanner(home, db, bundle, item, run, now)
-        elif item.startswith("feed:"):
-            result = _import_feed(home, feeds, bundle, item.removeprefix("feed:"), now)
-        else:
-            raise BundleError(f"{item}: not something a bundle carries")
+        try:
+            if item in SCANNERS:
+                result = _import_scanner(home, db, bundle, item, run, now)
+            elif item.startswith("feed:"):
+                result = _import_feed(home, feeds, bundle, item.removeprefix("feed:"), now)
+            else:
+                raise BundleError(f"{item}: not something a bundle carries")
+        except BundleError as exc:
+            raise DataImportError(str(exc), tuple(done)) from exc
         done = [*done, result] if result else done
     return done
 
