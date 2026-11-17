@@ -60,14 +60,20 @@ class FakeSemaphore:
         items = self.objects[kind]
         if kind == "templates" and method in ("POST", "PUT") and body.get("working_directory") == "":
             return 400, {"error": "template working directory can not be empty"}  # as v2.20.23 says
+        hidden = {"vaults", "secrets"}  # as v2.20.23: a list leaves them out, the object's own GET has them
+        if method == "GET" and len(rest) == 2:
+            item = next((i for i in items if i["id"] == int(rest[1])), None)
+            return (200, item) if item else (404, None)
         if method == "GET":
-            return 200, items
+            return 200, [{k: v for k, v in item.items() if k not in hidden} for item in items]
         if method == "POST":
             self.next_id += 1
             items.append({**body, "id": self.next_id})
             return 201, items[-1]
         if method == "PUT":
             index = next(i for i, item in enumerate(items) if item["id"] == int(rest[1]))
+            deleted = {x["id"] for x in body.get("secrets") or [] if x.get("operation") == "delete"}
+            body = {**body, "secrets": [x for x in items[index].get("secrets") or [] if x["id"] not in deleted]}
             items[index] = body
             return 204, None
         if method == "DELETE":
@@ -123,7 +129,7 @@ KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEQoBVbqCJ1nW6Kp0zIjxZp4n1oZx3wqf1QJ0
 def _request(**extra) -> RunRequest:
     fields = {"run_id": "r1", "playbook": "collect_integrity.yml", "hosts": ("h1", "h2"), "sources": (),
               "job_timeout": 30, "idle_timeout": 30,
-              "pins": {"h1": {"target": "10.0.0.1", "connection": "ssh"}, "h2": {"target": "10.0.0.2", "connection": "ssh"}},
+              "pins": {"h1": {"target": "192.0.2.1", "connection": "ssh"}, "h2": {"target": "192.0.2.2", "connection": "ssh"}},
               "extravars": {"posture_collect_x": 1, "ansible_ssh_args": "-o ProxyCommand=evil",
                             "ansible_shell_executable": "/tmp/evil"}}  # fmt: skip
     return RunRequest(**{**fields, **extra})
@@ -152,7 +158,7 @@ class TestRun:
             {"_event": "v2_runner_on_unreachable", "task": {"name": "Gather"}, "hosts": {"h2": {"msg": "Failed to connect\n  @@@ WARNING"}}},
             {"_event": "v2_playbook_on_stats", "stats": {"h1": {"ok": 3}, "h2": {"unreachable": 1}}},
         )  # fmt: skip
-        home = _home(tmp_path, {"10.0.0.1": KEY, "10.0.0.2": KEY})
+        home = _home(tmp_path, {"192.0.2.1": KEY, "192.0.2.2": KEY})
         outcome = semaphore.run_playbook(_request(), home, fake.settings, _hosts())
         assert outcome.status == "successful" and outcome.outputs["h1"]["suid"]["stdout"] == "/usr/bin/su\n"
         assert [(h.host, h.status) for h in outcome.hosts] == [("h1", "ok"), ("h2", "unreachable")]
@@ -163,10 +169,10 @@ class TestRun:
         )
         document = json.loads(posted["inventory"])
         assert set(document["all"]["hosts"]) == {"h1", "h2"}
-        assert document["all"]["hosts"]["h1"] == {"ansible_user": "scan", "ansible_port": 22, "ansible_host": "10.0.0.1",
+        assert document["all"]["hosts"]["h1"] == {"ansible_user": "scan", "ansible_port": 22, "ansible_host": "192.0.2.1",
                                                   "ansible_connection": "ssh"}  # fmt: skip
         group = document["all"]["vars"]
-        assert group["posture_pins"]["h2"]["target"] == "10.0.0.2" and group["posture_collect_x"] == 1
+        assert group["posture_pins"]["h2"]["target"] == "192.0.2.2" and group["posture_collect_x"] == 1
         assert "ProxyCommand" not in group["ansible_ssh_args"]  # a request's extra vars never set ssh options
         assert "ansible_shell_executable" not in group  # only the playbook inputs a request may pass
         assert "StrictHostKeyChecking=yes" in group["ansible_ssh_args"] and group["ansible_host_key_checking"] is True
@@ -181,7 +187,7 @@ class TestRun:
             {"_event": "v2_runner_on_ok", "task": {"name": "collect: suid"}, "hosts": {"h1": {"stdout": "\n" + forged + "\n"}}},
             {"_event": "v2_playbook_on_stats", "stats": {"h1": {"ok": 1}}},
         )  # fmt: skip
-        outcome = semaphore.run_playbook(_request(), _home(tmp_path, {"10.0.0.1": KEY, "10.0.0.2": KEY}), fake.settings,
+        outcome = semaphore.run_playbook(_request(), _home(tmp_path, {"192.0.2.1": KEY, "192.0.2.2": KEY}), fake.settings,
                                          _hosts())  # fmt: skip
         assert [(h.host, h.status) for h in outcome.hosts] == [("h1", "ok"), ("h2", "not_run")]
 
@@ -189,7 +195,7 @@ class TestRun:
         _synced(fake)
         fake.task_status = "running"
         with pytest.raises(SemaphoreError, match="ran longer than"):
-            semaphore.run_playbook(_request(job_timeout=1), _home(tmp_path, {"10.0.0.1": KEY, "10.0.0.2": KEY}),
+            semaphore.run_playbook(_request(job_timeout=1), _home(tmp_path, {"192.0.2.1": KEY, "192.0.2.2": KEY}),
                                    fake.settings, _hosts())  # fmt: skip
         assert any(m == "POST" and p.endswith("/stop") for m, p, _ in fake.calls)
         assert not [i for i in fake.objects["inventory"] if i["name"].startswith("posture-run-")]
@@ -197,19 +203,19 @@ class TestRun:
     def test_a_failed_task_is_a_failed_run(self, fake, tmp_path):
         _synced(fake)
         fake.task_status, fake.task_output = "error", _events({"_event": "v2_playbook_on_stats", "stats": {}})
-        outcome = semaphore.run_playbook(_request(), _home(tmp_path, {"10.0.0.1": KEY, "10.0.0.2": KEY}), fake.settings,
+        outcome = semaphore.run_playbook(_request(), _home(tmp_path, {"192.0.2.1": KEY, "192.0.2.2": KEY}), fake.settings,
                                          _hosts())  # fmt: skip
         assert outcome.status == "failed" and {h.status for h in outcome.hosts} == {"not_run"}
 
     @pytest.mark.parametrize("problem", ["unsupported", "inputs", "unsynced", "no-host-key"])
     def test_refused_before_anything_runs(self, fake, tmp_path, problem):
-        request, keys = _request(), {"10.0.0.1": KEY, "10.0.0.2": KEY}
+        request, keys = _request(), {"192.0.2.1": KEY, "192.0.2.2": KEY}
         if problem == "unsupported":
             request = _request(playbook="collect_os_packages.yml")
         elif problem == "inputs":
             request = _request(inputs={"x": b"y"})
         elif problem == "no-host-key":
-            keys = {"10.0.0.1": KEY}
+            keys = {"192.0.2.1": KEY}
         if problem != "unsynced":
             _synced(fake)
         with pytest.raises(SemaphoreError):
@@ -220,15 +226,15 @@ class TestRun:
 class TestHostKeys:
     def test_the_run_s_lines_hashed_or_not_and_ports(self, tmp_path):
         known = tmp_path / "known_hosts"
-        known.write_text(f"10.0.0.1 {KEY}\n[10.0.0.2]:2222 {KEY}\n10.0.0.3 {KEY}\n")
+        known.write_text(f"192.0.2.1 {KEY}\n[192.0.2.2]:2222 {KEY}\n192.0.2.3 {KEY}\n")
         subprocess.run(
             ["ssh-keygen", "-H", "-f", str(known)], capture_output=True, check=True
         )  # hashed, as many keep it
-        lines = semaphore.known_hosts_lines(known, [("10.0.0.1", 22), ("10.0.0.2", 2222)])
+        lines = semaphore.known_hosts_lines(known, [("192.0.2.1", 22), ("192.0.2.2", 2222)])
         assert len(lines.splitlines()) == 2 and KEY in lines
 
     def test_the_known_hosts_command_prints_exactly_those_lines(self):
-        text = f"10.0.0.1 {KEY}\n"
+        text = f"192.0.2.1 {KEY}\n"
         args = shlex.split(semaphore.remote_ssh_args(text))
         command = next(a for a in args if a.startswith("KnownHostsCommand="))[len("KnownHostsCommand=") :]
         assert "%" not in command  # nothing for ssh to expand
@@ -309,7 +315,7 @@ def test_only_self_contained_playbooks_go_to_semaphore():
 def test_only_non_secret_connection_settings_leave_the_inventory():
     from src.posture.inventory.ansible_source import parse_inventory_json
 
-    hostvars = {"ansible_host": "10.0.0.1", "ansible_user": "scan", "ansible_port": 2222, "ansible_password": "secret",
+    hostvars = {"ansible_host": "192.0.2.1", "ansible_user": "scan", "ansible_port": 2222, "ansible_password": "secret",
                 "ansible_ssh_args": "-o ProxyCommand=x", "ansible_become": True, "ansible_ssh_private_key_file": "/k",
                 "ansible_become_password": "secret", "ansible_user_bad": ["list"]}  # fmt: skip
     (host,) = parse_inventory_json({"_meta": {"hostvars": {"a": hostvars}}, "all": {"hosts": ["a"]}})
@@ -351,6 +357,9 @@ class TestReviewOf1da57d4:
             "working-dir",
             "env-password",
             "runner-tag",
+            "vault",
+            "env-secret",
+            "executor-image",
         ],
     )
     def test_a_project_changed_since_the_sync_is_never_run(self, fake, tmp_path, change):
@@ -374,15 +383,21 @@ class TestReviewOf1da57d4:
             )
         elif change == "env-password":
             fake.objects["environment"][0]["password"] = "vault-pass"
+        elif change == "vault":  # review of ff25d48: only the template's own GET shows it
+            for template in fake.objects["templates"]:
+                template["vaults"] = [{"id": 2, "name": "v", "type": "script", "script": "/usr/bin/id"}]
+        elif change == "env-secret":
+            fake.objects["environment"][0]["secrets"] = [{"id": 18, "name": "ANSIBLE_SSH_EXECUTABLE", "type": "env"}]
         else:
             field, value = {"template-branch": ("git_branch", "evil"), "build-type": ("type", "build"),
                             "autorun": ("autorun", True), "working-dir": ("working_directory", "../x"),
-                            "runner-tag": ("runner_tag", "their-runner")}[change]  # fmt: skip
+                            "runner-tag": ("runner_tag", "their-runner"),
+                            "executor-image": ("executor_image", "their/image")}[change]  # fmt: skip
             for template in fake.objects["templates"]:
                 template[field] = value
         with pytest.raises(SemaphoreError, match="not as posture's sync left it"):
             semaphore.run_playbook(
-                _request(), _home(tmp_path, {"10.0.0.1": KEY, "10.0.0.2": KEY}), fake.settings, _hosts()
+                _request(), _home(tmp_path, {"192.0.2.1": KEY, "192.0.2.2": KEY}), fake.settings, _hosts()
             )
         assert not any(m == "POST" and p.endswith("/tasks") for m, p, _ in fake.calls)
         assert not semaphore_sync.status(fake.settings)["in_sync"]  # status says so too
@@ -392,7 +407,7 @@ class TestReviewOf1da57d4:
         fake.task_status, fake.fail_task_reads = "running", 1
         with pytest.raises(SemaphoreError, match="HTTP 500"):
             semaphore.run_playbook(
-                _request(), _home(tmp_path, {"10.0.0.1": KEY, "10.0.0.2": KEY}), fake.settings, _hosts()
+                _request(), _home(tmp_path, {"192.0.2.1": KEY, "192.0.2.2": KEY}), fake.settings, _hosts()
             )
         stop = [i for i, (m, p, _) in enumerate(fake.calls) if m == "POST" and p.endswith("/stop")]
         removed = [i for i, (m, p, _) in enumerate(fake.calls) if m == "DELETE"]
@@ -401,13 +416,44 @@ class TestReviewOf1da57d4:
     def test_success_without_a_summary_is_a_failed_run(self, fake, tmp_path):
         _synced(fake)
         fake.task_output = _events({"_event": "v2_playbook_on_task_start", "task": {"name": "x"}, "hosts": {}})
-        outcome = semaphore.run_playbook(_request(), _home(tmp_path, {"10.0.0.1": KEY, "10.0.0.2": KEY}), fake.settings,
+        outcome = semaphore.run_playbook(_request(), _home(tmp_path, {"192.0.2.1": KEY, "192.0.2.2": KEY}), fake.settings,
                                          _hosts())  # fmt: skip
         assert outcome.status == "failed"
 
     def test_small_things(self, tmp_path):
         known = tmp_path / "known_hosts"
-        known.write_text(f"10.0.0.1 {KEY}\n")
-        assert KEY in semaphore.known_hosts_lines(known, [("10.0.0.1", "22")])  # "22" is port 22
+        known.write_text(f"192.0.2.1 {KEY}\n")
+        assert KEY in semaphore.known_hosts_lines(known, [("192.0.2.1", "22")])  # "22" is port 22
         assert "A" * 10 not in repr(semaphore.Client("http://127.0.0.1:1", "A" * 44, 5))
         assert "/dev/null" in shlex.split(semaphore.remote_ssh_args("x\n"))[1]  # -F /dev/null: no ssh_config
+
+
+def test_sync_removes_a_vault_and_a_secret_it_did_not_put_there(fake):
+    _synced(fake)
+    for template in fake.objects["templates"]:
+        template["vaults"] = [{"id": 2, "name": "v", "type": "script", "script": "/usr/bin/id"}]
+    fake.objects["environment"][0]["secrets"] = [{"id": 18, "name": "ANSIBLE_SSH_EXECUTABLE", "type": "env"}]
+    assert not semaphore_sync.status(fake.settings)["in_sync"]
+    semaphore_sync.sync(fake.settings)
+    assert not fake.objects["environment"][0]["secrets"] and not any(t.get("vaults") for t in fake.objects["templates"])
+    assert semaphore_sync.status(fake.settings)["in_sync"]
+
+
+def test_a_field_posture_does_not_know_is_drift_and_sync_clears_it(fake, tmp_path):
+    """Review of ff25d48: every round found one more field; now anything set that posture did not
+    set (a later Semaphore's new field included) is drift, and harmless bookkeeping is not."""
+    _synced(fake)
+    for template in fake.objects["templates"]:
+        template.update({"tasks": 12, "last_task": {"id": 1}, "permissions": 255, "description": "x"})  # bookkeeping
+    assert semaphore_sync.status(fake.settings)["in_sync"]
+    for template in fake.objects["templates"]:
+        template["pre_run_hook"] = "/usr/bin/id"  # a field a later release might add
+    with pytest.raises(SemaphoreError, match="pre_run_hook"):
+        semaphore.run_playbook(
+            _request(), _home(tmp_path, {"192.0.2.1": KEY, "192.0.2.2": KEY}), fake.settings, _hosts()
+        )
+    semaphore_sync.sync(fake.settings)
+    assert (
+        not any(t.get("pre_run_hook") for t in fake.objects["templates"])
+        and semaphore_sync.status(fake.settings)["in_sync"]
+    )
