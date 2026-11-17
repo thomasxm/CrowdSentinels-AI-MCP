@@ -24,7 +24,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 
 from src.posture.config.loader import read_limited
 from src.posture.errors import ConfigError, validation_problems
-from src.posture.home import ENV_HOME, PostureHome
+from src.posture.home import DEFAULT_TENANT, ENV_HOME, ENV_TENANT, PostureHome
 from src.posture.setup.layout import SystemLayout
 
 MCP_CLIENTS = ("claude-code", "claude-desktop", "none")
@@ -268,11 +268,13 @@ def _store_overrides(store: StoreAnswers, base: Path) -> tuple[tuple[tuple[str, 
 
 
 def _home(answers: Answers, base: Path, env: Mapping[str, str], user_home: Path) -> PostureHome:
-    from_env = env.get(ENV_HOME, "").strip()
-    if from_env:
-        return PostureHome(Path(from_env).expanduser().absolute())
+    """The home setup works on: as every other command resolves it (resolve_home), so `posture
+    --tenant NAME setup` sets up, uninstalls or purges that team's home and never the controller's."""
+    from src.posture.home import resolve_home
+
     from_answers = _path(answers.posture.home, base)
-    return PostureHome((from_answers or user_home / ".crowdsentinel" / "posture").absolute())
+    root = env.get(ENV_HOME, "").strip() or str(from_answers or user_home / ".crowdsentinel" / "posture")
+    return resolve_home({**env, ENV_HOME: str(Path(root).expanduser())})
 
 
 def resolve_settings(
@@ -294,6 +296,10 @@ def resolve_settings(
     if mode == "system":
         if source.get(ENV_HOME) or answers.posture.home:
             raise ConfigError(f"system mode keeps posture data in {layout.home}; do not set the posture home")
+        if home.tenant or source.get(ENV_TENANT, "").strip() not in ("", DEFAULT_TENANT):
+            raise ConfigError(
+                "system mode serves one home: install each team in user mode (posture --tenant NAME setup)"
+            )
         home = PostureHome(layout.home)
     known = answers.posture.ssh.known_hosts
     known_path = known.host_ca_pubkey_file if known.source == "host_ca" else known.file

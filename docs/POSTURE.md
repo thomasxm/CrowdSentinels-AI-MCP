@@ -431,6 +431,16 @@ Each home downloads its own tools and vulnerability data. To fetch tools once, p
 `tool_store.local_mirror` at a shared mirror. The `tenants list` command is CLI only: an MCP
 server never sees the other teams.
 
+Limits:
+- Teams are separated by posture, not by the operating system. All homes belong to one Unix
+  user, so anyone with a shell as that user can read every team's files. Give teams their own
+  Unix users (each with its own default home) when they must not be able to see each other.
+- System mode serves one home and refuses `--tenant`. Install each team in user mode.
+- Each team's writer role can write only that team's stream. The reader role covers every
+  team's findings, for a SOC that watches them all.
+- Uninstalling or purging works on the selected team's home only. Purging the controller's own
+  home is refused while it still holds team homes.
+
 ## Approver keys and the approval gate
 
 Name the people who may approve in `posture.yaml`:

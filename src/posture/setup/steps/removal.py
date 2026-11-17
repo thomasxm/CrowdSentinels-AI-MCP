@@ -109,6 +109,10 @@ class PurgeHomeStep(Step):
         protected = {Path("/"), ctx.settings.user_home.resolve(), *ctx.settings.user_home.resolve().parents}
         if resolved in protected:
             return f"refusing to remove {root}: it is / or a home directory"
+        teams = [p.name for p in (root / "tenants").iterdir() if p.is_dir()] if (root / "tenants").is_dir() else []
+        if teams:
+            return (f"refusing to remove {root}: it holds the homes of team(s) {', '.join(sorted(teams))}; purge each "
+                    "(posture --tenant NAME setup --uninstall --purge) or move tenants/ away first")  # fmt: skip
         if read_regular(root / HOME_MARKER, owner=self._owner(ctx)) != HOME_MARKER_TEXT:
             return f"refusing to remove {root}: no {HOME_MARKER} marker, so it is not a posture home setup created"
         return None

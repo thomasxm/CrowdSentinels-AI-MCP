@@ -325,6 +325,15 @@ class TestUninstall:
         assert _step(report, "purge_home")["status"] == "failed" and (stranger / "documents").is_dir()
         assert "no .posture-home marker" in _step(report, "purge_home")["detail"]
 
+    def test_purge_refuses_a_home_that_holds_teams(self, env):  # noqa: F811 - review of d04e250
+        self._installed(env)
+        (env.home / "tenants" / "blue1" / "state").mkdir(parents=True)
+        ctx = env.ctx(claude=True)
+        settings = type(ctx.settings)(**{**ctx.settings.__dict__, "purge": True})
+        report = run_setup(type(ctx)(**{**ctx.__dict__, "settings": settings}), UNINSTALL_STEPS, uninstall=True)
+        assert "holds the homes of team(s) blue1" in _step(report, "purge_home")["detail"]
+        assert (env.home / "tenants" / "blue1" / "state").is_dir() and (env.home / "config").is_dir()
+
     def test_purge_refuses_the_users_home(self, env):  # noqa: F811
         (env.user / "state").mkdir()
         (env.user / "state" / "ledger.jsonl").write_text("")

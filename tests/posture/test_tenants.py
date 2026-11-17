@@ -111,3 +111,33 @@ def test_cli_tenant_flag_and_tenants_list(posture_home, tmp_path, write_yaml, ma
     assert "this is tenant 'red2'" in listed.stdout  # a home whose posture.yaml names another team
     bad = run_cli(posture_home, "posture", "--tenant", "../x", "findings", "list")
     assert bad.returncode == 2 and "lowercase letters" in bad.stderr
+
+
+class TestReviewOfD04e250:
+    def test_setup_works_on_the_team_s_home_never_the_controller_s(self, tmp_path):
+        from src.posture.setup.answers import resolve_settings
+
+        settings = resolve_settings(
+            None, env={"HOME": str(tmp_path), ENV_HOME: str(tmp_path / "ph"), ENV_TENANT: "blue1"}
+        )
+        assert settings.home.root == tmp_path / "ph" / "tenants" / "blue1"
+        plain = resolve_settings(None, env={"HOME": str(tmp_path), ENV_TENANT: "blue1"})
+        assert plain.home.root == tmp_path / ".crowdsentinel" / "posture" / "tenants" / "blue1"
+
+    def test_system_mode_refuses_a_team(self, tmp_path):
+        from src.posture.setup.answers import resolve_settings
+
+        with pytest.raises(ConfigError, match="system mode serves one home"):
+            resolve_settings(None, mode_flag="system", env={"HOME": str(tmp_path), ENV_TENANT: "blue1"})
+
+    def test_a_team_s_queue_is_kicked_by_its_own_worker_unit(self, tmp_path, monkeypatch, write_yaml):
+        from src.posture import jobs
+        from src.posture.service import ServiceContext
+
+        home = PostureHome(tmp_path / "tenants" / "blue1")
+        write_yaml(home.posture_file, {"config_version": 1, "tenant": "blue1",
+                                       "service": {"transport": "streamable-http"}})  # fmt: skip
+        asked = []
+        monkeypatch.setattr(jobs, "_worker_active", lambda unit: asked.append(unit) or True)
+        assert jobs.kick(ServiceContext(home=home)) == "worker unit (crowdsentinel-posture-worker-blue1.path)"
+        assert asked == ["crowdsentinel-posture-worker-blue1.path"]
