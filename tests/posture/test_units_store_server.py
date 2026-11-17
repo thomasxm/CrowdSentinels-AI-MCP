@@ -471,7 +471,8 @@ class TestPublicFromPrivate:
         assert derived.startswith(b"-----BEGIN PUBLIC KEY-----") and b"PRIVATE" not in derived
 
     @pytest.mark.parametrize(
-        "junk", [b"", b"not a key", b"-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n"]  # gitleaks:allow
+        "junk",
+        [b"", b"not a key", b"-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n"],  # gitleaks:allow
     )
     def test_anything_else_is_refused(self, junk):
         from src.posture.auth import public_from_private
@@ -790,6 +791,7 @@ class TestRegisterTools:
             "posture_bundle_verify",
             "posture_executor_sync",
             "posture_executor_status",
+            "posture_segments_status",
             "posture_setup_check",
             "posture_approval_cancel",
             "posture_approval_requests",

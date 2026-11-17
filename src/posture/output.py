@@ -687,6 +687,29 @@ def _executor_summary(data: dict[str, Any]) -> str:
     return f"{where}: {state}" + (f"; run inventories left behind: {', '.join(left)}" if left else "")
 
 
+def _segments_table(data: dict[str, Any]) -> str:
+    rows = [(r["name"], ", ".join(r["networks"] + r["fqdn_suffixes"]), r["jump"] or "direct",
+             str(r["max_parallel"] or "-"), "; ".join(r["problems"]) or "ok") for r in data["segments"]]  # fmt: skip
+    return (
+        _table(("segment", "members", "jump host", "max parallel", "status"), rows)
+        if rows
+        else "No segments configured."
+    )
+
+
+def _segments_summary(data: dict[str, Any]) -> str:
+    rows = data["segments"]
+    if not rows:
+        return "No segments configured: every host is reached directly."
+    behind = [r for r in rows if r["jump"]]
+    lines = [
+        f"{len(rows)} segment(s), {len(behind)} behind a jump host: " + ("ready" if data["ready"] else "NOT READY")
+    ]
+    lines += [f"- {r['name']}: {r['jump'] or 'direct'}{' - ' + '; '.join(r['problems']) if r['problems'] else ''}"
+              for r in rows]  # fmt: skip
+    return "\n".join(lines)
+
+
 def _bundle_summary(step: str, data: dict[str, Any]) -> str:
     if step == "build":
         return (f"Bundle built: {data['bundle']} ({data['files']} files, {data['bytes'] / 1e6:.0f} MB, "
@@ -727,6 +750,7 @@ _RENDERERS: dict[str, dict[str, Renderer]] = {
     },
     "bundle_sign": {"table": lambda d: _key_values(tuple(d.items())), "summary": lambda d: _bundle_summary("sign", d)},
     "executor_sync": {"table": lambda d: _key_values(tuple(d.items())), "summary": lambda d: _executor_summary(d)},
+    "segments_status": {"table": _segments_table, "summary": _segments_summary},
     "executor_status": {"table": lambda d: _key_values(tuple(d.items())), "summary": lambda d: _executor_summary(d)},
     "bundle_verify": {
         "table": lambda d: _key_values(tuple(d.items())),

@@ -36,6 +36,7 @@ READ_ONLY_TOOLS = {
     "posture_bloodhound_lookup",
     "posture_bundle_verify",  # checks a bundle under <home>/bundles against the approver keys
     "posture_executor_status",  # reads the Semaphore project, changes nothing
+    "posture_segments_status",  # reads posture.yaml and posture's known_hosts, connects nowhere
 }
 # posture-local state only (a token, a queued job, the ledger); the scans they start read hosts
 SCAN_TOOLS = {"posture_scan_prepare", "posture_scan_start", "posture_run_cancel", "posture_leads_export"}

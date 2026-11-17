@@ -115,6 +115,16 @@ def register_operation_tools(mcp: FastMCP, ctx: ServiceContext) -> None:  # noqa
 
         return _guarded(lambda: semaphore_sync.status(load_posture_config(ctx.home).config.executor.semaphore))
 
+    @mcp.tool(name="posture_segments_status", annotations=LOCAL_READ, tags=TAGS)
+    def posture_segments_status() -> dict[str, Any]:
+        """Read-only, no connection: the network zones posture reaches through a jump host
+        (posture.yaml segments), each with its jump host and what would stop a run through it
+        (the jump host's key not in posture's known_hosts, its key file missing or readable by
+        others). `posture_inventory_resolve` shows each admitted host's route."""
+        from src.posture import segments
+
+        return _guarded(lambda: segments.status(ctx))
+
     @mcp.tool(name="posture_tools_install", annotations=LOCAL_STATE, tags=TAGS)
     def posture_tools_install(tools: list[str]) -> dict[str, Any]:
         """Install pinned tools or content packs by name (from `posture_tools_list`): downloaded

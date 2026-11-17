@@ -207,6 +207,20 @@ def _upstreams(ctx: ServiceContext) -> Check:
     return Check("upstreams", OK if all(r["ready"] for r in rows) else WARN, "; ".join(parts))
 
 
+def _segments(ctx: ServiceContext) -> Check:
+    from src.posture import segments
+
+    try:
+        rows = segments.status(ctx)["segments"]
+    except (ConfigError, OSError):
+        return Check("segments", WARN, "unknown: posture.yaml invalid")
+    if not rows:
+        return Check("segments", OK, "none configured (every host is reached directly)")
+    parts = [f"{r['name']} ({'via ' + r['jump'] if r['jump'] else 'direct'}"
+             f"{': ' + '; '.join(r['problems']) if r['problems'] else ''})" for r in rows]  # fmt: skip
+    return Check("segments", WARN if any(r["problems"] for r in rows) else OK, "; ".join(parts))
+
+
 def _remediation(ctx: ServiceContext) -> Check:
     try:
         policy = load_posture_config(ctx.home).config.remediation
@@ -502,6 +516,7 @@ CHECKS: tuple[Callable[[ServiceContext], Check], ...] = (
     _ir_holds,
     _inventory_sources,
     _known_hosts,
+    _segments,
     _tool_store,
     _vulnerability_data,
     _prioritisation_feeds,

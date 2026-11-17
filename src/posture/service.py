@@ -15,9 +15,11 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from src.posture import segments
 from src.posture.config.loader import load_posture_config, parse_scope, read_limited
 from src.posture.config.models import AnsibleRunnerConfig, PostureConfig, ScopeFile
 from src.posture.doctor import run_doctor
+from src.posture.ee import SSH_IN_IMAGE
 from src.posture.errors import ConfigError, ExecutorError, FindingsError, HoldsError, LedgerError, PostureError
 from src.posture.executors import collections as executor_collections
 from src.posture.executors import eligibility
@@ -232,8 +234,11 @@ def _select(ctx: ServiceContext, selector_text: str, acknowledged: frozenset[str
         workdir=PLAYBOOK_DIR,
         ansible_config=_managed_cfg(ctx),
     )
-    result = resolve(
-        selector, hosts, guard, resolver=ctx.resolver, holds=holds.active(ctx.now()), acknowledged=acknowledged
+    result = segments.screen(
+        resolve(
+            selector, hosts, guard, resolver=ctx.resolver, holds=holds.active(ctx.now()), acknowledged=acknowledged
+        ),
+        config.segments,
     )
     unknown = sorted(acknowledged - result.held_investigations)
     if unknown:
@@ -266,7 +271,14 @@ def inventory_resolve(ctx: ServiceContext, selector_text: str) -> dict[str, Any]
         "scope_status": selection.guard.status().value,
         "ir_holds": _holds_source(ctx, selection),
         "matched": result.matched,
-        "in_scope": [{**a.host.to_dict(), "matched_rules": list(a.matched)} for a in result.admitted],
+        "in_scope": [
+            {
+                **a.host.to_dict(),
+                "matched_rules": list(a.matched),
+                "route": segments.routes((a.host,), selection.config.segments).get(a.host.name),
+            }
+            for a in result.admitted
+        ],  # fmt: skip
         "refused": _refused(result),
     }
 
@@ -337,12 +349,12 @@ def _ee_run(ctx: ServiceContext, settings: AnsibleRunnerConfig) -> EeRun | None:
     return EeRun(choice.runtime, check.image_id, settings.ee.network, env)
 
 
-def _remote_executor(executor: Any, playbook: str, inputs: dict[str, bytes] | None) -> str | None:
-    """`semaphore <url> project <id>` when this run goes to Semaphore (D1), else None: only a
-    playbook that needs no file to or from the controller does; the rest run here."""
+def _remote_executor(executor: Any, playbook: str, inputs: dict[str, bytes] | None, routed: bool) -> str | None:
+    """`semaphore <url> project <id>` when this run goes to Semaphore, else None: only a playbook
+    that needs no file to or from the controller does, on hosts reached directly; the rest run here."""
     from src.posture.executors.semaphore import SUPPORTED
 
-    if executor.default != "semaphore" or playbook not in SUPPORTED or inputs:
+    if executor.default != "semaphore" or playbook not in SUPPORTED or inputs or routed:
         return None
     return f"semaphore {executor.semaphore.url} project {executor.semaphore.project_id}"
 
@@ -365,8 +377,12 @@ def _recorded_run(
     """
     run_id, settings = _new_run_id(ctx), selection.config.executor.ansible_runner
     names = tuple(h.name for h in hosts)
-    remote = _remote_executor(selection.config.executor, playbook, inputs)
+    zones = selection.config.segments
+    routes = segments.routes(hosts, zones)
+    remote = _remote_executor(selection.config.executor, playbook, inputs, bool(routes))
     ee = None if remote else _ee_run(ctx, settings)
+    ssh = SSH_IN_IMAGE if ee else (shutil.which("ssh") or "/usr/bin/ssh")
+    jumps = segments.jump_args(hosts, zones, ctx.home, ssh) if routes else {}  # a missing key stops the run here
     append_entry(
         ctx.home.ledger_file,
         actor=actor,
@@ -380,6 +396,7 @@ def _recorded_run(
             "hosts": list(names),
             "scope_sha256": _sha256(read_limited(ctx.home.scope_file)),
             "acknowledged_holds": _acknowledged(selection, hosts),
+            **({"jump_routes": routes} if routes else {}),
         },
     )
     request = RunRequest(
@@ -389,11 +406,12 @@ def _recorded_run(
         sources=_absolute_sources(selection.config),
         job_timeout=settings.job_timeout_seconds,
         idle_timeout=settings.idle_timeout_seconds,
-        forks=settings.forks,
+        forks=segments.forks(settings.forks, hosts, zones),
         pins=_pins(hosts),
         extravars=extravars or {},
         identity=identity,
         inputs=inputs or {},
+        jumps=jumps,
     )
     try:
         if remote:

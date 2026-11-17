@@ -201,6 +201,59 @@ crowdsentinel posture executor status        # ready? (read-only; MCP: posture_e
   (Windows, package lists, OpenSCAP, the kernel config, Lynis, BloodHound, remediation) runs in
   posture's own process. The ledger's `run_started` entry names the executor of every run.
 
+## Network zones behind a jump host
+
+Some hosts sit in a network zone the controller cannot reach directly, only through a jump host
+(a bastion) in that zone. List each zone in `posture.yaml`:
+
+```yaml
+segments:
+  - name: dmz
+    networks: [10.20.0.0/16]          # hosts whose connection address is in here
+    fqdn_suffixes: [dmz.example.org]   # or whose host name ends in this
+    jump:
+      host: 192.0.2.10                 # how the controller reaches the jump host
+      port: 22
+      user: posture-jump
+      identity: jump_dmz               # a key file in <posture home>/ssh/, mode 600
+    max_parallel: 5                    # at most this many hosts at once in a run with dmz hosts
+  - name: datacentre                   # no jump: reached directly, only the cap applies
+    networks: [10.30.0.0/16]
+    max_parallel: 20
+```
+
+For a host in a zone with a jump host, posture's SSH connection goes through the jump host. Only a
+plain TCP forward (`ssh -W`) is used; nothing runs on the jump host. The jump connection follows
+the same rules as a direct one:
+- the jump host's key must be in posture's `known_hosts` (or `/etc/ssh/ssh_known_hosts`), and an
+  unknown or changed key stops the connection;
+- no agent or X11 forwarding, and no shared connections;
+- no `ssh_config` and no agent: only the named key.
+
+The inventory cannot change this route, and every run's ledger entry records it
+(`jump_routes`).
+
+What does not go through a jump host:
+- **WinRM and PSRP hosts** in such a zone are refused, with the reason
+  `segment_no_route`. Windows hosts reached over OpenSSH work.
+- **Network scans** (nmap, Nuclei) skip these hosts, and `network discover` refuses a sweep that
+  overlaps the zone. The controller cannot see the zone, so a sweep would wrongly mark its hosts
+  as gone.
+- **Semaphore**: runs with these hosts happen on the controller, not on Semaphore.
+
+Zones must not overlap. A jump host may sit inside its own zone, but not behind another zone's
+jump host: chained jump hosts are not supported.
+
+Check the setup without connecting anywhere:
+- `crowdsentinel posture segments status` (MCP: `posture_segments_status`) lists each zone, its
+  jump host, and anything that would stop a run: a jump host key not in known_hosts, a key file
+  that is missing or readable by others.
+- `posture doctor` shows the same.
+- `posture inventory resolve` shows each admitted host's route.
+
+On a jump host, give posture's key forwarding rights only, for example
+`restrict,port-forwarding ssh-ed25519 AAAA...` in its `authorized_keys`.
+
 ## A first run
 
 ```bash

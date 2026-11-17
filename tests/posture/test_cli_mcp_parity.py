@@ -33,6 +33,7 @@ PARITY = {
     "posture_bundle_verify": "bundle verify",
     "posture_executor_sync": "executor sync",
     "posture_executor_status": "executor status",
+    "posture_segments_status": "segments status",
     "posture_findings_sync": "findings sync",
     "posture_tools_list": "tools list",
     "posture_tools_install": "tools install",

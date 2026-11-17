@@ -26,6 +26,7 @@ from typing import Any
 from src.posture.ee import COLLECTIONS_IN_IMAGE, SSH_IN_IMAGE, inventory_mounts, mount_path, run_mounts
 from src.posture.executors.settings import enforced_extravars, run_envvars
 from src.posture.home import PostureHome, ensure_private_dir
+from src.posture.segments import COMMON_ARGS_TEMPLATE, JUMP_ARGS_VAR
 from src.posture.tooling import ansible_tool
 from src.posture.toolstore.galaxy import ansible_env
 
@@ -53,6 +54,8 @@ class RunRequest:
     # files a play copies verbatim (`copy: src: {{ posture_run_dir }}/inputs/<name>`): content that must
     # never pass through extra vars, where Ansible would template it on the controller
     inputs: Mapping[str, bytes] = field(default_factory=dict)
+    # host -> ssh common args reaching it through its segment's jump host (src/posture/segments.py)
+    jumps: Mapping[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -208,6 +211,10 @@ def _validate(request: RunRequest) -> None:
         raise ValueError("every host needs exactly one scope pin")
     if request.identity not in IDENTITIES:
         raise ValueError(f"unknown identity {request.identity!r}")
+    if not set(request.jumps) <= set(request.hosts):
+        raise ValueError("a jump route names a host the run does not include")
+    if any(not str(args).startswith("-o 'ProxyCommand=") for args in request.jumps.values()):
+        raise ValueError("a jump route may only set ProxyCommand")
     if any(not INPUT_NAME.fullmatch(name) for name in request.inputs):
         raise ValueError("input file names: letters, digits, `._-`, no path")
     if (request.identity == "patch") != request.playbook.startswith(PATCH_PLAYBOOK_PREFIX):
@@ -403,6 +410,8 @@ def _invoke(
         "posture_pins": {k: dict(v) for k, v in request.pins.items()},
         "posture_run_dir": "/runner" if ee is not None else str(data_dir),  # where a play may fetch to
     }
+    if request.jumps:  # per host: Ansible templates connection variables in each host's context
+        extravars |= {JUMP_ARGS_VAR: dict(request.jumps), "ansible_ssh_common_args": COMMON_ARGS_TEMPLATE}
     location = {"project_dir": str(PLAYBOOK_DIR)}
     if ee is not None:
         envvars = {k: v for k, v in envvars.items() if k not in {"PATH", "ANSIBLE_COLLECTIONS_PATHS"}}

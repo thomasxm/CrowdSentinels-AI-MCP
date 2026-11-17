@@ -765,6 +765,79 @@ class ServiceConfig(_Strict):
         return [name for name in wanted if name and os.path.expanduser(name).startswith(hidden)]
 
 
+_DNS_NAME = r"^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"
+
+
+class JumpHost(_Strict):
+    """The SSH jump host posture goes through to reach a segment's hosts (src/posture/segments.py).
+    Its host key must be in posture's known_hosts like any target's; `identity` is a key file in
+    posture's ssh directory (<home>/ssh/), which a containerized run also sees."""
+
+    host: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9.:-]{0,252}$")  # an address or a DNS name
+    port: int = Field(default=22, ge=1, le=65_535)
+    user: str = Field(pattern=r"^[a-z_][a-z0-9_.-]{0,31}$")
+    identity: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+class Segment(_Strict):
+    """A network zone: the hosts whose connection target lies in `networks` or under
+    `fqdn_suffixes`. With `jump`, posture reaches them only through that jump host; network
+    scans (nmap, Nuclei, discovery) do not go through jump hosts. `max_parallel` caps how many of
+    a run's hosts are worked on at once while the run includes any host of this segment."""
+
+    name: str = Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,62}$")
+    networks: tuple[str, ...] = ()
+    fqdn_suffixes: tuple[str, ...] = ()
+    jump: JumpHost | None = None
+    max_parallel: int | None = Field(default=None, ge=1, le=1000)
+
+    @field_validator("networks")
+    @classmethod
+    def _networks(cls, values: tuple[str, ...]) -> tuple[str, ...]:
+        return tuple(str(ipaddress.ip_network(value, strict=False)) for value in values)
+
+    @field_validator("fqdn_suffixes")
+    @classmethod
+    def _suffixes(cls, values: tuple[str, ...]) -> tuple[str, ...]:
+        cleaned = tuple(value.strip().lower().strip(".") for value in values)
+        bad = [value for value in cleaned if not re.fullmatch(_DNS_NAME, value)]
+        if bad:
+            raise ValueError(f"not a DNS suffix: {bad[0][:80]!r}")
+        return cleaned
+
+    @model_validator(mode="after")
+    def _has_members(self) -> Segment:
+        if not self.networks and not self.fqdn_suffixes:
+            raise ValueError(f"segment {self.name!r} names no networks or fqdn_suffixes: it would hold no host")
+        return self
+
+
+def _segments_coherent(segments: tuple[Segment, ...]) -> tuple[Segment, ...]:
+    """Each target belongs to one segment at most, and a jump host is reached directly."""
+    if len({s.name for s in segments}) != len(segments):
+        raise ValueError("segment names must be unique")
+    nets = [(s.name, ipaddress.ip_network(n)) for s in segments for n in s.networks]
+    for i, (first, a) in enumerate(nets):
+        for second, b in nets[i + 1 :]:
+            if a.version == b.version and a.overlaps(b):  # type: ignore[arg-type]
+                raise ValueError(f"segments {first!r} and {second!r} overlap ({a}, {b}): a host must have one route")
+    suffixes = [(s.name, x) for s in segments for x in s.fqdn_suffixes]
+    if len({x for _, x in suffixes}) != len(suffixes):
+        raise ValueError("an fqdn suffix is named by two segments: a host must have one route")
+    for segment in segments:
+        jump = segment.jump.host if segment.jump else None
+        address = canonical_ip(jump) if jump else None
+        for other in segments:  # its own zone is fine: the controller may reach only the jump host there
+            behind = other is not segment and other.jump is not None and (
+                (address and any(ipaddress.ip_address(address) in ipaddress.ip_network(n) for n in other.networks))
+                or (jump and any(jump.lower() == x or jump.lower().endswith("." + x) for x in other.fqdn_suffixes))
+            )
+            if behind:
+                raise ValueError(f"segment {segment.name!r}: its jump host {jump} is itself in segment "
+                                 f"{other.name!r}, behind a jump host: chained jump hosts are not supported")  # fmt: skip
+    return segments
+
+
 class PostureConfig(_Strict):
     """`posture.yaml`. Later phases extend this model; unknown sections are rejected until then."""
 
@@ -784,6 +857,7 @@ class PostureConfig(_Strict):
     network: NetworkConfig = Field(default_factory=NetworkConfig)
     upstreams: tuple[UpstreamConfig, ...] = ()
     bloodhound: BloodHoundConfig = Field(default_factory=BloodHoundConfig)
+    segments: Annotated[tuple[Segment, ...], AfterValidator(_segments_coherent)] = ()
 
     @field_validator("upstreams")
     @classmethod

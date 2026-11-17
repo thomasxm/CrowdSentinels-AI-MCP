@@ -309,10 +309,10 @@ def test_only_self_contained_playbooks_go_to_semaphore():
     remote = ExecutorConfig(
         default="semaphore", semaphore={"url": "http://127.0.0.1:1", "token_file": "/t", "project_id": 1}
     )
-    assert _remote_executor(remote, "collect_integrity.yml", None).startswith("semaphore http://127.0.0.1:1")
-    assert _remote_executor(remote, "collect_os_packages.yml", None) is None  # fetches files
-    assert _remote_executor(remote, "collect_integrity.yml", {"x": b"y"}) is None  # takes files
-    assert _remote_executor(ExecutorConfig(), "collect_integrity.yml", None) is None
+    assert _remote_executor(remote, "collect_integrity.yml", None, False).startswith("semaphore http://127.0.0.1:1")
+    assert _remote_executor(remote, "collect_os_packages.yml", None, False) is None  # fetches files
+    assert _remote_executor(remote, "collect_integrity.yml", {"x": b"y"}, False) is None  # takes files
+    assert _remote_executor(ExecutorConfig(), "collect_integrity.yml", None, False) is None
 
 
 def test_only_non_secret_connection_settings_leave_the_inventory():
