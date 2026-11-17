@@ -19,11 +19,11 @@ from src.posture.setup.engine import Change, SetupContext, Step, StepError
 from src.posture.setup.files import atomic_write, read_regular
 from src.posture.setup.steps.clients import (
     MAX_CLIENT_CONFIG_BYTES,
-    SERVER_NAME,
     _read_json,
     _registered,
     claude_code_config,
     claude_desktop_config,
+    server_name,
 )
 from src.posture.setup.steps.system import HOME_MARKER, HOME_MARKER_TEXT
 
@@ -33,21 +33,21 @@ class UnregisterClientsStep(Step):
 
     def skip_reason(self, ctx: SetupContext) -> str | None:
         if ctx.system:
-            return f"each operator removes their own entry: claude mcp remove --scope user {SERVER_NAME}"
+            return f"each operator removes their own entry: claude mcp remove --scope user {server_name(ctx.home)}"
         return None
 
     def plan(self, ctx: SetupContext) -> tuple[Change, ...]:
         changes = []
-        if _registered(_read_json(claude_code_config(ctx))) is not None:
+        if _registered(_read_json(claude_code_config(ctx)), server_name(ctx.home)) is not None:
             if ctx.which("claude") is None:
-                command = f"claude mcp remove --scope user {SERVER_NAME}"
+                command = f"claude mcp remove --scope user {server_name(ctx.home)}"
                 changes.append(
                     Change("unregister", "claude-code", f"Claude Code CLI not found: run {command}", manual=True)
                 )
             else:
                 changes.append(Change("unregister", "claude-code", "remove the user-scope entry"))
         desktop = claude_desktop_config(ctx)
-        if _registered(_read_json(desktop)) is not None:
+        if _registered(_read_json(desktop), server_name(ctx.home)) is not None:
             backup = f"{desktop}; the previous file is kept as {desktop.name}.posture-backup-<UTC time> (0600)"
             changes.append(Change("unregister", "claude-desktop", backup))
         return tuple(changes)
@@ -55,7 +55,9 @@ class UnregisterClientsStep(Step):
     def apply(self, ctx: SetupContext, changes: tuple[Change, ...]) -> None:
         for change in changes:
             if change.target == "claude-code":
-                result = ctx.run([ctx.which("claude") or "claude", "mcp", "remove", "--scope", "user", SERVER_NAME])
+                result = ctx.run(
+                    [ctx.which("claude") or "claude", "mcp", "remove", "--scope", "user", server_name(ctx.home)]
+                )
                 if result.returncode != 0:
                     raise StepError(f"claude mcp remove failed: {(result.stderr or result.stdout).strip()[:200]}")
             elif change.target == "claude-desktop":
@@ -67,14 +69,14 @@ class UnregisterClientsStep(Step):
         servers = data.get("mcpServers") if isinstance(data, dict) else None
         if not isinstance(servers, dict):
             raise StepError(f"{path}: mcpServers is not a JSON object; setup does not touch it")
-        kept = {name: entry for name, entry in servers.items() if name != SERVER_NAME}
+        kept = {name: entry for name, entry in servers.items() if name != server_name(ctx.home)}
         stamp = ctx.now().strftime("%Y%m%dT%H%M%SZ")
         atomic_write(path.with_name(f"{path.name}.posture-backup-{stamp}"), current)  # 0600; may hold env values
         updated = json.dumps({**data, "mcpServers": kept}, indent=2, ensure_ascii=False)
         atomic_write(path, updated.encode() + b"\n", stat.S_IMODE(path.stat().st_mode))
 
     def describe(self, ctx: SetupContext) -> str:
-        return f"no {SERVER_NAME} entry in any MCP client config"
+        return f"no {server_name(ctx.home)} entry in any MCP client config"
 
 
 class PurgeHomeStep(Step):

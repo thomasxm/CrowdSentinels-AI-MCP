@@ -20,7 +20,7 @@ from src.posture.setup.engine import Change, SetupContext, Step, StepError
 from src.posture.setup.files import atomic_write, read_regular
 from src.posture.setup.layout import MANAGED_HEADER
 from src.posture.setup.steps.config import _set
-from src.posture.setup.steps.service import UNIT, Systemd, apply_unit, stamp, system_unit, unit_changes
+from src.posture.setup.steps.service import Systemd, apply_unit, stamp, system_unit, unit_changes, unit_name
 
 
 def system_service(ctx: SetupContext) -> ServiceConfig:
@@ -111,12 +111,12 @@ class SystemServiceStep(Step):
     def describe(self, ctx: SetupContext) -> str:
         if system_transport(ctx) != "streamable-http":
             return "stdio: no unit (operators start the server through the MCP wrapper)"
-        return f"{UNIT} enabled and running as {ctx.settings.layout.account} (sandboxed)"
+        return f"{unit_name(ctx.home)} enabled and running as {ctx.settings.layout.account} (sandboxed)"
 
 
 def remove_system_unit(systemd: Systemd, path: Path) -> None:
     if systemd.reachable():
-        systemd.run("disable", "--now", UNIT)
+        systemd.run("disable", "--now", unit_name(systemd.ctx.home))
     path.unlink(missing_ok=True)
     if systemd.reachable():
         systemd.must("daemon-reload")

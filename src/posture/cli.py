@@ -21,6 +21,20 @@ EXIT_OK, EXIT_NOT_READY, EXIT_USAGE = 0, 1, 2
 EXTRA_HINT = "install the posture extra: pip install 'crowdsentinel-mcp-server[posture]' (Python >= 3.11)"
 
 
+class _TenantAction(argparse.Action):
+    """`posture --tenant NAME`: every command (and every job it starts) works in that team's home."""
+
+    def __call__(self, parser: Any, namespace: Any, value: Any, option_string: Any = None) -> None:
+        import os
+
+        from src.posture.home import ENV_TENANT, TENANT_NAME
+
+        if not TENANT_NAME.fullmatch(str(value)):
+            parser.error(f"--tenant {str(value)[:64]!r}: lowercase letters, digits, - and _ (at most 63)")
+        os.environ[ENV_TENANT] = str(value)
+        setattr(namespace, self.dest, value)
+
+
 def register(subparsers: Any, output_parent: argparse.ArgumentParser) -> None:
     posture = subparsers.add_parser(
         "posture",
@@ -28,6 +42,9 @@ def register(subparsers: Any, output_parent: argparse.ArgumentParser) -> None:
         description="Posture toolset. Nothing here touches a host outside the imported scope.",
     )
     posture.set_defaults(func=_print_help(posture))
+    posture.add_argument("--tenant", action=_TenantAction, metavar="NAME",
+                         help="a team's own posture home (<home>/tenants/NAME): its scope, inventory, keys, "
+                         "approvals, ledger and findings; default: the controller's own home")  # fmt: skip
     commands = posture.add_subparsers(
         dest="posture_command",
         metavar="{setup,doctor,scope,inventory,check-access,scan,sbom,data,jobs,leads,holds,findings,token,network,"
@@ -112,10 +129,11 @@ def register(subparsers: Any, output_parent: argparse.ArgumentParser) -> None:
 
     cli_executor.register(commands, output_parent)
     cli_segments.register(commands, output_parent)
-    from src.posture import cli_export, cli_webhooks
+    from src.posture import cli_export, cli_tenants, cli_webhooks
 
     cli_export.register(commands, output_parent)
     cli_webhooks.register(commands, output_parent)
+    cli_tenants.register(commands, output_parent)
 
     tools = commands.add_parser("tools", help="Pinned, hash-verified scanner binaries (tool store)")
     tools.set_defaults(func=_print_help(tools))

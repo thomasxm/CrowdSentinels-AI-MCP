@@ -362,7 +362,8 @@ def _tool_store(ctx: ServiceContext) -> Check:
 
 def _elasticsearch(ctx: ServiceContext) -> Check:
     try:
-        store = load_posture_config(ctx.home).config.stores.elasticsearch
+        loaded = load_posture_config(ctx.home).config
+        store, tenant = loaded.stores.elasticsearch, loaded.tenant
     except ConfigError as exc:
         return Check("elasticsearch", FAIL, str(exc))
     if not store.enabled:
@@ -370,8 +371,8 @@ def _elasticsearch(ctx: ServiceContext) -> Check:
     try:
         client = EsClient.from_config(store, read_api_key(store.api_key_file or ""))
         cluster = check_cluster(client)
-        stale = [s.asset.name for s in asset_states(store, client, roles=False) if not s.current]
-        missing = writer_privileges(store, client)
+        stale = [s.asset.name for s in asset_states(store, client, roles=False, tenant=tenant) if not s.current]
+        missing = writer_privileges(store, client, tenant)
     except StoreError as exc:
         return Check("elasticsearch", FAIL, str(exc))
     if stale:

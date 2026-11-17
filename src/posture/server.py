@@ -117,7 +117,13 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser.add_argument("--host", default=None, help="HTTP bind address (default: posture.yaml service.host)")
     parser.add_argument("--port", type=int, default=None, help="HTTP port (default: posture.yaml service.port)")
     parser.add_argument("--path", default=None, help="URL path (default: posture.yaml service.path)")
-    return parser.parse_args(argv)
+    parser.add_argument("--tenant", default=None, help="serve this team's home only (<home>/tenants/NAME)")
+    args = parser.parse_args(argv)
+    if args.tenant is not None:
+        from src.posture.home import ENV_TENANT
+
+        os.environ[ENV_TENANT] = args.tenant  # resolve_home validates it; one server serves one team
+    return args
 
 
 def http_settings(home: PostureHome, args: argparse.Namespace) -> ServiceConfig:

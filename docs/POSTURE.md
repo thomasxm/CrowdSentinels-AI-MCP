@@ -398,6 +398,39 @@ moves it to the end of the ledger, and the ledger records what was skipped.
 
 MCP: `posture_webhooks_status`, `posture_webhooks_deliver` and `posture_webhook_test`.
 
+## Several teams on one controller
+
+For exercises and shared controllers, each team (tenant) works in its own posture home, under
+the controller's: `<posture home>/tenants/<name>`.
+
+```sh
+crowdsentinel posture --tenant blue1 setup --answers blue1.answers.yaml
+crowdsentinel posture --tenant blue1 scope import blue1-scope.yaml
+crowdsentinel posture --tenant blue1 scan all
+crowdsentinel posture tenants list            # every team's home, and what is wrong with any
+```
+
+`CROWDSENTINEL_POSTURE_TENANT=blue1` does the same as `--tenant blue1`.
+
+What each team has of its own:
+- its scope and inventory, so it reaches only its hosts;
+- its SSH keys and known_hosts;
+- its approvals: approver keys and signed requests;
+- its ledger, findings, exports and webhooks;
+- its systemd units and MCP client entry, named `...-blue1`. Its MCP server
+  (`crowdsentinel-posture-mcp-server --tenant blue1`, which setup registers) sees that team
+  only.
+- its Elasticsearch stream (`<prefix>-findings-blue1`). The writer role setup creates for it,
+  `<prefix>-writer-blue1`, can write that stream only. Recreate older writer keys to narrow
+  them.
+
+A team's `posture.yaml` must say `tenant: blue1`; setup writes it, and posture refuses a file
+that names another team. `tenants list` flags two homes that claim the same team.
+
+Each home downloads its own tools and vulnerability data. To fetch tools once, point each team's
+`tool_store.local_mirror` at a shared mirror. The `tenants list` command is CLI only: an MCP
+server never sees the other teams.
+
 ## Approver keys and the approval gate
 
 Name the people who may approve in `posture.yaml`:

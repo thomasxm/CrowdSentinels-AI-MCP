@@ -572,3 +572,11 @@ def test_a_dangling_symlink_is_not_a_private_dir(tmp_path):
     (tmp_path / "gone").symlink_to(tmp_path / "missing-target")
     with pytest.raises(NotADirectoryError):
         ensure_private_dir(tmp_path / "gone")
+
+
+def test_setup_writes_the_team_into_a_tenant_home(env):
+    """A team's home (<home>/tenants/<name>) gets a posture.yaml that names the team."""
+    env.home = env.home / "tenants" / "blue1"
+    report = run_setup(env.ctx(), STEPS, only=frozenset({"dirs", "config"}))
+    assert report["exit_code"] in (0, 10), report
+    assert "tenant: blue1" in (env.home / "config" / "posture.yaml").read_text()

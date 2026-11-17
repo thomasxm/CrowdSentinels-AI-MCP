@@ -34,6 +34,9 @@ _DATE = {"type": "date"}
 _TEXT = {"type": "match_only_text"}  # text a scanned host chose: searchable, never aggregated
 
 
+DEFAULT_TENANT = "default"
+
+
 def _keywords(*names: str) -> dict[str, Any]:
     return dict.fromkeys(names, _KEYWORD)
 
@@ -162,12 +165,17 @@ def findings_pattern(config: ElasticsearchStoreConfig) -> str:
     return f"{config.index_prefix}-findings-*"
 
 
-def writer_role(config: ElasticsearchStoreConfig) -> dict[str, Any]:
-    """The role descriptor for the runtime API key (also printed for operators who create it)."""
+def writer_role(config: ElasticsearchStoreConfig, tenant: str) -> dict[str, Any]:
+    """The role descriptor for the runtime API key (also printed for operators who create it):
+    this tenant's findings stream only, so one team's key cannot write another team's findings."""
     return {
         "cluster": list(WRITER_CLUSTER),
-        "indices": [{"names": [findings_pattern(config)], "privileges": list(WRITER_INDEX)}],
+        "indices": [{"names": [findings_stream(config, tenant)], "privileges": list(WRITER_INDEX)}],
     }
+
+
+def writer_role_name(config: ElasticsearchStoreConfig, tenant: str) -> str:
+    return f"{config.index_prefix}-writer" if tenant == DEFAULT_TENANT else f"{config.index_prefix}-writer-{tenant}"
 
 
 def field_paths(properties: dict[str, Any], prefix: str = "") -> set[str]:
@@ -212,7 +220,7 @@ def mapping_propagation(
     return requests
 
 
-def desired_assets(config: ElasticsearchStoreConfig) -> tuple[Asset, ...]:
+def desired_assets(config: ElasticsearchStoreConfig, tenant: str) -> tuple[Asset, ...]:
     prefix = f"{config.index_prefix}-findings"
     mappings = _FINDINGS_MAPPINGS
     policy = {
@@ -238,7 +246,7 @@ def desired_assets(config: ElasticsearchStoreConfig) -> tuple[Asset, ...]:
         _versioned("ilm_policy", prefix, policy),
         _versioned("component_template", f"{prefix}@mappings", component),
         _versioned("index_template", prefix, template),
-        _versioned("role", f"{config.index_prefix}-writer", writer_role(config)),
+        _versioned("role", writer_role_name(config, tenant), writer_role(config, tenant)),
         _versioned("role", f"{config.index_prefix}-reader", reader),
     )
 

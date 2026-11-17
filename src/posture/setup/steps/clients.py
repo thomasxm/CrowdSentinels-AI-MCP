@@ -19,7 +19,13 @@ from src.posture.setup.files import atomic_write, read_regular
 from src.posture.setup.steps._common import backup_dir
 from src.posture.tooling import bin_dir
 
-SERVER_NAME = "crowdsentinel-posture"
+SERVER_NAME = "crowdsentinel-posture"  # the default home's entry; a tenant's carries its name
+
+
+def server_name(home: object) -> str:
+    return getattr(home, "named", lambda base: base)(SERVER_NAME)
+
+
 ENTRY_POINT = "crowdsentinel-posture-mcp-server"
 MAX_CLIENT_CONFIG_BYTES = 256 * 1024 * 1024  # ~/.claude.json carries history and grows large; only read
 OPERATOR_CHECKS = frozenset({"scope", "elasticsearch"})  # doctor failures only an operator can clear
@@ -56,9 +62,9 @@ def _read_json(path: Path) -> dict[str, Any] | None:
     return data
 
 
-def _registered(data: dict[str, Any] | None) -> Any:
+def _registered(data: dict[str, Any] | None, name: str = SERVER_NAME) -> Any:
     servers = (data or {}).get("mcpServers")
-    return servers.get(SERVER_NAME) if isinstance(servers, dict) else None
+    return servers.get(name) if isinstance(servers, dict) else None
 
 
 def _output(result: Any) -> str:
@@ -87,11 +93,13 @@ class McpClientsStep(Step):
         return None if self._clients(ctx) else "mcp_clients: none"
 
     def _plan_claude_code(self, ctx: SetupContext, desired: dict[str, Any]) -> list[Change]:
-        current = _registered(_read_json(claude_code_config(ctx)))
+        current = _registered(_read_json(claude_code_config(ctx)), server_name(ctx.home))
         if _normalised(current) == desired:
             return []
         if ctx.which("claude") is None:
-            command = shlex.join(["claude", "mcp", "add-json", "--scope", "user", SERVER_NAME, json.dumps(desired)])
+            command = shlex.join(
+                ["claude", "mcp", "add-json", "--scope", "user", server_name(ctx.home), json.dumps(desired)]
+            )
             return [
                 Change(
                     "register", "claude-code", f"Claude Code CLI not found; once installed, run: {command}", manual=True
@@ -103,7 +111,7 @@ class McpClientsStep(Step):
 
     def _plan_desktop(self, ctx: SetupContext, desired: dict[str, Any]) -> list[Change]:
         path = claude_desktop_config(ctx)
-        if _normalised(_registered(_read_json(path))) == desired:
+        if _normalised(_registered(_read_json(path), server_name(ctx.home))) == desired:
             return []
         return [Change("register", "claude-desktop", str(path))]
 
@@ -119,16 +127,16 @@ class McpClientsStep(Step):
         claude = ctx.which("claude")
         if claude is None:
             raise StepError("Claude Code CLI not found")
-        previous = _registered(_read_json(claude_code_config(ctx)))
+        previous = _registered(_read_json(claude_code_config(ctx)), server_name(ctx.home))
         if previous is not None:  # add-json refuses an existing name, so replace = remove + add
-            removed = ctx.run([claude, "mcp", "remove", "--scope", "user", SERVER_NAME])
+            removed = ctx.run([claude, "mcp", "remove", "--scope", "user", server_name(ctx.home)])
             if removed.returncode != 0:
                 raise StepError(f"claude mcp remove failed: {_output(removed)}")
         entry = {"type": "stdio", **_entry(ctx)}
-        result = ctx.run([claude, "mcp", "add-json", "--scope", "user", SERVER_NAME, json.dumps(entry)])
+        result = ctx.run([claude, "mcp", "add-json", "--scope", "user", server_name(ctx.home), json.dumps(entry)])
         if result.returncode != 0:
             if previous is not None:  # put the old entry back rather than leave none
-                ctx.run([claude, "mcp", "add-json", "--scope", "user", SERVER_NAME, json.dumps(previous)])
+                ctx.run([claude, "mcp", "add-json", "--scope", "user", server_name(ctx.home), json.dumps(previous)])
             raise StepError(f"claude mcp add-json failed: {_output(result)}")
 
     def _register_desktop(self, ctx: SetupContext) -> None:
@@ -136,7 +144,7 @@ class McpClientsStep(Step):
         data = _read_json(path) or {}
         found = data.get("mcpServers")
         servers = found if isinstance(found, dict) else {}
-        updated = {**data, "mcpServers": {**servers, SERVER_NAME: _entry(ctx)}}
+        updated = {**data, "mcpServers": {**servers, server_name(ctx.home): _entry(ctx)}}
         mode = 0o600
         if path.exists():
             mode = stat.S_IMODE(path.stat().st_mode)
@@ -151,7 +159,7 @@ class McpClientsStep(Step):
                 self._register_desktop(ctx)
 
     def describe(self, ctx: SetupContext) -> str:
-        return f"{SERVER_NAME} registered with {', '.join(self._clients(ctx))} (other entries untouched)"
+        return f"{server_name(ctx.home)} registered with {', '.join(self._clients(ctx))} (other entries untouched)"
 
 
 class DoctorStep(Step):

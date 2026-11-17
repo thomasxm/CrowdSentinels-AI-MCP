@@ -63,6 +63,8 @@ class ConfigStep(Step):
         except ConfigError as exc:
             raise StepError(f"{exc}; setup never rewrites an invalid file: fix it first") from exc
         desired = reduce(_set, ctx.settings.config_overrides, installed)
+        if ctx.home.tenant and "tenant" not in desired:
+            desired = {**desired, "tenant": ctx.home.tenant}  # a team's home names its team
         if current is not None and desired == installed:
             return None
         content = CONFIG_HEADER + yaml.safe_dump(desired, sort_keys=False).encode()

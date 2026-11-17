@@ -85,6 +85,7 @@ CLI_ONLY = {
     "token create": "an administrator at this terminal; MCP and scripts: approvals request token + confirm",
     "webhooks reset": "skipping undelivered events is the operator's decision, at this terminal",
     "webhooks skip": "skipping an undelivered event is the operator's decision, at this terminal",
+    "tenants list": "an MCP server serves one team and never sees the others (the controller's administrator)",
 }
 
 

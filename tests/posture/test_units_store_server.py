@@ -63,7 +63,7 @@ class TestAssets:
     def test_api_path_per_kind_ends_with_the_asset_name(self):
         from src.posture.store.assets import Asset, desired_assets
 
-        paths = {(a.kind, a.name): a.api_path for a in desired_assets(ElasticsearchStoreConfig())}
+        paths = {(a.kind, a.name): a.api_path for a in desired_assets(ElasticsearchStoreConfig(), "default")}
         assert paths == {
             ("ilm_policy", f"{PREFIX}-findings"): ("_ilm", "policy", f"{PREFIX}-findings"),
             ("component_template", f"{PREFIX}-findings@mappings"): (
@@ -110,7 +110,7 @@ class TestAssets:
     def test_installed_version_reads_each_kinds_get_reply(self):
         from src.posture.store.assets import desired_assets, installed_version
 
-        for asset in desired_assets(ElasticsearchStoreConfig()):
+        for asset in desired_assets(ElasticsearchStoreConfig(), "default"):
             assert installed_version(asset.kind, asset.name, _as_installed(asset)) == asset.version
             assert asset.version.startswith("1."), "ASSETS_VERSION.<digest>"
 
@@ -321,7 +321,7 @@ class TestAssetStates:
         from src.posture.store.probe import asset_states
 
         client = StubClient()
-        states = asset_states(ElasticsearchStoreConfig(), client, roles=False)
+        states = asset_states(ElasticsearchStoreConfig(), client, roles=False, tenant="default")
         assert [s.asset.kind for s in states] == ["ilm_policy", "component_template", "index_template"]
         assert client.calls == [
             ("GET", f"/_ilm/policy/{PREFIX}-findings"),
@@ -336,7 +336,7 @@ class TestAssetStates:
         from src.posture.store.probe import asset_states
 
         config = ElasticsearchStoreConfig()
-        policy, component, template, writer, reader = desired_assets(config)
+        policy, component, template, writer, reader = desired_assets(config, "default")
         stale_role = {writer.name: {**writer.body, "metadata": {"version": "0.old"}}}
         client = StubClient(
             {
@@ -345,7 +345,7 @@ class TestAssetStates:
                 ("GET", path(*writer.api_path)): stale_role,
             }
         )
-        states = asset_states(config, client, roles=True)
+        states = asset_states(config, client, roles=True, tenant="default")
         assert len(states) == 5 and len(client.calls) == 5, "both roles read with roles=True"
         found = {(s.asset.kind, s.asset.name): (s.installed, s.current) for s in states}
         assert found == {
@@ -362,7 +362,7 @@ class TestAssetStates:
         error = _response(403, {"error": {"type": "security_exception", "reason": "action [cluster:monitor] is unauthorized"}})  # fmt: skip
         client = StubClient({("GET", f"/_ilm/policy/{PREFIX}-findings"): error})
         with pytest.raises(StoreError, match=rf"cannot read ilm_policy {PREFIX}-findings: security_exception"):
-            asset_states(ElasticsearchStoreConfig(), client, roles=False)
+            asset_states(ElasticsearchStoreConfig(), client, roles=False, tenant="default")
 
 
 def _streams(*indices: str) -> dict[str, Any]:

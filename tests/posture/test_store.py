@@ -613,9 +613,13 @@ class TestReviewFindings:
         from src.posture.store.assets import desired_assets, writer_role
 
         config = ElasticsearchStoreConfig(enabled=True, hosts=("https://es.corp.example",), api_key_file="/k")
-        assert writer_role(config)["indices"][0]["names"] == ["crowdsentinel-posture-findings-*"]
-        roles = [a for a in desired_assets(config) if a.kind == "role"]
-        assert {n for r in roles for i in r.body["indices"] for n in i["names"]} == {"crowdsentinel-posture-findings-*"}
+        # the writer: its own tenant's stream only (one team's key cannot write another's findings)
+        assert writer_role(config, "default")["indices"][0]["names"] == ["crowdsentinel-posture-findings-default"]
+        assert writer_role(config, "blue1")["indices"][0]["names"] == ["crowdsentinel-posture-findings-blue1"]
+        roles = {a.name: a for a in desired_assets(config, "blue1") if a.kind == "role"}
+        assert set(roles) == {"crowdsentinel-posture-writer-blue1", "crowdsentinel-posture-reader"}
+        names = {n for r in roles.values() for i in r.body["indices"] for n in i["names"]}
+        assert names == {"crowdsentinel-posture-findings-blue1", "crowdsentinel-posture-findings-*"}
         for prefix in ("logs", "metrics-posture", "winlogbeat", "security"):
             with pytest.raises(ValueError, match="overlap another product"):
                 ElasticsearchStoreConfig(index_prefix=prefix)
@@ -637,5 +641,5 @@ class TestReviewFindings:
         from src.posture.store.assets import desired_assets
 
         config = ElasticsearchStoreConfig()
-        component = next(a for a in desired_assets(config) if a.kind == "component_template")
+        component = next(a for a in desired_assets(config, "default") if a.kind == "component_template")
         assert component.body["template"]["mappings"]["dynamic"] == "false"

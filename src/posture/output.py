@@ -687,6 +687,15 @@ def _executor_summary(data: dict[str, Any]) -> str:
     return f"{where}: {state}" + (f"; run inventories left behind: {', '.join(left)}" if left else "")
 
 
+def _tenants_summary(data: dict[str, Any]) -> str:
+    lines = [f"{len(data['tenants'])} home(s) under {data['base']}: " + ("ok" if data["ok"] else "PROBLEMS")]
+    for r in data["tenants"]:
+        state = "scope installed" if r["scope"] else "no scope"
+        lines.append(f"- {r['tenant']}: {r['home']} ({state}{', findings' if r['findings_store'] else ''})"
+                     + ("".join(f" - {p}" for p in r["problems"])))  # fmt: skip
+    return "\n".join(lines)
+
+
 def _webhooks_summary(data: dict[str, Any]) -> str:
     rows = data["webhooks"]
     if not rows:
@@ -782,6 +791,7 @@ _RENDERERS: dict[str, dict[str, Renderer]] = {
     },
     "bundle_sign": {"table": lambda d: _key_values(tuple(d.items())), "summary": lambda d: _bundle_summary("sign", d)},
     "executor_sync": {"table": lambda d: _key_values(tuple(d.items())), "summary": lambda d: _executor_summary(d)},
+    "tenants": {"table": lambda d: _key_values(tuple(d.items())), "summary": _tenants_summary},
     "webhooks": {"table": lambda d: _key_values(tuple(d.items())), "summary": _webhooks_summary},
     "webhooks_deliver": {"table": lambda d: _key_values(tuple(d.items())), "summary": _deliver_summary},
     "webhook_skip": {
