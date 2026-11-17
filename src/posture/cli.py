@@ -112,6 +112,9 @@ def register(subparsers: Any, output_parent: argparse.ArgumentParser) -> None:
 
     cli_executor.register(commands, output_parent)
     cli_segments.register(commands, output_parent)
+    from src.posture import cli_export
+
+    cli_export.register(commands, output_parent)
 
     tools = commands.add_parser("tools", help="Pinned, hash-verified scanner binaries (tool store)")
     tools.set_defaults(func=_print_help(tools))
@@ -503,27 +506,7 @@ def _register_findings(commands: Any, output_parent: argparse.ArgumentParser) ->
     sync.add_argument("--full", action="store_true", help="forget what was sent and re-send every finding")
     sync.set_defaults(func=_cmd_findings_sync)
     listing = sub.add_parser("list", parents=[output_parent], help="Query findings (default: active ones)")
-    listing.add_argument("--host", action="append", default=[], help="host id or name (repeatable)")
-    listing.add_argument("--layer", action="append", default=[], help="e.g. os_packages, config (repeatable)")
-    states = listing.add_mutually_exclusive_group()
-    states.add_argument("--state", action="append", help="new, open, reopened, fixed (repeatable)")
-    states.add_argument("--all-states", action="store_true", help="include fixed findings")
-    listing.add_argument("--severity", action="append", default=[], help="critical, high, ... (repeatable)")
-    listing.add_argument("--issue", help="CVE/advisory id or check id")
-    listing.add_argument("--scanner", help="only findings this scanner reported")
-    listing.add_argument("--package", help="package name")
-    listing.add_argument("--conflict", action="store_true", help="only findings the scanners disagree on")
-    listing.add_argument("--kev", action="store_true", help="only findings in CISA's KEV catalogue")
-    listing.add_argument(
-        "--decision",
-        action="append",
-        default=[],
-        metavar="LEVEL",
-        help="SSVC decision: track, track*, attend, act (repeatable)",
-    )
-    listing.add_argument(
-        "--due-within", type=int, metavar="DAYS", help="BOD 26-04 due date within DAYS (overdue included)"
-    )
+    add_finding_filters(listing)
     listing.add_argument("--limit", type=int, default=50, help="page size (max 500)")
     listing.add_argument("--offset", type=int, default=0)
     listing.set_defaults(func=_cmd_findings_list)
@@ -663,24 +646,40 @@ def _cmd_findings_sync(args: argparse.Namespace) -> int:
     )
 
 
+def add_finding_filters(parser: argparse.ArgumentParser) -> None:
+    """The flags that select findings, shared by `findings list` and `export`."""
+    parser.add_argument("--host", action="append", default=[], help="host id or name (repeatable)")
+    parser.add_argument("--layer", action="append", default=[], help="e.g. os_packages, config (repeatable)")
+    states = parser.add_mutually_exclusive_group()
+    states.add_argument("--state", action="append", help="new, open, reopened, fixed (repeatable)")
+    states.add_argument("--all-states", action="store_true", help="include fixed findings")
+    parser.add_argument("--severity", action="append", default=[], help="critical, high, ... (repeatable)")
+    parser.add_argument("--issue", help="CVE/advisory id or check id")
+    parser.add_argument("--scanner", help="only findings this scanner reported")
+    parser.add_argument("--package", help="package name")
+    parser.add_argument("--conflict", action="store_true", help="only findings the scanners disagree on")
+    parser.add_argument("--kev", action="store_true", help="only findings in CISA's KEV catalogue")
+    parser.add_argument("--decision", action="append", default=[], metavar="LEVEL",
+                        help="SSVC decision: track, track*, attend, act (repeatable)")  # fmt: skip
+    parser.add_argument(
+        "--due-within", type=int, metavar="DAYS", help="BOD 26-04 due date within DAYS (overdue included)"
+    )
+
+
+def finding_filters(svc: Any, args: argparse.Namespace, limit: int = 50, offset: int = 0) -> tuple[Any, Any]:
+    """(Filters, RiskFilters) from the flags add_finding_filters adds."""
+    from src.posture.enrich.views import risk_filters
+
+    states = svc.ALL_STATES if args.all_states else (tuple(args.state) if args.state else None)
+    filters = svc.make_filters(hosts=tuple(args.host), layers=tuple(args.layer), states=states,
+                               severities=tuple(args.severity), issue=args.issue, scanner=args.scanner,
+                               package=args.package, conflict_only=args.conflict, limit=limit, offset=offset)  # fmt: skip
+    return filters, risk_filters(args.kev, tuple(args.decision), args.due_within)
+
+
 def _cmd_findings_list(args: argparse.Namespace) -> int:
     def query(svc: Any, ctx: Any) -> dict[str, Any]:
-        states = svc.ALL_STATES if args.all_states else (tuple(args.state) if args.state else None)
-        filters = svc.make_filters(
-            hosts=tuple(args.host),
-            layers=tuple(args.layer),
-            states=states,
-            severities=tuple(args.severity),
-            issue=args.issue,
-            scanner=args.scanner,
-            package=args.package,
-            conflict_only=args.conflict,
-            limit=args.limit,
-            offset=args.offset,
-        )
-        from src.posture.enrich.views import risk_filters
-
-        wanted = risk_filters(args.kev, tuple(args.decision), args.due_within)
+        filters, wanted = finding_filters(svc, args, args.limit, args.offset)
         return svc.findings_query(ctx, filters, wanted)
 
     return _run(args, "findings", query, lambda _data: True)

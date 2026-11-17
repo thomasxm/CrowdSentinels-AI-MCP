@@ -761,6 +761,7 @@ class TestRegisterTools:
             "posture_run_cancel",
             "posture_runs",
             "posture_leads_export",
+            "posture_export",
         }
         assert {n for n, t in tools.items() if t.annotations.readOnlyHint} == {"posture_run_status", "posture_runs"}
         assert not any(t.annotations.destructiveHint for t in tools.values()), "scans never change a host"

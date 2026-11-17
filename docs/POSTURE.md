@@ -305,6 +305,41 @@ Every command takes `-o json|table|summary`.
 - `ad`: Active Directory (see below).
 - `bloodhound`: a SharpHound collection uploaded to your BloodHound CE (see below).
 
+## Exporting findings
+
+`crowdsentinel posture export -f FORMAT` hands findings to other tools and people. MCP:
+`posture_export`.
+
+| Format | What you get | For |
+|---|---|---|
+| `ecs` | one ECS JSON document per line, as Elasticsearch receives them | anything that reads ECS |
+| `csv` | one row per finding: host, issue, package, fixed-in version, KEV, EPSS, SSVC, due date, scanners | spreadsheets |
+| `ocsf` | one OCSF 1.9.0 event per line: Vulnerability Finding for CVEs and advisories, Compliance Finding for failed checks | security data lakes |
+| `html` | a self-contained report: counts by severity, state and layer, then the findings table | people |
+
+- **Selection:** the same filters as `findings list` choose the findings, for example
+  `--severity critical --kev --host web01 --due-within 30`. By default the active findings are
+  exported.
+- **Risk:** every finding carries its risk: CISA KEV, EPSS, the SSVC decision and the BOD 26-04
+  due date.
+- **Size:** one export holds at most 100,000 findings, and says so when more matched.
+- **Where it goes:** without `--file` the export goes to standard output, for pipes, with its
+  summary on standard error. With `--file` it is written there with mode 600. The MCP tool
+  always writes under `<posture home>/exports/` and returns the path, size and SHA-256, never
+  the content.
+- **Ledger:** each export is recorded with its format, count, filters and SHA-256.
+
+Package names, titles and paths come from scanned hosts, so they are treated as untrusted:
+- in the CSV, a cell a spreadsheet would run as a formula (one starting `=`, `+`, `-` or `@`)
+  gets a leading apostrophe;
+- the HTML report escapes everything, runs no script, and loads nothing.
+
+```sh
+crowdsentinel posture export -f csv --kev > kev-findings.csv
+crowdsentinel posture export -f html --severity critical --severity high --file weekly.html
+crowdsentinel posture export -f ocsf --all-states | your-lake-loader
+```
+
 ## Approver keys and the approval gate
 
 Name the people who may approve in `posture.yaml`:

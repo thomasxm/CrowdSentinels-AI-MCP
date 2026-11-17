@@ -39,7 +39,8 @@ READ_ONLY_TOOLS = {
     "posture_segments_status",  # reads posture.yaml and posture's known_hosts, connects nowhere
 }
 # posture-local state only (a token, a queued job, the ledger); the scans they start read hosts
-SCAN_TOOLS = {"posture_scan_prepare", "posture_scan_start", "posture_run_cancel", "posture_leads_export"}
+SCAN_TOOLS = {"posture_scan_prepare", "posture_scan_start", "posture_run_cancel", "posture_leads_export",
+              "posture_export"}  # writes a file under the posture home
 # operations the CLI has, queued as jobs (src/posture/operations.py); none changes a host
 OPERATION_TOOLS = {"posture_check_access", "posture_tools_install", "posture_data_refresh", "posture_sbom_rematch",
                    "posture_network_discover", "posture_findings_sync", "posture_findings_import",

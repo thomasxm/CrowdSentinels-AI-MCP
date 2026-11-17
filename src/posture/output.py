@@ -687,6 +687,12 @@ def _executor_summary(data: dict[str, Any]) -> str:
     return f"{where}: {state}" + (f"; run inventories left behind: {', '.join(left)}" if left else "")
 
 
+def _export_summary(data: dict[str, Any]) -> str:
+    more = "; more matched than one export holds: narrow the filters" if data["truncated"] else ""
+    return (f"Exported {data['findings']} finding(s) as {data['format']} to {data['destination']} "
+            f"({data['bytes']} bytes, sha256 {data['sha256'][:16]}...; filters: {data['filters']}){more}")  # fmt: skip
+
+
 def _segments_table(data: dict[str, Any]) -> str:
     rows = [(r["name"], ", ".join(r["networks"] + r["fqdn_suffixes"]), r["jump"] or "direct",
              str(r["max_parallel"] or "-"), "; ".join(r["problems"]) or "ok") for r in data["segments"]]  # fmt: skip
@@ -750,6 +756,7 @@ _RENDERERS: dict[str, dict[str, Renderer]] = {
     },
     "bundle_sign": {"table": lambda d: _key_values(tuple(d.items())), "summary": lambda d: _bundle_summary("sign", d)},
     "executor_sync": {"table": lambda d: _key_values(tuple(d.items())), "summary": lambda d: _executor_summary(d)},
+    "export": {"table": lambda d: _key_values(tuple(d.items())), "summary": _export_summary},
     "segments_status": {"table": _segments_table, "summary": _segments_summary},
     "executor_status": {"table": lambda d: _key_values(tuple(d.items())), "summary": lambda d: _executor_summary(d)},
     "bundle_verify": {

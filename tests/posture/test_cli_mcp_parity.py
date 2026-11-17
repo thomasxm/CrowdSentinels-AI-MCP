@@ -34,6 +34,7 @@ PARITY = {
     "posture_executor_sync": "executor sync",
     "posture_executor_status": "executor status",
     "posture_segments_status": "segments status",
+    "posture_export": "export",
     "posture_findings_sync": "findings sync",
     "posture_tools_list": "tools list",
     "posture_tools_install": "tools install",

@@ -118,3 +118,40 @@ def register_scan_tools(mcp: FastMCP, ctx: ServiceContext) -> None:
         from src.posture.leads import export
 
         return _guarded(lambda: export(ctx, mcp_actor()))
+
+    @mcp.tool(name="posture_export", annotations=LOCAL_STATE, tags=TAGS)
+    def posture_export(
+        format: str,
+        host: list[str] | None = None,
+        layer: list[str] | None = None,
+        state: list[str] | None = None,
+        severity: list[str] | None = None,
+        issue_id: str | None = None,
+        scanner: str | None = None,
+        package: str | None = None,
+        conflict_only: bool = False,
+        kev_only: bool = False,
+        decision: list[str] | None = None,
+        due_within_days: int | None = None,
+    ) -> dict[str, Any]:
+        """Write findings to a file under the posture home (`exports/`, mode 600) for other tools
+        or people, and return its path, size, SHA-256 and count (never the content).
+        - `format`: `ecs` (ECS JSON lines, as Elasticsearch gets them), `csv` (spreadsheets),
+          `ocsf` (OCSF 1.9.0 Vulnerability/Compliance Finding events, JSON lines), or `html` (a
+          self-contained report).
+        - Filters are those of `posture_findings_query`: default, the active findings.
+        - Every finding carries its risk (KEV, EPSS, SSVC, due date).
+        - At most 100000 findings; `truncated` says more matched.
+        - Recorded in the ledger."""
+        from src.posture.enrich.views import risk_filters
+        from src.posture.export import export
+        from src.posture.service import make_filters
+
+        def run() -> dict[str, Any]:
+            filters = make_filters(hosts=tuple(host or ()), layers=tuple(layer or ()),
+                                   states=tuple(state) if state else None, severities=tuple(severity or ()),
+                                   issue=issue_id, scanner=scanner, package=package, conflict_only=conflict_only)  # fmt: skip
+            wanted = risk_filters(kev_only, tuple(decision or ()), due_within_days)
+            return export(ctx, mcp_actor(), format, filters, wanted)[0]
+
+        return _guarded(run)
