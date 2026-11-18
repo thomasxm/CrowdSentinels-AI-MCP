@@ -158,8 +158,8 @@ def register_remediation_tools(mcp: FastMCP, ctx: ServiceContext) -> None:
         def ask() -> dict[str, Any]:
             row = commands.approval_request(ctx, plan_id, sha256, mcp_actor())
             document = commands.show(ctx, plan_id)["plan"]
-            note = ("configuration plan: the approver reviews each host's script on the controller before signing"
-                    if document.get("kind") == "config" else None)  # fmt: skip
+            note = (f"{document.get('kind')} plan: the approver reviews each host's script (it runs as root) on the "
+                    "controller before signing" if document.get("kind") in ("config", "onboard") else None)  # fmt: skip
             return {**row, "review": note}
 
         return _guarded(ask)

@@ -162,7 +162,7 @@ def _show_plan(ctx: Any, record: dict[str, Any], message: dict[str, Any]) -> lis
         more = f" ... and {len(specs) - MAX_SHOWN} more" if len(specs) > MAX_SHOWN else ""
         reboot = "; a reboot is likely" if host.get("reboot_likely") else ""
         lines.append(printable(f"  {host['name']}: {', '.join(specs[:MAX_SHOWN]) or '-'}{more}{reboot}"))
-    if document.get("kind") == "config":
+    if document.get("kind") in ("config", "onboard"):  # the signer sees exactly what will run as root
         lines.append(_scripts(document))
     return lines
 

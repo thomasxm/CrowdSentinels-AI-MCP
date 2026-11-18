@@ -79,6 +79,7 @@ def desired(config: Any) -> dict[str, Any]:
         "scan_key": "restrict " + public_key(onboarding.scan_public_key_file, "scan_public_key_file"),
         "patch_user": onboarding.patch_user,
         "patch_key": patch_options + " " + public_key(onboarding.patch_public_key_file, "patch_public_key_file"),
+        "patch_key_from": list(onboarding.patch_key_from),
         "ssh_user_ca": public_key(onboarding.ssh_user_ca_file, "ssh_user_ca_file")
         if onboarding.ssh_user_ca_file
         else None,
@@ -105,7 +106,9 @@ def facts(stdout: str) -> dict[str, Any]:
         elif len(words) == 3 and words[0] == "python" and re.fullmatch(r"\d+\.\d+", words[2]):
             found["python"].append((words[1], tuple(int(x) for x in words[2].split("."))))
         elif len(words) == 2 and words[0] == "datastream" and DATASTREAM.fullmatch(words[1]):
-            found["datastreams"].append(words[1])
+            found["datastreams"] = sorted({*found["datastreams"], words[1]})
+        elif len(words) == 2 and words[0] == "trustedusercakeys":
+            found["other_ca"] = words[1].lower() not in ("none", CA_FILE)
     return found
 
 
@@ -132,7 +135,7 @@ def changes(want: dict[str, Any], seen: dict[str, Any]) -> list[str]:
         if not state.get("present"):
             found.append(f"create account {user}")
         elif state.get("password") not in ("*",):
-            found.append(f"set account {user} to key logins only")
+            found.append(f"set account {user} to key logins only (its password, or a lock, is replaced by '*')")
     for name, content in _contents(want, seen["datastreams"]).items():
         current = (
             seen["keys"].get(name.split(":", 1)[1], "none")
@@ -162,21 +165,11 @@ visudo -c >/dev/null || {{ echo "posture: the host's sudoers does not validate; 
 account() {{  # create the account if missing; no password: key logins only ("*", never a locked "!")
   getent passwd "$1" >/dev/null || useradd --create-home --shell /bin/sh --comment "CrowdSentinel posture" "$1"
   usermod -p '*' "$1"
-  local home group
-  home=$(getent passwd "$1" | cut -d: -f6)
-  group=$(id -gn "$1")
-  install -d -m 0700 -o "$1" -g "$group" "$home/.ssh"
 }}
 
-keys() {{  # the account's authorized_keys, exactly stdin
-  local home group tmp
-  home=$(getent passwd "$1" | cut -d: -f6)
-  group=$(id -gn "$1")
-  tmp=$(mktemp "$home/.ssh/.posture.XXXXXX")
-  cat > "$tmp"
-  chown "$1:$group" "$tmp"
-  chmod 0600 "$tmp"
-  mv -f "$tmp" "$home/.ssh/authorized_keys"
+keys() {{  # the account's authorized_keys, exactly stdin, written as the account itself: nothing in its
+  # home (which it controls) is ever touched as root, so a link it planted cannot redirect a root write
+  runuser -u "$1" -- /bin/sh -c 'umask 077; mkdir -p "$HOME/.ssh" && t=$(mktemp "$HOME/.ssh/.posture.XXXXXX") && cat > "$t" && mv -f "$t" "$HOME/.ssh/authorized_keys"'
 }}
 
 sudoers() {{  # a sudoers drop-in, exactly stdin, installed only if visudo accepts it
@@ -190,17 +183,23 @@ sudoers() {{  # a sudoers drop-in, exactly stdin, installed only if visudo accep
 """
 
 SCRIPT_CA = """
-# the organisation's SSH user CA, kept only if sshd accepts its configuration
+# the organisation's SSH user CA, kept only if sshd accepts its configuration (the earlier one back otherwise)
 install -m 0644 /dev/stdin {ca_file} {ca}
+[ -f {dropin} ] && cp -p {dropin} {dropin}.posture-old
 printf 'TrustedUserCAKeys {ca_file}\\n' > {dropin}.posture-new
 chmod 0644 {dropin}.posture-new
 mv -f {dropin}.posture-new {dropin}
 if ! sshd -t; then
-  rm -f {dropin}
-  echo "posture: sshd rejected the CA configuration; removed it" >&2
+  if [ -f {dropin}.posture-old ]; then mv -f {dropin}.posture-old {dropin}; else rm -f {dropin}; fi
+  echo "posture: sshd rejected the CA configuration; the earlier one is back" >&2
   exit 4
 fi
-systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || true
+rm -f {dropin}.posture-old
+if systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || {{ [ -f /run/sshd.pid ] && kill -HUP "$(cat /run/sshd.pid)"; }}; then
+  echo "posture: sshd reloaded"
+else
+  echo "posture: sshd could not be reloaded: the CA applies when sshd next restarts"
+fi
 """
 
 
@@ -212,7 +211,7 @@ def script_for(plan_id: str, host: str, want: dict[str, Any], seen: dict[str, An
     if contents[SCAN_SUDOERS]:
         parts.append(f"\nsudoers {SCAN_SUDOERS} {_heredoc(contents[SCAN_SUDOERS])}")
     parts.append(f"\nsudoers {PATCH_SUDOERS} {_heredoc(contents[PATCH_SUDOERS])}")
-    if want["ssh_user_ca"] and seen.get("sshd_include"):
+    if want["ssh_user_ca"] and seen.get("sshd_include") and not seen.get("other_ca"):
         parts.append(SCRIPT_CA.format(ca_file=CA_FILE, ca=_heredoc(contents[CA_FILE]).rstrip("\n"), dropin=CA_DROPIN))
     parts.append('\nvisudo -c >/dev/null\necho "posture: onboarded"\n')
     return "".join(parts)
@@ -224,6 +223,14 @@ def _warnings(want: dict[str, Any], seen: dict[str, Any]) -> list[str]:
         found.append("no SCAP Security Guide content on the host: the scan account gets no OpenSCAP rule")
     if want["ssh_user_ca"] and not seen.get("sshd_include"):
         found.append("sshd does not include sshd_config.d: the SSH user CA is not configured here")
+    if want["ssh_user_ca"] and seen.get("other_ca"):
+        found.append("sshd already trusts another user CA: posture's is not added (it would override that one)")
+    if want["ssh_user_ca"] and seen.get("sshd_include") and not seen.get("other_ca"):
+        found.append("the SSH user CA lets any certificate it signs log in as the accounts its principals name")
+    if not want["patch_key_from"]:
+        found.append(
+            "the patch key may log in from anywhere: set onboarding.patch_key_from to the controller's addresses"
+        )
     if not any(version >= PYTHON_MIN for _path, version in seen["python"]):
         found.append(
             f"no Python {PYTHON_MIN[0]}.{PYTHON_MIN[1]}+ for Ansible: install one (EL 8: an AppStream python3.11)"

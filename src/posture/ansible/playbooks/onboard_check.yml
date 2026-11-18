@@ -40,6 +40,7 @@
               echo "sshd_include no"
             fi
             command -v visudo >/dev/null 2>&1 && echo "visudo yes" || echo "visudo no"
+            sshd -T 2>/dev/null | grep -i '^trustedusercakeys ' | head -1
             for p in /usr/bin/python3 /usr/libexec/platform-python; do
               [ -x "$p" ] && echo "python $p $("$p" -c 'import sys; print("%d.%d" % sys.version_info[:2])')"
             done

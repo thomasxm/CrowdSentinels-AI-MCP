@@ -28,6 +28,9 @@ def _state(store: FindingsStore, tenant: str, fingerprint: str) -> str:
 
 def verify_plan(ctx: ServiceContext, plan_id: str, actor: str) -> dict[str, Any]:
     plan, _ = plans.load(ctx.home, plan_id)
+    if plan.get("kind") == "onboard":
+        raise PostureError(f"{plan_id} prepared hosts; it fixed no finding: check them with `posture check-access` "
+                           "as the new scan account")  # fmt: skip
     outcome = applied(ctx, plan_id)
     if outcome is None:
         raise PostureError(f"plan {plan_id} has not been applied: nothing to verify")

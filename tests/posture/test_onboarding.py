@@ -158,3 +158,62 @@ def _host(name, onboard=True):
 
 def _with_onboard(selection):
     return tuple(_host(a.host.name) for a in selection.result.admitted)
+
+
+class TestReviewFixes:
+    """The first review of onboarding (2026-11-17)."""
+
+    def test_keys_are_written_as_the_account_never_as_root(self, config):
+        script = onboarding.script_for("plan-x", "h1", onboarding.desired(config), onboarding.facts(SEEN_NEW))
+        assert script.count('runuser -u "$1" --') == 1 and "chown" not in script and "install -d" not in script
+
+    def test_another_ca_is_never_overridden_and_the_patch_key_warning(self, config):
+        want = onboarding.desired(config)
+        seen = onboarding.facts(SEEN_NEW + "trustedusercakeys /etc/ssh/corp_ca.pub\n")
+        assert "TrustedUserCAKeys" not in onboarding.script_for("plan-x", "h1", want, seen)
+        assert any("another user CA" in w for w in onboarding._warnings(want, seen))
+        ours = onboarding.facts(SEEN_NEW + f"trustedusercakeys {onboarding.CA_FILE}\n")
+        assert "TrustedUserCAKeys" in onboarding.script_for("plan-x", "h1", want, ours), "our own CA is no other CA"
+        anywhere = {**want, "patch_key_from": []}
+        assert any("from anywhere" in w for w in onboarding._warnings(anywhere, seen))
+
+    def test_a_datastream_reported_twice_counts_once(self):
+        assert onboarding.facts(f"datastream {DS}\ndatastream {DS}\n")["datastreams"] == [DS]
+
+    def test_the_apply_result_needs_the_scripts_last_word(self):
+        from src.posture.remediation.apply import _onboard_result
+
+        entry = {"name": "h1", "changes": ["create account posture-scan"]}
+        ok = _onboard_result(
+            entry, {"onboard": {"rc": 0, "stdout": "posture: sshd reloaded\nposture: onboarded"}}, "ok"
+        )
+        cut = _onboard_result(entry, {"onboard": {"rc": 0, "stdout": "posture: sshd reloaded"}}, "ok")
+        failed = _onboard_result(entry, {"onboard": {"rc": 3, "stderr": "sudoers does not validate"}}, "failed")
+        assert (ok["status"], cut["status"], failed["status"]) == ("applied", "failed", "failed")
+        assert "does not validate" in failed["reasons"][0]
+
+    def test_verify_and_rollback_refuse_an_onboard_plan(self, config, monkeypatch):
+        from src.posture.errors import PostureError
+        from src.posture.remediation import plans, rollback, verify
+        from src.posture.service import ServiceContext
+
+        ctx = ServiceContext.from_env()
+        monkeypatch.setattr(
+            plans, "load", lambda home, plan_id: ({"kind": "onboard", "plan_id": plan_id, "hosts": []}, "0" * 64)
+        )
+        with pytest.raises(PostureError, match="check-access"):
+            verify.verify_plan(ctx, "plan-20261117T230000Z-0000abcd", "a")
+        with pytest.raises(PostureError, match="no automatic rollback"):
+            rollback.make_rollback(ctx, "plan-20261117T230000Z-0000abcd", "a")
+
+    def test_the_signer_is_shown_every_hosts_script(self, config, monkeypatch):
+        from src.posture import cli_approvals
+
+        document = {"kind": "onboard", "plan_id": "plan-x", "hosts": [
+            {"name": "h1", "status": "ready", "apply": ["create account posture-scan"], "script": "echo posture\n",
+             "script_sha256": "a" * 64}]}  # fmt: skip
+        monkeypatch.setattr("src.posture.remediation.plans.load", lambda home, plan_id: (document, "b" * 64))
+        from src.posture.service import ServiceContext
+
+        lines = cli_approvals._show_plan(ServiceContext.from_env(), {"subject": "plan-x"}, {"sha256": "b" * 64})
+        assert any("echo posture" in line for line in lines)
