@@ -299,6 +299,22 @@ Check the setup without connecting anywhere:
 On a jump host, give posture's key forwarding rights only, for example
 `restrict,port-forwarding ssh-ed25519 AAAA...` in its `authorized_keys`.
 
+## Sizing the controller
+
+Posture works on 10 hosts at once by default (`executor.ansible_runner.forks`). That default
+comes from measurements on a 6-core controller scanning 40 hosts. Ten was about 20% faster than
+Ansible's usual 5; 20 added about 10% more at twice the load, because above 10 the controller
+itself was the limit. Raise it on a controller with more cores.
+
+| Layer | Per host, 10 at once |
+|---|---|
+| `check-access` | 0.6 s |
+| `--layer triage` | 3.5 s |
+| `--layer integrity` | 6 s (package ownership of setuid files is looked up in one command per host) |
+
+Posture's own process stayed near 100 MB. Package scans (`os_packages`) depend mostly on the
+size of the vulnerability databases and the number of packages.
+
 ## A first run
 
 ```bash
@@ -806,6 +822,30 @@ later, or no `sshd_config.d`. A host that already matches needs nothing.
 
 Over MCP: `remediate_plan` with `layer: onboard`, then the usual approval and `remediate_apply`.
 
+## Snapshots before patching
+
+Hosts whose patching must be reversible can get an LVM snapshot first:
+
+```yaml
+remediation:
+  snapshots:
+    lvm: true
+    mount: /                         # the logical volume behind this mount is snapshotted
+    size: 10%ORIGIN                  # or an absolute size: 2G, 500M
+    for_criticality: [high, critical]
+```
+
+For each host whose `posture_criticality` is listed:
+- the apply takes the snapshot after every check has passed and before any package changes. If
+  it cannot be taken (the mount is not on LVM, the volume group has no space), the host is left
+  untouched;
+- a listed host is refused when `lvm` is off: it needs a snapshot method;
+- the apply result names the snapshot (`snapshot: vg/posture-...`, `snapshot_of`).
+
+Restoring is a person's step: `lvconvert --merge vg/posture-...`, then a reboot. Once you are
+satisfied with the change, remove the snapshot with `lvremove vg/posture-...`, because a full
+snapshot becomes invalid. Configuration plans are not snapshotted.
+
 ## Change-ticket approvals (ITSM)
 
 When the organisation approves changes in its ITSM tool, remediation plans can be approved there
@@ -865,6 +905,29 @@ MCP: `remediate_ticket` and `remediate_ticket_sync`.
 stdio by default, or streamable HTTP with bearer tokens (`crowdsentinel posture token create`, an
 administrator action). Over HTTP, the scopes and the caller come from the token. Setup can register
 it with Claude Code for you (`mcp_clients` in the answers).
+
+## Upstream MCP servers
+
+Posture can offer selected tools of other MCP servers behind its own policy gateway:
+- each upstream runs from a preset, never a command line from configuration;
+- only the tools listed under `allow` are offered (none by default), as `<upstream>_<tool>`;
+- arguments are checked before they reach the upstream (identifiers; paths only inside its
+  `artefacts/` folder);
+- output is capped and returned as untrusted data;
+- every call is recorded in the ledger.
+
+```yaml
+upstreams:
+  - name: osv
+    preset: osv                      # OSV-Scanner's MCP server
+    allow: [get_vulnerability_details, scan_vulnerable_dependencies]
+```
+
+Setup configures them from the answers file (`posture.upstreams`, the same list). Its
+`upstreams` step creates each upstream's private folder (`<home>/upstreams/<name>/artefacts`) and
+refuses an upstream whose tool was left out of `tools.bundled`. Nothing is started until a caller
+uses an allowed tool. `posture upstream list` (over MCP, `posture_doctor`'s upstreams check) shows
+each upstream, its readiness and what it offers.
 
 ## Windows and Active Directory
 

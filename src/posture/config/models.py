@@ -196,7 +196,9 @@ class EeConfig(_Strict):
 
 
 class AnsibleRunnerConfig(_Strict):
-    forks: int | None = Field(default=None, ge=1)  # None = Ansible's own default
+    # hosts worked on at once. 10 from the scale measurements (2026-11-18, 40 hosts, 6-core
+    # controller): about 20% faster than Ansible's 5, while 20 added ~10% more at twice the load
+    forks: int | None = Field(default=10, ge=1)
     ee: EeConfig = Field(default_factory=EeConfig)
     job_timeout_seconds: int = Field(default=3600, ge=30, le=86400)  # whole run
     idle_timeout_seconds: int = Field(default=600, ge=30, le=86400)  # no output for this long = hung
@@ -327,6 +329,18 @@ class OnboardingConfig(_Strict):
         return tuple(str(ipaddress.ip_network(v, strict=False)) for v in values)
 
 
+class SnapshotPolicy(_Strict):
+    """Snapshots before patching (plan §7.7, §10.3): hosts whose posture_criticality is listed get an
+    LVM snapshot of `mount`'s logical volume before any package changes; if it cannot be taken the
+    host is not patched. A listed host without a snapshot method is refused. Restore is a person's
+    step (`lvconvert --merge`, then a reboot); the result names each snapshot."""
+
+    lvm: bool = False
+    size: str = Field(default="10%ORIGIN", pattern=r"^(?:[1-9][0-9]?%ORIGIN|100%ORIGIN|[1-9][0-9]{0,5}[MG])$")
+    mount: str = Field(default="/", pattern=r"^/[A-Za-z0-9/_.-]{0,200}$")
+    for_criticality: tuple[Literal["low", "medium", "high", "critical"], ...] = ()  # opt in, e.g. [high, critical]
+
+
 class RemediationConfig(_Strict):
     """Plan -> human approval -> apply. Remediation stays off until the org sets
     `enabled` and `max_fail_percentage`."""
@@ -340,6 +354,7 @@ class RemediationConfig(_Strict):
     batch_size: int = Field(default=1, ge=1, le=1000)  # hosts changed together before the halt check
     # ordered rollout rings; hosts without a listed ring go in the last one; empty: one rollout
     rings: tuple[RingPolicy, ...] = ()
+    snapshots: SnapshotPolicy = Field(default_factory=SnapshotPolicy)
 
     @model_validator(mode="after")
     def _itsm_named(self) -> RemediationConfig:

@@ -88,7 +88,7 @@ class TestIntegrity:
         found = integrity.unowned_suid("h", {"suid": _out(suid), "owners": _owners({"/home/u/x": 1})})
         assert [f["package"]["path"] for f in found] == ["/home/u/x"]
         play = (Path(integrity.__file__).parents[1] / "ansible" / "playbooks" / "collect_integrity.yml").read_text()
-        assert "select('match', '^/')" in play and "'-S', '--', item" in play and "'-qf', '--', item" in play
+        assert "select('match', '^/')" in play and 'dpkg-query -S -- "$p"' in play and 'rpm -qf -- "$p"' in play
 
     def test_no_owner_answer_means_no_claim(self):
         assert integrity.unowned_suid("h", {"suid": _out(DEBIAN_SUID)}) == [], "owners not collected: not judged"
@@ -355,3 +355,49 @@ class TestOrchestrator:
         monkeypatch.setattr(layer, "_recorded_run", lambda *a, **k: (outcome, None))
         _, warning, rows, ingested = layer.scan_integrity(ServiceContext.from_env(), None, self._hosts(), "tester")
         assert "outside the selection" in warning and ingested == {} and [r["host"] for r in rows] == ["down"]
+
+
+class TestBatchedOwners:
+    """One host-side loop answers every path's ownership (scale run 2026-11-18: one Ansible round
+    trip per SUID path made integrity the slowest layer); each path is still looked up on its own."""
+
+    def _loop(self, outputs_lines: str, rc: int = 0) -> dict:
+        return {"stdout": outputs_lines, "rc": rc, "failed": False, "truncated": False}
+
+    def test_each_path_has_its_own_answer_and_diversions_are_not_owned(self):
+        suid = "/usr/bin/su\n/usr/local/bin/backdoor\n/usr/bin/diverted\n"
+        owners = self._loop("0\t0\t/usr/bin/su\n1\t0\t/usr/local/bin/backdoor\n0\t1\t/usr/bin/diverted\n")
+        found = integrity.unowned_suid("h", {"suid": _out(suid), "owners": owners})
+        assert sorted(f["package"]["path"] for f in found) == ["/usr/bin/diverted", "/usr/local/bin/backdoor"]
+        assert integrity._owners_complete({"suid": _out(suid), "owners": owners}) is None
+
+    def test_a_path_without_an_answer_or_a_cut_loop_is_incomplete(self):
+        suid = "/usr/bin/su\n/usr/bin/passwd\n"
+        missing = {"suid": _out(suid), "owners": self._loop("0\t0\t/usr/bin/su\n")}
+        assert integrity._owners_complete(missing) == "a path was not looked up"
+        cut = {"suid": _out(suid), "owners": {**self._loop("0\t0\t/usr/bin/su\n"), "rc": -9}}
+        assert integrity._owners_complete(cut) == "the lookups did not finish"
+        odd = {"suid": _out(suid), "owners": self._loop("2\t0\t/usr/bin/su\n0\t0\t/usr/bin/passwd\n")}
+        assert integrity._owners_complete(odd) == "a lookup did not finish"
+
+    def test_the_host_side_loop_against_a_real_package_database(self, tmp_path):
+        import shutil
+        import subprocess
+
+        import yaml
+
+        if not shutil.which("dpkg-query"):
+            pytest.skip("needs dpkg-query")
+        play = yaml.safe_load(
+            (Path(integrity.__file__).parents[1] / "ansible" / "playbooks" / "collect_integrity.yml").read_text()
+        )
+        task = next(t for t in play[0]["tasks"] if t["name"] == "collect: owners")
+        odd = tmp_path / "a b"
+        odd.write_text("x")
+        out = subprocess.run(["/bin/sh", "-c", task["vars"]["script"], "posture-owners", "dpkg", "/usr/bin/dpkg",
+                              str(odd), "--version"], capture_output=True, text=True, check=True).stdout  # fmt: skip
+        lines = [line.split("\t", 2) for line in out.splitlines()]
+        assert lines[0] == ["0", "0", "/usr/bin/dpkg"] and lines[1][0] == "1" and lines[1][2] == str(odd)
+        assert lines[2][2] == "--version" and lines[2][0] != "0", (
+            "a path that looks like an option is looked up as a path"
+        )

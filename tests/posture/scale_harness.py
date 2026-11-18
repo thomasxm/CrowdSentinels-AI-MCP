@@ -36,6 +36,7 @@ COMMANDS = {
     "check_access": ["check-access", "all"],
     "integrity": ["scan", "all", "--layer", "integrity"],
     "os_packages": ["scan", "all", "--layer", "os_packages"],
+    "triage": ["scan", "all", "--layer", "triage"],
 }
 
 
