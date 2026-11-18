@@ -137,6 +137,8 @@ class PostureAnswers(_Strict):
     ee: EeAnswers = Field(default_factory=EeAnswers)
     schedule: ScheduleAnswers = Field(default_factory=ScheduleAnswers)
     mcp_clients: tuple[Literal["claude-code", "claude-desktop", "none"], ...] | None = None
+    # upstream MCP servers behind posture's gateway: [{name, preset, allow: [tools]}] (posture.yaml `upstreams`)
+    upstreams: tuple[dict[str, Any], ...] | None = None
 
 
 class NetworkAnswers(_Strict):
@@ -218,6 +220,8 @@ def _overrides(answers: Answers, base: Path) -> tuple[tuple[tuple[str, ...], Any
         wanted.append((("inventory", "sources"), tuple(str(_path(s, base)) for s in posture.inventory_sources)))
     if posture.remediation_enabled is not None:
         wanted.append((("remediation", "enabled"), posture.remediation_enabled))
+    if posture.upstreams is not None:
+        wanted.append((("upstreams",), [dict(u) for u in posture.upstreams]))  # checked as posture.yaml is
     if posture.tools.mirror is not None:
         wanted.append((("tool_store", "mirror"), posture.tools.mirror))
     if answers.network.ca_bundle is not None:

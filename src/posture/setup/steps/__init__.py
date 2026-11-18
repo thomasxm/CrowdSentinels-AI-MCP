@@ -1,6 +1,6 @@
 """The setup step catalogue, in run order.
 
-Not here yet: upstreams (P5). `store` installs
+`upstreams` prepares the upstream MCP servers the answers name. `store` installs
 what the Elasticsearch findings sink needs (src/posture/store), `ee_image` the execution
 environment (src/posture/ee.py), `service` the HTTP unit, and `generation` records what a run
 converged to and holds the rollback pin. UNINSTALL_STEPS undo what setup created.
@@ -32,6 +32,7 @@ from src.posture.setup.steps.system_access import (
 from src.posture.setup.steps.system_mode import ServiceAccountStep, SystemPreflight, SystemVenvStep
 from src.posture.setup.steps.system_service import RemoveSystemUnitStep, SystemServiceStep
 from src.posture.setup.steps.timers import RemoveSystemTimersStep, RemoveTimersStep, SystemTimersStep, TimersStep
+from src.posture.setup.steps.upstreams import UpstreamsStep
 
 STEPS: tuple[Step, ...] = (
     Preflight(),
@@ -43,6 +44,7 @@ STEPS: tuple[Step, ...] = (
     CollectionsStep(),
     EeImageStep(),
     ToolStoreStep(),
+    UpstreamsStep(),
     DataStep(),
     StoreStep(),
     SecretsStep(),
