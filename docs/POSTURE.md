@@ -925,11 +925,46 @@ upstreams:
   - name: osv
     preset: osv                      # OSV-Scanner's MCP server
     allow: [get_vulnerability_details, scan_vulnerable_dependencies]
+  - name: trivy
+    preset: trivy                    # Aqua's Trivy MCP server
+    allow: [scan_filesystem]
 ```
+
+Presets:
+
+| Preset | Tools posture can offer | What they do |
+|---|---|---|
+| `osv` | `get_vulnerability_details`, `scan_vulnerable_dependencies` | asks osv.dev about one identifier; vulnerable dependencies in lockfiles under `artefacts/` |
+| `trivy` | `scan_filesystem` | Trivy findings (vulnerabilities, misconfigurations, secrets, licences) for a folder or file under `artefacts/` |
+
+A preset offers only its own tools: `allow` naming another preset's tool is a configuration error.
+
+The `trivy` preset runs offline:
+- it runs posture's own pinned Trivy (the `trivy` tool) through the Trivy MCP server (`trivy-mcp`,
+  pinned to the digests GitHub records for the release). Both binaries come from posture's tool
+  store, and both are hash-checked;
+- it reads a private copy of posture's verified vulnerability database at
+  `<home>/upstreams/<name>/cache`, and never updates anything (no database, check or version
+  downloads; it works with no network). The copy is refreshed when posture's database changes
+  (`posture data refresh`). It needs as much disk space as posture's own database, about 1.7 GB;
+- the scan and its findings are read in one session, because the server keeps findings in memory.
+  Only the batch, the counts and the findings are returned. The server's notes for language models
+  are dropped. A reply too large for one call says `complete: false`: narrow the scanners or
+  severities;
+- `scan_image` and `scan_repository` are never offered: they pull from registries and from arbitrary
+  git URLs. Nor is the Aqua Platform mode.
+
+```
+crowdsentinel posture upstream scan-fs app --scanners vuln,misconfig,secret --severity CRITICAL,HIGH -o table
+```
+
+MCP: `trivy_scan_filesystem(target, scanners, severities, fixed_only)`. Secrets are reported by
+rule and file, never with the secret's value.
 
 Setup configures them from the answers file (`posture.upstreams`, the same list). Its
 `upstreams` step creates each upstream's private folder (`<home>/upstreams/<name>/artefacts`) and
-refuses an upstream whose tool was left out of `tools.bundled`. Nothing is started until a caller
+refuses an upstream whose tools were left out of `tools.bundled` (for `trivy`: `trivy-mcp` and
+`trivy`). Nothing is started until a caller
 uses an allowed tool. `posture upstream list` (over MCP, `posture_doctor`'s upstreams check) shows
 each upstream, its readiness and what it offers.
 

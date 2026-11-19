@@ -36,10 +36,13 @@ class UpstreamsStep(Step):
 
         changes = []
         for upstream in planned_config(ctx).upstreams:
-            tool = PRESETS[upstream.preset].tool_id
+            preset = PRESETS[upstream.preset]
             bundled = ctx.settings.bundled_tools
-            if bundled != "all" and tool not in bundled:
-                raise StepError(f"upstream {upstream.name} ({upstream.preset}) runs {tool}: add it to tools.bundled")
+            for tool in (preset.tool_id, *preset.helpers):
+                if bundled != "all" and tool not in bundled:
+                    raise StepError(
+                        f"upstream {upstream.name} ({upstream.preset}) runs {tool}: add it to tools.bundled"
+                    )
         for path in self._dirs(ctx):
             try:
                 info = os.lstat(path)

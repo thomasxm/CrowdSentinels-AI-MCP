@@ -906,8 +906,9 @@ def render(kind: str, data: dict[str, Any], fmt: str) -> str:
                 for u in data["upstreams"]]  # fmt: skip
         return _table(("UPSTREAM", "PRESET", "READY", "ALLOWED"), rows) if rows else "No upstreams configured."
     if kind == "upstream_call":
-        note = " (truncated)" if data["truncated"] else ""
-        return f"{data['upstream']}.{data['tool']}{note}, upstream data (untrusted):\n{data['untrusted']}"
+        from src.posture.output_upstreams import render_call
+
+        return render_call(data, fmt, _table)
     if kind.startswith("bloodhound_"):
         from src.posture.output_bloodhound import RENDERERS as BLOODHOUND
 

@@ -14,7 +14,7 @@ def register(commands: Any, output_parent: argparse.ArgumentParser) -> None:
 
     upstream = commands.add_parser("upstream", help="Allowlisted tools of upstream servers (OSV-Scanner, ...)")
     upstream.set_defaults(func=_print_help(upstream))
-    sub = upstream.add_subparsers(dest="upstream_command", metavar="{list,vuln,scan}")
+    sub = upstream.add_subparsers(dest="upstream_command", metavar="{list,vuln,scan,scan-fs}")
     listing = sub.add_parser("list", parents=[output_parent], help="Configured upstreams and what each allows")
     listing.set_defaults(func=_cmd_list)
     vuln = sub.add_parser("vuln", parents=[output_parent], help="One vulnerability record (CVE, GHSA or OSV id)")
@@ -26,6 +26,13 @@ def register(commands: Any, output_parent: argparse.ArgumentParser) -> None:
     scan.add_argument("--recursive", action="store_true")
     scan.add_argument("--upstream", default="osv")
     scan.set_defaults(func=_cmd_scan)
+    scan_fs = sub.add_parser("scan-fs", parents=[output_parent], help="Trivy findings for staged artefacts (offline)")
+    scan_fs.add_argument("target", help="a directory or file under <home>/upstreams/<name>/artefacts/")
+    scan_fs.add_argument("--scanners", default="vuln", help="comma-separated: vuln, misconfig, secret, license")
+    scan_fs.add_argument("--severity", default="", help="comma-separated: CRITICAL, HIGH, MEDIUM, LOW, UNKNOWN")
+    scan_fs.add_argument("--fixed-only", action="store_true", help="only vulnerabilities with a fixed version")
+    scan_fs.add_argument("--upstream", default="trivy", help="the upstream's name in posture.yaml (default trivy)")
+    scan_fs.set_defaults(func=_cmd_scan_fs)
 
 
 def _cmd_list(args: argparse.Namespace) -> int:
@@ -56,5 +63,21 @@ def _cmd_scan(args: argparse.Namespace) -> int:
         checked = {"paths": upstreams.check_paths(ctx, args.upstream, args.paths), "recursive": args.recursive,
                    "ignore_glob_patterns": []}  # fmt: skip
         return upstreams.call(ctx, args.upstream, "scan_vulnerable_dependencies", checked, actor)
+
+    return _run(args, "upstream_call", action, lambda data: not data["truncated"])
+
+
+def _cmd_scan_fs(args: argparse.Namespace) -> int:
+    from src.posture import upstreams
+    from src.posture.cli import _actor, _run
+
+    actor = _actor()
+
+    def action(_svc: Any, ctx: Any) -> dict[str, Any]:
+        listed = lambda text: [part.strip() for part in text.split(",") if part.strip()] or None  # noqa: E731
+        checked = upstreams.check_scan_filesystem(
+            ctx, args.upstream, args.target, listed(args.scanners), listed(args.severity), args.fixed_only
+        )
+        return upstreams.call(ctx, args.upstream, "scan_filesystem", checked, actor)
 
     return _run(args, "upstream_call", action, lambda data: not data["truncated"])

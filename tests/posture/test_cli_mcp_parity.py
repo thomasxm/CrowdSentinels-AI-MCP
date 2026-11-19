@@ -88,6 +88,7 @@ PARITY = {
     "remediate_rollback": "remediate rollback",
     "osv_get_vulnerability_details": "upstream vuln",
     "osv_scan_vulnerable_dependencies": "upstream scan",
+    "trivy_scan_filesystem": "upstream scan-fs",
 }
 # CLI commands with no MCP tool of their own, and why
 CLI_ONLY = {
@@ -143,7 +144,8 @@ def test_every_mcp_tool_has_its_cli_command_and_every_cli_command_its_tool(confi
     document = yaml.safe_load(config_file.read_text())
     document["remediation"] = {"enabled": True, "max_fail_percentage": 0}  # every optional tool group on
     document["upstreams"] = [{"name": "osv", "preset": "osv",
-                              "allow": ["get_vulnerability_details", "scan_vulnerable_dependencies"]}]  # fmt: skip
+                              "allow": ["get_vulnerability_details", "scan_vulnerable_dependencies"]},
+                             {"name": "trivy", "preset": "trivy", "allow": ["scan_filesystem"]}]  # fmt: skip
     config_file.write_text(yaml.safe_dump(document))
     tools, commands = _mcp_tools(), _cli_commands()
     assert sorted(tools - set(PARITY)) == [], "MCP tools without a CLI command"

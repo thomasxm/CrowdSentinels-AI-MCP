@@ -94,6 +94,25 @@ tools:
         url: https://github.com/google/osv-scanner/releases/download/v2.7.1/osv-scanner_linux_arm64
         sha256: 983d22fbad9724514e3fcc6acc83b5fa64c5ffa6b0d9f510028f22c1b223ff81
         format: binary
+  trivy-mcp:
+    version: 0.0.20
+    license: Apache-2.0
+    distribution: bundled
+    binary: trivy-mcp
+    provenance:
+      checksums_url: https://api.github.com/repos/aquasecurity/trivy-mcp/releases/tags/v0.0.20
+      signature_bundle_url: null
+    artifacts:
+      linux-x86_64:
+        url: https://github.com/aquasecurity/trivy-mcp/releases/download/v0.0.20/trivy-mcp-linux-amd64.tar.gz
+        sha256: 5168a3da88af9f39b12096e2686416f09f306b7320559b757fe5fca0d5d8e468
+        format: tar.gz
+        member: trivy-mcp
+      linux-aarch64:
+        url: https://github.com/aquasecurity/trivy-mcp/releases/download/v0.0.20/trivy-mcp-linux-arm64.tar.gz
+        sha256: 9a1e548f071eebad6404fbf9bec867bd2be3f378234cd9fbbaac563b99d31a58
+        format: tar.gz
+        member: trivy-mcp
 collections:
   ansible.windows:
     version: 3.9.2

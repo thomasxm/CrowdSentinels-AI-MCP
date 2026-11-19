@@ -15,9 +15,17 @@ the upstream through a short-lived MCP client:
    arguments themselves are not logged. Arguments the policy refuses never leave the MCP tool
    (the caller gets the refusal).
 
-Presets so far: `osv` (OSV-Scanner `experimental-mcp`): get_vulnerability_details (asks osv.dev
-about one identifier), scan_vulnerable_dependencies (lockfiles under artefacts/ only).
-`ignore_vulnerability` is never offered (advice for writing scanner config, nothing to gate).
+Presets so far:
+- `osv` (OSV-Scanner `experimental-mcp`): get_vulnerability_details (asks osv.dev about one
+  identifier), scan_vulnerable_dependencies (lockfiles under artefacts/ only).
+  `ignore_vulnerability` is never offered (advice for writing scanner config, nothing to gate).
+- `trivy` (Aqua's Trivy MCP server, running posture's own pinned Trivy): scan_filesystem (a path
+  under artefacts/; vulnerabilities, misconfigurations, secrets, licences). Offline: it reads a
+  private copy of posture's verified vulnerability database and never updates anything; scan
+  and findings are read in one session (the server keeps findings in memory) and only the
+  findings are returned (the server's instructions for models are dropped). scan_image and
+  scan_repository are never offered (they pull from registries and arbitrary git URLs), nor
+  the Aqua Platform mode.
 """
 
 from __future__ import annotations
@@ -52,13 +60,33 @@ class UpstreamError(PostureError):
 @dataclass(frozen=True)
 class Preset:
     tool_id: str  # the tool store binary
-    args: tuple[str, ...]
+    args: tuple[str, ...]  # `{<tool id>}`: the path of a helper binary
     tools: tuple[str, ...]  # what posture can offer from this upstream
+    helpers: tuple[str, ...] = ()  # more tool store binaries the upstream runs
+    env: tuple[tuple[str, str], ...] = ()  # `{workdir}`, `{scratch}` filled in
+    data: str | None = None  # posture's scanner data the upstream reads (a private copy)
 
 
+TRIVY_ENV = (
+    ("TRIVY_CACHE_DIR", "{workdir}/cache"),
+    ("TRIVY_SKIP_DB_UPDATE", "true"),
+    ("TRIVY_SKIP_JAVA_DB_UPDATE", "true"),
+    ("TRIVY_SKIP_CHECK_UPDATE", "true"),
+    ("TRIVY_SKIP_VERSION_CHECK", "true"),
+    ("TRIVY_DISABLE_TELEMETRY", "true"),
+    ("TRIVY_OFFLINE_SCAN", "true"),
+    ("TRIVY_NO_PROGRESS", "true"),
+    ("TMPDIR", "{scratch}"),
+)
 PRESETS = {
-    "osv": Preset("osv-scanner", ("experimental-mcp",), ("get_vulnerability_details", "scan_vulnerable_dependencies"))
-}
+    "osv": Preset("osv-scanner", ("experimental-mcp",), ("get_vulnerability_details", "scan_vulnerable_dependencies")),
+    "trivy": Preset("trivy-mcp", ("--transport", "stdio", "--trivy-binary", "{trivy}"), ("scan_filesystem",),
+                    helpers=("trivy",), env=TRIVY_ENV, data="trivy"),
+}  # fmt: skip
+TRIVY_SCANNERS = ("vuln", "misconfig", "secret", "license")
+TRIVY_SEVERITIES = ("CRITICAL", "HIGH", "MEDIUM", "LOW", "UNKNOWN")  # highest first
+FINDINGS_PAGE = 200  # the Trivy MCP server's largest page
+MAX_PAGES = 500
 
 
 def upstream_dir(ctx: ServiceContext, name: str) -> Path:
@@ -74,6 +102,26 @@ def check_vuln_id(value: str) -> str:
     if len(text) > 80 or not _VULN_ID.fullmatch(text):
         raise UpstreamError("vuln_id: a CVE, GHSA or OSV identifier (e.g. CVE-2024-3094)")
     return text
+
+
+def check_scan_filesystem(
+    ctx: ServiceContext,
+    name: str,
+    target: str,
+    scanners: list[str] | None,
+    severities: list[str] | None,
+    fixed_only: bool,
+) -> dict[str, Any]:
+    """The arguments posture sends to Trivy's scan_filesystem: one path under artefacts/, known
+    scanners and severities only, JSON output; nothing else is the caller's to set."""
+    chosen = list(dict.fromkeys(scanners or ["vuln"]))
+    if not chosen or any(s not in TRIVY_SCANNERS for s in chosen):
+        raise UpstreamError(f"scanners: one or more of {', '.join(TRIVY_SCANNERS)}")
+    levels = list(dict.fromkeys(str(s).upper() for s in (severities or TRIVY_SEVERITIES)))
+    if not levels or any(s not in TRIVY_SEVERITIES for s in levels):
+        raise UpstreamError(f"severities: one or more of {', '.join(TRIVY_SEVERITIES)}")
+    return {"target": check_paths(ctx, name, [target])[0], "targetType": "filesystem", "scanType": chosen,
+            "severities": levels, "outputFormat": "json", "fixedOnly": bool(fixed_only)}  # fmt: skip
 
 
 def check_paths(ctx: ServiceContext, name: str, paths: list[str]) -> list[str]:
@@ -102,6 +150,43 @@ def _installed(ctx: ServiceContext, tool_id: str) -> bool:
     return _store(ctx).binary(tool_id) is not None
 
 
+def _launch(
+    ctx: ServiceContext, preset: Preset, workdir: Path, scratch: Path
+) -> tuple[str, tuple[str, ...], dict[str, str]]:
+    """The command, arguments and extra environment of one upstream run: verified copies of the
+    preset's binaries in the call's scratch directory, and its data copied in."""
+    command = _materialize(ctx, preset.tool_id, scratch)
+    paths = {}
+    for helper in preset.helpers:
+        target = scratch / helper
+        target.mkdir(mode=0o700)
+        paths[helper] = _materialize(ctx, helper, target)
+    fill = {"workdir": str(workdir), "scratch": str(scratch), **paths}
+    if preset.data == "trivy":
+        _trivy_data(ctx, workdir)
+    return command, tuple(a.format(**fill) for a in preset.args), {k: v.format(**fill) for k, v in preset.env}
+
+
+def _trivy_data(ctx: ServiceContext, workdir: Path) -> None:
+    """A private copy of posture's verified Trivy database for the upstream (it must not write to
+    posture's own); copied again only when posture's changes."""
+    import shutil
+
+    from src.posture.data.vulndb import tool_env
+
+    source = Path(tool_env(ctx.home, "trivy")["TRIVY_CACHE_DIR"]) / "db"
+    if not (source / "trivy.db").is_file() or not (source / "metadata.json").is_file():
+        raise UpstreamError("posture has no Trivy database yet (`posture data refresh`)")
+    target = ensure_private_dir(ensure_private_dir(workdir / "cache") / "db")
+    current = target / "metadata.json"
+    if current.is_file() and current.read_bytes() == (source / "metadata.json").read_bytes():
+        return
+    for name in ("trivy.db", "metadata.json"):  # metadata last: a torn copy is copied again
+        temporary = target / f".{name}.tmp"
+        shutil.copyfile(source / name, temporary)
+        os.replace(temporary, target / name)
+
+
 def _materialize(ctx: ServiceContext, tool_id: str, destination: Path) -> str:
     """A verified copy of the upstream's binary to run (the tool store's rule: never the slot)."""
     if not _installed(ctx, tool_id):
@@ -109,15 +194,52 @@ def _materialize(ctx: ServiceContext, tool_id: str, destination: Path) -> str:
     return str(_store(ctx).materialize(tool_id, destination))
 
 
-async def _call(command: str, args: tuple[str, ...], cwd: Path, tool: str, arguments: dict[str, Any]) -> str:
+def _text(result: Any) -> str:
+    return "\n".join(getattr(part, "text", "") for part in result)
+
+
+async def _call(
+    command: str, args: tuple[str, ...], cwd: Path, tool: str, arguments: dict[str, Any], extra: dict[str, str]
+) -> str:
     from fastmcp import Client
     from fastmcp.client.transports import StdioTransport
 
-    env = {"PATH": "/usr/bin:/bin", "HOME": str(cwd), "LANG": "C.UTF-8"}  # nothing from posture's own environment
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(cwd), "LANG": "C.UTF-8", **extra}  # nothing from posture's own
     transport = StdioTransport(command=command, args=list(args), env=env, cwd=str(cwd))
     async with Client(transport) as client:
-        result = await client.call_tool(tool, arguments)
-    return "\n".join(getattr(part, "text", "") for part in result)
+        text = _text(await client.call_tool(tool, arguments))
+        if tool == "scan_filesystem":
+            return await _trivy_findings(client, text, arguments)
+    return text
+
+
+async def _trivy_findings(client: Any, scanned: str, arguments: dict[str, Any]) -> str:
+    """The scan's findings, read in the same session (the server keeps them in memory), without
+    the server's notes for models: batch, counts and findings only."""
+    scan = json.loads(scanned)
+    batch = str(scan["batch_id"])
+    lowest = [s for s in TRIVY_SEVERITIES if s in arguments["severities"]][-1]
+    request = {"batchID": batch, "minSeverity": lowest, "categories": arguments["scanType"], "limit": FINDINGS_PAGE}
+    found, used, token, complete = [], 0, "", False
+    budget = MAX_OUTPUT_CHARS - 4096  # the reply stays whole JSON under the output cap
+    for _page in range(MAX_PAGES):
+        arguments_page = {**request, **({"token": token} if token else {})}
+        page = json.loads(_text(await client.call_tool("findings_list", arguments_page)))
+        for item in page.get("findings") or []:
+            size = len(json.dumps(item, sort_keys=True)) + 2
+            if used + size > budget:
+                break
+            found.append(item)
+            used += size
+        else:
+            token = str(page.get("next_token") or "")
+            if not token:
+                complete = True
+                break
+            continue
+        break
+    reply = {"batch_id": batch, "counts": scan.get("counts") or {}, "findings": found, "complete": complete}
+    return json.dumps(reply, sort_keys=True)
 
 
 def call(ctx: ServiceContext, name: str, tool: str, arguments: dict[str, Any], actor: str) -> dict[str, Any]:
@@ -141,8 +263,8 @@ async def acall(ctx: ServiceContext, name: str, tool: str, arguments: dict[str, 
     try:
         workdir = upstream_dir(ctx, name)
         with tempfile.TemporaryDirectory(prefix="bin-", dir=workdir) as scratch:
-            command = _materialize(ctx, preset.tool_id, Path(scratch))
-            text = await asyncio.wait_for(_call(command, preset.args, workdir, tool, arguments), CALL_TIMEOUT)
+            command, args, extra = _launch(ctx, preset, workdir, Path(scratch))
+            text = await asyncio.wait_for(_call(command, args, workdir, tool, arguments, extra), CALL_TIMEOUT)
     except UpstreamError:
         outcome = "refused"
         raise
@@ -164,7 +286,7 @@ def status(ctx: ServiceContext) -> list[dict[str, Any]]:
     rows = []
     for upstream in load_posture_config(ctx.home).config.upstreams:
         preset = PRESETS[upstream.preset]
-        ready = _installed(ctx, preset.tool_id)
+        ready = all(_installed(ctx, tool_id) for tool_id in (preset.tool_id, *preset.helpers))
         rows.append({"name": upstream.name, "preset": upstream.preset, "ready": ready, "mode": "read-only",
                      "allowed": list(upstream.allow), "not_offered": [t for t in preset.tools if t not in upstream.allow]})  # fmt: skip
     return rows

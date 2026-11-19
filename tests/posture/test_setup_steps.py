@@ -604,6 +604,18 @@ class TestUpstreams:
                            only=_only("config", "tool_store", "upstreams"))  # fmt: skip
         assert "add it to tools.bundled" in _step(report, "upstreams")["detail"] and report["exit_code"] == EXIT_FAILED
 
+    def test_trivy_needs_both_of_its_binaries_bundled(self, env, mirror, monkeypatch):  # noqa: F811
+        from dataclasses import replace
+
+        from src.posture import upstreams
+
+        # the test mirror serves scanner-a: it stands in for trivy-mcp, and the helper is left out
+        monkeypatch.setitem(upstreams.PRESETS, "trivy", replace(upstreams.PRESETS["trivy"], tool_id="scanner-a"))
+        up = [{"name": "trivy", "preset": "trivy", "allow": ["scan_filesystem"]}]
+        report = run_setup(env.ctx(upstreams=up, tools={"mirror": mirror.url, "bundled": ["scanner-a"]}), STEPS,
+                           only=_only("config", "tool_store", "upstreams"))  # fmt: skip
+        assert "runs trivy: add it to tools.bundled" in _step(report, "upstreams")["detail"]
+
     def test_without_upstreams_the_step_is_skipped_and_bad_ones_never_reach_posture_yaml(self, env):
         report = run_setup(env.ctx(), STEPS, only=_only("config", "tool_store", "upstreams"))
         assert _step(report, "upstreams")["status"] == "skipped"

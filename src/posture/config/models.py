@@ -593,13 +593,23 @@ class NetworkConfig(_Strict):
         return values
 
 
+_UPSTREAM_TOOLS = {"osv": ("get_vulnerability_details", "scan_vulnerable_dependencies"), "trivy": ("scan_filesystem",)}
+
+
 class UpstreamConfig(_Strict):
     """An upstream MCP server behind posture's gateway (src/posture/upstreams.py): a preset only,
     and only the tools listed in `allow` are offered (default: none)."""
 
     name: Annotated[str, Field(pattern=r"^[a-z][a-z0-9]{0,15}$")]
-    preset: Literal["osv"]
-    allow: tuple[Literal["get_vulnerability_details", "scan_vulnerable_dependencies"], ...] = ()
+    preset: Literal["osv", "trivy"]
+    allow: tuple[Literal["get_vulnerability_details", "scan_vulnerable_dependencies", "scan_filesystem"], ...] = ()
+
+    @model_validator(mode="after")
+    def _offered(self) -> UpstreamConfig:
+        offered = _UPSTREAM_TOOLS[self.preset]
+        if extra := [tool for tool in self.allow if tool not in offered]:
+            raise ValueError(f"preset {self.preset} does not offer {', '.join(extra)} (it offers {', '.join(offered)})")
+        return self
 
 
 class BenchmarkConfig(_Strict):
