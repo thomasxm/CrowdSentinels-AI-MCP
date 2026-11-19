@@ -56,7 +56,6 @@ RUNNERS = {
     "command",
     "time",
     "flock",
-    "su",
 }
 FETCH = r"\b(?:curl|wget|fetch|lwp-download|GET)\b"
 FETCH_RUN = re.compile(
@@ -300,7 +299,7 @@ def _tokens(command: str) -> list[str]:
 
 _RUNNER_ARGS = {"sudo": {"-u", "-g", "-C", "-h", "-p", "-r", "-t", "-U", "-D", "-R", "-T"},
                 "nice": {"-n"}, "ionice": {"-c", "-n", "-p"}, "timeout": {"-k", "-s"}, "xargs": {"-I", "-n", "-P", "-d", "-a"},
-                "env": {"-u", "-C", "-S"}, "stdbuf": {"-i", "-o", "-e"}}  # fmt: skip
+                "env": {"-u", "-C", "-S"}, "stdbuf": {"-i", "-o", "-e"}, "flock": {"-w", "-E"}}  # fmt: skip
 
 
 SHELL_WORDS = {"if", "then", "else", "elif", "fi", "do", "done", "while", "until", "for", "!", "{", "}", "time"}
@@ -330,18 +329,24 @@ def _program(words: list[str]) -> list[str]:
     return []
 
 
-def _inner(words: list[str]) -> list[str]:
-    """Command strings a command runs: `sh -c S`, `su ... -c S`, `eval S...`, and `$(S)` / backticks."""
+def _inner(raw: list[str]) -> list[str]:
+    """Command strings a command runs: `$(S)` / backticks anywhere; `flock ... -c S`; and, after
+    the launchers (`sudo`, `nohup`, `env A=1`, ...), `sh -c S`, `su ... -c S`, `eval S...`."""
     found = []
-    if words and words[0].rsplit("/", 1)[-1] == "eval":
-        found.append(" ".join(words[1:]))
-    if "-c" in words[1:] and (
-        INTERPRETERS.fullmatch(words[0].rsplit("/", 1)[-1]) or words[0].rsplit("/", 1)[-1] == "su"
-    ):
-        rest = words[words.index("-c") + 1 :]
-        found += rest[:1]
-    for word in words:
+    for word in raw:
         found += [a or b for a, b in re.findall(r"\$\(([^()]*)\)|`([^`]*)`", word)]
+    if any(w.rsplit("/", 1)[-1] in ("flock", "su") for w in raw):  # their -c may come anywhere
+        for i, word in enumerate(raw):
+            if word in ("-c", "--command") and i + 1 < len(raw):
+                found.append(raw[i + 1])
+            elif word.startswith("--command="):
+                found.append(word.split("=", 1)[1])
+    words = _program(raw)
+    name = words[0].rsplit("/", 1)[-1] if words else ""
+    if name == "eval":
+        found.append(" ".join(words[1:]))
+    if "-c" in words[1:] and INTERPRETERS.fullmatch(name):
+        found += words[words.index("-c") + 1 :][:1]
     return found
 
 
@@ -369,6 +374,10 @@ def _runs_from_temp(command: str, depth: int = 0) -> bool:
             continue
         if _in_temp(program) or (in_temp_dir and program.startswith("./")):
             return True
+        if name == "su" and "-c" not in words[1:] and not any(w.startswith("--command") for w in words):
+            args = args[1:]  # su USER SCRIPT: the user's shell runs the script
+            if args and _in_temp(args[0]):
+                return True
         if (INTERPRETERS.fullmatch(name) or program in (".", "source")) and "-c" not in words[1:]:
             if args and (_in_temp(args[0]) or (in_temp_dir and not args[0].startswith("/"))):
                 return True

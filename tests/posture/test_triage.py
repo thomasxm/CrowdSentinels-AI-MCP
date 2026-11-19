@@ -352,6 +352,9 @@ class TestThirdReview:
     @pytest.mark.parametrize("line", [
         "if true; then /tmp/x; fi", "while true; do /tmp/x; done", "{ /tmp/x; }", "echo `/tmp/x`", "eval /tmp/x",
         "! /tmp/x", "su root -c /tmp/x", "flock -n /var/lock/l /tmp/x", "echo $(/dev/shm/y)",
+        "sudo sh -c '/tmp/x'", "nohup sh -c '/tmp/x'", "env A=1 bash -c '/tmp/x'", "flock -n /var/lock/l -c /tmp/x",
+        "/usr/bin/flock /var/lock/l --command /tmp/x", "flock -w 10 /var/lock/l /tmp/x", "sudo -u x eval /tmp/x",
+        "su - root -c /tmp/x", "su -c /tmp/x root", "su root /tmp/x", "su --command=/tmp/x root",
     ])  # fmt: skip
     def test_shell_blocks_eval_su_flock_and_substitutions(self, line):
         assert triage.cron("h", [("/etc/cron.daily/x", "0", "755", [line])]), line
@@ -363,3 +366,7 @@ class TestThirdReview:
         cron = {"rc": 0, "stdout": _files(("/etc/cron.d/x", "* * * * * root " + "x" * 5000 + "\n"))}
         _row, _found, gaps = _judge(_outputs(cron=cron))
         assert gaps["cron"] == "cron: a line too long to analyse"
+
+
+def test_su_to_a_user_alone_is_not_a_lead():
+    assert triage.cron("h", [("/etc/cron.d/x", "0", "644", ["* * * * * root su - backup -c /usr/local/bin/b"])]) == []

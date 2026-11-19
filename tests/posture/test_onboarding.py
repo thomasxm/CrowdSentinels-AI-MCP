@@ -235,7 +235,14 @@ class TestThirdReviewOnboarding:
         entry = onboarding._entry("plan-x", host, {"state": state}, "ok", onboarding.desired(config))
         assert entry["status"] == "refused" and "system account" in entry["reasons"][0]
         script = onboarding.script_for("plan-x", "h1", onboarding.desired(config), onboarding.facts(SEEN_NEW))
-        assert '[ "$(id -u "$1")" -gt 999 ]' in script, "the script refuses one too, whatever the check said"
+        assert '[ "$uid" -gt 999 ] && [ "$uid" -ne 65534 ]' in script, "the script refuses one too"
+        assert script.index("ordinary 'posture-patch'") < script.index("account 'posture-scan'"), "both checked first"
+        for uid_line in ("uid posture-scan 65534", ""):  # nobody, or a user id that was not read
+            text = SEEN_NEW.replace("user posture-scan absent", f"user posture-scan present *\n{uid_line}")
+            entry = onboarding._entry(
+                "plan-x", host, {"state": {"rc": 0, "stdout": text}}, "ok", onboarding.desired(config)
+            )
+            assert entry["status"] == "refused", uid_line
 
     def test_the_ca_needs_sshds_effective_settings(self, config):
         want = onboarding.desired(config)

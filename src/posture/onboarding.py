@@ -48,6 +48,7 @@ PUBLIC_KEY = re.compile(
 DATASTREAM = re.compile(r"/usr/share/xml/scap/ssg/content/ssg-[a-z0-9.-]{1,40}-ds\.xml")
 PYTHON_MIN = (3, 8)
 SYSTEM_UID_MAX = 999  # existing accounts at or below this are system accounts: never taken over
+NOBODY_UID = 65534
 SCAN_SUDOERS, PATCH_SUDOERS = "/etc/sudoers.d/crowdsentinel-scan", "/etc/sudoers.d/crowdsentinel-patch"
 CA_DROPIN, CA_FILE = "/etc/ssh/sshd_config.d/50-crowdsentinel-ca.conf", "/etc/ssh/crowdsentinel_user_ca.pub"
 
@@ -167,9 +168,15 @@ umask 077
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 visudo -c >/dev/null || {{ echo "posture: the host's sudoers does not validate; nothing changed" >&2; exit 3; }}
 
+ordinary() {{  # an existing account must be an ordinary one: checked for both before any change
+  if getent passwd "$1" >/dev/null; then
+    uid=$(id -u "$1")
+    [ "$uid" -gt 999 ] && [ "$uid" -ne 65534 ] || {{ echo "posture: $1 is a system account; not taken over" >&2; exit 3; }}
+  fi
+}}
+
 account() {{  # create the account if missing; no password: key logins only ("*", never a locked "!")
   getent passwd "$1" >/dev/null || useradd --create-home --shell /bin/sh --comment "CrowdSentinel posture" "$1"
-  [ "$(id -u "$1")" -gt 999 ] || {{ echo "posture: $1 is a system account; not taken over" >&2; exit 3; }}
   usermod -p '*' "$1"
 }}
 
@@ -212,6 +219,7 @@ fi
 def script_for(plan_id: str, host: str, want: dict[str, Any], seen: dict[str, Any]) -> str:
     contents = _contents(want, seen["datastreams"])
     parts = [SCRIPT_HEAD.format(plan=plan_id, host=host)]
+    parts += [f"\nordinary '{user}'" for user in (want["scan_user"], want["patch_user"])]
     for user in (want["scan_user"], want["patch_user"]):
         parts.append(f"\naccount '{user}'\nkeys '{user}' {_heredoc(contents['keys:' + user])}")
     if contents[SCAN_SUDOERS]:
@@ -221,6 +229,14 @@ def script_for(plan_id: str, host: str, want: dict[str, Any], seen: dict[str, An
         parts.append(SCRIPT_CA.format(ca_file=CA_FILE, ca=_heredoc(contents[CA_FILE]).rstrip("\n"), dropin=CA_DROPIN))
     parts.append('\nvisudo -c >/dev/null\necho "posture: onboarded"\n')
     return "".join(parts)
+
+
+def _ours(user: str, seen: dict[str, Any]) -> bool:
+    """A missing account (posture creates it), or an existing one with a known ordinary user id."""
+    if not (seen["users"].get(user) or {}).get("present"):
+        return True
+    uid = seen["uids"].get(user)
+    return uid is not None and SYSTEM_UID_MAX < uid != NOBODY_UID
 
 
 def _ca_applies(want: dict[str, Any], seen: dict[str, Any]) -> bool:
@@ -261,12 +277,11 @@ def _entry(plan_id: str, host: Host, outputs: dict[str, Any], status: str, want:
     if not seen.get("visudo"):
         return {**base, "status": "refused", "apply": [],
                 "reasons": ["visudo is not installed: sudoers rules cannot be checked"]}  # fmt: skip
-    system = [
-        u for u in (want["scan_user"], want["patch_user"]) if seen["uids"].get(u, SYSTEM_UID_MAX + 1) <= SYSTEM_UID_MAX
-    ]
+    system = [u for u in (want["scan_user"], want["patch_user"]) if not _ours(u, seen)]
     if system:
         return {**base, "status": "refused", "apply": [], "reasons": [
-            f"{', '.join(system)} is an existing system account (user id {SYSTEM_UID_MAX} or lower): posture never "
+            f"{', '.join(system)} is an existing system account (user id {SYSTEM_UID_MAX} or lower, nobody, or not "
+            "read): posture never "
             "takes over a system account; choose other onboarding.scan_user/patch_user names"]}  # fmt: skip
     todo = changes(want, seen)
     if not todo:
