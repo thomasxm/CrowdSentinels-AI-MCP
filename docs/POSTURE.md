@@ -1027,11 +1027,16 @@ The `fleet` preset runs Fleet's MCP server (`fleet-mcp`) against the organisatio
   these tools, and `fleet-mcp` refuses a UI user's token. Create the user with
   `fleetctl user create --api-only --global-role observer`, or through the API as an admin, then
   sign in once and change its password: Fleet requires that before the token works. The token
-  is kept in a file owned by posture's user, mode 0600, and read at each call. It is never written
+  is kept in a file owned by posture's user, mode 0600, in a folder no one else can write. It is
+read at each call through one descriptor, never through a link. It is never written
   to the ledger or to a message;
 - it reaches only the configured Fleet: `NO_PROXY` names the Fleet host and every other HTTP
-  request goes to a closed local port. It has no programs on PATH, and its schema refresh (which
-  fetches from GitHub) is off. Plain `http://` is accepted only for a loopback Fleet (a lab);
+  request goes to a closed local port. That includes a redirect from Fleet to another host.
+  Fleet's HTTP client honours the proxy variables; traced, a request for another host became one
+  connection to the closed port, with no DNS lookup. This is a client setting, not a firewall. It
+  has no programs on PATH, and its schema refresh (which fetches from GitHub) is off. Plain
+  `http://` is accepted only for a loopback Fleet (a lab). The URL is a scheme, host and port
+  only;
 - never offered: `run_live_query` and `prepare_live_query` (osquery on devices: incident
   response's domain), `get_queries`, `get_vetted_queries`, the osquery schema tools, and
   `get_host_users`. Arguments are checked first: platforms `macos`, `windows`, `linux`,

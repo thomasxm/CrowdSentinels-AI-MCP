@@ -235,11 +235,14 @@ def copy_verified(source: Path, target: Path, sha256: str) -> str:
     """Copy `source` to `target` (0700) while hashing the same bytes; the copy only if it matches."""
     digest = hashlib.sha256()
     try:
-        source_fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW)
+        source_fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError as exc:
         raise UpstreamError(
             f"{source.name} is not there ({exc.strerror}): `posture setup` copies it from upstreams[].binary"
         ) from exc
+    if not stat.S_ISREG(os.fstat(source_fd).st_mode):
+        os.close(source_fd)
+        raise UpstreamError(f"{source} is not a regular file")
     with os.fdopen(source_fd, "rb") as reader, open(target, "xb") as writer:  # noqa: PTH123
         for block in iter(lambda: reader.read(1 << 20), b""):
             digest.update(block)
@@ -276,14 +279,23 @@ def _fleet_env(upstream: Any) -> dict[str, str]:
 
 
 def _secret(path: Path) -> str:
-    """A token file posture's user owns and nobody else can read; its content never in a message."""
+    """A token file posture's user owns and nobody else can read, in a folder only it can change;
+    read through one descriptor (no link followed, never blocking, bounded); never in a message."""
     try:
-        info = path.lstat()
+        parent = path.parent.stat()
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError as exc:
         raise UpstreamError(f"{path} cannot be read ({exc.strerror})") from exc
-    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077 or info.st_size > 4096:
-        raise UpstreamError(f"{path} must be a small regular file owned by posture's user, mode 0600 or 0400")
-    token = path.read_text().strip()
+    try:
+        info = os.fstat(fd)
+        private = info.st_uid == os.geteuid() and not info.st_mode & 0o077 and parent.st_uid in (0, os.geteuid())
+        if not stat.S_ISREG(info.st_mode) or not private or parent.st_mode & 0o022 or info.st_size > 4096:
+            raise UpstreamError(f"{path} must be a small regular file owned by posture's user, mode 0600 or 0400, "
+                                "in a folder no one else can write")  # fmt: skip
+        raw = os.read(fd, 4097)
+    finally:
+        os.close(fd)
+    token = raw.decode("utf-8", "replace").strip()
     if not token or not token.isprintable() or " " in token:
         raise UpstreamError(f"{path} does not hold a token")
     return token
@@ -325,16 +337,27 @@ def _trivy_data(ctx: ServiceContext, workdir: Path) -> None:
     lock = os.open(cache / ".lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
         fcntl.flock(lock, fcntl.LOCK_EX)  # one copy at a time; concurrent calls wait for it
-        current = target / "metadata.json"
-        if current.is_file() and current.read_bytes() == (source / "metadata.json").read_bytes():
+        if _same_copy(source, target):
             return
         for name in ("trivy.db", "metadata.json"):  # metadata last: a torn copy is copied again
             temporary = target / f".{name}.tmp"
-            shutil.copyfile(source / name, temporary)
+            shutil.copy2(source / name, temporary)  # keeps the time: a later write to the copy shows
             os.chmod(temporary, 0o400)  # read-only: a call's Trivy (linked to it) cannot change it
             os.replace(temporary, target / name)
     finally:
         os.close(lock)
+
+
+def _same_copy(source: Path, target: Path) -> bool:
+    """The private copy is posture's database as copied: same metadata, and the database file's size
+    and modification time unchanged since (a write through a call's link would change them)."""
+    try:
+        if (target / "metadata.json").read_bytes() != (source / "metadata.json").read_bytes():
+            return False
+        a, b = (source / "trivy.db").stat(), (target / "trivy.db").stat()
+    except OSError:
+        return False
+    return (a.st_size, a.st_mtime_ns) == (b.st_size, b.st_mtime_ns)
 
 
 def _link_trivy_db(private: Path, per_call: Path) -> None:

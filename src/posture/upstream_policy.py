@@ -106,7 +106,7 @@ def _checked(
 
 def _value(key: str, kind: str, value: Any) -> Any:
     if kind in ("limit", "page"):
-        top = 100 if kind == "limit" else 500
+        top = 100 if kind == "limit" else 200  # fleet-mcp clamps pages to 200
         number = value if isinstance(value, int) else int(value) if str(value).isdigit() else None
         if isinstance(value, bool) or number is None or not 1 <= number <= top:
             raise UpstreamError(f"{key}: a whole number from 1 to {top}")

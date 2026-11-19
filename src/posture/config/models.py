@@ -674,7 +674,9 @@ class UpstreamConfig(_Strict):
     # holding an API-only observer token (0600, posture's user), optionally its CA, and the
     # operator-built fleet-mcp (Fleet publishes no binary): where setup copies it from, and the
     # SHA-256 every copy must have
-    fleet_url: Annotated[str, Field(pattern=r"^https?://[^\s/]+(:[0-9]+)?/?$")] | None = None
+    fleet_url: (
+        Annotated[str, Field(pattern=r"^https?://([A-Za-z0-9.-]+|\[[0-9A-Fa-f:]+\])(:[0-9]{1,5})?/?$")] | None
+    ) = None
     fleet_api_key_file: Annotated[str, Field(pattern=r"^/[^\x00]{1,1023}$")] | None = None
     fleet_ca_file: Annotated[str, Field(pattern=r"^/[^\x00]{1,1023}$")] | None = None
     binary: Annotated[str, Field(pattern=r"^/[^\x00]{1,1023}$")] | None = None

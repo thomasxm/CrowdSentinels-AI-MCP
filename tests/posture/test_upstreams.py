@@ -245,17 +245,22 @@ class TestTrivy:
         if os.geteuid() != 0:
             with pytest.raises(PermissionError):
                 copy.write_bytes(b"x")  # read-only: the call's Trivy is linked to it
+        inode = copy.stat().st_ino
+        upstreams._trivy_data(ctx, workdir)
+        assert copy.stat().st_ino == inode, "an untouched copy is not copied again"
         copy.chmod(0o600)
         copy.write_bytes(b"tampered by the upstream")
         upstreams._trivy_data(ctx, workdir)
-        assert copy.read_bytes() == b"tampered by the upstream", "copied again only when posture's changes"
+        assert copy.read_bytes() == b"db 2026-11-19", "a copy written to since is replaced"
         _trivy_db(ctx, "2026-11-20")
         upstreams._trivy_data(ctx, workdir)
         assert copy.read_bytes() == b"db 2026-11-20"
 
     def test_a_call_is_offered_and_audited_like_any_other(self, ctx, monkeypatch):
         _configure_trivy(ctx, ["scan_filesystem"])
-        monkeypatch.setattr(upstreams, "_launch", lambda c, preset, workdir, scratch, upstream=None: ("/bin/true", (), {}))
+        monkeypatch.setattr(
+            upstreams, "_launch", lambda c, preset, workdir, scratch, upstream=None: ("/bin/true", (), {})
+        )
         seen = {}
 
         async def fake_call(command, args, cwd, tool, arguments, extra):

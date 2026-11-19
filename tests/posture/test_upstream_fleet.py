@@ -203,3 +203,30 @@ def test_setup_says_what_to_do_without_a_binary(ctx, tmp_path):
     config_file.write_text(yaml.safe_dump(document))
     with pytest.raises(StepError, match="build fleet-mcp"):
         UpstreamsStep()._binaries(SimpleNamespace(home=ctx.home, check=False))
+
+
+def test_the_token_file_is_read_safely(tmp_path):
+    if os.geteuid() == 0:
+        pytest.skip("ownership checks need a non-root user")
+    good = _token(tmp_path)
+    assert upstreams._secret(good) == "secret-token-value"
+    link = tmp_path / "link.token"
+    link.symlink_to(good)
+    with pytest.raises(upstreams.UpstreamError, match="cannot be read"):
+        upstreams._secret(link)  # never through a link
+    fifo = tmp_path / "fifo.token"
+    os.mkfifo(fifo, 0o600)
+    with pytest.raises(upstreams.UpstreamError, match="regular file"):
+        upstreams._secret(fifo)  # never blocks on a pipe
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    shared.chmod(0o777)
+    with pytest.raises(upstreams.UpstreamError, match="folder no one else can write"):
+        upstreams._secret(_token(shared))
+
+
+def test_the_binary_must_be_a_regular_file(tmp_path):
+    fifo = tmp_path / "fleet-mcp"
+    os.mkfifo(fifo, 0o600)
+    with pytest.raises(upstreams.UpstreamError, match="not a regular file"):
+        upstreams.copy_verified(fifo, tmp_path / "copy", "a" * 64)
