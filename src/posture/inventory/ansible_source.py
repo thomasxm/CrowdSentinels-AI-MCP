@@ -202,8 +202,9 @@ def _host(name: str, hostvars: Mapping[str, Any], groups: tuple[str, ...]) -> Ho
         target_problem=target_problem,
         publicly_exposed=_flag(hostvars.get("posture_publicly_exposed")),
         mission_impact=_choice(hostvars.get("posture_mission_impact"), MISSION_IMPACTS),
-        patch_user=_patch_user(hostvars.get("posture_patch_user")),
+        patch_user=_windows_or_posix_user(hostvars),
         patch_key=bool(str(hostvars.get("posture_patch_private_key_file") or "").strip()),
+        patch_password=bool(str(hostvars.get("posture_patch_password_file") or "").strip()),
         onboard_user=_patch_user(hostvars.get("posture_onboard_user")),
         onboard_key=bool(str(hostvars.get("posture_onboard_private_key_file") or "").strip()),
         criticality=_choice(hostvars.get("posture_criticality"), CRITICALITIES),
@@ -276,6 +277,15 @@ def _ad_domain(value: Any) -> str | None:
     """A DNS domain name (lower-cased); anything else names no domain."""
     text = str(value).strip().lower() if isinstance(value, str) else ""
     return text if len(text) <= 253 and _AD_DOMAIN.fullmatch(text) else None
+
+
+def _windows_or_posix_user(hostvars: dict[str, Any]) -> str | None:
+    """posture_patch_user: a Windows account name on a Windows host (PSRP/WinRM), else a POSIX one."""
+    windows = _connection(hostvars.get("ansible_connection")) in {"psrp", "winrm"} or str(
+        hostvars.get("ansible_shell_type") or ""
+    ) in {"powershell", "cmd"}
+    value = hostvars.get("posture_patch_user")
+    return _audit_user(value) if windows else _patch_user(value)
 
 
 def _audit_user(value: Any) -> str | None:

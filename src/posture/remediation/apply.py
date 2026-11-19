@@ -33,13 +33,14 @@ from src.posture import scanning
 from src.posture.config.loader import load_posture_config
 from src.posture.inventory.models import Host
 from src.posture.ledger import append_entry
-from src.posture.remediation import plans
+from src.posture.remediation import plans, windows_apply
 from src.posture.remediation.planner import require_policy
 from src.posture.remediation.policy import frozen, in_window
 from src.posture.service import PostureError, ServiceContext, _recorded_run, _sha256, read_limited
 
 PLAYBOOK = "remediate_apply.yml"
 CONFIG_PLAYBOOK = "remediate_config_apply.yml"
+WINDOWS_PLAYBOOK = "remediate_windows_apply.yml"  # a `windows` plan (src/posture/remediation/windows_plan.py)
 ONBOARD_PLAYBOOK = "onboard_apply.yml"  # an `onboard` plan (src/posture/onboarding.py), as the onboard identity
 APPLY_TIMEOUT = 540  # per task (an install), under the run's idle timeout
 STRICT_CRITICALITY = ("high", "critical")  # these need health checks
@@ -120,13 +121,16 @@ def _host_problem(
         return "is not the host the plan was made for (host id or address changed): re-plan"
     if kind == "onboard":  # the organisation's admin account prepares the host; no service is changed
         return None if host.onboard_user and host.onboard_key else "has no onboard identity any more"
-    if not (host.patch_user and host.patch_key):
+    if kind == "windows":
+        if not host.has_windows_patch_identity:
+            return "has no Windows patch identity any more"
+    elif not (host.patch_user and host.patch_key):
         return "has no patch identity any more"
     if host.health_problem:
         return host.health_problem
     if (
         snapshots is not None
-        and kind not in ("config", "rollback")  # a rollback restores packages and takes no snapshot
+        and kind not in ("config", "rollback", "windows")  # LVM snapshots are Linux; a rollback takes none
         and host.criticality in snapshots.for_criticality
         and not snapshots.lvm
     ):
@@ -254,9 +258,19 @@ def _config_result(entry: dict[str, Any], outputs: dict[str, Any], run_status: s
 
 
 def _batch_run(
-    entries: list[dict[str, Any]], hosts: dict[str, Host], kind: str, plan_id: str = "", snapshots: Any = None
+    entries: list[dict[str, Any]],
+    hosts: dict[str, Host],
+    kind: str,
+    plan_id: str = "",
+    snapshots: Any = None,
+    ctx: Any = None,
+    plan: dict[str, Any] | None = None,
 ) -> tuple[str, dict, dict]:
     """(playbook, extravars, input files) for one batch of a plan of this kind."""
+    if kind == "windows":
+        from src.posture.remediation import windows_apply
+
+        return windows_apply.batch(ctx, plan or {}, entries)
     if kind == "onboard":
         extravars = {"posture_onboarding_script_sha256": {e["name"]: e["script_sha256"] for e in entries}}
         return ONBOARD_PLAYBOOK, extravars, {f"{e['name']}.sh": e["script"].encode() for e in entries}
@@ -320,12 +334,14 @@ def _batches(ctx: ServiceContext, plan: dict[str, Any], hosts: tuple[Host, ...],
             selection, current = state["selection"], state["hosts"]
         batch = tuple(current[n] for n in batch_names)
         playbook, extravars, inputs = _batch_run([entries[n] for n in batch_names], current, plan["kind"], plan["plan_id"],
-                                                 policy.snapshots)  # fmt: skip
-        identity = "onboard" if plan["kind"] == "onboard" else "patch"
+                                                 policy.snapshots, ctx, plan)  # fmt: skip
+        identity = {"onboard": "onboard", "windows": "winpatch"}.get(plan["kind"], "patch")
         outcome, warning = _recorded_run(
             ctx, selection, playbook, batch, actor, extravars, identity=identity, inputs=inputs
         )
-        judge = {"config": _config_result, "onboard": _onboard_result}.get(plan["kind"], _host_result)
+        judge = {"config": _config_result, "onboard": _onboard_result, "windows": windows_apply.result}.get(
+            plan["kind"], _host_result
+        )
         state["runs"].append({"run_id": outcome.run_id, "hosts": batch_names, "warning": warning})
         statuses = {r.host: r.status for r in outcome.hosts}
         for name in batch_names:

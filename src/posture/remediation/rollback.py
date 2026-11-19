@@ -58,6 +58,9 @@ def make_rollback(ctx: ServiceContext, plan_id: str, actor: str) -> dict[str, An
     original, digest = plans.load(ctx.home, plan_id)
     if original.get("kind") == "config":
         raise PostureError("configuration fixes have no automatic rollback: restore from a snapshot")
+    if original.get("kind") == "windows":
+        raise PostureError("Windows cumulative updates have no automatic rollback (the servicing stack they carry "
+                           "cannot be removed): restore from a backup or snapshot")  # fmt: skip
     if original.get("kind") == "onboard":
         raise PostureError("onboarding has no automatic rollback: remove the accounts and the crowdsentinel-* "
                            "sudoers and sshd files yourself, or restore from a snapshot")  # fmt: skip

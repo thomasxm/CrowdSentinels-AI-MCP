@@ -1,0 +1,98 @@
+---
+# One approved Windows update per host (src/posture/remediation/windows_plan.py, apply.py), as the
+# host's Windows patch identity (winpatch_identity.yml). The update file is Microsoft's own package
+# from the Update Catalog, checked on the controller (its SHA-1, which Microsoft puts in the file
+# name, and the plan's SHA-256), copied to a private folder under the account's temporary
+# directory, checked again on the host (SHA-256, and a valid Microsoft Authenticode signature),
+# installed with DISM (Add-WindowsPackage -NoRestart), and removed. The host restarts only when the
+# plan allows it (remediation.windows_reboot) and the install asks for it; posture then waits for it
+# and reads the update revision again. A failed check stops the host before anything is installed.
+- name: Posture Windows update install (approved plan)
+  hosts: all
+  gather_facts: false
+  pre_tasks:
+    - name: Posture scope pin
+      ansible.builtin.import_tasks: scope_pin.yml
+    - name: Posture Windows patch identity
+      ansible.builtin.import_tasks: winpatch_identity.yml
+  vars:
+    posture_update: "{{ posture_remediate_windows[inventory_hostname] }}"
+  tasks:
+    - name: "collect: workdir"
+      ansible.windows.win_powershell:
+        script: |
+          $ErrorActionPreference = 'Stop'
+          $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+          $elevated = ([Security.Principal.WindowsPrincipal]$identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+          if (-not $elevated) { throw 'posture: the patch identity has no elevated token (an administrator over PSRP is needed)' }
+          $work = Join-Path ([IO.Path]::GetTempPath()) ('posture-update-' + [guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $work | Out-Null
+          $cv = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
+          [ordered]@{ user = $identity.Name; work = $work; ubr = [int]$cv.UBR; build = [string]$cv.CurrentBuildNumber } | ConvertTo-Json -Compress
+      register: posture_workdir
+      changed_when: false
+    - name: Posture update work
+      block:
+        - name: "collect: copy"
+          ansible.windows.win_copy:
+            src: "{{ posture_run_dir }}/inputs/{{ posture_update.file }}"
+            dest: "{{ (posture_workdir.output[0] | from_json).work }}\\{{ posture_update.file }}"
+          register: posture_copy
+        - name: "collect: verify"
+          ansible.windows.win_powershell:
+            parameters:
+              Path: "{{ (posture_workdir.output[0] | from_json).work }}\\{{ posture_update.file }}"
+              Sha256: "{{ posture_update.sha256 }}"
+            script: |
+              param([Parameter(Mandatory = $true)][string]$Path, [Parameter(Mandatory = $true)][string]$Sha256)
+              $ErrorActionPreference = 'Stop'
+              $digest = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+              if ($digest -ne $Sha256) { throw "posture: the copied update's SHA-256 is $digest, not the plan's" }
+              $signature = Get-AuthenticodeSignature -LiteralPath $Path
+              $subject = [string]$signature.SignerCertificate.Subject
+              if ($signature.Status -ne 'Valid' -or $subject -notmatch 'O=Microsoft Corporation') {
+                  throw "posture: the update is not validly signed by Microsoft ($($signature.Status); $subject)"
+              }
+              [ordered]@{ sha256 = $digest; signer = $subject } | ConvertTo-Json -Compress
+          register: posture_verify
+          changed_when: false
+        - name: "collect: install"
+          ansible.windows.win_powershell:
+            parameters:
+              Path: "{{ (posture_workdir.output[0] | from_json).work }}\\{{ posture_update.file }}"
+            script: |
+              param([Parameter(Mandatory = $true)][string]$Path)
+              $ErrorActionPreference = 'Stop'
+              $result = Add-WindowsPackage -Online -PackagePath $Path -NoRestart -WarningAction SilentlyContinue
+              [ordered]@{ restart_needed = [bool]$result.RestartNeeded } | ConvertTo-Json -Compress
+          register: posture_install
+          timeout: "{{ posture_remediate_timeout }}"
+        - name: "collect: reboot"
+          ansible.windows.win_reboot:
+            reboot_timeout: "{{ posture_remediate_timeout }}"
+            msg: "CrowdSentinel posture: approved update KB{{ posture_update.kb }}"
+          register: posture_reboot
+          when:
+            - posture_update.reboot | bool
+            - (posture_install.output[0] | from_json).restart_needed
+      always:
+        - name: "collect: cleanup"
+          ansible.windows.win_powershell:
+            parameters:
+              Work: "{{ (posture_workdir.output[0] | from_json).work }}"
+            script: |
+              param([Parameter(Mandatory = $true)][string]$Work)
+              Remove-Item -LiteralPath $Work -Recurse -Force -ErrorAction SilentlyContinue
+              [ordered]@{ removed = -not (Test-Path -LiteralPath $Work) } | ConvertTo-Json -Compress
+          changed_when: false
+    - name: "collect: after"
+      ansible.windows.win_powershell:
+        parameters:
+          Kb: "{{ posture_update.kb }}"
+        script: |
+          param([Parameter(Mandatory = $true)][string]$Kb)
+          $cv = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
+          $pending = Test-Path -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending'
+          [ordered]@{ ubr = [int]$cv.UBR; build = [string]$cv.CurrentBuildNumber; reboot_pending = $pending
+                      kb_installed = [bool](Get-HotFix -Id ('KB' + $Kb) -ErrorAction SilentlyContinue) } | ConvertTo-Json -Compress
+      changed_when: false

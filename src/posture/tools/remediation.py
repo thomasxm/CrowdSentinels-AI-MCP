@@ -83,8 +83,8 @@ def register_remediation_tools(mcp: FastMCP, ctx: ServiceContext) -> None:
             jobs._check_selector(selector, confirm_all)
             criteria = Criteria(kev_only, tuple(decisions or ()), due_within_days, tuple(severities or ()),
                                 tuple(fingerprints or ()))  # fmt: skip
-            if layer not in {"os_packages", "config", "onboard"}:
-                raise jobs.JobError("layer: os_packages, config or onboard")
+            if layer not in {"os_packages", "os_patches", "config", "onboard"}:
+                raise jobs.JobError("layer: os_packages, os_patches (Windows updates), config or onboard")
             actor = mcp_actor()
             held, until = grant_holds(ctx, hold_grant, selector, actor)
             return jobs.queue_remediation(ctx, "remediate_plan", actor, selector=selector, criteria=criteria.to_dict(),

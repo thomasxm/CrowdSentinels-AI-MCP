@@ -850,6 +850,48 @@ that is not in use, unmount it, merge, and mount it again). Once you are
 satisfied with the change, remove the snapshot with `lvremove vg/posture-...`, because a full
 snapshot becomes invalid. Configuration plans are not snapshotted.
 
+## Windows updates
+
+`posture remediate plan --layer os_patches` (MCP `remediate_plan` with `layer: os_patches`) plans
+Windows updates from the Windows vulnerability findings (`posture scan --layer os_packages` on a
+Windows host, from Microsoft's MSRC data). The plan goes through the same approval, maintenance
+window, rings and verification as a Linux plan.
+
+- **One update per host.** Windows updates are cumulative: a host needs only the newest KB its
+  findings name (the one with the highest fixed update revision on its build line), and that
+  update fixes every older finding too.
+- **Microsoft's own file, never downloaded by posture.** Download the KB from the Microsoft Update
+  Catalog (the plan names it and gives the search link) into `<home>/updates/windows/`. Microsoft
+  names each file with its SHA-1 (`windows10.0-kb5070884-x64_<sha1>.msu`). Posture uses a file only
+  when its content matches that SHA-1 and the KB is the one planned. The plan pins its SHA-256.
+  This also works on hosts with no route to Windows Update or WSUS.
+- **A Windows patch identity.** On each host, `posture_patch_user` is an administrator account
+  (a domain account, so Windows does not filter its token over the network) and
+  `posture_patch_password_file` holds its password, over PSRP with the certificate checked. It runs
+  only the `remediate_windows_*` playbooks, and nothing else runs them.
+- **Check (read-only).** The check confirms an elevated token, the architecture, free space (at
+  least 4 GB or three times the file), no restart already pending, the KB not yet installed, and
+  the Windows Modules Installer service not disabled.
+- **Apply.** Posture checks the file again against the plan, copies it to a private folder on the
+  host, and checks it there again: the SHA-256, and a valid Authenticode signature from Microsoft
+  Corporation. It installs the file with DISM (`Add-WindowsPackage -NoRestart`) and removes it.
+  The host restarts only when the approved plan allowed it and
+  `remediation.windows_reboot: true` still allows it; posture then waits for the host and reads
+  its update revision. A host counts as patched only at the planned revision or later. Without a
+  restart it is reported as installed, restart required.
+- **No rollback.** Cumulative updates carry the servicing stack, which cannot be removed: restore
+  from a backup or snapshot instead.
+
+```yaml
+remediation:
+  enabled: true
+  windows_reboot: true        # an approved plan may restart the hosts it patches
+```
+
+```
+crowdsentinel posture remediate plan host:dc01 --layer os_patches -o summary
+```
+
 ## Change-ticket approvals (ITSM)
 
 When the organisation approves changes in its ITSM tool, remediation plans can be approved there

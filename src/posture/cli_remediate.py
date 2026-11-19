@@ -33,7 +33,7 @@ def register(commands: Any, output_parent: argparse.ArgumentParser) -> None:
     plan.add_argument("selector", help="all | group:<name> | host:<name> | handoff:<id> (an IR handoff's hosts)")
     plan.add_argument(
         "--layer",
-        choices=["os_packages", "config", "onboard"],
+        choices=["os_packages", "os_patches", "config", "onboard"],
         default="os_packages",
         help="os_packages (package updates, default), config (fix failed OpenSCAP rules with the host's bash fixes) "
         "or onboard (prepare targets: scan and patch accounts, keys, sudo rules; as posture_onboard_user)",

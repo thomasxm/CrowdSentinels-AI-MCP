@@ -31,6 +31,7 @@ class Host:
     mission_impact: str | None = None  # posture_mission_impact: low | medium | high (SSVC)
     patch_user: str | None = None  # posture_patch_user: the patch identity (remediation only)
     patch_key: bool = False  # whether posture_patch_private_key_file is set (the path is not kept)
+    patch_password: bool = False  # Windows: whether posture_patch_password_file is set (the path is not kept)
     onboard_user: str | None = None  # posture_onboard_user: the organisation's admin account (onboarding only)
     onboard_key: bool = False  # whether posture_onboard_private_key_file is set (the path is not kept)
     criticality: str | None = None  # posture_criticality: low | medium | high | critical
@@ -49,6 +50,11 @@ class Host:
     def has_audit_identity(self) -> bool:
         """A Windows host posture may read administrator-only settings on (PSRP, its audit account)."""
         return bool(self.audit_user and self.audit_password and self.connection == "psrp")
+
+    @property
+    def has_windows_patch_identity(self) -> bool:
+        """A Windows host posture may install approved updates on (PSRP, its patch account)."""
+        return bool(self.patch_user and self.patch_password and self.connection == "psrp")
 
     @property
     def is_windows(self) -> bool:

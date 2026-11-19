@@ -410,6 +410,8 @@ class TestSecondReviewFixes:
             "remediate_apply.yml",
             "collect_health.yml",
             "remediate_config_check.yml",
+            "remediate_windows_apply.yml",
+            "remediate_windows_check.yml",
             "remediate_config_apply.yml",
             "collect_kernel.yml",
             "collect_systemd.yml",

@@ -37,7 +37,7 @@ def verify_plan(ctx: ServiceContext, plan_id: str, actor: str) -> dict[str, Any]
     if outcome.get("in_progress"):
         raise PostureError(f"plan {plan_id} is being applied right now: verify when it has finished")
     changed = [r["host"] for r in outcome["hosts"] if r["status"] in CHANGED]
-    layer = "config" if plan.get("kind") == "config" else "os_packages"
+    layer = {"config": "config", "windows": "os_patches"}.get(str(plan.get("kind")), "os_packages")
     scans = {host: _rescan(ctx, host, actor, layer) for host in changed}
     tenant = load_posture_config(ctx.home).config.tenant
     store = FindingsStore(ctx.home.findings_db)

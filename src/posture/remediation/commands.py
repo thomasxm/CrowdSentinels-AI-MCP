@@ -23,6 +23,10 @@ def plan(
         from src.posture.remediation.config_plan import make_config_plan
 
         return make_config_plan(ctx, selector, actor, criteria, acknowledged)
+    if layer == "os_patches":  # Windows cumulative updates (src/posture/remediation/windows_plan.py)
+        from src.posture.remediation.windows_plan import make_windows_plan
+
+        return make_windows_plan(ctx, selector, actor, criteria, acknowledged)
     if layer == "onboard":  # prepare targets: accounts, keys, sudo rules (src/posture/onboarding.py)
         from src.posture.onboarding import make_plan as make_onboard_plan
 

@@ -380,6 +380,9 @@ class RemediationConfig(_Strict):
     windows: tuple[MaintenanceWindow, ...] = ()  # empty: any time
     freeze_periods: tuple[FreezePeriod, ...] = ()
     reboot: Literal["never"] = "never"  # v1 reports reboot-required, never reboots
+    # Windows update plans (src/posture/remediation/windows_plan.py): whether an approved plan may
+    # restart a host the update asks to restart (off: installed, pending a restart you schedule)
+    windows_reboot: bool = False
     refresh_metadata: bool = True  # planning refreshes the package metadata (the only host change it makes)
     # who may approve (src/posture/remediation/approvals.py); empty: an interactive terminal is required
     approver_keys: tuple[ApproverKey, ...] = ()
