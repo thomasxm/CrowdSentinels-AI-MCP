@@ -228,9 +228,19 @@ class TestTrivy:
             f"{scratch}/trivy/trivy",
         )
         assert env["TRIVY_SKIP_DB_UPDATE"] == "true" and env["TRIVY_OFFLINE_SCAN"] == "true"
-        assert env["TRIVY_CACHE_DIR"] == f"{workdir}/cache" and env["TMPDIR"] == str(scratch)
+        # Trivy fetches Terraform remote modules even offline: no programs to run, no reachable proxy
+        assert env["PATH"] == f"{scratch}/no-programs" and not (scratch / "no-programs").exists()
+        assert all(env[k] == "http://127.0.0.1:9" for k in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "ALL_PROXY"))
+        assert env["NO_PROXY"] == "" and env["no_proxy"] == ""
+        assert env["TRIVY_CACHE_DIR"] == f"{scratch}/cache" and env["TMPDIR"] == str(scratch), "a cache per call"
         copy = workdir / "cache" / "db" / "trivy.db"
         assert copy.read_bytes() == b"db 2026-11-19"
+        linked = scratch / "cache" / "db" / "trivy.db"
+        assert linked.stat().st_ino == copy.stat().st_ino, "the call's database is the private copy, linked"
+        other = tmp_path / "other"
+        other.mkdir()
+        upstreams._launch(ctx, upstreams.PRESETS["trivy"], workdir, other)  # a second call alongside the first
+        assert (other / "cache" / "db" / "metadata.json").is_file()
         copy.write_bytes(b"tampered by the upstream")
         upstreams._trivy_data(ctx, workdir)
         assert copy.read_bytes() == b"tampered by the upstream", "copied again only when posture's changes"
@@ -283,3 +293,14 @@ def test_a_preset_offers_only_its_own_tools():
         UpstreamConfig(name="trivy", preset="trivy", allow=["get_vulnerability_details"])
     with pytest.raises(ValidationError, match="does not offer"):
         UpstreamConfig(name="osv", preset="osv", allow=["scan_filesystem"])
+
+
+@pytest.mark.asyncio
+async def test_fixed_only_drops_vulnerabilities_without_a_fix_the_server_ignores_it():
+    client = FakeTrivy([{"i": "1", "c": 0, "fv": "1.2"}, {"i": "2", "c": 0, "fv": ""}, {"i": "3", "c": 3}], page=5)
+    scanned = json.dumps({"batch_id": "b", "counts": {}})
+    asked = {"severities": ["HIGH"], "scanType": ["vuln", "secret"], "fixedOnly": True}
+    reply = json.loads(await upstreams._trivy_findings(client, scanned, asked))
+    assert [f["i"] for f in reply["findings"]] == ["1", "3"], "secrets have no fix: kept"
+    everything = json.loads(await upstreams._trivy_findings(client, scanned, {**asked, "fixedOnly": False}))
+    assert len(everything["findings"]) == 3

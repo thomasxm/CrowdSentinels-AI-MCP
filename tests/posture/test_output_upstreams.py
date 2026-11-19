@@ -38,3 +38,10 @@ def test_a_reply_posture_cannot_read_is_printed_cleaned():
         assert "upstream data (untrusted)" in out and "\x1b" not in out and "\x07" not in out
     osv = {"upstream": "osv", "tool": "get_vulnerability_details", "untrusted": '{"id": "CVE-1"}', "truncated": False}
     assert '{"id": "CVE-1"}' in render("upstream_call", osv, "summary")
+
+
+def test_odd_values_from_the_upstream_never_crash_the_rendering():
+    odd = [{"c": [1], "s": {"x": 1}, "id": None}, {"c": True, "s": "HIGH"}, "not a dict"]
+    reply = json.dumps({"findings": odd, "complete": True})
+    for fmt in ("table", "summary"):
+        assert "2 findings" in render("upstream_call", _call(reply), fmt)

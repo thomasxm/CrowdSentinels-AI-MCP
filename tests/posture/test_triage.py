@@ -357,6 +357,7 @@ class TestThirdReview:
         "su - root -c /tmp/x", "su -c /tmp/x root", "su root /tmp/x", "su --command=/tmp/x root",
         "su -s /bin/sh root /tmp/x", "su -s /tmp/x root", "su --shell=/tmp/x root", "env -S 'sh -c /tmp/x'",
         "flock --timeout 5 /var/lock/l /tmp/x", "find / -name x -exec /tmp/x {} ;", "flock -x /l -c '/tmp/x'",
+        "env -S/tmp/x", "su -lc /tmp/x", "su -c/tmp/x", "su -ls/tmp/x root", "su --command /tmp/x root",
     ])  # fmt: skip
     def test_shell_blocks_eval_su_flock_and_substitutions(self, line):
         assert triage.cron("h", [("/etc/cron.daily/x", "0", "755", [line])]), line

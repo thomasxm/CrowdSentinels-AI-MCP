@@ -31,6 +31,7 @@ Presets so far:
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import hashlib
 import json
 import os
@@ -67,8 +68,9 @@ class Preset:
     data: str | None = None  # posture's scanner data the upstream reads (a private copy)
 
 
+BLACKHOLE = "http://127.0.0.1:9"  # the discard port: nothing listens there
 TRIVY_ENV = (
-    ("TRIVY_CACHE_DIR", "{workdir}/cache"),
+    ("TRIVY_CACHE_DIR", "{scratch}/cache"),  # per call: concurrent scans never share Trivy's cache
     ("TRIVY_SKIP_DB_UPDATE", "true"),
     ("TRIVY_SKIP_JAVA_DB_UPDATE", "true"),
     ("TRIVY_SKIP_CHECK_UPDATE", "true"),
@@ -77,6 +79,18 @@ TRIVY_ENV = (
     ("TRIVY_OFFLINE_SCAN", "true"),
     ("TRIVY_NO_PROGRESS", "true"),
     ("TMPDIR", "{scratch}"),
+    # Trivy fetches Terraform remote modules (registry over HTTPS, `git clone`) even with
+    # --offline-scan, and has no flag against it: no programs on PATH (no git, ssh) and every
+    # proxy variable pointing at a closed local port, so a staged file cannot make the
+    # controller fetch anything.
+    ("PATH", "{scratch}/no-programs"),
+    *(
+        (name, BLACKHOLE)
+        for name in ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "https_proxy", "http_proxy", "all_proxy")
+    ),
+    ("NO_PROXY", ""),
+    ("no_proxy", ""),
+    ("GIT_CONFIG_NOSYSTEM", "1"),
 )
 PRESETS = {
     "osv": Preset("osv-scanner", ("experimental-mcp",), ("get_vulnerability_details", "scan_vulnerable_dependencies")),
@@ -164,6 +178,7 @@ def _launch(
     fill = {"workdir": str(workdir), "scratch": str(scratch), **paths}
     if preset.data == "trivy":
         _trivy_data(ctx, workdir)
+        _link_trivy_db(workdir / "cache" / "db", scratch / "cache" / "db")
     return command, tuple(a.format(**fill) for a in preset.args), {k: v.format(**fill) for k, v in preset.env}
 
 
@@ -177,14 +192,27 @@ def _trivy_data(ctx: ServiceContext, workdir: Path) -> None:
     source = Path(tool_env(ctx.home, "trivy")["TRIVY_CACHE_DIR"]) / "db"
     if not (source / "trivy.db").is_file() or not (source / "metadata.json").is_file():
         raise UpstreamError("posture has no Trivy database yet (`posture data refresh`)")
-    target = ensure_private_dir(ensure_private_dir(workdir / "cache") / "db")
-    current = target / "metadata.json"
-    if current.is_file() and current.read_bytes() == (source / "metadata.json").read_bytes():
-        return
-    for name in ("trivy.db", "metadata.json"):  # metadata last: a torn copy is copied again
-        temporary = target / f".{name}.tmp"
-        shutil.copyfile(source / name, temporary)
-        os.replace(temporary, target / name)
+    cache = ensure_private_dir(workdir / "cache")
+    target = ensure_private_dir(cache / "db")
+    lock = os.open(cache / ".lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)  # one copy at a time; concurrent calls wait for it
+        current = target / "metadata.json"
+        if current.is_file() and current.read_bytes() == (source / "metadata.json").read_bytes():
+            return
+        for name in ("trivy.db", "metadata.json"):  # metadata last: a torn copy is copied again
+            temporary = target / f".{name}.tmp"
+            shutil.copyfile(source / name, temporary)
+            os.replace(temporary, target / name)
+    finally:
+        os.close(lock)
+
+
+def _link_trivy_db(private: Path, per_call: Path) -> None:
+    """The call's own Trivy cache, its database linked from the private copy (no second copy)."""
+    per_call.mkdir(parents=True, mode=0o700)
+    for name in ("trivy.db", "metadata.json"):
+        os.link(private / name, per_call / name)
 
 
 def _materialize(ctx: ServiceContext, tool_id: str, destination: Path) -> str:
@@ -226,6 +254,8 @@ async def _trivy_findings(client: Any, scanned: str, arguments: dict[str, Any]) 
         arguments_page = {**request, **({"token": token} if token else {})}
         page = json.loads(_text(await client.call_tool("findings_list", arguments_page)))
         for item in page.get("findings") or []:
+            if arguments.get("fixedOnly") and isinstance(item, dict) and item.get("c") == 0 and not item.get("fv"):
+                continue  # the server ignores fixedOnly: vulnerabilities without a fixed version are dropped here
             size = len(json.dumps(item, sort_keys=True)) + 2
             if used + size > budget:
                 break

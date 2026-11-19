@@ -29,11 +29,15 @@ def _trivy(text: str) -> dict[str, Any] | None:
     return reply
 
 
+def _label(names: dict[int, str], value: Any) -> str:
+    return names.get(value, _clean(value)) if isinstance(value, int) and not isinstance(value, bool) else _clean(value)
+
+
 def _row(finding: dict[str, Any]) -> tuple[str, ...]:
     what = " ".join(_clean(finding.get(k), 40) for k in ("an", "av") if finding.get(k))
     where = _clean(finding.get("f") or finding.get("ap"), 50) + (f":{finding['ln']}" if finding.get("ln") else "")
-    return (SEVERITY.get(finding.get("s"), _clean(finding.get("s"))), CATEGORY.get(finding.get("c"), _clean(finding.get("c"))),
-            _clean(finding.get("id")), what, _clean(finding.get("fv"), 40), where)  # fmt: skip
+    return (_label(SEVERITY, finding.get("s")), _label(CATEGORY, finding.get("c")), _clean(finding.get("id")), what,
+            _clean(finding.get("fv"), 40), where)  # fmt: skip
 
 
 def render_call(data: dict[str, Any], fmt: str, table: Any) -> str:
@@ -48,7 +52,7 @@ def render_call(data: dict[str, Any], fmt: str, table: Any) -> str:
         "" if reply.get("complete") else " (more findings than one reply holds: narrow the scanners or severities)"
     )
     if fmt == "summary":
-        by = Counter((SEVERITY.get(f.get("s"), "?"), CATEGORY.get(f.get("c"), "?")) for f in findings)
+        by = Counter((_label(SEVERITY, f.get("s")), _label(CATEGORY, f.get("c"))) for f in findings)
         lines = [f"{head}: {len(findings)} findings{complete}"]
         lines += [f"  {severity} {category}: {count}" for (severity, category), count in sorted(by.items())]
         return "\n".join(lines)

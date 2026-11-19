@@ -301,8 +301,9 @@ _RUNNER_ARGS = {"sudo": {"-u", "-g", "-C", "-h", "-p", "-r", "-t", "-U", "-D", "
                 "nice": {"-n"}, "ionice": {"-c", "-n", "-p"}, "timeout": {"-k", "-s"}, "xargs": {"-I", "-n", "-P", "-d", "-a"},
                 "env": {"-u", "-C", "-S", "--split-string", "--unset", "--chdir"}, "stdbuf": {"-i", "-o", "-e"},
                 "flock": {"-w", "-E", "--wait", "--timeout", "--conflict-exit-code"}}  # fmt: skip
-_SU_ARGS = {"-s", "--shell", "-g", "--group", "-G", "--supp-group", "-w", "--whitelist-environment", "-c", "--command",
-            "--session-command"}  # fmt: skip
+_SU_SHORT_ARGS = "sgGwc"  # su's short options that take a value
+_SU_LONG = {"--shell": "s", "--group": "g", "--supp-group": "G", "--whitelist-environment": "w", "--command": "c",
+            "--session-command": "c"}  # fmt: skip
 
 
 SHELL_WORDS = {"if", "then", "else", "elif", "fi", "do", "done", "while", "until", "for", "!", "{", "}", "time"}
@@ -331,6 +332,8 @@ def _walk(words: list[str]) -> tuple[list[str], list[str]]:
                 inner.append(words[i + 1])
             elif name == "env" and option.startswith("--split-string="):
                 inner.append(option.split("=", 1)[1])
+            elif name == "env" and option.startswith("-S") and len(option) > 2:  # -SCOMMAND
+                inner.append(option[2:])
             i += 2 if option in _RUNNER_ARGS.get(name, set()) else 1
         if name in ("timeout", "chroot", "flock") and i < n:
             i += 1  # the duration, the new root, the lock file
@@ -344,26 +347,40 @@ def _program(words: list[str]) -> list[str]:
     return _walk(words)[0]
 
 
+def _su_option(words: list[str], i: int) -> tuple[str | None, str, int]:
+    """One su option the way getopt reads it: (option letter or None, its value, next index).
+    Long forms with `=` or a separate value; short ones combined (`-lc CMD`) or attached (`-cCMD`)."""
+    word = words[i]
+    if word.startswith("--"):
+        key, eq, value = word.partition("=")
+        option = _SU_LONG.get(key)
+    else:
+        option, value, eq = None, "", ""
+        for k, char in enumerate(word[1:], 1):
+            if char in _SU_SHORT_ARGS:
+                option, value, eq = char, word[k + 1 :], word[k + 1 :]
+                break
+    if option is None:
+        return None, "", i + 1
+    if eq:
+        return option, value, i + 1
+    return (option, words[i + 1], i + 2) if i + 1 < len(words) else (None, "", i + 1)
+
+
 def _su(words: list[str]) -> tuple[list[str], list[str]]:
-    """su's command strings (`-c S`, `--command=S`, anywhere) and the programs it runs: a shell
-    given with -s, or a script after the user (su passes it to the user's shell)."""
+    """su's command strings (-c in any form, anywhere) and the programs it runs: a shell given
+    with -s, or a script after the user (su passes it to the user's shell)."""
     inner, programs, positional, i = [], [], [], 1
     while i < len(words):
         word = words[i]
-        key, _, value = word.partition("=")
-        if word in _SU_ARGS and i + 1 < len(words):
-            value, i = words[i + 1], i + 2
-        elif key in _SU_ARGS and word.startswith("--") and value:
-            i += 1
-        else:
-            if word == "-" or not word.startswith("-"):
-                positional.append(word)
+        if word == "-" or not word.startswith("-"):
+            positional.append(word)
             i += 1
             continue
-        key = word if word in _SU_ARGS else key
-        if key in ("-c", "--command", "--session-command"):
+        option, value, i = _su_option(words, i)
+        if option == "c":
             inner.append(value)
-        elif key in ("-s", "--shell"):
+        elif option == "s":
             programs.append(value)
     users = [w for w in positional if w != "-"]
     if not inner and len(users) > 1:

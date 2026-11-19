@@ -945,7 +945,11 @@ The `trivy` preset runs offline:
   store, and both are hash-checked;
 - it reads a private copy of posture's verified vulnerability database at
   `<home>/upstreams/<name>/cache`, and never updates anything (no database, check or version
-  downloads; it works with no network). The copy is refreshed when posture's database changes
+  downloads; it works with no network). Trivy would fetch Terraform remote modules even when
+  offline, so the upstream runs with no programs on its PATH (no `git` or `ssh`) and every proxy
+  variable pointing at a closed local port: a staged file cannot make the controller fetch anything.
+  Findings inside remote modules are therefore not reported, only the staged files' own. Each call
+  has its own Trivy cache, so scans can run at the same time. The copy is refreshed when posture's database changes
   (`posture data refresh`). It needs as much disk space as posture's own database, about 1.7 GB;
 - the scan and its findings are read in one session, because the server keeps findings in memory.
   Only the batch, the counts and the findings are returned. The server's notes for language models
@@ -959,7 +963,12 @@ crowdsentinel posture upstream scan-fs app --scanners vuln,misconfig,secret --se
 ```
 
 MCP: `trivy_scan_filesystem(target, scanners, severities, fixed_only)`. Secrets are reported by
-rule and file, never with the secret's value.
+rule and file, never with the secret's value. The Trivy MCP server ignores its own "fixed only"
+setting, so posture drops vulnerabilities without a fixed version itself.
+
+`trivy-mcp` publishes no checksums file. The lock pins the SHA-256 digests GitHub records for the
+release assets, and the lock generator checks each download against them. That is trust in
+GitHub's record at lock time, with no signature from the project.
 
 Setup configures them from the answers file (`posture.upstreams`, the same list). Its
 `upstreams` step creates each upstream's private folder (`<home>/upstreams/<name>/artefacts`) and
