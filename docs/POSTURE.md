@@ -842,7 +842,11 @@ For each host whose `posture_criticality` is listed:
 - a listed host is refused when `lvm` is off: it needs a snapshot method;
 - the apply result names the snapshot (`snapshot: vg/posture-...`, `snapshot_of`).
 
-Restoring is a person's step: `lvconvert --merge vg/posture-...`, then a reboot. Once you are
+The host's kernel needs device-mapper snapshots (`dm_snapshot`, part of every LVM setup);
+without it the snapshot fails and the host is left untouched, with that reason.
+
+Restoring is a person's step: `lvconvert --merge vg/posture-...`, then a reboot (for a volume
+that is not in use, unmount it, merge, and mount it again). Once you are
 satisfied with the change, remove the snapshot with `lvremove vg/posture-...`, because a full
 snapshot becomes invalid. Configuration plans are not snapshotted.
 

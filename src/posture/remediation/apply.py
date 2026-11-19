@@ -24,6 +24,7 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import re
 from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Any
@@ -43,7 +44,7 @@ ONBOARD_PLAYBOOK = "onboard_apply.yml"  # an `onboard` plan (src/posture/onboard
 APPLY_TIMEOUT = 540  # per task (an install), under the run's idle timeout
 STRICT_CRITICALITY = ("high", "critical")  # these need health checks
 PRE_CHECKS = ("same_pkg_mgr", "health_pre_tcp", "health_pre_systemd", "health_pre_http", "refresh", "preflight",
-              "script_matches",
+              "script_matches", "snapshot",
               "preflight_dnf", "preflight_matches")  # fmt: skip
 STARTED, OUTCOME, RUNNING_LOCK = "apply-started.json", "apply.json", "apply.lock"
 
@@ -110,7 +111,9 @@ def _gate(ctx: ServiceContext, plan_id: str, config: Any) -> tuple[dict[str, Any
     return plan, digest
 
 
-def _host_problem(entry: dict[str, Any], host: Host | None, kind: str = "packages") -> str | None:
+def _host_problem(
+    entry: dict[str, Any], host: Host | None, kind: str = "packages", snapshots: Any = None
+) -> str | None:
     if host is None:
         return "no longer in scope or not runnable (scope, IR hold, identity): re-plan"
     if host.host_id != entry["host_id"] or host.connect_target != entry["connect_target"]:
@@ -121,6 +124,13 @@ def _host_problem(entry: dict[str, Any], host: Host | None, kind: str = "package
         return "has no patch identity any more"
     if host.health_problem:
         return host.health_problem
+    if (
+        snapshots is not None
+        and kind != "config"
+        and host.criticality in snapshots.for_criticality
+        and not snapshots.lvm
+    ):
+        return f"criticality {host.criticality} needs a snapshot before patching (remediation.snapshots.lvm)"
     if host.criticality in STRICT_CRITICALITY and not host.health_checks:
         return f"criticality {host.criticality} needs posture_health_checks"
     return None
@@ -132,7 +142,8 @@ def _current(ctx: ServiceContext, plan: dict[str, Any], names: list[str]) -> tup
     runnable, _ = scanning.scan_plan(ctx, selection, frozenset())
     by_name = {h.name: h for h in runnable}
     entries = {e["name"]: e for e in plan["hosts"]}
-    problems = [f"{n} {p}" for n in names if (p := _host_problem(entries[n], by_name.get(n), plan["kind"]))]
+    snapshots = load_posture_config(ctx.home).config.remediation.snapshots
+    problems = [f"{n} {p}" for n in names if (p := _host_problem(entries[n], by_name.get(n), plan["kind"], snapshots))]
     return selection, by_name, problems
 
 
@@ -171,6 +182,11 @@ def _not_installed(base: dict[str, Any], outputs: dict[str, Any], run_status: st
     stopped = [name for name in PRE_CHECKS if (outputs.get(name) or {}).get("failed")]
     if stopped:
         why = f"stopped before the install by: {', '.join(stopped)} (package metadata may have been refreshed)"
+        if "snapshot" in stopped:
+            why += (
+                ": "
+                + " ".join(str(outputs["snapshot"].get("stderr") or outputs["snapshot"].get("msg") or "").split())[:200]
+            )
         return {**base, "status": "untouched", "reasons": [why]}
     why = f"the run ended ({run_status}) before posture saw the install result: the host may have changed"
     return {**base, "status": "unknown", "reasons": [why]}
@@ -192,9 +208,20 @@ def _host_result(entry: dict[str, Any], outputs: dict[str, Any], run_status: str
     )
     why += [f"host reports not at the planned version: {', '.join(missing[:8])}"] if missing else []
     why += [f"run: {run_status}"] if run_status != "ok" and not why else []
+    snapshot = _snapshot_taken(outputs)
     if why:
-        return {**base, "status": "failed", "reasons": why}
-    return {**base, "status": "applied", "reasons": [], "installed": len(expected)}
+        return {**base, "status": "failed", "reasons": why, **snapshot}
+    return {**base, "status": "applied", "reasons": [], "installed": len(expected), **snapshot}
+
+
+def _snapshot_taken(outputs: dict[str, Any]) -> dict[str, str]:
+    """`snapshot`: the LVM snapshot taken before the install (vg/lv), to restore or remove."""
+    line = next((x for x in str((outputs.get("snapshot") or {}).get("stdout") or "").splitlines()
+                 if x.startswith("posture-snapshot ")), "")  # fmt: skip
+    match = re.fullmatch(
+        r"posture-snapshot (?P<lv>[A-Za-z0-9+_.-]{1,128}/[A-Za-z0-9+_.-]{1,128}) of (?P<of>\S{1,260})", line
+    )
+    return {"snapshot": match["lv"], "snapshot_of": match["of"]} if match else {}
 
 
 def _onboard_result(entry: dict[str, Any], outputs: dict[str, Any], run_status: str) -> dict[str, Any]:
@@ -228,13 +255,15 @@ def _config_result(entry: dict[str, Any], outputs: dict[str, Any], run_status: s
     return {**base, "status": "applied", "reasons": [], "installed": len(entry.get("rules", []))}
 
 
-def _batch_run(entries: list[dict[str, Any]], hosts: dict[str, Host], kind: str) -> tuple[str, dict, dict]:
+def _batch_run(
+    entries: list[dict[str, Any]], hosts: dict[str, Host], kind: str, plan_id: str = "", snapshots: Any = None
+) -> tuple[str, dict, dict]:
     """(playbook, extravars, input files) for one batch of a plan of this kind."""
     if kind == "onboard":
         extravars = {"posture_onboarding_script_sha256": {e["name"]: e["script_sha256"] for e in entries}}
         return ONBOARD_PLAYBOOK, extravars, {f"{e['name']}.sh": e["script"].encode() for e in entries}
     if kind != "config":
-        return PLAYBOOK, _batch_extravars(entries, hosts, kind == "rollback"), {}
+        return PLAYBOOK, _batch_extravars(entries, hosts, kind == "rollback", plan_id, snapshots), {}
     extravars = {
         "posture_remediate_script_sha256": {e["name"]: e["script_sha256"] for e in entries},
         "posture_remediate_health": {e["name"]: [list(c) for c in hosts[e["name"]].health_checks] for e in entries},
@@ -243,8 +272,21 @@ def _batch_run(entries: list[dict[str, Any]], hosts: dict[str, Host], kind: str)
     return CONFIG_PLAYBOOK, extravars, {f"{e['name']}.sh": e["script"].encode() for e in entries}
 
 
-def _batch_extravars(entries: list[dict[str, Any]], hosts: dict[str, Host], downgrade: bool = False) -> dict[str, Any]:
+def _snapshots(
+    entries: list[dict[str, Any]], hosts: dict[str, Host], plan_id: str, policy: Any
+) -> dict[str, dict[str, str]]:
+    """The hosts that get an LVM snapshot before any package changes, and its name and size."""
+    if policy is None or not policy.lvm:
+        return {}
+    name = "posture-" + re.sub(r"[^0-9a-z]", "", plan_id.lower().removeprefix("plan-"))[:40]  # the plan's run id
+    return {e["name"]: {"name": name, "size": policy.size, "mount": policy.mount}
+            for e in entries if hosts[e["name"]].criticality in policy.for_criticality}  # fmt: skip
+
+
+def _batch_extravars(entries: list[dict[str, Any]], hosts: dict[str, Host], downgrade: bool = False,
+                     plan_id: str = "", snapshots: Any = None) -> dict[str, Any]:  # fmt: skip
     return {
+        "posture_remediate_snapshot": _snapshots(entries, hosts, plan_id, snapshots) if not downgrade else {},
         "posture_remediate_downgrade": downgrade,  # only a rollback plan (its kind is in the approved hash)
         "posture_remediate_apply": {e["name"]: e["apply"] for e in entries},
         "posture_remediate_names": {e["name"]: sorted({k.split(":")[0] for k in _expected(e)}) for e in entries},
@@ -279,7 +321,8 @@ def _batches(ctx: ServiceContext, plan: dict[str, Any], hosts: tuple[Host, ...],
         else:
             selection, current = state["selection"], state["hosts"]
         batch = tuple(current[n] for n in batch_names)
-        playbook, extravars, inputs = _batch_run([entries[n] for n in batch_names], current, plan["kind"])
+        playbook, extravars, inputs = _batch_run([entries[n] for n in batch_names], current, plan["kind"], plan["plan_id"],
+                                                 policy.snapshots)  # fmt: skip
         identity = "onboard" if plan["kind"] == "onboard" else "patch"
         outcome, warning = _recorded_run(
             ctx, selection, playbook, batch, actor, extravars, identity=identity, inputs=inputs
