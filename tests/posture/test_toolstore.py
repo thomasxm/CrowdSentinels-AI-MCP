@@ -334,6 +334,7 @@ def test_tools_list_cli_with_the_packaged_lockfile(posture_home, fmt):
         assert states == dict.fromkeys(
             [
                 "checksec",
+                "content-mcp",
                 "grype",
                 "hardeningkitty",
                 "kernel-hardening-checker",
@@ -342,6 +343,7 @@ def test_tools_list_cli_with_the_packaged_lockfile(posture_home, fmt):
                 "nuclei-templates",
                 "osv-scanner",
                 "sharphound",
+                "ssg-source",
                 "trivy",
                 "trivy-mcp",
             ],

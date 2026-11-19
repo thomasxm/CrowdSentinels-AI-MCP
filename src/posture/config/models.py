@@ -593,7 +593,33 @@ class NetworkConfig(_Strict):
         return values
 
 
-_UPSTREAM_TOOLS = {"osv": ("get_vulnerability_details", "scan_vulnerable_dependencies"), "trivy": ("scan_filesystem",)}
+_CAC_LOOKUPS = (
+    "list_products",
+    "list_profiles",
+    "get_profile_details",
+    "search_rules",
+    "get_rule_details",
+    "get_rule_product_availability",
+    "list_controls",
+    "get_control_details",
+    "search_control_requirements",
+)
+_UPSTREAM_TOOLS = {"osv": ("get_vulnerability_details", "scan_vulnerable_dependencies"), "trivy": ("scan_filesystem",),
+                   "cac": _CAC_LOOKUPS}  # fmt: skip
+UpstreamTool = Literal[
+    "get_vulnerability_details",
+    "scan_vulnerable_dependencies",
+    "scan_filesystem",
+    "list_products",
+    "list_profiles",
+    "get_profile_details",
+    "search_rules",
+    "get_rule_details",
+    "get_rule_product_availability",
+    "list_controls",
+    "get_control_details",
+    "search_control_requirements",
+]
 
 
 class UpstreamConfig(_Strict):
@@ -601,8 +627,11 @@ class UpstreamConfig(_Strict):
     and only the tools listed in `allow` are offered (default: none)."""
 
     name: Annotated[str, Field(pattern=r"^[a-z][a-z0-9]{0,15}$")]
-    preset: Literal["osv", "trivy"]
-    allow: tuple[Literal["get_vulnerability_details", "scan_vulnerable_dependencies", "scan_filesystem"], ...] = ()
+    preset: Literal["osv", "trivy", "cac"]
+    allow: tuple[UpstreamTool, ...] = ()
+    # `cac` only: the Python package index its environment is installed from (default PyPI);
+    # every package is still checked against posture's hash-pinned lock
+    python_index: Annotated[str, Field(pattern=r"^https://[^\s]+$")] | None = None
 
     @model_validator(mode="after")
     def _offered(self) -> UpstreamConfig:

@@ -26,6 +26,12 @@ Presets so far:
   findings are returned (the server's instructions for models are dropped). scan_image and
   scan_repository are never offered (they pull from registries and arbitrary git URLs), nor
   the Aqua Platform mode.
+- `cac` (ComplianceAsCode content-mcp, in its own hash-pinned Python environment,
+  src/posture/upstream_runtime.py): rule, profile, product and control lookups in the pinned
+  content release (what a failed SSG rule checks and how it is fixed, which controls map to
+  which rules). Offline, no AI features, no API key. Never offered: rule, template and control
+  file generation, policy-document parsing (arbitrary files and URLs), validation of paths,
+  requirement updates (repository writes), and the build-artefact tools.
 """
 
 from __future__ import annotations
@@ -66,9 +72,20 @@ class Preset:
     helpers: tuple[str, ...] = ()  # more tool store binaries the upstream runs
     env: tuple[tuple[str, str], ...] = ()  # `{workdir}`, `{scratch}` filled in
     data: str | None = None  # posture's scanner data the upstream reads (a private copy)
+    runtime: str | None = None  # a Python environment (src/posture/upstream_runtime.py), not a tool binary
 
 
 BLACKHOLE = "http://127.0.0.1:9"  # the discard port: nothing listens there
+NO_NETWORK = (  # no programs on PATH (git, ssh, curl) and every proxy variable at a closed local port
+    ("PATH", "{scratch}/no-programs"),
+    *(
+        (name, BLACKHOLE)
+        for name in ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "https_proxy", "http_proxy", "all_proxy")
+    ),
+    ("NO_PROXY", ""),
+    ("no_proxy", ""),
+    ("GIT_CONFIG_NOSYSTEM", "1"),
+)
 TRIVY_ENV = (
     ("TRIVY_CACHE_DIR", "{scratch}/cache"),  # per call: concurrent scans never share Trivy's cache
     ("TRIVY_SKIP_DB_UPDATE", "true"),
@@ -80,22 +97,44 @@ TRIVY_ENV = (
     ("TRIVY_NO_PROGRESS", "true"),
     ("TMPDIR", "{scratch}"),
     # Trivy fetches Terraform remote modules (registry over HTTPS, `git clone`) even with
-    # --offline-scan, and has no flag against it: no programs on PATH (no git, ssh) and every
-    # proxy variable pointing at a closed local port, so a staged file cannot make the
-    # controller fetch anything.
-    ("PATH", "{scratch}/no-programs"),
-    *(
-        (name, BLACKHOLE)
-        for name in ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "https_proxy", "http_proxy", "all_proxy")
-    ),
-    ("NO_PROXY", ""),
-    ("no_proxy", ""),
-    ("GIT_CONFIG_NOSYSTEM", "1"),
+    # --offline-scan, and has no flag against it: a staged file must not make the controller
+    # fetch anything.
+    *NO_NETWORK,
 )
+CAC_ENV = (
+    ("CONTENT_AGENT_CONTENT__REPOSITORY", "{content}"),  # the pinned release, never a managed clone
+    ("CONTENT_AGENT_CONTENT__AUTO_UPDATE", "false"),
+    ("CONTENT_AGENT_AI__ENABLED", "false"),
+    ("CONTENT_AGENT_LOGGING__FILE", "{scratch}/server.log"),
+    ("CONTENT_AGENT_LOGGING__CONSOLE", "false"),
+    ("CONTENT_AGENT_JOBS__DATABASE", "{scratch}/jobs.db"),
+    ("CONTENT_AGENT_BUILD__BUILD_DIR", "{scratch}/builds"),
+    ("GIT_PYTHON_REFRESH", "quiet"),  # GitPython is imported; with no git on PATH it must not fail
+    ("TMPDIR", "{scratch}"),
+    *NO_NETWORK,
+)
+# What each offered lookup takes: argument -> (kind, required). Everything else is refused.
+CAC_TOOLS: dict[str, dict[str, tuple[str, bool]]] = {
+    "list_products": {},
+    "list_profiles": {"product": ("product", False)},
+    "get_profile_details": {"profile_id": ("id", True), "product": ("product", True)},
+    "search_rules": {"query": ("text", False), "product": ("product", False), "severity": ("severity", False),
+                     "limit": ("limit", False)},
+    "get_rule_details": {"rule_id": ("id", True), "product": ("product", False)},
+    "get_rule_product_availability": {"rule_id": ("id", True)},
+    "list_controls": {"product": ("product", False)},
+    "get_control_details": {"control_id": ("id", True), "product": ("product", False)},
+    "search_control_requirements": {"query": ("text", True), "control_id": ("id", False), "product": ("product", False)},
+}  # fmt: skip
+CAC_FIXED = {"get_rule_details": {"include_rendered": False, "rendered_detail": "metadata"}}  # no build artefacts
+_CAC_KINDS = {"product": re.compile(r"^[a-z0-9][a-z0-9_]{0,31}$"), "id": re.compile(r"^[a-z0-9][a-z0-9_]{0,127}$")}
+CAC_SEVERITIES = ("low", "medium", "high", "unknown")
 PRESETS = {
     "osv": Preset("osv-scanner", ("experimental-mcp",), ("get_vulnerability_details", "scan_vulnerable_dependencies")),
     "trivy": Preset("trivy-mcp", ("--transport", "stdio", "--trivy-binary", "{trivy}"), ("scan_filesystem",),
                     helpers=("trivy",), env=TRIVY_ENV, data="trivy"),
+    "cac": Preset("", ("-I", "-B", "-m", "content_agent", "--log-level", "WARNING"), tuple(CAC_TOOLS), env=CAC_ENV,
+                  runtime="content-mcp"),
 }  # fmt: skip
 TRIVY_SCANNERS = ("vuln", "misconfig", "secret", "license")
 TRIVY_SEVERITIES = ("CRITICAL", "HIGH", "MEDIUM", "LOW", "UNKNOWN")  # highest first
@@ -115,6 +154,43 @@ def check_vuln_id(value: str) -> str:
     text = str(value).strip()
     if len(text) > 80 or not _VULN_ID.fullmatch(text):
         raise UpstreamError("vuln_id: a CVE, GHSA or OSV identifier (e.g. CVE-2024-3094)")
+    return text
+
+
+def check_cac(tool: str, given: dict[str, Any]) -> dict[str, Any]:
+    """The arguments posture sends to a content-mcp lookup: only the ones it takes, each checked."""
+    spec = CAC_TOOLS.get(tool)
+    if spec is None:
+        raise UpstreamError(f"{tool} is not a lookup posture offers ({', '.join(CAC_TOOLS)})")
+    if extra := sorted(k for k, v in given.items() if k not in spec and v not in (None, "")):
+        raise UpstreamError(f"{tool} takes no {', '.join(extra)}")
+    checked: dict[str, Any] = {}
+    for key, (kind, required) in spec.items():
+        value = given.get(key)
+        if value in (None, ""):
+            if required:
+                raise UpstreamError(f"{tool} needs {key}")
+            continue
+        checked[key] = _cac_value(key, kind, value)
+    return {**checked, **CAC_FIXED.get(tool, {})}
+
+
+def _cac_value(key: str, kind: str, value: Any) -> Any:
+    if kind == "limit":
+        if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 100:
+            raise UpstreamError(f"{key}: a whole number from 1 to 100")
+        return value
+    text = str(value).strip()
+    if kind == "severity":
+        if text.lower() not in CAC_SEVERITIES:
+            raise UpstreamError(f"{key}: one of {', '.join(CAC_SEVERITIES)}")
+        return text.lower()
+    if kind == "text":
+        if not 1 <= len(text) <= 200 or not text.isprintable():
+            raise UpstreamError(f"{key}: 1 to 200 printable characters")
+        return text
+    if not _CAC_KINDS[kind].fullmatch(text):
+        raise UpstreamError(f"{key}: a content identifier (lower-case letters, digits, underscores)")
     return text
 
 
@@ -169,6 +245,8 @@ def _launch(
 ) -> tuple[str, tuple[str, ...], dict[str, str]]:
     """The command, arguments and extra environment of one upstream run: verified copies of the
     preset's binaries in the call's scratch directory, and its data copied in."""
+    if preset.runtime:
+        return _runtime_launch(ctx, preset, workdir, scratch)
     command = _materialize(ctx, preset.tool_id, scratch)
     paths = {}
     for helper in preset.helpers:
@@ -179,6 +257,27 @@ def _launch(
     if preset.data == "trivy":
         _trivy_data(ctx, workdir)
         _link_trivy_db(workdir / "cache" / "db", scratch / "cache" / "db")
+    return command, tuple(a.format(**fill) for a in preset.args), {k: v.format(**fill) for k, v in preset.env}
+
+
+def _runtime_launch(
+    ctx: ServiceContext, preset: Preset, workdir: Path, scratch: Path
+) -> tuple[str, tuple[str, ...], dict[str, str]]:
+    """An upstream in its own Python environment: checked file by file against its manifest first."""
+    from src.posture import upstream_runtime
+    from src.posture.service import content_store
+
+    runtime = upstream_runtime.RUNTIMES[str(preset.runtime)]
+    root = workdir / "runtime"
+    problem = upstream_runtime.problem(root, runtime, content_store(ctx))
+    if problem:
+        raise UpstreamError(f"the upstream's environment: {problem}")
+    fill = {
+        "scratch": str(scratch),
+        "runtime": str(root),
+        "content": str(upstream_runtime.data_dir(root, runtime.data[0])),
+    }
+    command = str(root / "venv" / "bin" / "python")
     return command, tuple(a.format(**fill) for a in preset.args), {k: v.format(**fill) for k, v in preset.env}
 
 
@@ -309,6 +408,16 @@ async def acall(ctx: ServiceContext, name: str, tool: str, arguments: dict[str, 
     return {"upstream": name, "tool": tool, "untrusted": text[:MAX_OUTPUT_CHARS], "truncated": truncated}
 
 
+def _ready(ctx: ServiceContext, name: str, preset: Preset) -> bool:
+    if not preset.runtime:
+        return all(_installed(ctx, tool_id) for tool_id in (preset.tool_id, *preset.helpers))
+    from src.posture import upstream_runtime
+    from src.posture.service import content_store
+
+    root = upstream_dir(ctx, name) / "runtime"
+    return upstream_runtime.problem(root, upstream_runtime.RUNTIMES[preset.runtime], content_store(ctx)) is None
+
+
 def status(ctx: ServiceContext) -> list[dict[str, Any]]:
     """For doctor: each configured upstream, its mode and what it offers."""
     from src.posture.config.loader import load_posture_config
@@ -316,7 +425,7 @@ def status(ctx: ServiceContext) -> list[dict[str, Any]]:
     rows = []
     for upstream in load_posture_config(ctx.home).config.upstreams:
         preset = PRESETS[upstream.preset]
-        ready = all(_installed(ctx, tool_id) for tool_id in (preset.tool_id, *preset.helpers))
+        ready = _ready(ctx, upstream.name, preset)
         rows.append({"name": upstream.name, "preset": upstream.preset, "ready": ready, "mode": "read-only",
                      "allowed": list(upstream.allow), "not_offered": [t for t in preset.tools if t not in upstream.allow]})  # fmt: skip
     return rows

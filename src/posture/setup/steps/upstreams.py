@@ -38,7 +38,7 @@ class UpstreamsStep(Step):
         for upstream in planned_config(ctx).upstreams:
             preset = PRESETS[upstream.preset]
             bundled = ctx.settings.bundled_tools
-            for tool in (preset.tool_id, *preset.helpers):
+            for tool in () if preset.runtime else (preset.tool_id, *preset.helpers):  # environments: their packs
                 if bundled != "all" and tool not in bundled:
                     raise StepError(
                         f"upstream {upstream.name} ({upstream.preset}) runs {tool}: add it to tools.bundled"
@@ -53,6 +53,25 @@ class UpstreamsStep(Step):
                 raise StepError(f"{path} is not a directory posture owns")
             if stat.S_IMODE(info.st_mode) != PRIVATE_DIR:
                 changes.append(Change("chmod", str(path), f"{oct(stat.S_IMODE(info.st_mode))} -> 0o700"))
+        return tuple(changes) + self._runtimes(ctx)
+
+    def _runtimes(self, ctx: SetupContext) -> tuple[Change, ...]:
+        """Upstreams in their own Python environment (src/posture/upstream_runtime.py): built when
+        missing, outdated or changed."""
+        from src.posture import upstream_runtime
+        from src.posture.service import ServiceContext, content_store
+        from src.posture.upstreams import PRESETS
+
+        changes = []
+        for upstream in planned_config(ctx).upstreams:
+            name = PRESETS[upstream.preset].runtime
+            if not name:
+                continue
+            root = ctx.home.root / "upstreams" / upstream.name / "runtime"
+            store = content_store(ServiceContext(home=ctx.home))
+            problem = upstream_runtime.problem(root, upstream_runtime.RUNTIMES[name], store)
+            if problem:
+                changes.append(Change("install_runtime", str(root), f"{upstream.name}: {problem}"))
         return tuple(changes)
 
     def apply(self, ctx: SetupContext, changes: tuple[Change, ...]) -> None:
@@ -60,8 +79,27 @@ class UpstreamsStep(Step):
             path = Path(change.target)
             if change.action == "create_dir":
                 ensure_private_dir(path)
+            elif change.action == "install_runtime":
+                self._install(ctx, path)
             else:
                 os.chmod(path, PRIVATE_DIR, follow_symlinks=False)
+
+    def _install(self, ctx: SetupContext, root: Path) -> None:
+        from src.posture import upstream_runtime
+        from src.posture.errors import ToolStoreError
+        from src.posture.ledger import append_entry
+        from src.posture.service import ServiceContext, content_store
+        from src.posture.upstreams import PRESETS
+
+        upstream = next(u for u in planned_config(ctx).upstreams if u.name == root.parent.name)
+        runtime = upstream_runtime.RUNTIMES[str(PRESETS[upstream.preset].runtime)]
+        store = content_store(ServiceContext(home=ctx.home))
+        try:
+            built = upstream_runtime.install(root, runtime, store, upstream.python_index)
+        except (upstream_runtime.UpstreamRuntimeError, ToolStoreError, OSError) as exc:
+            raise StepError(f"upstream {upstream.name}: {exc}") from exc
+        append_entry(ctx.home.ledger_file, actor=ctx.actor, action="upstream_runtime_installed",
+                     subject=upstream.name, detail=built)  # fmt: skip
 
     def describe(self, ctx: SetupContext) -> str:
         from src.posture.service import ServiceContext

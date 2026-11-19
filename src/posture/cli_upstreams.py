@@ -14,7 +14,7 @@ def register(commands: Any, output_parent: argparse.ArgumentParser) -> None:
 
     upstream = commands.add_parser("upstream", help="Allowlisted tools of upstream servers (OSV-Scanner, ...)")
     upstream.set_defaults(func=_print_help(upstream))
-    sub = upstream.add_subparsers(dest="upstream_command", metavar="{list,vuln,scan,scan-fs}")
+    sub = upstream.add_subparsers(dest="upstream_command", metavar="{list,vuln,scan,scan-fs,content}")
     listing = sub.add_parser("list", parents=[output_parent], help="Configured upstreams and what each allows")
     listing.set_defaults(func=_cmd_list)
     vuln = sub.add_parser("vuln", parents=[output_parent], help="One vulnerability record (CVE, GHSA or OSV id)")
@@ -33,6 +33,15 @@ def register(commands: Any, output_parent: argparse.ArgumentParser) -> None:
     scan_fs.add_argument("--fixed-only", action="store_true", help="only vulnerabilities with a fixed version")
     scan_fs.add_argument("--upstream", default="trivy", help="the upstream's name in posture.yaml (default trivy)")
     scan_fs.set_defaults(func=_cmd_scan_fs)
+    from src.posture.upstreams import CAC_TOOLS
+
+    content = sub.add_parser("content", parents=[output_parent], help="ComplianceAsCode rule/profile/control lookups")
+    content.add_argument("tool", choices=sorted(CAC_TOOLS), help="the lookup")
+    for flag in ("product", "rule-id", "profile-id", "control-id", "query", "severity"):
+        content.add_argument(f"--{flag}")
+    content.add_argument("--limit", type=int)
+    content.add_argument("--upstream", default="cac", help="the upstream's name in posture.yaml (default cac)")
+    content.set_defaults(func=_cmd_content)
 
 
 def _cmd_list(args: argparse.Namespace) -> int:
@@ -79,5 +88,21 @@ def _cmd_scan_fs(args: argparse.Namespace) -> int:
             ctx, args.upstream, args.target, listed(args.scanners), listed(args.severity), args.fixed_only
         )
         return upstreams.call(ctx, args.upstream, "scan_filesystem", checked, actor)
+
+    return _run(args, "upstream_call", action, lambda data: not data["truncated"])
+
+
+def _cmd_content(args: argparse.Namespace) -> int:
+    from src.posture import upstreams
+    from src.posture.cli import _actor, _run
+
+    actor = _actor()
+    given = {
+        key: getattr(args, key)
+        for key in ("product", "rule_id", "profile_id", "control_id", "query", "severity", "limit")
+    }
+
+    def action(_svc: Any, _ctx: Any) -> dict[str, Any]:
+        return upstreams.call(_ctx, args.upstream, args.tool, upstreams.check_cac(args.tool, given), actor)
 
     return _run(args, "upstream_call", action, lambda data: not data["truncated"])

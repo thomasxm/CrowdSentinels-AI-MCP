@@ -89,6 +89,15 @@ PARITY = {
     "osv_get_vulnerability_details": "upstream vuln",
     "osv_scan_vulnerable_dependencies": "upstream scan",
     "trivy_scan_filesystem": "upstream scan-fs",
+    "cac_list_products": "upstream content",
+    "cac_list_profiles": "upstream content",
+    "cac_get_profile_details": "upstream content",
+    "cac_search_rules": "upstream content",
+    "cac_get_rule_details": "upstream content",
+    "cac_get_rule_product_availability": "upstream content",
+    "cac_list_controls": "upstream content",
+    "cac_get_control_details": "upstream content",
+    "cac_search_control_requirements": "upstream content",
 }
 # CLI commands with no MCP tool of their own, and why
 CLI_ONLY = {
@@ -145,7 +154,8 @@ def test_every_mcp_tool_has_its_cli_command_and_every_cli_command_its_tool(confi
     document["remediation"] = {"enabled": True, "max_fail_percentage": 0}  # every optional tool group on
     document["upstreams"] = [{"name": "osv", "preset": "osv",
                               "allow": ["get_vulnerability_details", "scan_vulnerable_dependencies"]},
-                             {"name": "trivy", "preset": "trivy", "allow": ["scan_filesystem"]}]  # fmt: skip
+                             {"name": "trivy", "preset": "trivy", "allow": ["scan_filesystem"]},
+                             {"name": "cac", "preset": "cac", "allow": list(upstreams_cac_lookups())}]  # fmt: skip
     config_file.write_text(yaml.safe_dump(document))
     tools, commands = _mcp_tools(), _cli_commands()
     assert sorted(tools - set(PARITY)) == [], "MCP tools without a CLI command"
@@ -213,3 +223,9 @@ def test_the_cli_hold_grant_and_upstream_argument_policy(configured_home):
     assert vuln.returncode == 2 and "CVE, GHSA or OSV" in vuln.stderr
     none = run_cli(configured_home, "posture", "upstream", "list", "-o", "table")
     assert none.returncode == 0 and "No upstreams configured." in none.stdout
+
+
+def upstreams_cac_lookups():
+    from src.posture.upstreams import CAC_TOOLS
+
+    return CAC_TOOLS

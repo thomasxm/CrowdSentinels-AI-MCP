@@ -172,3 +172,21 @@ content:
     root: null
     pinned: upstream-checksums
     checksums_url: https://github.com/SpecterOps/SharpHound/releases/download/v2.17.1/SharpHound_v2.17.1_windows_x86.zip.sha256
+  content-mcp:
+    version: 0.1.0+df329b76f70b
+    license: Apache-2.0
+    url: https://github.com/ComplianceAsCode/content-mcp/archive/df329b76f70b1ca1e47bf872024d5a55d41a6ae0.tar.gz
+    sha256: 4501ff20692a3bd0132d19a0c63f698a75505003959330066bf2d18df3b06de1
+    format: tar.gz
+    root: content-mcp-df329b76f70b1ca1e47bf872024d5a55d41a6ae0
+    pinned: lock-time
+    checksums_url: null
+  ssg-source:
+    version: 0.1.82
+    license: BSD-3-Clause
+    url: https://github.com/ComplianceAsCode/content/releases/download/v0.1.82/scap-security-guide-0.1.82.tar.bz2
+    sha256: 8e26add6e637b5b536876a293a84db8edce8563aef3c3755f26d66d323dee3df
+    format: tar.bz2
+    root: scap-security-guide-0.1.82
+    pinned: upstream-checksums
+    checksums_url: https://github.com/ComplianceAsCode/content/releases/download/v0.1.82/scap-security-guide-0.1.82.tar.bz2.sha512

@@ -81,3 +81,7 @@ def register_upstream_tools(mcp: FastMCP, ctx: ServiceContext, configured: tuple
             _register_osv(mcp, ctx, upstream.name, tuple(upstream.allow))
         if upstream.preset == "trivy" and upstream.allow:
             _register_trivy(mcp, ctx, upstream.name, tuple(upstream.allow))
+        if upstream.preset == "cac" and upstream.allow:
+            from src.posture.tools.upstreams_cac import register_cac
+
+            register_cac(mcp, ctx, upstream.name, tuple(upstream.allow))

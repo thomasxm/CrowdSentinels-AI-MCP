@@ -94,8 +94,8 @@ def extract(archive: Path | IO[bytes], root: str | None, destination: Path, fmt:
         if fmt == "zip":
             return _extract_zip(archive, root, destination)
         if root is None:
-            raise ToolStoreError("a tar.gz content pack names its top-level directory")
-        return _extract(archive, root, destination)
+            raise ToolStoreError("a tarball content pack names its top-level directory")
+        return _extract(archive, root, destination, "r:bz2" if fmt == "tar.bz2" else "r:gz")
     except ToolStoreError:
         raise
     except (
@@ -158,13 +158,13 @@ def _extract_zip(archive: Path | IO[bytes], root: str | None, destination: Path)
     return files, 0
 
 
-def _extract(archive: Path | IO[bytes], root: str, destination: Path) -> tuple[int, int]:
+def _extract(archive: Path | IO[bytes], root: str, destination: Path, mode: str = "r:gz") -> tuple[int, int]:
     """(files written, links skipped): regular files and directories under `root/` into
     `destination`. Links that stay inside the pack are skipped (the tree never holds a link; packs
     pushed to hosts go as the verified archive); links leaving it, devices and paths outside `root/`
     are refused."""
     files = total = skipped = 0
-    opened = tarfile.open(archive, "r:gz") if isinstance(archive, Path) else tarfile.open(fileobj=archive, mode="r:gz")
+    opened = tarfile.open(archive, mode) if isinstance(archive, Path) else tarfile.open(fileobj=archive, mode=mode)
     with opened as bundle:
         for member in bundle:
             relative = _member_path(member.name, root)

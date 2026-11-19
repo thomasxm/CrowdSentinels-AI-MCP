@@ -1,0 +1,20 @@
+# The Python environment of the `cac` upstream (ComplianceAsCode content-mcp), resolved as of the
+# pinned commit's date (2026-03-04): its declared dependencies have no upper bounds, and newer
+# ones (mcp 2.x) break it. The content's own `ssg` modules need PyYAML and Jinja2; setuptools
+# builds the server's source (installed with --no-build-isolation).
+mcp
+pydantic
+pydantic-settings
+pyyaml
+click
+aiofiles
+GitPython
+pdfplumber
+PyPDF2
+markdown
+beautifulsoup4
+requests
+anthropic
+Jinja2
+setuptools
+wheel

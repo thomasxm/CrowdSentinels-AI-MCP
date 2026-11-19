@@ -936,6 +936,7 @@ Presets:
 |---|---|---|
 | `osv` | `get_vulnerability_details`, `scan_vulnerable_dependencies` | asks osv.dev about one identifier; vulnerable dependencies in lockfiles under `artefacts/` |
 | `trivy` | `scan_filesystem` | Trivy findings (vulnerabilities, misconfigurations, secrets, licences) for a folder or file under `artefacts/` |
+| `cac` | `list_products`, `list_profiles`, `get_profile_details`, `search_rules`, `get_rule_details`, `get_rule_product_availability`, `list_controls`, `get_control_details`, `search_control_requirements` | lookups in the pinned ComplianceAsCode content: what a failed OpenSCAP rule checks and how it is fixed, which profiles and products carry it, which rules a control framework maps to |
 
 A preset offers only its own tools: `allow` naming another preset's tool is a configuration error.
 
@@ -965,6 +966,42 @@ crowdsentinel posture upstream scan-fs app --scanners vuln,misconfig,secret --se
 MCP: `trivy_scan_filesystem(target, scanners, severities, fixed_only)`. Secrets are reported by
 rule and file, never with the secret's value. The Trivy MCP server ignores its own "fixed only"
 setting, so posture drops vulnerabilities without a fixed version itself.
+
+The `cac` preset (ComplianceAsCode content-mcp) runs in a Python environment of its own:
+- the project has no releases or packages. Posture pins its source at one commit
+  (`content-mcp` in the lock) and the content it reads, the ComplianceAsCode 0.1.82 source release
+  (`ssg-source`, checked against the release's SHA-512). The server imports the content's own
+  `ssg` Python modules, so that content is always the pinned release, never a live clone;
+- its packages are hash-pinned (`setup/requirements-content-mcp.lock.txt`), resolved as of the
+  pinned commit's date. The server sets no upper bounds, and the current `mcp` 2.x breaks it. The
+  `upstreams` setup step builds the environment in `<home>/upstreams/<name>/runtime/` with
+  `pip --require-hashes --only-binary=:all:`. It uses PyPI, or the index named by the upstream's
+  `python_index` (an https URL; the hashes still decide). The setup step records every file in a
+  manifest. A rerun changes nothing while the environment is as built;
+- before every start posture checks every file against that manifest, and the manifest against
+  the lock. A changed file, an extra file or a new link refuses the call until `posture setup`
+  rebuilds it. It runs as `python -I -B`, so nothing is written into the tree;
+- it runs offline, with no AI features and no API key. It has no programs on its PATH and every
+  proxy variable points at a closed local port;
+- never offered: rule, template and control-file generation, policy-document parsing (it reads
+  arbitrary files and URLs), validation of paths, requirement updates (repository writes), and
+  the build-artefact tools (no build is shipped). About 260 MB on disk.
+
+```yaml
+upstreams:
+  - name: cac
+    preset: cac
+    allow: [search_rules, get_rule_details, get_rule_product_availability, list_controls, get_control_details]
+```
+
+```
+crowdsentinel posture upstream content get_rule_details --rule-id sshd_set_idle_timeout -o summary
+crowdsentinel posture upstream content search_control_requirements --query password --control-id cis_debian12
+```
+
+MCP: `cac_<lookup>`, with the same arguments (`rule_id`, `product`, `profile_id`, `control_id`,
+`query`, `severity`, `limit`), each checked: identifiers are lower-case letters, digits and
+underscores, and text is at most 200 printable characters.
 
 `trivy-mcp` publishes no checksums file. The lock pins the SHA-256 digests GitHub records for the
 release assets, and the lock generator checks each download against them. That is trust in
