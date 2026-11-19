@@ -161,7 +161,10 @@ def _collected_outputs(runner: Any, hosts: tuple[str, ...]) -> dict[str, dict[st
         data = event.get("event_data") or {}
         task, host = str(data.get("task") or ""), str(data.get("host") or "")
         if task.startswith(OUTPUT_PREFIX) and host in hosts and isinstance(data.get("res"), dict):
-            outputs.setdefault(host, {})[task[len(OUTPUT_PREFIX) :]] = _output(data["res"])
+            found = _output(data["res"])
+            if event.get("event") == "runner_on_failed":  # ansible-core 2.19 leaves `failed` out of the result
+                found = {**found, "failed": True}
+            outputs.setdefault(host, {})[task[len(OUTPUT_PREFIX) :]] = found
     return outputs
 
 

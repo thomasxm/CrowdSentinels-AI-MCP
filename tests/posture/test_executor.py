@@ -567,3 +567,22 @@ class TestCollectionBudget:
         with pytest.raises(RuntimeError, match="stop after capturing"):
             runner_module.run_playbook(self._request(posture_collect_max_bytes=100), PostureHome(tmp_path))
         assert captured["settings"]["pexpect_timeout"] == 1 and callable(captured["cancel_callback"])
+
+
+def test_a_failed_step_is_failed_even_when_ansible_leaves_the_flag_out():
+    """ansible-core 2.19 reports a failed command without `failed` in its result: the event type
+    says it (found live: a failed snapshot read as "unknown" instead of "untouched")."""
+    from src.posture.executors.runner import _collected_outputs
+
+    class Runner:
+        events = [
+            {"event": "runner_on_failed", "event_data": {"task": "collect: snapshot", "host": "h1",
+                                                         "res": {"rc": 3, "msg": "non-zero return code", "stderr": "x"}}},
+            {"event": "runner_on_ok", "event_data": {"task": "collect: refresh", "host": "h1", "res": {"rc": 0}}},
+        ]  # fmt: skip
+
+    outputs = _collected_outputs(Runner, ("h1",))
+    assert outputs["h1"]["snapshot"]["failed"] is True and outputs["h1"]["refresh"]["failed"] is False
+    from src.posture.remediation.apply import _not_installed
+
+    assert _not_installed({"host": "h1"}, outputs["h1"], "failed")["status"] == "untouched"
