@@ -978,9 +978,14 @@ The `cac` preset (ComplianceAsCode content-mcp) runs in a Python environment of 
   `pip --require-hashes --only-binary=:all:`. It uses PyPI, or the index named by the upstream's
   `python_index` (an https URL; the hashes still decide). The setup step records every file in a
   manifest. A rerun changes nothing while the environment is as built;
-- before every start posture checks every file against that manifest, and the manifest against
-  the lock. A changed file, an extra file or a new link refuses the call until `posture setup`
-  rebuilds it. It runs as `python -I -B`, so nothing is written into the tree;
+- before every start posture checks every file, directory and link against that manifest (content
+  and mode). It checks the manifest against its SHA-256, which is kept outside the tree
+  (`runtime.manifest.sha256`) and in the install's ledger entry, and checks it against the lock and
+  the base Python's version and binary. A changed or extra file, a new link or directory, or a
+  rewritten manifest refuses the call until `posture setup` rebuilds it. A long-running MCP server
+  re-hashes only after a file's metadata changes. It runs as `python -I -B`: no user site, no
+  `PYTHON*` variables, no bytecode written. This detects drift and accidents. The base Python
+  itself is trusted as posture's own is, and code running as the posture user is out of scope;
 - it runs offline, with no AI features and no API key. It has no programs on its PATH and every
   proxy variable points at a closed local port;
 - never offered: rule, template and control-file generation, policy-document parsing (it reads

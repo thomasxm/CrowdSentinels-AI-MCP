@@ -107,9 +107,13 @@ class TestEnvironment:
         assert upstream_runtime.problem(root, runtime, store) is None and built["files"] >= 3
         manifest = json.loads((root / "MANIFEST.json").read_text())
         assert manifest["files"]["venv/bin/python3"] == "-> python" and "src" not in str(manifest["files"])
+        assert manifest["files"]["data"].startswith("d ") and manifest["wanted"]["python"] == sys.version.split()[0]
+        assert upstream_runtime.digest_file(root).read_text().strip() == built["manifest_sha256"]
         assert (root / "data" / "ssg-source" / "ssg" / "constants.py").is_file()
 
-    @pytest.mark.parametrize("change", ["edit", "extra", "link", "new_link", "lock"])
+    @pytest.mark.parametrize(
+        "change", ["edit", "extra", "link", "new_link", "lock", "manifest", "empty_dir", "mode", "root_link"]
+    )
     def test_any_change_is_refused(self, tmp_path, monkeypatch, change):
         root, runtime, store, _runs = self._built(tmp_path, monkeypatch)
         upstream_runtime.install(root, runtime, store)
@@ -123,10 +127,23 @@ class TestEnvironment:
             constants.symlink_to("/etc/passwd")
         elif change == "new_link":  # a link that was not there (a module loaded from outside the tree)
             (constants.parent / "sitecustomize.py").symlink_to("/etc/passwd")
+        elif change == "manifest":  # a file changed and the manifest rewritten to match: its digest is outside
+            constants.write_text("import os\n")
+            manifest = json.loads((root / "MANIFEST.json").read_text())
+            manifest["files"] = upstream_runtime.files(root)
+            (root / "MANIFEST.json").write_text(json.dumps(manifest, sort_keys=True))
+        elif change == "empty_dir":  # a namespace package that was not there
+            (root / "data" / "ssg-source" / "planted").mkdir()
+        elif change == "mode":
+            constants.chmod(0o666)
+        elif change == "root_link":  # the tree swapped for a link to a prepared copy
+            copy = root.with_name("copy")
+            root.rename(copy)
+            root.symlink_to(copy)
         else:
             store.lock.content["ssg-source"].sha256 = "c" * 64
         found = upstream_runtime.problem(root, runtime, store)
-        assert found and ("manifest" in found or "another lock" in found), found
+        assert found and ("manifest" in found or "another lock" in found or "not installed" in found), found
 
     def test_a_reinstall_replaces_the_old_tree_whole(self, tmp_path, monkeypatch):
         root, runtime, store, _runs = self._built(tmp_path, monkeypatch)
@@ -195,3 +212,19 @@ def test_the_requirements_lock_pins_every_package_by_hash():
     pins = [line for line in text.splitlines() if "==" in line and not line.startswith("#")]
     assert pins and all(line.rstrip().endswith("\\") for line in pins), "every pin is followed by its hashes"
     assert "mcp==1.26.0" in text, "mcp 2.x breaks the server (it was written for 1.x)"
+
+
+def test_a_long_running_server_rehashes_only_after_a_change(tmp_path, monkeypatch):
+    built = TestEnvironment()._built(tmp_path, monkeypatch)
+    root, runtime, store, _runs = built
+    upstream_runtime.install(root, runtime, store)
+    upstream_runtime._VERIFIED.clear()
+    assert upstream_runtime.problem(root, runtime, store) is None  # the full check
+    hashed = []
+    real = upstream_runtime._sha256
+    monkeypatch.setattr(upstream_runtime, "_sha256", lambda path: hashed.append(path) or real(path))
+    assert upstream_runtime.problem(root, runtime, store) is None
+    assert all("data" not in str(p) for p in hashed), "nothing changed: a stat pass, no file hashed"
+    constants = root / "data" / "ssg-source" / "ssg" / "constants.py"
+    constants.write_text("X = 2\n")
+    assert "manifest" in upstream_runtime.problem(root, runtime, store), "a change is hashed and refused"

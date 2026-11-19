@@ -5,6 +5,7 @@ never offered, bad ids and outside paths refused, every call ledgered) is in the
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -241,6 +242,10 @@ class TestTrivy:
         other.mkdir()
         upstreams._launch(ctx, upstreams.PRESETS["trivy"], workdir, other)  # a second call alongside the first
         assert (other / "cache" / "db" / "metadata.json").is_file()
+        if os.geteuid() != 0:
+            with pytest.raises(PermissionError):
+                copy.write_bytes(b"x")  # read-only: the call's Trivy is linked to it
+        copy.chmod(0o600)
         copy.write_bytes(b"tampered by the upstream")
         upstreams._trivy_data(ctx, workdir)
         assert copy.read_bytes() == b"tampered by the upstream", "copied again only when posture's changes"

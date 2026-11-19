@@ -12,12 +12,15 @@ An environment lives in `<home>/upstreams/<name>/runtime/`:
 
 It is built in `runtime.new/` and swapped in whole; posture checks the manifest against the
 lock and every file against the manifest before each start (a changed file, an extra one or a
-link that was not there refuses the call). Runs use `python -I -B`: no user site, no environment
+link that was not there refuses the call). The manifest's own SHA-256 is kept next to the tree
+(`runtime.manifest.sha256`) and in the ledger entry of the install. This detects drift and
+accidents; code running as the posture user could change posture itself, so it is out of scope. Runs use `python -I -B`: no user site, no environment
 variables, no bytecode written, so the tree stays as built.
 """
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
@@ -62,46 +65,85 @@ def _sha256(path: Path) -> str:
 
 
 def wanted(runtime: Runtime, store: Any) -> dict[str, str]:
-    """What an environment must be built from: the requirements lock and the packs, by digest."""
+    """What an environment must be built from: the requirements lock, the packs, and the Python it
+    is based on (its version and binary; a changed base Python means a rebuild)."""
     packs = {pack: store.lock.content[pack].sha256 for pack in (runtime.source, *runtime.data)}
-    return {"requirements": _sha256(runtime.requirements), **packs}
+    base = os.path.realpath(getattr(sys, "_base_executable", sys.executable))
+    return {"requirements": _sha256(runtime.requirements), **packs, "python": sys.version.split()[0],
+            "python_sha256": _sha256(Path(base))}  # fmt: skip
 
 
-def files(root: Path) -> dict[str, str]:
-    """Every entry under `root` (but the manifest): a file's SHA-256, a link's target ("-> t");
-    anything else is refused."""
-    found = {}
+def _entries(root: Path) -> list[tuple[str, Path, os.stat_result]]:
+    """Every entry under `root` but the manifest, by lstat (links are entries, never followed)."""
+    found = []
     for directory, dirnames, filenames in os.walk(root):
         for name in sorted(dirnames + filenames):
             path = Path(directory) / name
             relative = str(path.relative_to(root))
-            info = path.lstat()
-            if stat.S_ISLNK(info.st_mode):
-                found[relative] = "-> " + os.readlink(path)
-            elif stat.S_ISREG(info.st_mode):
-                if relative != MANIFEST:
-                    found[relative] = _sha256(path)
-            elif not stat.S_ISDIR(info.st_mode):
-                raise UpstreamRuntimeError(f"{relative}: not a file, directory or link")
+            if relative != MANIFEST:
+                found.append((relative, path, path.lstat()))
         dirnames[:] = [d for d in dirnames if not (Path(directory) / d).is_symlink()]
     return found
 
 
+def files(root: Path) -> dict[str, str]:
+    """Every entry under `root` (but the manifest): a file's SHA-256 and mode, a directory's mode,
+    a link's target ("-> t"); anything else is refused."""
+    found = {}
+    for relative, path, info in _entries(root):
+        mode = f"{stat.S_IMODE(info.st_mode):o}"
+        if stat.S_ISLNK(info.st_mode):
+            found[relative] = "-> " + os.readlink(path)
+        elif stat.S_ISREG(info.st_mode):
+            found[relative] = f"{_sha256(path)} {mode}"
+        elif stat.S_ISDIR(info.st_mode):
+            found[relative] = f"d {mode}"
+        else:
+            raise UpstreamRuntimeError(f"{relative}: not a file, directory or link")
+    return found
+
+
+def _signatures(root: Path) -> dict[str, tuple[int, ...]]:
+    """What a later stat pass compares (userspace cannot set a file's ctime back)."""
+    return {rel: (i.st_mode, i.st_size, i.st_mtime_ns, i.st_ctime_ns, i.st_ino) for rel, _p, i in _entries(root)}
+
+
+_VERIFIED: dict[str, tuple[str, dict[str, tuple[int, ...]]]] = {}  # root -> (manifest digest, signatures)
+
+
+def digest_file(root: Path) -> Path:
+    """The manifest's SHA-256, kept outside the tree it describes."""
+    return root.with_name(root.name + ".manifest.sha256")
+
+
 def problem(root: Path, runtime: Runtime, store: Any) -> str | None:
-    """Why the environment at `root` cannot be used, or None."""
+    """Why the environment at `root` cannot be used, or None. A full check hashes every file; in a
+    long-running server a later check of the same tree is a stat pass while nothing changed."""
+    for directory in (root, root / "venv", root / "data"):
+        if directory.is_symlink() or not directory.is_dir():
+            return "not installed (`posture setup` installs it)"
     try:
-        recorded = json.loads((root / MANIFEST).read_text())
+        raw = (root / MANIFEST).read_bytes()
+        recorded = json.loads(raw)
+        expected = digest_file(root).read_text().strip()
     except (OSError, ValueError):
         return "not installed (`posture setup` installs it)"
+    digest = hashlib.sha256(raw).hexdigest()
+    if digest != expected:
+        return "does not match its recorded manifest: reinstall with `posture setup`"
     if recorded.get("wanted") != wanted(runtime, store):
-        return "built from another lock (`posture setup` rebuilds it)"
+        return "built from another lock or Python (`posture setup` rebuilds it)"
     try:
+        signatures = _signatures(root)
+        if _VERIFIED.get(str(root)) == (digest, signatures):
+            return None
         current = files(root)
     except (OSError, UpstreamRuntimeError) as exc:
         return f"cannot be checked: {exc}"
     if current != recorded.get("files"):
         changed = sorted({name for name, _ in set(current.items()) ^ set(recorded.get("files", {}).items())})[:3]
         return f"does not match its manifest ({', '.join(changed)}): reinstall with `posture setup`"
+    _VERIFIED[str(root)] = (digest, signatures)
     return None
 
 
@@ -117,7 +159,17 @@ def _run(argv: list[str], what: str) -> None:
 
 
 def install(root: Path, runtime: Runtime, store: Any, index_url: str | None = None) -> dict[str, Any]:
-    """Build the environment in `<root>.new/`, record its manifest, swap it in for `root`."""
+    """Build the environment in `<root>.new/`, record its manifest, swap it in for `root`; one
+    install at a time."""
+    lock = os.open(root.with_name(".runtime.lock"), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return _install(root, runtime, store, index_url)
+    finally:
+        os.close(lock)
+
+
+def _install(root: Path, runtime: Runtime, store: Any, index_url: str | None) -> dict[str, Any]:
     new, old = root.with_name(root.name + ".new"), root.with_name(root.name + ".old")
     for leftover in (new, old):
         if leftover.exists() or leftover.is_symlink():
@@ -141,13 +193,16 @@ def install(root: Path, runtime: Runtime, store: Any, index_url: str | None = No
     for pack in runtime.data:
         store.materialize(pack, new / "data")
     manifest = {"wanted": wanted(runtime, store), "files": files(new)}
-    (new / MANIFEST).write_text(json.dumps(manifest, sort_keys=True))
+    raw = json.dumps(manifest, sort_keys=True).encode()
+    (new / MANIFEST).write_bytes(raw)
     if root.exists():
         root.rename(old)
     new.rename(root)
+    digest_file(root).write_text(hashlib.sha256(raw).hexdigest() + "\n")
     if old.exists():
         shutil.rmtree(old)
-    return {"files": len(manifest["files"]), "built_from": manifest["wanted"]}
+    return {"files": len(manifest["files"]), "built_from": manifest["wanted"],
+            "manifest_sha256": hashlib.sha256(raw).hexdigest()}  # fmt: skip
 
 
 def data_dir(root: Path, pack: str) -> Path:

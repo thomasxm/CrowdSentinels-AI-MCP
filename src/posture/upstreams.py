@@ -302,6 +302,7 @@ def _trivy_data(ctx: ServiceContext, workdir: Path) -> None:
         for name in ("trivy.db", "metadata.json"):  # metadata last: a torn copy is copied again
             temporary = target / f".{name}.tmp"
             shutil.copyfile(source / name, temporary)
+            os.chmod(temporary, 0o400)  # read-only: a call's Trivy (linked to it) cannot change it
             os.replace(temporary, target / name)
     finally:
         os.close(lock)
