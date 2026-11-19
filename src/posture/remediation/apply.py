@@ -126,7 +126,7 @@ def _host_problem(
         return host.health_problem
     if (
         snapshots is not None
-        and kind != "config"
+        and kind not in ("config", "rollback")  # a rollback restores packages and takes no snapshot
         and host.criticality in snapshots.for_criticality
         and not snapshots.lvm
     ):
@@ -183,10 +183,8 @@ def _not_installed(base: dict[str, Any], outputs: dict[str, Any], run_status: st
     if stopped:
         why = f"stopped before the install by: {', '.join(stopped)} (package metadata may have been refreshed)"
         if "snapshot" in stopped:
-            why += (
-                ": "
-                + " ".join(str(outputs["snapshot"].get("stderr") or outputs["snapshot"].get("msg") or "").split())[:200]
-            )
+            text = str(outputs["snapshot"].get("stderr") or outputs["snapshot"].get("msg") or "")
+            why += ": " + " ".join("".join(c for c in text if c.isprintable() or c.isspace()).split())[:200]
         return {**base, "status": "untouched", "reasons": [why]}
     why = f"the run ended ({run_status}) before posture saw the install result: the host may have changed"
     return {**base, "status": "unknown", "reasons": [why]}

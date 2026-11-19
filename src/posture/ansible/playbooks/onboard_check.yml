@@ -21,6 +21,7 @@
               if line=$(getent passwd "$u"); then
                 home=$(printf '%s' "$line" | cut -d: -f6)
                 echo "user $u present $(getent shadow "$u" | cut -d: -f2 | cut -c1-1)"
+                echo "uid $u $(printf '%s' "$line" | cut -d: -f3)"
                 if [ -f "$home/.ssh/authorized_keys" ]; then
                   echo "keys $u $(sha256sum < "$home/.ssh/authorized_keys" | cut -c1-64)"
                 else
@@ -40,7 +41,12 @@
               echo "sshd_include no"
             fi
             command -v visudo >/dev/null 2>&1 && echo "visudo yes" || echo "visudo no"
-            sshd -T 2>/dev/null | grep -i '^trustedusercakeys ' | head -1
+            if effective=$(sshd -T 2>/dev/null) && [ -n "$effective" ]; then
+              echo "sshd_t yes"
+              printf '%s\n' "$effective" | grep -i '^trustedusercakeys ' | head -1
+            else
+              echo "sshd_t no"
+            fi
             for p in /usr/bin/python3 /usr/libexec/platform-python; do
               [ -x "$p" ] && echo "python $p $("$p" -c 'import sys; print("%d.%d" % sys.version_info[:2])')"
             done

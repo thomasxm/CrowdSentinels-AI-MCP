@@ -303,52 +303,81 @@ _RUNNER_ARGS = {"sudo": {"-u", "-g", "-C", "-h", "-p", "-r", "-t", "-U", "-D", "
                 "env": {"-u", "-C", "-S"}, "stdbuf": {"-i", "-o", "-e"}}  # fmt: skip
 
 
+SHELL_WORDS = {"if", "then", "else", "elif", "fi", "do", "done", "while", "until", "for", "!", "{", "}", "time"}
+MAX_LINE = (
+    4096  # longer cron lines are not analysed: the family is partial instead (a hostile line cannot stall triage)
+)
+
+
 def _program(words: list[str]) -> list[str]:
-    """The words of a command from its program on: launchers (sudo, env, nohup, ...) and their
-    options, and variable assignments, are skipped."""
-    while words:
-        name = words[0].rsplit("/", 1)[-1]
-        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", words[0]):
-            words = words[1:]
+    """The words of a command from its program on: shell keywords, variable assignments and
+    launchers (sudo, env, nohup, flock, ...) with their options and arguments are skipped. Walks by
+    index: a line of a million assignments or options costs one pass."""
+    i, n = 0, len(words)
+    while i < n:
+        word = words[i]
+        name = word.rsplit("/", 1)[-1]
+        if word in SHELL_WORDS or re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", word):
+            i += 1
         elif name in RUNNERS:
-            words = words[1:]
-            while words and words[0].startswith("-"):
-                takes = words[0] in _RUNNER_ARGS.get(name, set())
-                words = words[2:] if takes else words[1:]
-            if name in ("timeout", "chroot") and words:
-                words = words[1:]  # the duration, the new root
+            i += 1
+            while i < n and words[i].startswith("-"):
+                i += 2 if words[i] in _RUNNER_ARGS.get(name, set()) else 1
+            if name in ("timeout", "chroot", "flock") and i < n:
+                i += 1  # the duration, the new root, the lock file
         else:
-            return words
-    return words
+            return words[i:]
+    return []
+
+
+def _inner(words: list[str]) -> list[str]:
+    """Command strings a command runs: `sh -c S`, `su ... -c S`, `eval S...`, and `$(S)` / backticks."""
+    found = []
+    if words and words[0].rsplit("/", 1)[-1] == "eval":
+        found.append(" ".join(words[1:]))
+    if "-c" in words[1:] and (
+        INTERPRETERS.fullmatch(words[0].rsplit("/", 1)[-1]) or words[0].rsplit("/", 1)[-1] == "su"
+    ):
+        rest = words[words.index("-c") + 1 :]
+        found += rest[:1]
+    for word in words:
+        found += [a or b for a, b in re.findall(r"\$\(([^()]*)\)|`([^`]*)`", word)]
+    return found
 
 
 def _runs_from_temp(command: str, depth: int = 0) -> bool:
     """A command's program, or the script its interpreter (or `source`) runs, is under a temp dir;
-    or it changes into one and runs something relative (`cd /tmp && ./x`, also in a subshell or
-    an `sh -c` script)."""
+    or it changes into one and runs something relative (`cd /tmp && ./x`); also inside `sh -c`,
+    `su -c`, `eval`, `$(...)`, backticks, subshells and if/then, while/do blocks."""
+    if len(command) > MAX_LINE:
+        return False
     in_temp_dir, segment = False, []
     for token in [*_tokens(command), ";"]:
         if token not in (";", "&&", "||", "|", "&", "(", ")", ";;"):
             segment.append(token)
             continue
-        words, segment = _program(segment), []
+        raw, segment = segment, []
+        if depth < 3 and any(_runs_from_temp(inner, depth + 1) for inner in _inner(raw)):
+            return True
+        words = _program(raw)
         if not words:
             continue
-        program, args = words[0], [w for w in words[1:] if not w.startswith("-")]
+        program, args = words[0].strip("`"), [w for w in words[1:] if not w.startswith("-")]
         name = program.rsplit("/", 1)[-1]
         if program == "cd":
             in_temp_dir = bool(args) and _in_temp(args[0])
             continue
         if _in_temp(program) or (in_temp_dir and program.startswith("./")):
             return True
-        if INTERPRETERS.fullmatch(name) or program in (".", "source"):
-            if "-c" in words[1:] and depth < 3:
-                script = words[words.index("-c") + 1 :]
-                if script and _runs_from_temp(script[0], depth + 1):
-                    return True
-            elif args and (_in_temp(args[0]) or (in_temp_dir and not args[0].startswith("/"))):
+        if (INTERPRETERS.fullmatch(name) or program in (".", "source")) and "-c" not in words[1:]:
+            if args and (_in_temp(args[0]) or (in_temp_dir and not args[0].startswith("/"))):
                 return True
     return False
+
+
+def overlong(listed: list[tuple[str, str, str, list[str] | None]]) -> bool:
+    """A cron line too long to analyse: the cron family cannot claim complete coverage."""
+    return any(len(line) > MAX_LINE for _p, _u, _m, lines in listed for line in lines or [])
 
 
 def _command(line: str, kind: str) -> str:

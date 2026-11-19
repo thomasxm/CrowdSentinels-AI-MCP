@@ -330,3 +330,36 @@ class TestSecondReview:
             triage.keys_gap([("/etc/ssh/sshd_config", "0", "644", ['AuthorizedKeysFile ".ssh/authorized_keys"'])])
             is None
         )
+
+
+class TestThirdReview:
+    """A third review of the triage parsers (2026-11-19)."""
+
+    def test_a_hostile_long_line_cannot_stall_triage(self):
+        import time
+
+        started = time.monotonic()
+        for line in (
+            "* * * * * root " + "a=1 " * 200_000 + "/tmp/x",
+            "* * * * * root sudo " + "-n " * 200_000 + "/tmp/x",
+        ):
+            triage.cron("h", [("/etc/cron.d/x", "0", "644", [line])])
+        assert time.monotonic() - started < 5, "linear, and long lines are not analysed"
+        assert triage.overlong([("/etc/cron.d/x", "0", "644", ["x" * 5000])])
+        long_line = "* * * * * root " + "a=1 " * 2000 + "/tmp/x"
+        assert triage.cron("h", [("/etc/cron.d/x", "0", "644", [long_line])]) == [], "not judged: the family is partial"
+
+    @pytest.mark.parametrize("line", [
+        "if true; then /tmp/x; fi", "while true; do /tmp/x; done", "{ /tmp/x; }", "echo `/tmp/x`", "eval /tmp/x",
+        "! /tmp/x", "su root -c /tmp/x", "flock -n /var/lock/l /tmp/x", "echo $(/dev/shm/y)",
+    ])  # fmt: skip
+    def test_shell_blocks_eval_su_flock_and_substitutions(self, line):
+        assert triage.cron("h", [("/etc/cron.daily/x", "0", "755", [line])]), line
+
+    def test_a_lock_file_in_tmp_is_not_a_program(self):
+        assert triage.cron("h", [("/etc/cron.d/x", "0", "644", ["* * * * * root flock -n /tmp/l true"])]) == []
+
+    def test_an_overlong_cron_line_makes_the_family_partial(self):
+        cron = {"rc": 0, "stdout": _files(("/etc/cron.d/x", "* * * * * root " + "x" * 5000 + "\n"))}
+        _row, _found, gaps = _judge(_outputs(cron=cron))
+        assert gaps["cron"] == "cron: a line too long to analyse"

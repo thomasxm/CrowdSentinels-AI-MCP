@@ -87,6 +87,8 @@ def _gap(family: str, outputs: dict[str, Any], listed: dict[str, list], marker: 
             return f"{family}: some files could not be read"
         if name in _FILE_SETS and triage.stray(str(result.get("stdout") or ""), marker):
             return f"{family}: output that matches no file (a file name with a line break?)"
+    if family == "cron" and triage.overlong(listed.get("cron", [])):
+        return "cron: a line too long to analyse"
     if family == "keys":
         passwd = outputs.get("passwd") or {}
         if passwd.get("rc") != 0 or passwd.get("truncated"):

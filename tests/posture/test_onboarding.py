@@ -18,7 +18,7 @@ pytestmark = pytest.mark.skipif(sys.version_info < (3, 11), reason="posture extr
 BLOB = base64.b64encode(b"\x00\x00\x00\x0bssh-ed25519" + bytes(36)).decode()
 SCAN_KEY, PATCH_KEY, CA_KEY = (f"ssh-ed25519 {BLOB} {name}" for name in ("scan@ctl", "patch@ctl", "corp-user-ca"))
 DS = "/usr/share/xml/scap/ssg/content/ssg-debian12-ds.xml"
-SEEN_NEW = f"user posture-scan absent\nuser posture-patch absent\nsshd_include yes\nvisudo yes\npython /usr/bin/python3 3.11\ndatastream {DS}\n"
+SEEN_NEW = f"user posture-scan absent\nuser posture-patch absent\nsshd_include yes\nsshd_t yes\nvisudo yes\npython /usr/bin/python3 3.11\ndatastream {DS}\n"
 
 
 @pytest.fixture
@@ -217,3 +217,30 @@ class TestReviewFixes:
 
         lines = cli_approvals._show_plan(ServiceContext.from_env(), {"subject": "plan-x"}, {"sha256": "b" * 64})
         assert any("echo posture" in line for line in lines)
+
+
+class TestThirdReviewOnboarding:
+    def test_system_accounts_are_never_taken_over(self, config):
+        from pydantic import ValidationError
+
+        from src.posture.config.models import OnboardingConfig
+
+        with pytest.raises(ValidationError):
+            OnboardingConfig(scan_user="root")
+        host = _host("h1")
+        state = {
+            "rc": 0,
+            "stdout": SEEN_NEW.replace("user posture-scan absent", "user posture-scan present *\nuid posture-scan 2"),
+        }
+        entry = onboarding._entry("plan-x", host, {"state": state}, "ok", onboarding.desired(config))
+        assert entry["status"] == "refused" and "system account" in entry["reasons"][0]
+        script = onboarding.script_for("plan-x", "h1", onboarding.desired(config), onboarding.facts(SEEN_NEW))
+        assert '[ "$(id -u "$1")" -gt 999 ]' in script, "the script refuses one too, whatever the check said"
+
+    def test_the_ca_needs_sshds_effective_settings(self, config):
+        want = onboarding.desired(config)
+        blind = onboarding.facts(SEEN_NEW.replace("sshd_t yes", "sshd_t no"))
+        assert "TrustedUserCAKeys" not in onboarding.script_for("plan-x", "h1", want, blind)
+        assert any("sshd -T" in w for w in onboarding._warnings(want, blind))
+        two = onboarding.facts(SEEN_NEW + "trustedusercakeys /etc/ssh/a.pub /etc/ssh/b.pub\n")
+        assert two["other_ca"] is True

@@ -321,6 +321,13 @@ class OnboardingConfig(_Strict):
     patch_key_from: tuple[str, ...] = ()  # CIDRs the patch key may log in from; empty: anywhere
     ssh_user_ca_file: str | None = None  # TrustedUserCAKeys, where the host's sshd includes sshd_config.d
 
+    @field_validator("scan_user", "patch_user")
+    @classmethod
+    def _not_root(cls, value: str) -> str:
+        if value == "root":
+            raise ValueError("posture never takes over root: name accounts of its own")
+        return value
+
     @field_validator("patch_key_from")
     @classmethod
     def _cidrs(cls, values: tuple[str, ...]) -> tuple[str, ...]:

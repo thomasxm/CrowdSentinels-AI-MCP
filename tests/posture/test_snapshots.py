@@ -66,3 +66,8 @@ def test_the_playbook_snapshots_after_every_check_and_before_any_install():
     tasks = [t["name"] for t in yaml.safe_load(PLAYBOOK.read_text())[0]["tasks"]]
     assert tasks.index("collect: snapshot") > tasks.index("collect: preflight_matches")
     assert tasks.index("collect: snapshot") < tasks.index("collect: install_apt") < tasks.index("collect: install_dnf")
+
+
+def test_a_rollback_needs_no_snapshot_method():
+    wanting = SnapshotPolicy(for_criticality=("high",))
+    assert apply._host_problem(ENTRY, _host("h1"), "rollback", wanting) is None

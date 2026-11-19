@@ -47,6 +47,7 @@ PUBLIC_KEY = re.compile(
 )
 DATASTREAM = re.compile(r"/usr/share/xml/scap/ssg/content/ssg-[a-z0-9.-]{1,40}-ds\.xml")
 PYTHON_MIN = (3, 8)
+SYSTEM_UID_MAX = 999  # existing accounts at or below this are system accounts: never taken over
 SCAN_SUDOERS, PATCH_SUDOERS = "/etc/sudoers.d/crowdsentinel-scan", "/etc/sudoers.d/crowdsentinel-patch"
 CA_DROPIN, CA_FILE = "/etc/ssh/sshd_config.d/50-crowdsentinel-ca.conf", "/etc/ssh/crowdsentinel_user_ca.pub"
 
@@ -89,7 +90,7 @@ def desired(config: Any) -> dict[str, Any]:
 
 def facts(stdout: str) -> dict[str, Any]:
     """onboard_check.yml's report, every value checked (it comes from the host)."""
-    found: dict[str, Any] = {"users": {}, "keys": {}, "files": {}, "python": [], "datastreams": []}
+    found: dict[str, Any] = {"users": {}, "keys": {}, "files": {}, "python": [], "datastreams": [], "uids": {}}
     for line in stdout.splitlines():
         words = line.split()
         if len(words) >= 3 and words[0] == "user":
@@ -107,8 +108,12 @@ def facts(stdout: str) -> dict[str, Any]:
             found["python"].append((words[1], tuple(int(x) for x in words[2].split("."))))
         elif len(words) == 2 and words[0] == "datastream" and DATASTREAM.fullmatch(words[1]):
             found["datastreams"] = sorted({*found["datastreams"], words[1]})
-        elif len(words) == 2 and words[0] == "trustedusercakeys":
-            found["other_ca"] = words[1].lower() not in ("none", CA_FILE)
+        elif len(words) >= 2 and words[0] == "trustedusercakeys":
+            found["other_ca"] = words[1].lower() not in ("none", CA_FILE.lower()) or len(words) > 2
+        elif len(words) == 3 and words[0] == "uid" and words[2].isdigit():
+            found["uids"][words[1]] = int(words[2])
+        elif len(words) == 2 and words[0] == "sshd_t":
+            found["sshd_t"] = words[1] == "yes"
     return found
 
 
@@ -164,6 +169,7 @@ visudo -c >/dev/null || {{ echo "posture: the host's sudoers does not validate; 
 
 account() {{  # create the account if missing; no password: key logins only ("*", never a locked "!")
   getent passwd "$1" >/dev/null || useradd --create-home --shell /bin/sh --comment "CrowdSentinel posture" "$1"
+  [ "$(id -u "$1")" -gt 999 ] || {{ echo "posture: $1 is a system account; not taken over" >&2; exit 3; }}
   usermod -p '*' "$1"
 }}
 
@@ -211,10 +217,16 @@ def script_for(plan_id: str, host: str, want: dict[str, Any], seen: dict[str, An
     if contents[SCAN_SUDOERS]:
         parts.append(f"\nsudoers {SCAN_SUDOERS} {_heredoc(contents[SCAN_SUDOERS])}")
     parts.append(f"\nsudoers {PATCH_SUDOERS} {_heredoc(contents[PATCH_SUDOERS])}")
-    if want["ssh_user_ca"] and seen.get("sshd_include") and not seen.get("other_ca"):
+    if _ca_applies(want, seen):
         parts.append(SCRIPT_CA.format(ca_file=CA_FILE, ca=_heredoc(contents[CA_FILE]).rstrip("\n"), dropin=CA_DROPIN))
     parts.append('\nvisudo -c >/dev/null\necho "posture: onboarded"\n')
     return "".join(parts)
+
+
+def _ca_applies(want: dict[str, Any], seen: dict[str, Any]) -> bool:
+    """Only where sshd reads sshd_config.d, its effective settings were read (sshd -T), and it
+    trusts no other user CA: never over one, and never on a guess."""
+    return bool(want["ssh_user_ca"] and seen.get("sshd_include") and seen.get("sshd_t") and not seen.get("other_ca"))
 
 
 def _warnings(want: dict[str, Any], seen: dict[str, Any]) -> list[str]:
@@ -225,7 +237,9 @@ def _warnings(want: dict[str, Any], seen: dict[str, Any]) -> list[str]:
         found.append("sshd does not include sshd_config.d: the SSH user CA is not configured here")
     if want["ssh_user_ca"] and seen.get("other_ca"):
         found.append("sshd already trusts another user CA: posture's is not added (it would override that one)")
-    if want["ssh_user_ca"] and seen.get("sshd_include") and not seen.get("other_ca"):
+    if want["ssh_user_ca"] and seen.get("sshd_include") and not seen.get("sshd_t"):
+        found.append("sshd's effective settings could not be read (sshd -T): the SSH user CA is not configured here")
+    if _ca_applies(want, seen):
         found.append("the SSH user CA lets any certificate it signs log in as the accounts its principals name")
     if not want["patch_key_from"]:
         found.append(
@@ -247,6 +261,13 @@ def _entry(plan_id: str, host: Host, outputs: dict[str, Any], status: str, want:
     if not seen.get("visudo"):
         return {**base, "status": "refused", "apply": [],
                 "reasons": ["visudo is not installed: sudoers rules cannot be checked"]}  # fmt: skip
+    system = [
+        u for u in (want["scan_user"], want["patch_user"]) if seen["uids"].get(u, SYSTEM_UID_MAX + 1) <= SYSTEM_UID_MAX
+    ]
+    if system:
+        return {**base, "status": "refused", "apply": [], "reasons": [
+            f"{', '.join(system)} is an existing system account (user id {SYSTEM_UID_MAX} or lower): posture never "
+            "takes over a system account; choose other onboarding.scan_user/patch_user names"]}  # fmt: skip
     todo = changes(want, seen)
     if not todo:
         return {**base, "status": "unchanged", "apply": [], "reasons": ["already onboarded"],
