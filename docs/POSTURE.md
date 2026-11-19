@@ -952,7 +952,9 @@ The `trivy` preset runs offline:
   variable pointing at a closed local port: a staged file cannot make the controller fetch anything.
   Findings inside remote modules are therefore not reported, only the staged files' own. Each call
   has its own Trivy cache, so scans can run at the same time. The copy is refreshed when posture's database changes
-  (`posture data refresh`). It needs as much disk space as posture's own database, about 1.7 GB;
+  (`posture data refresh`), or when its size or time changed since it was copied (drift
+  detection: a same-user writer could restore both). It needs as much disk space as posture's own
+  database, about 1.7 GB;
 - the scan and its findings are read in one session, because the server keeps findings in memory.
   Only the batch, the counts and the findings are returned. The server's notes for language models
   are dropped. A reply too large for one call says `complete: false`: narrow the scanners or

@@ -650,6 +650,24 @@ UpstreamTool = Literal[
 ]
 
 
+def _sane_url(url: str) -> bool:
+    from urllib.parse import urlsplit
+
+    parts = urlsplit(url)
+    try:
+        port = parts.port
+    except ValueError:
+        return False
+    host = parts.hostname or ""
+    label = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
+    try:
+        ipaddress.ip_address(host)
+        named = True
+    except ValueError:
+        named = bool(host) and all(label.fullmatch(part) for part in host.split("."))
+    return named and (port is None or 0 < port <= 65535)
+
+
 def _loopback_url(url: str) -> bool:
     from urllib.parse import urlsplit
 
@@ -691,6 +709,8 @@ class UpstreamConfig(_Strict):
         if self.preset == "fleet":
             if missing := [f for f in ("fleet_url", "fleet_api_key_file", "binary_sha256") if getattr(self, f) is None]:
                 raise ValueError(f"preset fleet needs {', '.join(missing)}")
+            if self.fleet_url and not _sane_url(self.fleet_url):
+                raise ValueError("fleet_url: a host name of dot-separated labels (or an IP), a port up to 65535")
             if self.fleet_url and self.fleet_url.startswith("http://") and not _loopback_url(self.fleet_url):
                 raise ValueError("fleet_url: https, or http only to a loopback address (a lab Fleet)")
         elif extra := [f for f in fleet_fields if getattr(self, f) is not None]:

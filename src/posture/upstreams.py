@@ -240,18 +240,22 @@ def copy_verified(source: Path, target: Path, sha256: str) -> str:
         raise UpstreamError(
             f"{source.name} is not there ({exc.strerror}): `posture setup` copies it from upstreams[].binary"
         ) from exc
-    if not stat.S_ISREG(os.fstat(source_fd).st_mode):
-        os.close(source_fd)
-        raise UpstreamError(f"{source} is not a regular file")
-    with os.fdopen(source_fd, "rb") as reader, open(target, "xb") as writer:  # noqa: PTH123
-        for block in iter(lambda: reader.read(1 << 20), b""):
-            digest.update(block)
-            writer.write(block)
+    with os.fdopen(source_fd, "rb") as reader:
+        if not stat.S_ISREG(os.fstat(reader.fileno()).st_mode):
+            raise UpstreamError(f"{source} is not a regular file")
+        _copy_hashing(reader, target, digest)
     os.chmod(target, 0o700)
     if digest.hexdigest() != sha256:
         target.unlink()
         raise UpstreamError(f"{source} does not match upstreams[].binary_sha256 (`posture setup` copies it again)")
     return str(target)
+
+
+def _copy_hashing(reader: Any, target: Path, digest: Any) -> None:
+    with open(target, "xb") as writer:  # noqa: PTH123
+        for block in iter(lambda: reader.read(1 << 20), b""):
+            digest.update(block)
+            writer.write(block)
 
 
 def _byo_launch(
