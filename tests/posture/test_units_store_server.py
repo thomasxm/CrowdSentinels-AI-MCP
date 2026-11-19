@@ -964,7 +964,7 @@ class TestRegisterTools:
         _allow(ctx, ["get_vulnerability_details", "scan_vulnerable_dependencies"])
         calls: list[tuple[str, dict[str, Any]]] = []
 
-        async def fake_call(command, args, cwd, tool, arguments):
+        async def fake_call(command, args, cwd, tool, arguments, extra):
             calls.append((tool, arguments))
             return f"record for {arguments.get('vuln_id')}"
 
@@ -1045,8 +1045,8 @@ class TestAcall:
             seen.update(tool_id=tool_id, scratch=destination)
             return "/bin/true"
 
-        async def fake_call(command, args, cwd, tool, arguments):
-            seen.update(command=command, args=args, cwd=cwd, tool=tool, arguments=arguments)
+        async def fake_call(command, args, cwd, tool, arguments, extra):
+            seen.update(command=command, args=args, cwd=cwd, tool=tool, arguments=arguments, extra=extra)
             seen["scratch_existed"] = seen["scratch"].is_dir()
             return "osv record"
 
@@ -1057,6 +1057,7 @@ class TestAcall:
         assert result == {"upstream": "osv", "tool": "get_vulnerability_details", "untrusted": "osv record", "truncated": False}  # fmt: skip
         workdir = upstreams.upstream_dir(ctx, "osv")
         assert seen["tool_id"] == "osv-scanner" and seen["args"] == ("experimental-mcp",) and seen["cwd"] == workdir
+        assert seen["extra"] == {}, "the osv preset adds nothing to the minimal environment"
         assert seen["scratch"].parent == workdir and seen["scratch"].name.startswith("bin-")
         assert seen["scratch_existed"] and not seen["scratch"].exists(), "the binary copy is removed after the call"
         entry = _ledger(ctx)[-1]

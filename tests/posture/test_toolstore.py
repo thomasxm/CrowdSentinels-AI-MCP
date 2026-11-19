@@ -109,7 +109,8 @@ class TestPackagedLockfile:
         for tool in lock.tools.values():
             assert set(tool.artifacts) == set(PLATFORMS)
             assert tool.distribution == "bundled"
-            assert tool.provenance.checksums_url.startswith("https://github.com/")
+            # a checksums file on the release, or (trivy-mcp, none published) the release's GitHub record
+            assert tool.provenance.checksums_url.startswith(("https://github.com/", "https://api.github.com/repos/"))
             for artifact in tool.artifacts.values():
                 assert artifact.url.startswith("https://github.com/") and len(artifact.sha256) == 64
 
@@ -342,6 +343,7 @@ def test_tools_list_cli_with_the_packaged_lockfile(posture_home, fmt):
                 "osv-scanner",
                 "sharphound",
                 "trivy",
+                "trivy-mcp",
             ],
             "missing",
         ), "every pinned tool and content pack is listed"
