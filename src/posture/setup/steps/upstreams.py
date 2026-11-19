@@ -38,7 +38,7 @@ class UpstreamsStep(Step):
         for upstream in planned_config(ctx).upstreams:
             preset = PRESETS[upstream.preset]
             bundled = ctx.settings.bundled_tools
-            for tool in () if preset.runtime else (preset.tool_id, *preset.helpers):  # environments: their packs
+            for tool in () if preset.runtime or preset.byo else (preset.tool_id, *preset.helpers):  # not in the lock
                 if bundled != "all" and tool not in bundled:
                     raise StepError(
                         f"upstream {upstream.name} ({upstream.preset}) runs {tool}: add it to tools.bundled"
@@ -53,7 +53,26 @@ class UpstreamsStep(Step):
                 raise StepError(f"{path} is not a directory posture owns")
             if stat.S_IMODE(info.st_mode) != PRIVATE_DIR:
                 changes.append(Change("chmod", str(path), f"{oct(stat.S_IMODE(info.st_mode))} -> 0o700"))
-        return tuple(changes) + self._runtimes(ctx)
+        return tuple(changes) + self._runtimes(ctx) + self._binaries(ctx)
+
+    def _binaries(self, ctx: SetupContext) -> tuple[Change, ...]:
+        """Operator-built binaries (fleet-mcp: Fleet publishes none): copied in from
+        upstreams[].binary when the copy is missing or is not the pinned SHA-256."""
+        from src.posture.upstreams import PRESETS, _file_sha256, byo_path
+
+        changes = []
+        for upstream in planned_config(ctx).upstreams:
+            preset = PRESETS[upstream.preset]
+            if not preset.byo:
+                continue
+            target = byo_path(ctx.home.root / "upstreams" / upstream.name, preset)
+            if target.is_file() and not target.is_symlink() and _file_sha256(target) == upstream.binary_sha256:
+                continue
+            if upstream.binary is None:
+                raise StepError(f"upstream {upstream.name}: build {preset.tool_id} (docs/POSTURE.md) and set "
+                                f"upstreams[].binary to it")  # fmt: skip
+            changes.append(Change("import_binary", str(target), f"{upstream.name}: from {upstream.binary}"))
+        return tuple(changes)
 
     def _runtimes(self, ctx: SetupContext) -> tuple[Change, ...]:
         """Upstreams in their own Python environment (src/posture/upstream_runtime.py): built when
@@ -81,8 +100,28 @@ class UpstreamsStep(Step):
                 ensure_private_dir(path)
             elif change.action == "install_runtime":
                 self._install(ctx, path)
+            elif change.action == "import_binary":
+                self._import(ctx, path)
             else:
                 os.chmod(path, PRIVATE_DIR, follow_symlinks=False)
+
+    def _import(self, ctx: SetupContext, target: Path) -> None:
+        """The operator's binary, copied while hashed; refused unless it is the pinned SHA-256."""
+        from src.posture.ledger import append_entry
+        from src.posture.upstreams import UpstreamError, copy_verified
+
+        upstream = next(u for u in planned_config(ctx).upstreams if u.name == target.parent.parent.name)
+        ensure_private_dir(target.parent)
+        staged = target.with_name(f".{target.name}.new")
+        staged.unlink(missing_ok=True)
+        try:
+            copy_verified(Path(str(upstream.binary)), staged, str(upstream.binary_sha256))
+        except (UpstreamError, OSError) as exc:
+            raise StepError(f"upstream {upstream.name}: {exc}") from exc
+        os.chmod(staged, 0o500)
+        os.replace(staged, target)
+        append_entry(ctx.home.ledger_file, actor=ctx.actor, action="upstream_binary_imported", subject=upstream.name,
+                     detail={"from": upstream.binary, "sha256": upstream.binary_sha256})  # fmt: skip
 
     def _install(self, ctx: SetupContext, root: Path) -> None:
         from src.posture import upstream_runtime

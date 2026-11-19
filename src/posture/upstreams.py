@@ -32,6 +32,12 @@ Presets so far:
   which rules). Offline, no AI features, no API key. Never offered: rule, template and control
   file generation, policy-document parsing (arbitrary files and URLs), validation of paths,
   requirement updates (repository writes), and the build-artefact tools.
+- `fleet` (Fleet's fleet-mcp, built by the operator: Fleet publishes no binary; pinned by its
+  SHA-256 in posture.yaml and copied in by setup): hosts, software inventory, policy compliance
+  and CVE exposure from the organisation's Fleet, with an API-only observer token read from a
+  private file at each call. It reaches only the configured Fleet: every other HTTP request goes
+  to a closed local port. Never offered: live queries, saved and vetted queries, the osquery
+  schema tools, host user lists (src/posture/upstream_policy.py).
 """
 
 from __future__ import annotations
@@ -42,26 +48,29 @@ import hashlib
 import json
 import os
 import re
+import stat
 import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from src.posture.errors import PostureError
 from src.posture.home import ensure_private_dir
 from src.posture.ledger import append_entry
 from src.posture.service import ServiceContext
+from src.posture.upstream_policy import (  # noqa: F401 - the policies are part of this module's interface
+    CAC_TOOLS,
+    FLEET_TOOLS,
+    UpstreamError,
+    check_cac,
+    check_fleet,
+)
 
 MAX_OUTPUT_CHARS = 256 << 10
 CALL_TIMEOUT = 300
 _VULN_ID = re.compile(  # CVE and GHSA ids only in their exact forms; other OSV databases: PREFIX-<id>
     r"(CVE-\d{4}-\d{4,7}|GHSA(-[23456789cfghjmpqrvwx]{4}){3}|(?!CVE-|GHSA-)[A-Z][A-Z0-9]{1,15}-[A-Za-z0-9._:-]{1,64})"
 )
-
-
-class UpstreamError(PostureError):
-    """An upstream call was refused by policy or failed."""
 
 
 @dataclass(frozen=True)
@@ -73,6 +82,7 @@ class Preset:
     env: tuple[tuple[str, str], ...] = ()  # `{workdir}`, `{scratch}` filled in
     data: str | None = None  # posture's scanner data the upstream reads (a private copy)
     runtime: str | None = None  # a Python environment (src/posture/upstream_runtime.py), not a tool binary
+    byo: bool = False  # the operator's binary, pinned by upstreams[].binary_sha256 (no release to download)
 
 
 BLACKHOLE = "http://127.0.0.1:9"  # the discard port: nothing listens there
@@ -113,28 +123,19 @@ CAC_ENV = (
     ("TMPDIR", "{scratch}"),
     *NO_NETWORK,
 )
-# What each offered lookup takes: argument -> (kind, required). Everything else is refused.
-CAC_TOOLS: dict[str, dict[str, tuple[str, bool]]] = {
-    "list_products": {},
-    "list_profiles": {"product": ("product", False)},
-    "get_profile_details": {"profile_id": ("id", True), "product": ("product", True)},
-    "search_rules": {"query": ("text", False), "product": ("product", False), "severity": ("severity", False),
-                     "limit": ("limit", False)},
-    "get_rule_details": {"rule_id": ("id", True), "product": ("product", False)},
-    "get_rule_product_availability": {"rule_id": ("id", True)},
-    "list_controls": {"product": ("product", False)},
-    "get_control_details": {"control_id": ("id", True), "product": ("product", False)},
-    "search_control_requirements": {"query": ("text", True), "control_id": ("id", False), "product": ("product", False)},
-}  # fmt: skip
-CAC_FIXED = {"get_rule_details": {"include_rendered": False, "rendered_detail": "metadata"}}  # no build artefacts
-_CAC_KINDS = {"product": re.compile(r"^[a-z0-9][a-z0-9_]{0,31}$"), "id": re.compile(r"^[a-z0-9][a-z0-9_]{0,127}$")}
-CAC_SEVERITIES = ("low", "medium", "high", "unknown")
+FLEET_ENV = (
+    ("FLEET_MCP_SCHEMA_REFRESH_DISABLE", "1"),  # its schema refresh fetches from GitHub
+    ("LOG_LEVEL", "warn"),
+    ("TMPDIR", "{scratch}"),
+    *NO_NETWORK,  # NO_PROXY is then set to the Fleet host alone: every other request hits the closed port
+)
 PRESETS = {
     "osv": Preset("osv-scanner", ("experimental-mcp",), ("get_vulnerability_details", "scan_vulnerable_dependencies")),
     "trivy": Preset("trivy-mcp", ("--transport", "stdio", "--trivy-binary", "{trivy}"), ("scan_filesystem",),
                     helpers=("trivy",), env=TRIVY_ENV, data="trivy"),
     "cac": Preset("", ("-I", "-B", "-m", "content_agent", "--log-level", "WARNING"), tuple(CAC_TOOLS), env=CAC_ENV,
                   runtime="content-mcp"),
+    "fleet": Preset("fleet-mcp", ("-transport", "stdio"), tuple(FLEET_TOOLS), env=FLEET_ENV, byo=True),
 }  # fmt: skip
 TRIVY_SCANNERS = ("vuln", "misconfig", "secret", "license")
 TRIVY_SEVERITIES = ("CRITICAL", "HIGH", "MEDIUM", "LOW", "UNKNOWN")  # highest first
@@ -154,43 +155,6 @@ def check_vuln_id(value: str) -> str:
     text = str(value).strip()
     if len(text) > 80 or not _VULN_ID.fullmatch(text):
         raise UpstreamError("vuln_id: a CVE, GHSA or OSV identifier (e.g. CVE-2024-3094)")
-    return text
-
-
-def check_cac(tool: str, given: dict[str, Any]) -> dict[str, Any]:
-    """The arguments posture sends to a content-mcp lookup: only the ones it takes, each checked."""
-    spec = CAC_TOOLS.get(tool)
-    if spec is None:
-        raise UpstreamError(f"{tool} is not a lookup posture offers ({', '.join(CAC_TOOLS)})")
-    if extra := sorted(k for k, v in given.items() if k not in spec and v not in (None, "")):
-        raise UpstreamError(f"{tool} takes no {', '.join(extra)}")
-    checked: dict[str, Any] = {}
-    for key, (kind, required) in spec.items():
-        value = given.get(key)
-        if value in (None, ""):
-            if required:
-                raise UpstreamError(f"{tool} needs {key}")
-            continue
-        checked[key] = _cac_value(key, kind, value)
-    return {**checked, **CAC_FIXED.get(tool, {})}
-
-
-def _cac_value(key: str, kind: str, value: Any) -> Any:
-    if kind == "limit":
-        if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 100:
-            raise UpstreamError(f"{key}: a whole number from 1 to 100")
-        return value
-    text = str(value).strip()
-    if kind == "severity":
-        if text.lower() not in CAC_SEVERITIES:
-            raise UpstreamError(f"{key}: one of {', '.join(CAC_SEVERITIES)}")
-        return text.lower()
-    if kind == "text":
-        if not 1 <= len(text) <= 200 or not text.isprintable():
-            raise UpstreamError(f"{key}: 1 to 200 printable characters")
-        return text
-    if not _CAC_KINDS[kind].fullmatch(text):
-        raise UpstreamError(f"{key}: a content identifier (lower-case letters, digits, underscores)")
     return text
 
 
@@ -241,12 +205,14 @@ def _installed(ctx: ServiceContext, tool_id: str) -> bool:
 
 
 def _launch(
-    ctx: ServiceContext, preset: Preset, workdir: Path, scratch: Path
+    ctx: ServiceContext, preset: Preset, workdir: Path, scratch: Path, upstream: Any = None
 ) -> tuple[str, tuple[str, ...], dict[str, str]]:
     """The command, arguments and extra environment of one upstream run: verified copies of the
     preset's binaries in the call's scratch directory, and its data copied in."""
     if preset.runtime:
         return _runtime_launch(ctx, preset, workdir, scratch)
+    if preset.byo:
+        return _byo_launch(preset, workdir, scratch, upstream)
     command = _materialize(ctx, preset.tool_id, scratch)
     paths = {}
     for helper in preset.helpers:
@@ -258,6 +224,69 @@ def _launch(
         _trivy_data(ctx, workdir)
         _link_trivy_db(workdir / "cache" / "db", scratch / "cache" / "db")
     return command, tuple(a.format(**fill) for a in preset.args), {k: v.format(**fill) for k, v in preset.env}
+
+
+def byo_path(workdir: Path, preset: Preset) -> Path:
+    """Where setup keeps the operator's binary for this upstream."""
+    return workdir / "bin" / preset.tool_id
+
+
+def copy_verified(source: Path, target: Path, sha256: str) -> str:
+    """Copy `source` to `target` (0700) while hashing the same bytes; the copy only if it matches."""
+    digest = hashlib.sha256()
+    try:
+        source_fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError as exc:
+        raise UpstreamError(
+            f"{source.name} is not there ({exc.strerror}): `posture setup` copies it from upstreams[].binary"
+        ) from exc
+    with os.fdopen(source_fd, "rb") as reader, open(target, "xb") as writer:  # noqa: PTH123
+        for block in iter(lambda: reader.read(1 << 20), b""):
+            digest.update(block)
+            writer.write(block)
+    os.chmod(target, 0o700)
+    if digest.hexdigest() != sha256:
+        target.unlink()
+        raise UpstreamError(f"{source} does not match upstreams[].binary_sha256 (`posture setup` copies it again)")
+    return str(target)
+
+
+def _byo_launch(
+    preset: Preset, workdir: Path, scratch: Path, upstream: Any
+) -> tuple[str, tuple[str, ...], dict[str, str]]:
+    if upstream is None or not getattr(upstream, "binary_sha256", None):
+        raise UpstreamError(f"{preset.tool_id} needs upstreams[].binary_sha256")
+    command = copy_verified(byo_path(workdir, preset), scratch / preset.tool_id, upstream.binary_sha256)
+    env = {k: v.format(scratch=str(scratch), workdir=str(workdir)) for k, v in preset.env}
+    return command, preset.args, {**env, **_fleet_env(upstream)}
+
+
+def _fleet_env(upstream: Any) -> dict[str, str]:
+    """The Fleet connection: URL, the API-only token (read from its private file now, never logged),
+    a throwaway MCP token (fleet-mcp insists on one even over stdio), only the Fleet host unproxied."""
+    import secrets
+    from urllib.parse import urlsplit
+
+    host = str(urlsplit(upstream.fleet_url).hostname or "")
+    env = {"FLEET_BASE_URL": upstream.fleet_url, "FLEET_API_KEY": _secret(Path(upstream.fleet_api_key_file)),
+           "MCP_AUTH_TOKEN": secrets.token_hex(32), "NO_PROXY": host, "no_proxy": host}  # fmt: skip
+    if upstream.fleet_ca_file:
+        env["FLEET_CA_FILE"] = upstream.fleet_ca_file
+    return env
+
+
+def _secret(path: Path) -> str:
+    """A token file posture's user owns and nobody else can read; its content never in a message."""
+    try:
+        info = path.lstat()
+    except OSError as exc:
+        raise UpstreamError(f"{path} cannot be read ({exc.strerror})") from exc
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077 or info.st_size > 4096:
+        raise UpstreamError(f"{path} must be a small regular file owned by posture's user, mode 0600 or 0400")
+    token = path.read_text().strip()
+    if not token or not token.isprintable() or " " in token:
+        raise UpstreamError(f"{path} does not hold a token")
+    return token
 
 
 def _runtime_launch(
@@ -379,6 +408,8 @@ def call(ctx: ServiceContext, name: str, tool: str, arguments: dict[str, Any], a
 
 async def acall(ctx: ServiceContext, name: str, tool: str, arguments: dict[str, Any], actor: str) -> dict[str, Any]:
     """Call an allowlisted upstream tool with already-checked arguments; audited."""
+    from fastmcp.exceptions import ToolError
+
     from src.posture.config.loader import load_posture_config
 
     upstream = next((u for u in load_posture_config(ctx.home).config.upstreams if u.name == name), None)
@@ -393,11 +424,15 @@ async def acall(ctx: ServiceContext, name: str, tool: str, arguments: dict[str, 
     try:
         workdir = upstream_dir(ctx, name)
         with tempfile.TemporaryDirectory(prefix="bin-", dir=workdir) as scratch:
-            command, args, extra = _launch(ctx, preset, workdir, Path(scratch))
+            command, args, extra = _launch(ctx, preset, workdir, Path(scratch), upstream)
             text = await asyncio.wait_for(_call(command, args, workdir, tool, arguments, extra), CALL_TIMEOUT)
     except UpstreamError:
         outcome = "refused"
         raise
+    except ToolError as exc:  # the tool answered with an error: its message is upstream data, shown cleaned
+        outcome = "upstream error"
+        said = " ".join("".join(c if c.isprintable() else " " for c in str(exc)).split())[:300]
+        raise UpstreamError(f"{name}.{tool}: the upstream answered with an error (untrusted): {said}") from exc
     except Exception as exc:  # the upstream's own failure: reported, never its internals
         outcome = f"failed: {type(exc).__name__}"
         raise UpstreamError(f"{name}.{tool} failed ({type(exc).__name__})") from exc
@@ -409,7 +444,11 @@ async def acall(ctx: ServiceContext, name: str, tool: str, arguments: dict[str, 
     return {"upstream": name, "tool": tool, "untrusted": text[:MAX_OUTPUT_CHARS], "truncated": truncated}
 
 
-def _ready(ctx: ServiceContext, name: str, preset: Preset) -> bool:
+def _ready(ctx: ServiceContext, upstream: Any, preset: Preset) -> bool:
+    name = upstream.name
+    if preset.byo:
+        path = byo_path(upstream_dir(ctx, name), preset)
+        return path.is_file() and not path.is_symlink() and _file_sha256(path) == upstream.binary_sha256
     if not preset.runtime:
         return all(_installed(ctx, tool_id) for tool_id in (preset.tool_id, *preset.helpers))
     from src.posture import upstream_runtime
@@ -426,7 +465,15 @@ def status(ctx: ServiceContext) -> list[dict[str, Any]]:
     rows = []
     for upstream in load_posture_config(ctx.home).config.upstreams:
         preset = PRESETS[upstream.preset]
-        ready = _ready(ctx, upstream.name, preset)
+        ready = _ready(ctx, upstream, preset)
         rows.append({"name": upstream.name, "preset": upstream.preset, "ready": ready, "mode": "read-only",
                      "allowed": list(upstream.allow), "not_offered": [t for t in preset.tools if t not in upstream.allow]})  # fmt: skip
     return rows
+
+
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:  # noqa: PTH123
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()

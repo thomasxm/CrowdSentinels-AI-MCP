@@ -14,7 +14,7 @@ def register(commands: Any, output_parent: argparse.ArgumentParser) -> None:
 
     upstream = commands.add_parser("upstream", help="Allowlisted tools of upstream servers (OSV-Scanner, ...)")
     upstream.set_defaults(func=_print_help(upstream))
-    sub = upstream.add_subparsers(dest="upstream_command", metavar="{list,vuln,scan,scan-fs,content}")
+    sub = upstream.add_subparsers(dest="upstream_command", metavar="{list,vuln,scan,scan-fs,content,fleet}")
     listing = sub.add_parser("list", parents=[output_parent], help="Configured upstreams and what each allows")
     listing.set_defaults(func=_cmd_list)
     vuln = sub.add_parser("vuln", parents=[output_parent], help="One vulnerability record (CVE, GHSA or OSV id)")
@@ -42,6 +42,14 @@ def register(commands: Any, output_parent: argparse.ArgumentParser) -> None:
     content.add_argument("--limit", type=int)
     content.add_argument("--upstream", default="cac", help="the upstream's name in posture.yaml (default cac)")
     content.set_defaults(func=_cmd_content)
+    from src.posture.upstreams import FLEET_TOOLS
+
+    fleet = sub.add_parser("fleet", parents=[output_parent], help="Hosts, software, policies and CVEs from Fleet")
+    fleet.add_argument("tool", choices=sorted(FLEET_TOOLS), help="the read-only Fleet tool")
+    for flag in sorted({key.replace("_", "-") for spec in FLEET_TOOLS.values() for key in spec}):
+        fleet.add_argument(f"--{flag}")
+    fleet.add_argument("--upstream", default="fleet", help="the upstream's name in posture.yaml (default fleet)")
+    fleet.set_defaults(func=_cmd_fleet)
 
 
 def _cmd_list(args: argparse.Namespace) -> int:
@@ -104,5 +112,19 @@ def _cmd_content(args: argparse.Namespace) -> int:
 
     def action(_svc: Any, _ctx: Any) -> dict[str, Any]:
         return upstreams.call(_ctx, args.upstream, args.tool, upstreams.check_cac(args.tool, given), actor)
+
+    return _run(args, "upstream_call", action, lambda data: not data["truncated"])
+
+
+def _cmd_fleet(args: argparse.Namespace) -> int:
+    from src.posture import upstreams
+    from src.posture.cli import _actor, _run
+
+    actor = _actor()
+    keys = {key for spec in upstreams.FLEET_TOOLS.values() for key in spec}
+    given = {key: getattr(args, key) for key in keys}
+
+    def action(_svc: Any, ctx: Any) -> dict[str, Any]:
+        return upstreams.call(ctx, args.upstream, args.tool, upstreams.check_fleet(args.tool, given), actor)
 
     return _run(args, "upstream_call", action, lambda data: not data["truncated"])

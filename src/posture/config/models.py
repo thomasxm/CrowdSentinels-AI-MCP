@@ -604,8 +604,23 @@ _CAC_LOOKUPS = (
     "get_control_details",
     "search_control_requirements",
 )
+_FLEET_TOOLS = (
+    "get_total_system_count",
+    "get_aggregate_platforms",
+    "get_fleets",
+    "get_labels",
+    "get_policies",
+    "get_endpoints",
+    "get_host",
+    "get_host_policies",
+    "get_software",
+    "get_policy_compliance",
+    "get_policy_hosts",
+    "get_vulnerability_impact",
+    "get_vulnerability_hosts",
+)
 _UPSTREAM_TOOLS = {"osv": ("get_vulnerability_details", "scan_vulnerable_dependencies"), "trivy": ("scan_filesystem",),
-                   "cac": _CAC_LOOKUPS}  # fmt: skip
+                   "cac": _CAC_LOOKUPS, "fleet": _FLEET_TOOLS}  # fmt: skip
 UpstreamTool = Literal[
     "get_vulnerability_details",
     "scan_vulnerable_dependencies",
@@ -619,7 +634,30 @@ UpstreamTool = Literal[
     "list_controls",
     "get_control_details",
     "search_control_requirements",
+    "get_total_system_count",
+    "get_aggregate_platforms",
+    "get_fleets",
+    "get_labels",
+    "get_policies",
+    "get_endpoints",
+    "get_host",
+    "get_host_policies",
+    "get_software",
+    "get_policy_compliance",
+    "get_policy_hosts",
+    "get_vulnerability_impact",
+    "get_vulnerability_hosts",
 ]
+
+
+def _loopback_url(url: str) -> bool:
+    from urllib.parse import urlsplit
+
+    host = urlsplit(url).hostname or ""
+    try:
+        return host == "localhost" or ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 class UpstreamConfig(_Strict):
@@ -627,17 +665,36 @@ class UpstreamConfig(_Strict):
     and only the tools listed in `allow` are offered (default: none)."""
 
     name: Annotated[str, Field(pattern=r"^[a-z][a-z0-9]{0,15}$")]
-    preset: Literal["osv", "trivy", "cac"]
+    preset: Literal["osv", "trivy", "cac", "fleet"]
     allow: tuple[UpstreamTool, ...] = ()
     # `cac` only: the Python package index its environment is installed from (default PyPI);
     # every package is still checked against posture's hash-pinned lock
     python_index: Annotated[str, Field(pattern=r"^https://[^\s]+$")] | None = None
+    # `fleet` only: the organisation's Fleet (https; http only to a loopback address), a file
+    # holding an API-only observer token (0600, posture's user), optionally its CA, and the
+    # operator-built fleet-mcp (Fleet publishes no binary): where setup copies it from, and the
+    # SHA-256 every copy must have
+    fleet_url: Annotated[str, Field(pattern=r"^https?://[^\s/]+(:[0-9]+)?/?$")] | None = None
+    fleet_api_key_file: Annotated[str, Field(pattern=r"^/[^\x00]{1,1023}$")] | None = None
+    fleet_ca_file: Annotated[str, Field(pattern=r"^/[^\x00]{1,1023}$")] | None = None
+    binary: Annotated[str, Field(pattern=r"^/[^\x00]{1,1023}$")] | None = None
+    binary_sha256: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")] | None = None
 
     @model_validator(mode="after")
     def _offered(self) -> UpstreamConfig:
         offered = _UPSTREAM_TOOLS[self.preset]
         if extra := [tool for tool in self.allow if tool not in offered]:
             raise ValueError(f"preset {self.preset} does not offer {', '.join(extra)} (it offers {', '.join(offered)})")
+        fleet_fields = ("fleet_url", "fleet_api_key_file", "fleet_ca_file", "binary", "binary_sha256")
+        if self.preset == "fleet":
+            if missing := [f for f in ("fleet_url", "fleet_api_key_file", "binary_sha256") if getattr(self, f) is None]:
+                raise ValueError(f"preset fleet needs {', '.join(missing)}")
+            if self.fleet_url and self.fleet_url.startswith("http://") and not _loopback_url(self.fleet_url):
+                raise ValueError("fleet_url: https, or http only to a loopback address (a lab Fleet)")
+        elif extra := [f for f in fleet_fields if getattr(self, f) is not None]:
+            raise ValueError(f"{', '.join(extra)}: only for preset fleet")
+        if self.python_index is not None and self.preset != "cac":
+            raise ValueError("python_index: only for preset cac")
         return self
 
 

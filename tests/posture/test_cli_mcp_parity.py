@@ -89,6 +89,19 @@ PARITY = {
     "osv_get_vulnerability_details": "upstream vuln",
     "osv_scan_vulnerable_dependencies": "upstream scan",
     "trivy_scan_filesystem": "upstream scan-fs",
+    "fleet_get_total_system_count": "upstream fleet",
+    "fleet_get_aggregate_platforms": "upstream fleet",
+    "fleet_get_fleets": "upstream fleet",
+    "fleet_get_labels": "upstream fleet",
+    "fleet_get_policies": "upstream fleet",
+    "fleet_get_endpoints": "upstream fleet",
+    "fleet_get_host": "upstream fleet",
+    "fleet_get_host_policies": "upstream fleet",
+    "fleet_get_software": "upstream fleet",
+    "fleet_get_policy_compliance": "upstream fleet",
+    "fleet_get_policy_hosts": "upstream fleet",
+    "fleet_get_vulnerability_impact": "upstream fleet",
+    "fleet_get_vulnerability_hosts": "upstream fleet",
     "cac_list_products": "upstream content",
     "cac_list_profiles": "upstream content",
     "cac_get_profile_details": "upstream content",
@@ -155,7 +168,10 @@ def test_every_mcp_tool_has_its_cli_command_and_every_cli_command_its_tool(confi
     document["upstreams"] = [{"name": "osv", "preset": "osv",
                               "allow": ["get_vulnerability_details", "scan_vulnerable_dependencies"]},
                              {"name": "trivy", "preset": "trivy", "allow": ["scan_filesystem"]},
-                             {"name": "cac", "preset": "cac", "allow": list(upstreams_cac_lookups())}]  # fmt: skip
+                             {"name": "cac", "preset": "cac", "allow": list(upstreams_cac_lookups())},
+                             {"name": "fleet", "preset": "fleet", "allow": list(upstreams_fleet_tools()),
+                              "fleet_url": "https://fleet.example.com", "fleet_api_key_file": "/nonexistent/token",
+                              "binary_sha256": "0" * 64}]  # fmt: skip
     config_file.write_text(yaml.safe_dump(document))
     tools, commands = _mcp_tools(), _cli_commands()
     assert sorted(tools - set(PARITY)) == [], "MCP tools without a CLI command"
@@ -229,3 +245,9 @@ def upstreams_cac_lookups():
     from src.posture.upstreams import CAC_TOOLS
 
     return CAC_TOOLS
+
+
+def upstreams_fleet_tools():
+    from src.posture.upstreams import FLEET_TOOLS
+
+    return FLEET_TOOLS

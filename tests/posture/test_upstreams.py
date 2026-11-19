@@ -255,7 +255,7 @@ class TestTrivy:
 
     def test_a_call_is_offered_and_audited_like_any_other(self, ctx, monkeypatch):
         _configure_trivy(ctx, ["scan_filesystem"])
-        monkeypatch.setattr(upstreams, "_launch", lambda c, preset, workdir, scratch: ("/bin/true", (), {}))
+        monkeypatch.setattr(upstreams, "_launch", lambda c, preset, workdir, scratch, upstream=None: ("/bin/true", (), {}))
         seen = {}
 
         async def fake_call(command, args, cwd, tool, arguments, extra):

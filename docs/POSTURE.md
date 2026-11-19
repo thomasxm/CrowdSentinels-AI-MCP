@@ -936,6 +936,7 @@ Presets:
 |---|---|---|
 | `osv` | `get_vulnerability_details`, `scan_vulnerable_dependencies` | asks osv.dev about one identifier; vulnerable dependencies in lockfiles under `artefacts/` |
 | `trivy` | `scan_filesystem` | Trivy findings (vulnerabilities, misconfigurations, secrets, licences) for a folder or file under `artefacts/` |
+| `fleet` | `get_total_system_count`, `get_aggregate_platforms`, `get_fleets`, `get_labels`, `get_policies`, `get_endpoints`, `get_host`, `get_host_policies`, `get_software`, `get_policy_compliance`, `get_policy_hosts`, `get_vulnerability_impact`, `get_vulnerability_hosts` | hosts, software inventory, policy pass/fail and CVE exposure from the organisation's Fleet |
 | `cac` | `list_products`, `list_profiles`, `get_profile_details`, `search_rules`, `get_rule_details`, `get_rule_product_availability`, `list_controls`, `get_control_details`, `search_control_requirements` | lookups in the pinned ComplianceAsCode content: what a failed OpenSCAP rule checks and how it is fixed, which profiles and products carry it, which rules a control framework maps to |
 
 A preset offers only its own tools: `allow` naming another preset's tool is a configuration error.
@@ -1007,6 +1008,54 @@ crowdsentinel posture upstream content search_control_requirements --query passw
 MCP: `cac_<lookup>`, with the same arguments (`rule_id`, `product`, `profile_id`, `control_id`,
 `query`, `severity`, `limit`), each checked: identifiers are lower-case letters, digits and
 underscores, and text is at most 200 printable characters.
+
+The `fleet` preset runs Fleet's MCP server (`fleet-mcp`) against the organisation's Fleet:
+- Fleet publishes no `fleet-mcp` binary, and its Go module is too large for the Go module proxy,
+  so the operator builds it from a Fleet release and pins it by SHA-256:
+
+  ```
+  curl -sSLo fleet.tar.gz https://codeload.github.com/fleetdm/fleet/tar.gz/refs/tags/fleet-v4.95.0
+  tar -xzf fleet.tar.gz && cd fleet-fleet-v4.95.0/cmd/fleet-mcp
+  CGO_ENABLED=0 GOFLAGS=-mod=readonly go build -trimpath -buildvcs=false -o fleet-mcp .   # Go 1.27.3 (go.mod)
+  sha256sum fleet-mcp
+  ```
+
+  The `upstreams` setup step copies it from `binary` into `<home>/upstreams/<name>/bin/`, hashing
+  the same bytes it writes, and refuses any other digest. Every start copies it again while
+  hashing. A changed copy refuses the call until `posture setup` copies it in again;
+- the token is an API-only Fleet user's with the observer role. That is the least that covers
+  these tools, and `fleet-mcp` refuses a UI user's token. Create the user with
+  `fleetctl user create --api-only --global-role observer`, or through the API as an admin, then
+  sign in once and change its password: Fleet requires that before the token works. The token
+  is kept in a file owned by posture's user, mode 0600, and read at each call. It is never written
+  to the ledger or to a message;
+- it reaches only the configured Fleet: `NO_PROXY` names the Fleet host and every other HTTP
+  request goes to a closed local port. It has no programs on PATH, and its schema refresh (which
+  fetches from GitHub) is off. Plain `http://` is accepted only for a loopback Fleet (a lab);
+- never offered: `run_live_query` and `prepare_live_query` (osquery on devices: incident
+  response's domain), `get_queries`, `get_vetted_queries`, the osquery schema tools, and
+  `get_host_users`. Arguments are checked first: platforms `macos`, `windows`, `linux`,
+  `chromeos`; statuses; `passing`/`failing`; CVE ids; numbers; text of at most 200 printable
+  characters. When Fleet answers with an error, posture passes the message on (cleaned, capped).
+
+```yaml
+upstreams:
+  - name: fleet
+    preset: fleet
+    allow: [get_software, get_vulnerability_hosts, get_policy_hosts, get_host_policies, get_endpoints]
+    fleet_url: https://fleet.example.com
+    fleet_api_key_file: /home/posture/.config/fleet-observer.token
+    fleet_ca_file: /etc/pki/fleet-ca.pem          # optional
+    binary: /opt/build/fleet-mcp
+    binary_sha256: da3faefabcd8ffd3779dc5a7190f2212266fee179487e041a9c4c62b4be6bba3
+```
+
+```
+crowdsentinel posture upstream fleet get_policy_hosts --policy-id 1 --response failing -o summary
+crowdsentinel posture upstream fleet get_vulnerability_hosts --cve-id CVE-2024-3094
+```
+
+MCP: `fleet_<tool>`, with the same arguments.
 
 `trivy-mcp` publishes no checksums file. The lock pins the SHA-256 digests GitHub records for the
 release assets, and the lock generator checks each download against them. That is trust in
