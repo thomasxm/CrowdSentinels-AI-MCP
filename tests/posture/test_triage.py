@@ -355,6 +355,8 @@ class TestThirdReview:
         "sudo sh -c '/tmp/x'", "nohup sh -c '/tmp/x'", "env A=1 bash -c '/tmp/x'", "flock -n /var/lock/l -c /tmp/x",
         "/usr/bin/flock /var/lock/l --command /tmp/x", "flock -w 10 /var/lock/l /tmp/x", "sudo -u x eval /tmp/x",
         "su - root -c /tmp/x", "su -c /tmp/x root", "su root /tmp/x", "su --command=/tmp/x root",
+        "su -s /bin/sh root /tmp/x", "su -s /tmp/x root", "su --shell=/tmp/x root", "env -S 'sh -c /tmp/x'",
+        "flock --timeout 5 /var/lock/l /tmp/x", "find / -name x -exec /tmp/x {} ;", "flock -x /l -c '/tmp/x'",
     ])  # fmt: skip
     def test_shell_blocks_eval_su_flock_and_substitutions(self, line):
         assert triage.cron("h", [("/etc/cron.daily/x", "0", "755", [line])]), line
@@ -370,3 +372,10 @@ class TestThirdReview:
 
 def test_su_to_a_user_alone_is_not_a_lead():
     assert triage.cron("h", [("/etc/cron.d/x", "0", "644", ["* * * * * root su - backup -c /usr/local/bin/b"])]) == []
+
+
+@pytest.mark.parametrize(
+    "line", ["flock -n /var/lock/l tar -c /tmp/foo", "echo su -c /tmp/x", "su -s /bin/bash backup"]
+)
+def test_minus_c_counts_only_where_it_is_a_command(line):
+    assert triage.cron("h", [("/etc/cron.d/x", "0", "644", [f"* * * * * root {line}"])]) == [], line

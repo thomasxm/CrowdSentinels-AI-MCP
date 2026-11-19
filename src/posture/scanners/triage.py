@@ -299,7 +299,10 @@ def _tokens(command: str) -> list[str]:
 
 _RUNNER_ARGS = {"sudo": {"-u", "-g", "-C", "-h", "-p", "-r", "-t", "-U", "-D", "-R", "-T"},
                 "nice": {"-n"}, "ionice": {"-c", "-n", "-p"}, "timeout": {"-k", "-s"}, "xargs": {"-I", "-n", "-P", "-d", "-a"},
-                "env": {"-u", "-C", "-S"}, "stdbuf": {"-i", "-o", "-e"}, "flock": {"-w", "-E"}}  # fmt: skip
+                "env": {"-u", "-C", "-S", "--split-string", "--unset", "--chdir"}, "stdbuf": {"-i", "-o", "-e"},
+                "flock": {"-w", "-E", "--wait", "--timeout", "--conflict-exit-code"}}  # fmt: skip
+_SU_ARGS = {"-s", "--shell", "-g", "--group", "-G", "--supp-group", "-w", "--whitelist-environment", "-c", "--command",
+            "--session-command"}  # fmt: skip
 
 
 SHELL_WORDS = {"if", "then", "else", "elif", "fi", "do", "done", "while", "until", "for", "!", "{", "}", "time"}
@@ -308,44 +311,86 @@ MAX_LINE = (
 )
 
 
-def _program(words: list[str]) -> list[str]:
-    """The words of a command from its program on: shell keywords, variable assignments and
-    launchers (sudo, env, nohup, flock, ...) with their options and arguments are skipped. Walks by
-    index: a line of a million assignments or options costs one pass."""
-    i, n = 0, len(words)
+def _walk(words: list[str]) -> tuple[list[str], list[str]]:
+    """The words of a command from its program on (shell keywords, variable assignments and
+    launchers with their options and arguments skipped), and the command strings launchers carry
+    (`env -S S`, `flock FILE -c S`). Walks by index: a million assignments cost one pass."""
+    i, n, inner = 0, len(words), []
     while i < n:
         word = words[i]
         name = word.rsplit("/", 1)[-1]
         if word in SHELL_WORDS or re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", word):
             i += 1
-        elif name in RUNNERS:
+            continue
+        if name not in RUNNERS:
+            return words[i:], inner
+        i += 1
+        while i < n and words[i].startswith("-"):
+            option = words[i]
+            if name == "env" and option in ("-S", "--split-string") and i + 1 < n:
+                inner.append(words[i + 1])
+            elif name == "env" and option.startswith("--split-string="):
+                inner.append(option.split("=", 1)[1])
+            i += 2 if option in _RUNNER_ARGS.get(name, set()) else 1
+        if name in ("timeout", "chroot", "flock") and i < n:
+            i += 1  # the duration, the new root, the lock file
+        if name == "flock" and i < n and words[i] in ("-c", "--command"):  # flock FILE -c COMMAND
+            inner += words[i + 1 : i + 2]
+            return [], inner
+    return [], inner
+
+
+def _program(words: list[str]) -> list[str]:
+    return _walk(words)[0]
+
+
+def _su(words: list[str]) -> tuple[list[str], list[str]]:
+    """su's command strings (`-c S`, `--command=S`, anywhere) and the programs it runs: a shell
+    given with -s, or a script after the user (su passes it to the user's shell)."""
+    inner, programs, positional, i = [], [], [], 1
+    while i < len(words):
+        word = words[i]
+        key, _, value = word.partition("=")
+        if word in _SU_ARGS and i + 1 < len(words):
+            value, i = words[i + 1], i + 2
+        elif key in _SU_ARGS and word.startswith("--") and value:
             i += 1
-            while i < n and words[i].startswith("-"):
-                i += 2 if words[i] in _RUNNER_ARGS.get(name, set()) else 1
-            if name in ("timeout", "chroot", "flock") and i < n:
-                i += 1  # the duration, the new root, the lock file
         else:
-            return words[i:]
-    return []
+            if word == "-" or not word.startswith("-"):
+                positional.append(word)
+            i += 1
+            continue
+        key = word if word in _SU_ARGS else key
+        if key in ("-c", "--command", "--session-command"):
+            inner.append(value)
+        elif key in ("-s", "--shell"):
+            programs.append(value)
+    users = [w for w in positional if w != "-"]
+    if not inner and len(users) > 1:
+        programs.append(users[1])
+    return inner, programs
 
 
 def _inner(raw: list[str]) -> list[str]:
-    """Command strings a command runs: `$(S)` / backticks anywhere; `flock ... -c S`; and, after
-    the launchers (`sudo`, `nohup`, `env A=1`, ...), `sh -c S`, `su ... -c S`, `eval S...`."""
+    """Command strings a command runs: `$(S)` / backticks anywhere; those its launchers carry;
+    `sh -c S`, `su ... -c S`, `eval S...` and `find ... -exec CMD ;`."""
     found = []
     for word in raw:
         found += [a or b for a, b in re.findall(r"\$\(([^()]*)\)|`([^`]*)`", word)]
-    if any(w.rsplit("/", 1)[-1] in ("flock", "su") for w in raw):  # their -c may come anywhere
-        for i, word in enumerate(raw):
-            if word in ("-c", "--command") and i + 1 < len(raw):
-                found.append(raw[i + 1])
-            elif word.startswith("--command="):
-                found.append(word.split("=", 1)[1])
-    words = _program(raw)
+    words, carried = _walk(raw)
+    found += carried
     name = words[0].rsplit("/", 1)[-1] if words else ""
     if name == "eval":
         found.append(" ".join(words[1:]))
-    if "-c" in words[1:] and INTERPRETERS.fullmatch(name):
+    elif name == "su":
+        found += _su(words)[0]
+    elif name == "find":
+        for k, word in enumerate(words):
+            if word in ("-exec", "-execdir", "-ok", "-okdir"):
+                rest = words[k + 1 :]
+                end = next((m for m, w in enumerate(rest) if w in (";", "+", "{}")), len(rest))
+                found.append(shlex.join(rest[:end]))
+    elif "-c" in words[1:] and INTERPRETERS.fullmatch(name):
         found += words[words.index("-c") + 1 :][:1]
     return found
 
@@ -374,10 +419,8 @@ def _runs_from_temp(command: str, depth: int = 0) -> bool:
             continue
         if _in_temp(program) or (in_temp_dir and program.startswith("./")):
             return True
-        if name == "su" and "-c" not in words[1:] and not any(w.startswith("--command") for w in words):
-            args = args[1:]  # su USER SCRIPT: the user's shell runs the script
-            if args and _in_temp(args[0]):
-                return True
+        if name == "su" and any(_in_temp(p) for p in _su(words)[1]):
+            return True
         if (INTERPRETERS.fullmatch(name) or program in (".", "source")) and "-c" not in words[1:]:
             if args and (_in_temp(args[0]) or (in_temp_dir and not args[0].startswith("/"))):
                 return True

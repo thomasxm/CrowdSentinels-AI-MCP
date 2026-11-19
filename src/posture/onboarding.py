@@ -170,7 +170,7 @@ visudo -c >/dev/null || {{ echo "posture: the host's sudoers does not validate; 
 
 ordinary() {{  # an existing account must be an ordinary one: checked for both before any change
   if getent passwd "$1" >/dev/null; then
-    uid=$(id -u "$1")
+    uid=$(id -u "$1") || {{ echo "posture: the user id of $1 could not be read; not taken over" >&2; exit 3; }}
     [ "$uid" -gt 999 ] && [ "$uid" -ne 65534 ] || {{ echo "posture: $1 is a system account; not taken over" >&2; exit 3; }}
   fi
 }}
