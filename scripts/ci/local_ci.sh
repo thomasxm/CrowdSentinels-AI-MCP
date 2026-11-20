@@ -9,6 +9,7 @@
 #   BASE=origin/main scripts/ci/local_ci.sh policy
 #
 # Jobs: lint types tests cli tiers posture-static sast secrets policy lockfile dast
+# Not run: ci.yml's codeql job (continue-on-error there, so it never fails CI).
 # Needs: uv, git, docker (tiers, dast), pwsh (PSScriptAnalyzer), shellcheck, nuclei (dast).
 # shellcheck disable=SC2329  # the job_* functions are called by name, from the job list
 set -uo pipefail
@@ -38,8 +39,13 @@ job_types() {  # ci.yml typecheck, non-blocking there. CI passes `--level basic`
   tail -1 "${WORK}/pyright.txt"
 }
 
+# Every run has the posture extra: without it tests/posture/conftest.py skips the posture tests
+# (3,500 of them) and the 58% coverage gate can still pass.
+RUN=(uv run --extra posture)
+
 job_tests() {  # test-suite.yml unit-coverage (and ci.yml tests): the suite with the coverage gate
-  uv run python -m pytest tests/ -q --tb=short -o faulthandler_timeout=600 \
+  # CI's timeout-minutes: 30 (a hung test fails the job instead of running for hours)
+  timeout 1800 "${RUN[@]}" python -m pytest tests/ -q --tb=short -o faulthandler_timeout=600 \
     --ignore=tests/test_live_elasticsearch_integration.py \
     --ignore=tests/wireshark/test_tshark_executor.py \
     --cov --cov-report=term:skip-covered -p no:cacheprovider | tail -4 || return 1
@@ -47,7 +53,9 @@ job_tests() {  # test-suite.yml unit-coverage (and ci.yml tests): the suite with
     local version
     for version in 3.10 3.11 3.12; do
       log "tests on Python ${version}"
-      uv run --python "${version}" --extra posture python -m pytest tests/ -q --tb=short -p no:cacheprovider \
+      # each version in its own environment: never the worktree's .venv, which other runs use
+      UV_PROJECT_ENVIRONMENT="${WORK}/venv-${version}" timeout 1800 "${RUN[@]}" --python "${version}" \
+        python -m pytest tests/ -q --tb=short -p no:cacheprovider \
         --ignore=tests/test_live_elasticsearch_integration.py \
         --ignore=tests/wireshark/test_tshark_executor.py | tail -2 || return 1
     done
@@ -55,14 +63,14 @@ job_tests() {  # test-suite.yml unit-coverage (and ci.yml tests): the suite with
 }
 
 job_cli() {  # ci.yml cli-tests
-  uv run pytest tests/cli/ -q --tb=short -p no:cacheprovider | tail -2
+  "${RUN[@]}" pytest tests/cli/ -q --tb=short -p no:cacheprovider | tail -2
 }
 
 job_tiers() {  # test-suite.yml integration-api and e2e (testcontainers: docker)
   docker info >/dev/null 2>&1 || { echo "docker is not available"; return 1; }
-  uv run python -m pytest tests/integration -q --tb=short --run-integration -p no:cacheprovider | tail -2 || return 1
-  uv run python -m pytest tests/api -q --tb=short --run-api -p no:cacheprovider | tail -2 || return 1
-  uv run python -m pytest tests/e2e -q --tb=short --run-e2e -p no:cacheprovider | tail -2
+  "${RUN[@]}" python -m pytest tests/integration -q --tb=short --run-integration -p no:cacheprovider | tail -2 || return 1
+  "${RUN[@]}" python -m pytest tests/api -q --tb=short --run-api -p no:cacheprovider | tail -2 || return 1
+  "${RUN[@]}" python -m pytest tests/e2e -q --tb=short --run-e2e -p no:cacheprovider | tail -2
 }
 
 job_posture_static() {  # ci.yml posture-static
@@ -103,8 +111,15 @@ PYEOF
     --config r/python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query \
     --metrics=off src/ --json -o "${WORK}/semgrep.json" >/dev/null 2>&1 || true
   python3 - "${WORK}/semgrep.json" <<'PYEOF'
-import json, sys
-results = json.load(open(sys.argv[1])).get("results", [])
+import json, os, sys
+if not os.path.exists(sys.argv[1]):
+    sys.exit("semgrep wrote no results: it did not run")
+data = json.load(open(sys.argv[1]))
+if data.get("errors"):  # a scan that failed (a rule set not fetched, a parse error) is not a clean scan
+    for e in data["errors"][:5]:
+        print(f"semgrep error: {str(e.get('message', e))[:200]}")
+    sys.exit("semgrep did not run cleanly")
+results = data.get("results", [])
 errors = [r for r in results if r.get("extra", {}).get("severity", "").upper() == "ERROR"]
 for r in errors:
     print(f"semgrep ERROR {r['path']}:{r['start']['line']} [{r['check_id']}]")
@@ -129,18 +144,32 @@ sys.exit(1 if new else 0)
 PYEOF
 }
 
-job_policy() {  # test-suite.yml test-accompaniment
+base_ok() {
   git fetch -q origin main 2>/dev/null || true
+  git rev-parse --verify --quiet "${BASE}^{commit}" >/dev/null || { echo "base ${BASE} is not a commit here"; return 1; }
+}
+
+job_policy() {  # test-suite.yml test-accompaniment
+  base_ok || return 1
   python3 scripts/ci/check_test_accompaniment.py --base "${BASE}"
 }
 
-job_lockfile() {  # ci.yml cli-tests: the lockfile re-derived when this branch changes it (network)
-  if git diff --name-only "${BASE}"...HEAD -- src/posture/setup/lock.yaml scripts/posture/update_lock.py \
+job_lockfile() {  # ci.yml cli-tests: the lockfile re-derived when the branch differs there (network)
+  base_ok || return 1
+  # as CI (`git diff FETCH_HEAD HEAD`): the two trees, not only this branch's own commits
+  if git diff --name-only "${BASE}" HEAD -- src/posture/setup/lock.yaml scripts/posture/update_lock.py \
       src/posture/toolstore/lockfile.py | grep -q .; then
-    uv run python scripts/posture/update_lock.py --check
+    "${RUN[@]}" python scripts/posture/update_lock.py --check
   else
     echo "posture lockfile unchanged against ${BASE}: not re-derived"
   fi
+}
+
+dast_cleanup() {
+  trap - RETURN INT TERM
+  [ -n "${DAST_SERVER:-}" ] && { kill "${DAST_SERVER}" 2>/dev/null; wait "${DAST_SERVER}" 2>/dev/null; }
+  [ -n "${DAST_ES:-}" ] && docker stop "${DAST_ES}" >/dev/null 2>&1
+  DAST_SERVER="" DAST_ES=""
 }
 
 job_dast() {  # ci.yml dast-nuclei: findings are warnings, as in CI
@@ -148,23 +177,37 @@ job_dast() {  # ci.yml dast-nuclei: findings are warnings, as in CI
     echo "needs docker and nuclei"
     return 1
   fi
-  local es server port=19800 es_port=19920
-  es="$(docker run -d --rm -p "127.0.0.1:${es_port}:9200" -e discovery.type=single-node \
+  # free ports, so a second run or a leftover never answers in this run's place
+  local port es_port ready=0
+  read -r port es_port < <(python3 -c 'import socket
+s = [socket.socket() for _ in range(2)]
+[x.bind(("127.0.0.1", 0)) for x in s]
+print(*(x.getsockname()[1] for x in s))')
+  DAST_ES="" DAST_SERVER=""
+  # stopped however the job ends: an error, Ctrl-C (a job started with & ignores SIGINT), a kill
+  trap 'dast_cleanup' RETURN
+  trap 'dast_cleanup; exit 130' INT TERM
+  DAST_ES="$(docker run -d --rm -p "127.0.0.1:${es_port}:9200" -e discovery.type=single-node \
     -e xpack.security.enabled=false -e ES_JAVA_OPTS='-Xms512m -Xmx512m' \
     docker.elastic.co/elasticsearch/elasticsearch:8.17.2)" || return 1
   for _ in $(seq 1 60); do curl -sf "http://127.0.0.1:${es_port}/_cluster/health" >/dev/null && break; sleep 2; done
-  ELASTICSEARCH_HOSTS="http://127.0.0.1:${es_port}" uv run crowdsentinel-mcp-server --transport streamable-http \
-    --host 127.0.0.1 --port "${port}" >"${WORK}/mcp.log" 2>&1 &
-  server=$!
+  # CI's environment: no TLS to the test cluster, high-risk tools off
+  ELASTICSEARCH_HOSTS="http://127.0.0.1:${es_port}" VERIFY_CERTS=false DISABLE_HIGH_RISK_OPERATIONS=true \
+    "${RUN[@]}" crowdsentinel-mcp-server --transport streamable-http --host 127.0.0.1 --port "${port}" \
+    >"${WORK}/mcp.log" 2>&1 &
+  DAST_SERVER=$!
   for _ in $(seq 1 30); do
-    curl -sf --max-time 3 -H "Content-Type: application/json" -H "Accept: application/json, text/event-stream" \
+    if curl -sf --max-time 3 -H "Content-Type: application/json" -H "Accept: application/json, text/event-stream" \
       -d '{"jsonrpc":"2.0","method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"local-ci","version":"1.0"}},"id":1}' \
-      "http://127.0.0.1:${port}/mcp/" >/dev/null 2>&1 && break
+      "http://127.0.0.1:${port}/mcp/" >/dev/null 2>&1; then ready=1; break; fi
     sleep 2
   done
+  if [ "${ready}" != 1 ] || ! kill -0 "${DAST_SERVER}" 2>/dev/null; then  # a dead server would scan as clean
+    echo "the MCP server did not come up (log: ${WORK}/mcp.log):"; tail -5 "${WORK}/mcp.log"
+    return 1
+  fi
   nuclei -t tests/dast/nuclei-templates/ -u "http://127.0.0.1:${port}" -jsonl -o "${WORK}/nuclei.jsonl" \
     -severity info,low,medium,high,critical -timeout 10 -retries 1 -rate-limit 10 -duc -silent >/dev/null || true
-  kill "${server}" 2>/dev/null; docker stop "${es}" >/dev/null 2>&1
   python3 - "${WORK}/nuclei.jsonl" <<'PYEOF'
 import json, os, sys
 path = sys.argv[1]
