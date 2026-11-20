@@ -69,12 +69,20 @@
               # code-signing roots (2010, 2011), not merely to any root this host trusts
               $organisation = $signer.GetNameInfo([Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false)
               $o = @($signer.SubjectName.Format($true) -split "`r?`n" | Where-Object { $_ -match '^O=' }) -replace '^O=', ''
+              # the file carries its intermediate certificates (an offline host may not have them):
+              # the chain is built with them; validity was judged above (timestamps included), so
+              # the chain only says whose root it ends at, and that root must be self-signed
+              $embedded = New-Object Security.Cryptography.X509Certificates.X509Certificate2Collection
+              $embedded.Import($Path)
               $chain = New-Object Security.Cryptography.X509Certificates.X509Chain
               $chain.ChainPolicy.RevocationMode = 'NoCheck'
+              $chain.ChainPolicy.VerificationFlags = 'IgnoreNotTimeValid'
+              [void]$chain.ChainPolicy.ExtraStore.AddRange($embedded)
               [void]$chain.Build($signer)
               $root = $chain.ChainElements[$chain.ChainElements.Count - 1].Certificate
               $roots = @('3B1EFD3A66EA28B16697394703A72CA340A05BD5', '8F43288AD272F3103B6FB1428485EA3014C0BCFE')
-              if ($o.Count -ne 1 -or $o[0] -cne 'Microsoft Corporation' -or $roots -notcontains $root.Thumbprint) {
+              $selfSigned = $root.Subject -eq $root.Issuer -and $chain.ChainElements.Count -gt 1
+              if ($o.Count -ne 1 -or $o[0] -cne 'Microsoft Corporation' -or $roots -notcontains $root.Thumbprint -or -not $selfSigned) {
                   throw "posture: the update is not signed by Microsoft (signer $($signer.Subject); root $($root.Subject) $($root.Thumbprint))"
               }
               [ordered]@{ sha256 = $digest; signer = $signer.Subject; root = $root.Subject; root_thumbprint = $root.Thumbprint;
