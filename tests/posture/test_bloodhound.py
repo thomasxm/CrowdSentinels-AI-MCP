@@ -190,6 +190,24 @@ class TestClient:
         with pytest.raises(bloodhound.BloodHoundError, match="not JSON"):
             bloodhound.Client(server, bloodhound.Token(*READ), None, 5).request("GET", "/api/v2/self")
 
+    def test_a_reply_that_breaks_off_is_a_bloodhound_error(self, monkeypatch):
+        import http.client
+
+        class _Reply:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def read(self, size=-1):
+                raise http.client.IncompleteRead(b"{", 10)
+
+        api = bloodhound.Client("https://bh.example", bloodhound.Token(*READ), None, 5)
+        monkeypatch.setattr(api._opener, "open", lambda request, timeout: _Reply())
+        with pytest.raises(bloodhound.BloodHoundError, match="broke off"):
+            api.request("GET", "/api/v2/self")
+
     def test_the_signature_follows_bloodhound_s_chain(self):
         when = "2026-11-16T12:34:56.789+00:00"
         assert base64.b64decode(bloodhound.signature("k", "POST", "/api/v2/x", when, b"{}")) == _expected(

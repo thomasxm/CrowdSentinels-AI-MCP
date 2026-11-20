@@ -432,3 +432,71 @@ def test_the_read_budget_stops_a_member_read_past_it():
         assert _document(bundle, info, "domains", [info.file_size])["meta"]["type"] == "domains"
         with pytest.raises(CollectionRefused, match="unpacks to more than"):
             _document(bundle, info, "domains", [info.file_size - 1])
+
+
+# ── review of a50efeb: what the child hands back is bounded too (queries, memory, the temp folder) ──
+GPO = {"ObjectIdentifier": "6AC1786C-016F-11D2-945F-00C04FB984F9", "Properties": {"domain": "CORP.EXAMPLE"}}
+
+
+class TestBoundedSummary:
+    def test_one_trust_repeated_thousands_of_times_is_one_trust_and_one_query(self):
+        repeated = [{"TargetDomainSid": OTHER_SID, "TargetDomainName": "B.EXAMPLE"}] * 50_000
+        collection, _ = check_isolated(_with_users(None, {"Trusts": repeated}), "corp.example")
+        assert collection.trusts == [(OTHER_SID, "B.EXAMPLE")]
+
+    def test_more_distinct_trusts_than_the_cap_are_refused(self):
+        many = [{"TargetDomainSid": f"S-1-5-21-7-7-{n}", "TargetDomainName": f"D{n}.EXAMPLE"}
+                for n in range(bloodhound_check.MAX_TRUSTS + 1)]  # fmt: skip
+        with pytest.raises(CollectionRefused, match="distinct trusts"):
+            check_isolated(_with_users(None, {"Trusts": many}), "corp.example")
+
+    def test_one_guid_repeated_is_one_guid(self):
+        data = _collection("corp.example", extra={"20261116120000_ous.json": _file("ous", [GPO] * 20_000)})
+        assert parse_collection(data, "corp.example").guids.count(GPO["ObjectIdentifier"]) == 1
+        collection, _ = check_isolated(data, "corp.example")
+        assert collection.guids.count(GPO["ObjectIdentifier"]) == 1
+
+    def test_more_distinct_guids_than_the_cap_are_refused(self, monkeypatch):
+        monkeypatch.setattr(bloodhound_check, "MAX_GUIDS", 1)
+        data = _collection("corp.example", extra={"20261116120000_ous.json": _file("ous", [GPO])})
+        with pytest.raises(CollectionRefused, match="distinct objects by GUID"):
+            parse_collection(data, "corp.example")
+
+    @pytest.mark.parametrize("field", ["guids", "trusts"])
+    def test_an_answer_over_a_cap_never_reaches_a_query(self, monkeypatch, field):
+        monkeypatch.setattr(bloodhound_check, "MAX_GUIDS", 1)
+        monkeypatch.setattr(bloodhound_check, "MAX_TRUSTS", 1)
+        values = {"guids": [GPO["ObjectIdentifier"], "31B2F340-016D-11D2-945F-00C04FB984F9"],
+                  "trusts": [[OTHER_SID, "B.EXAMPLE"], ["S-1-5-21-8-8-8", "C.EXAMPLE"]]}  # fmt: skip
+        good = {"domain": "CORP.EXAMPLE", "sid": SID, "guids": [], "trusts": [], "objects": 1, "left_out": 0}
+        with pytest.raises(CollectionRefused, match="cannot use"):
+            _checked({**good, field: values[field]}, "corp.example")
+
+    def test_a_domain_that_is_not_a_dns_name_never_reaches_a_query(self):
+        good = {"domain": "CORP' OR 1=1", "sid": SID, "guids": [], "trusts": [], "objects": 1, "left_out": 0}
+        with pytest.raises(CollectionRefused, match="cannot use"):
+            _checked(good, "corp' or 1=1")
+
+    def test_a_summary_larger_than_its_cap_is_not_read(self, monkeypatch):
+        monkeypatch.setattr(bloodhound_check, "MAX_SUMMARY_BYTES", 10)
+        with pytest.raises(CollectionRefused, match="summary is larger than"):
+            check_isolated(_collection("corp.example"), "corp.example")
+
+    def test_a_temporary_folder_that_cannot_be_used_is_a_refusal_not_a_crash(self, monkeypatch):
+        monkeypatch.setattr(bloodhound_check.tempfile, "tempdir", "/proc")
+        with pytest.raises(CollectionRefused, match="temporary folder"):
+            check_isolated(_collection("corp.example"), "corp.example")
+
+
+def test_the_limits_never_ask_above_a_lower_hard_limit_and_no_core_file(monkeypatch):
+    import resource
+
+    hard = {resource.RLIMIT_AS: 1 << 30, resource.RLIMIT_CPU: resource.RLIM_INFINITY,
+            resource.RLIMIT_CORE: resource.RLIM_INFINITY}  # fmt: skip
+    asked = {}
+    monkeypatch.setattr(bloodhound_check.resource, "getrlimit", lambda kind: (0, hard[kind]))
+    monkeypatch.setattr(bloodhound_check.resource, "setrlimit", lambda kind, pair: asked.__setitem__(kind, pair))
+    bloodhound_check._limit()
+    assert asked[resource.RLIMIT_AS] == (1 << 30, 1 << 30)
+    assert asked[resource.RLIMIT_CPU] == (bloodhound_check.CHECK_TIMEOUT,) * 2
+    assert asked[resource.RLIMIT_CORE] == (0, 0)

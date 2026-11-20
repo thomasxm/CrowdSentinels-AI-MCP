@@ -288,6 +288,11 @@ What posture checks in a collection before it reaches BloodHound:
 - the domain SID and trust targets match what BloodHound already holds;
 - nothing DCOnly would not collect is present.
 
+The check runs in a separate process limited to 3 GiB of memory and 300 seconds, so a small zip
+that unpacks into millions of objects is refused instead of exhausting the controller. A
+collection may name at most 1,000 distinct trusts and 200,000 distinct objects by GUID (repeats
+count once), which bounds the queries the check sends to BloodHound.
+
 BloodHound receives a zip rebuilt from the checked objects. What it cannot rule out without refusing
 real multi-domain data is a forged cross-domain group membership, which BloodHound's analysis can
 use to tag another domain's principal as Tier Zero. So collect from hosts you trust as you would

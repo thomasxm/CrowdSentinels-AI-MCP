@@ -12,6 +12,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import http.client
 import json
 import os
 import re
@@ -134,6 +135,8 @@ class Client:
         except (urllib.error.URLError, OSError) as exc:
             reason = getattr(exc, "reason", exc)
             raise BloodHoundError(f"BloodHound unreachable at {self.base}: {reason}") from None
+        except http.client.HTTPException as exc:  # a reply that broke off (IncompleteRead), a bad status line
+            raise BloodHoundError(f"BloodHound {method} {path}: the reply broke off ({type(exc).__name__})") from None
         if len(raw) > MAX_REPLY_BYTES:
             raise BloodHoundError(f"BloodHound {method} {path}: reply larger than {MAX_REPLY_BYTES} bytes")
         try:

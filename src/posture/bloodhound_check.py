@@ -46,6 +46,11 @@ MAX_UNCOMPRESSED_BYTES = 256 * 1024 * 1024  # all files together, as read (Pytho
 # zip of a few hundred KB take the controller's memory
 CHECK_MEMORY = 3 << 30
 CHECK_TIMEOUT = 300
+# what reaches BloodHound as queries: one per distinct trust, one per LOOKUP_CHUNK distinct GUIDs (a
+# large real domain has a few dozen trusts and tens of thousands of GUID-named objects)
+MAX_TRUSTS = 1_000
+MAX_GUIDS = 200_000
+MAX_SUMMARY_BYTES = 32 << 20  # the child's summary (200,000 GUIDs take ~8 MB)
 # SharpHound CE's output files (SharpHoundCommon DataType): <timestamp>_<type>.json
 TYPES = ("users", "groups", "computers", "domains", "gpos", "ous", "containers", "rootcas", "aiacas",
          "ntauthstores", "enterprisecas", "certtemplates", "issuancepolicies", "sites", "siteservers",
@@ -202,7 +207,7 @@ def _judge(item: Any, kind: str, collection: Collection) -> str:
         return "keep" if identifier.startswith((f"{collection.sid}-", f"{collection.domain}-S-1-")) else "refuse"
     if not _GUID.fullmatch(identifier) or (props.get("domain") is None and props.get("domainsid") is None):
         return "refuse"
-    collection.guids.append(identifier)
+    collection.guids.append(identifier)  # made distinct at the end of parse_collection
     return "keep"
 
 
@@ -237,6 +242,9 @@ def parse_collection(data: bytes, domain: str) -> Collection:
         collection.left_out += len(document["data"]) - len(kept)
         collection.documents[kind] = {"data": kept, "meta": {**document["meta"], "count": len(kept)}}
         collection.objects += len(kept)
+    collection.guids = list(dict.fromkeys(collection.guids))
+    if len(collection.guids) > MAX_GUIDS:
+        raise CollectionRefused(f"it names more than {MAX_GUIDS} distinct objects by GUID")
     return collection
 
 
@@ -246,6 +254,7 @@ def _trusts(domain: dict[str, Any], collection: Collection) -> None:
     trusts = domain.get("Trusts", [])
     if not isinstance(trusts, list):
         raise CollectionRefused("its domain's trusts are not SharpHound's shape")
+    seen = set(collection.trusts)
     for trust in trusts:
         if not isinstance(trust, dict) or not _spelled(trust):
             raise CollectionRefused("its domain's trusts are not SharpHound's shape")
@@ -256,7 +265,11 @@ def _trusts(domain: dict[str, Any], collection: Collection) -> None:
             raise CollectionRefused("a trust in it names no plain domain")
         if target_sid == collection.sid or target_name == collection.domain:
             raise CollectionRefused("a trust in it names the collected domain itself")
-        collection.trusts.append((target_sid, target_name))
+        if (target_sid, target_name) not in seen:
+            seen.add((target_sid, target_name))
+            collection.trusts.append((target_sid, target_name))
+        if len(collection.trusts) > MAX_TRUSTS:
+            raise CollectionRefused(f"it names more than {MAX_TRUSTS} distinct trusts")
 
 
 def _ask(api: Any, query: str) -> dict[str, Any]:
@@ -320,10 +333,17 @@ def rebuild(collection: Collection) -> bytes:
     return buffer.getvalue()
 
 
+def _cap(kind: int, want: int) -> None:
+    """Soft and hard limit `want`, or the lower hard limit the controller already runs under."""
+    _, hard = resource.getrlimit(kind)
+    value = want if hard == resource.RLIM_INFINITY else min(want, hard)
+    resource.setrlimit(kind, (value, value))
+
+
 def _limit() -> None:
-    resource.setrlimit(resource.RLIMIT_AS, (CHECK_MEMORY, CHECK_MEMORY))
-    seconds = max(1, int(CHECK_TIMEOUT))
-    resource.setrlimit(resource.RLIMIT_CPU, (seconds, seconds))
+    _cap(resource.RLIMIT_AS, CHECK_MEMORY)
+    _cap(resource.RLIMIT_CPU, max(1, int(CHECK_TIMEOUT)))
+    _cap(resource.RLIMIT_CORE, 0)  # a crash never writes the directory data to a core file
 
 
 _REFUSED, _NO_MEMORY = 3, 4
@@ -346,39 +366,56 @@ def check_isolated(data: bytes, domain: str) -> tuple[Collection, bytes]:
     """Steps 1, 2 and 4 in a child process (memory, CPU and wall-clock limits; `-I`: no
     environment, user site or working directory on its import path): (the collection without its
     documents, which is what check_against_graph reads; the rebuilt zip). Raises CollectionRefused."""
-    with tempfile.TemporaryDirectory(prefix="posture-bh-check-") as scratch:
-        work = Path(scratch)
-        (work / "in.zip").write_bytes(data)
-        args = [str(work / n) for n in ("in.zip", "out.zip", "out.json")]
-        try:
-            done = subprocess.run(  # noqa: S603 - posture's own interpreter and module, fixed arguments
-                [sys.executable, "-I", "-c", _CHILD, args[0], domain, args[1], args[2]], cwd=work,
-                env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "PYTHONDONTWRITEBYTECODE": "1"},
-                capture_output=True, timeout=CHECK_TIMEOUT, check=False, preexec_fn=_limit,
-            )  # fmt: skip
-        except subprocess.TimeoutExpired:
-            raise CollectionRefused("checking it took too long") from None
-        except (OSError, subprocess.SubprocessError):
-            raise CollectionRefused("it could not be checked (the check did not start)") from None
-        if done.returncode == _REFUSED:  # posture's own reason (no host text in it)
-            reason = done.stderr.decode(errors="replace").strip().splitlines()[-1:] or ["no reason given"]
-            raise CollectionRefused(reason[0][:300])
-        if done.returncode == _NO_MEMORY:
-            raise CollectionRefused(f"checking it needs more than {CHECK_MEMORY} bytes of memory")
-        if done.returncode != 0:
-            raise CollectionRefused(f"it could not be checked (the check ended with {done.returncode})")
-        return _checked(json.loads((work / "out.json").read_text(encoding="utf-8")), domain), (
-            work / "out.zip"
-        ).read_bytes()
+    try:
+        with tempfile.TemporaryDirectory(prefix="posture-bh-check-") as scratch:
+            work = Path(scratch)
+            (work / "in.zip").write_bytes(data)
+            done = _run_check(work, domain)
+            summary = work / "out.json"
+            if summary.stat().st_size > MAX_SUMMARY_BYTES:
+                raise CollectionRefused(f"its check summary is larger than {MAX_SUMMARY_BYTES} bytes")
+            found = json.loads(summary.read_text(encoding="utf-8"))
+            return _checked(found, domain), (work / "out.zip").read_bytes()
+    except CollectionRefused:
+        raise
+    except OSError as exc:  # the temporary folder (full, or not writable): no row of another host is lost
+        raise CollectionRefused(f"it could not be checked (temporary folder: {exc.strerror or 'error'})") from None
+    except ValueError:
+        raise CollectionRefused("its check gave an answer posture cannot use") from None
+
+
+def _run_check(work: Path, domain: str) -> subprocess.CompletedProcess[bytes]:
+    args = [str(work / n) for n in ("in.zip", "out.zip", "out.json")]
+    try:
+        done = subprocess.run(  # noqa: S603 - posture's own interpreter and module, fixed arguments
+            [sys.executable, "-I", "-c", _CHILD, args[0], domain, args[1], args[2]], cwd=work,
+            env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "PYTHONDONTWRITEBYTECODE": "1"},
+            capture_output=True, timeout=CHECK_TIMEOUT, check=False, preexec_fn=_limit,
+        )  # fmt: skip
+    except subprocess.TimeoutExpired:
+        raise CollectionRefused("checking it took too long") from None
+    except (OSError, subprocess.SubprocessError):
+        raise CollectionRefused("it could not be checked (the check did not start)") from None
+    if done.returncode == _REFUSED:  # posture's own reason (no host text in it)
+        reason = done.stderr.decode(errors="replace").strip().splitlines()[-1:] or ["no reason given"]
+        raise CollectionRefused(reason[0][:300])
+    if done.returncode == _NO_MEMORY:
+        raise CollectionRefused(f"checking it needs more than {CHECK_MEMORY >> 30} GiB of memory")
+    if done.returncode != 0:
+        raise CollectionRefused(f"it could not be checked (the check ended with {done.returncode})")
+    return done
 
 
 def _checked(found: Any, domain: str) -> Collection:
-    """The child's summary, each value held to the pattern it must have before it reaches a query."""
+    """The child's summary, each value held to the pattern and the count it must have before it
+    reaches a query (one query per trust, one per LOOKUP_CHUNK GUIDs)."""
     try:
         sid, guids, trusts = found["sid"], found["guids"], found["trusts"]
-        sound = (found["domain"] == domain.upper() and isinstance(sid, str) and _DOMAIN_SID.fullmatch(sid)
-                 and isinstance(guids, list) and all(isinstance(g, str) and _GUID.fullmatch(g) for g in guids)
-                 and isinstance(trusts, list)
+        sound = (found["domain"] == domain.upper() and _DNS.fullmatch(found["domain"]) is not None
+                 and isinstance(sid, str) and _DOMAIN_SID.fullmatch(sid)
+                 and isinstance(guids, list) and len(guids) <= MAX_GUIDS
+                 and all(isinstance(g, str) and _GUID.fullmatch(g) for g in guids)
+                 and isinstance(trusts, list) and len(trusts) <= MAX_TRUSTS
                  and all(isinstance(t, list) and len(t) == 2 and isinstance(t[0], str) and isinstance(t[1], str)
                          and _DOMAIN_SID.fullmatch(t[0]) and ((_DNS.fullmatch(t[1]) and len(t[1]) <= 253)
                                                          or _NETBIOS.fullmatch(t[1]))
@@ -389,5 +426,6 @@ def _checked(found: Any, domain: str) -> Collection:
         sound = False
     if not sound:
         raise CollectionRefused("its check gave an answer posture cannot use")
-    return Collection(found["domain"], sid, {}, guids, [(t[0], t[1]) for t in trusts], found["objects"],
+    return Collection(found["domain"], sid, {}, list(dict.fromkeys(guids)),
+                      list(dict.fromkeys((t[0], t[1]) for t in trusts)), found["objects"],
                       found["left_out"])  # fmt: skip
