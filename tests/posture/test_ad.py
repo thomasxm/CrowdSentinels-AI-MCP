@@ -223,6 +223,19 @@ def test_a_value_that_could_not_be_read_makes_the_domain_partial(override):
     assert ad.parse(_answer(**override))["partial"] is True
 
 
+def test_a_child_domain_has_no_schema_or_enterprise_admins_to_read_and_is_not_partial_for_it():
+    """Both groups live in the forest root: a child domain's collector does not look them up."""
+    data = ad.parse(_answer(forest_root=False, groups={"512": 2, "525": 0}))
+    assert data["partial"] is False
+    assert not [f for f in ad.findings(data, NOW) if f["rule"]["id"] == "ad.schema_or_enterprise_admins_not_empty"]
+
+
+@pytest.mark.parametrize("flag", [True, None, "false", 0])
+def test_only_a_collector_saying_child_domain_skips_the_two_groups(flag):
+    override = {"groups": {"512": 2, "525": 0}} | ({} if flag is None else {"forest_root": flag})
+    assert ad.parse(_answer(**override))["partial"] is True
+
+
 def test_dates_beyond_what_a_datetime_holds_are_no_dates_not_a_crash():
     data = ad.parse(_answer(krbtgt_pwd_last_set="9000000000000000000",
                             users=[{**_user("a"), "lastLogonTimestamp": "9223372036854775806"}]))  # fmt: skip

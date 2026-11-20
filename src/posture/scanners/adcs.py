@@ -20,9 +20,10 @@ Not assessed here: what lives in the CA's own configuration rather than the dire
 ESC8, ESC11: EDITF flags, CA officer rights, web enrolment, RPC encryption), nor the CA's own
 enrolment permissions, Enrollment Agent restrictions (ESC3) or whether the November 2024 updates are
 installed (ESC15). Only Allow entries are counted (a Deny is not evaluated: this can over-report),
-and low-privileged means the fixed set below (this can under-report: another domain's Domain Users
-or Domain Computers in a multi-domain forest, or a custom broad group, is not counted). A value posture cannot use makes the
-template, and so the domain, partial: nothing retires on a doubtful read. Rule texts are
+and low-privileged means the fixed set below (this can under-report: a broad group outside it is
+not counted, for example another domain's Domain Users or Domain Computers in a multi-domain
+forest, This Organization, Pre-Windows 2000 Compatible Access, or a custom group). A value posture
+cannot use makes the template, and so the domain, partial: nothing retires on a doubtful read. Rule texts are
 posture's own; the ESC numbering follows the SpecterOps "Certified Pre-Owned" research.
 """
 

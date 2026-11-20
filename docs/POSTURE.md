@@ -196,6 +196,8 @@ it with Claude Code for you (`mcp_clients` in the answers).
   reported as ESC1, ESC2, ESC3, ESC4,
   ESC9 and ESC15. The CA's own configuration (ESC6, ESC7, ESC8, ESC11) is not read. A value
   posture cannot use, or a list cut short, marks the domain partial, and then nothing is retired.
+  Schema Admins and Enterprise Admins exist in the forest root domain only, so they are checked
+  when the forest root is scanned, not in a child domain.
 - PingCastle reports (bring your own; its licence keeps it out of posture's bundle): run
   `PingCastle.exe --healthcheck` on a domain-joined host, then
   `crowdsentinel posture findings import ad_hc_<domain>.xml --format pingcastle`. Each risk rule
@@ -210,7 +212,7 @@ it with Claude Code for you (`mcp_clients` in the answers).
   scans ran, nor (when it found nothing) the forest. So you give the time with its zone (the file
   name has the date and a 12-hour time) and the forest, and earlier Locksmith findings are retired
   only with `--complete` (a full `-Scans All` run). The same file imported again at the same time
-  changes nothing; a time earlier than one already imported is refused, so give the time the run
+  (to the second) and with the same `--complete` changes nothing; a time earlier than one already imported is refused, so give the time the run
   really happened (an old copy imported with a later time would count as a new run). The Fix
   column is never read.
 - An MCP client imports PingCastle and Locksmith reports from the posture home's `imports` folder,

@@ -80,8 +80,8 @@ def scan_ad(
             ""
             if complete
             else (
-                "; partial: a list was cut short or missing, the AD CS read failed, or the "
-                "domain SID was not read (nothing retires)"
+                "; partial: a list was cut short or missing, a value could not be read, the AD CS "
+                "read failed, or the domain SID was not read (nothing retires)"
             )
         )
         templates = len(data["adcs"]["published"]) if data["adcs"]["present"] else 0
