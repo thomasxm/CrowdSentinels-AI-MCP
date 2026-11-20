@@ -243,6 +243,10 @@ class TestClient:
         with pytest.raises(bloodhound.BloodHoundError, match="not JSON"):
             api.request("GET", "/api/v2/self")
 
+    @pytest.mark.parametrize("body", [b'{"errors": 5}', b'{"errors": true}', b"[]", b"[" * 100_000, b'"x"'])
+    def test_an_error_reply_of_any_shape_gives_a_message_never_a_crash(self, body):
+        assert bloodhound._message(body) == "no message"
+
     @pytest.mark.parametrize("roles", [5, "Read-Only", {"name": "Read-Only"}])
     def test_roles_of_another_shape_name_no_role(self, roles):
         class _Api:

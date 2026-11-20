@@ -73,7 +73,7 @@ def _why_not(outputs: dict[str, Any]) -> str:
     run = outputs.get("run") or {}
     try:
         answer = json.loads(str(run.get("stdout") or "{}")[:65536])
-    except ValueError:
+    except (ValueError, RecursionError):  # the host's own output: anything can be in it
         answer = {}
     if not isinstance(answer, dict) or not answer:
         return _printable(run.get("stderr") or run.get("msg") or "the collector did not run")
@@ -82,10 +82,27 @@ def _why_not(outputs: dict[str, Any]) -> str:
         advice = (" (endpoint protection: allow SharpHound in posture.yaml bloodhound.collection_dir if your "
                   "policy permits)" if "virus" in blocked.lower() or "unwanted" in blocked.lower() else "")  # fmt: skip
         return f"SharpHound could not start: {_printable(blocked)}{advice}"
-    said = _printable(" ".join(str(line) for line in (answer.get("said") or [])[-3:] if isinstance(line, str)))
+    lines = answer.get("said")
+    said = _printable(
+        " ".join(line for line in (lines[-3:] if isinstance(lines, list) else []) if isinstance(line, str))
+    )
     if answer.get("zips") != 1:
         return f"SharpHound wrote {_printable(answer.get('zips'), 8)} zips (exit {_printable(answer.get('exit_code'), 12)}): {said}"
     return f"its zip was larger than posture reads ({_printable(answer.get('zip_bytes'), 16)} bytes) or was not fetched"
+
+
+def _host_row(
+    ctx: ServiceContext, host: Host, outputs: dict[str, Any], collected: Path, version: str
+) -> dict[str, Any]:
+    """One host's result: whatever its output holds or goes wrong is that host's row, never the
+    layer's (the other domains' rows are kept)."""
+    try:
+        data = _collection(collected, host, outputs)
+        if data is None:
+            return _row(host, "failed", f"no collection: {_why_not(outputs)}")
+    except Exception as exc:  # noqa: BLE001 - reported on the host's row, by type only (no host text)
+        return _row(host, "failed", f"no collection: unexpected {type(exc).__name__}")
+    return _upload_one(ctx, host, data, version)
 
 
 def _upload_one(ctx: ServiceContext, host: Host, data: bytes, version: str) -> dict[str, Any]:
@@ -124,10 +141,7 @@ def _round(ctx: ServiceContext, selection: Any, hosts: tuple[Host, ...], actor: 
         if outcome.status == "scope_violation" or outcome.unexpected_hosts:
             return outcome.summary(), "the run touched hosts outside the selection: nothing it collected is used", rows
         for host in (h for h in hosts if h.name in {r.host for r in outcome.hosts if r.status == "ok"}):
-            outputs = outcome.outputs.get(host.name, {})
-            data = _collection(collected, host, outputs)
-            rows.append(_row(host, "failed", f"no collection: {_why_not(outputs)}") if data is None
-                        else _upload_one(ctx, host, data, prepared["version"]))  # fmt: skip
+            rows.append(_host_row(ctx, host, outcome.outputs.get(host.name, {}), collected, prepared["version"]))
     finally:
         shutil.rmtree(collected, ignore_errors=True)
     return outcome.summary(), warning, rows

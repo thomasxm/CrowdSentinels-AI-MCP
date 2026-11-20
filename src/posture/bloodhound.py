@@ -90,10 +90,12 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 def _message(raw: bytes) -> str:
     try:
-        errors = json.loads(raw).get("errors") or []
-        text = "; ".join(str(e.get("message", "")) for e in errors if isinstance(e, dict))
-    except (ValueError, AttributeError):
-        text = ""
+        body = json.loads(raw)
+    except (ValueError, RecursionError):
+        body = None
+    errors = body.get("errors") if isinstance(body, dict) else None
+    listed = errors if isinstance(errors, list) else []
+    text = "; ".join(str(e.get("message", "")) for e in listed if isinstance(e, dict))
     return "".join(c for c in text if c.isprintable())[:200] or "no message"
 
 

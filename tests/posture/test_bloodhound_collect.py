@@ -361,3 +361,24 @@ def test_anything_unexpected_while_checking_is_that_host_s_failed_row(monkeypatc
     host = _hosts("dc1")[0]
     row = bloodhound_collect._upload_one(None, host, b"PK", "2.6.0")
     assert row["status"] == "failed" and "unexpected RecursionError" in row["detail"]
+
+
+@pytest.mark.parametrize("said", [5, True, {"x": 1}, "text"])
+def test_whatever_a_host_says_is_read_as_text_never_a_crash(said):
+    outputs = {"run": {"stdout": json.dumps({"said": said, "zips": 0, "exit_code": 1})}, "fetch": {"failed": True}}
+    assert "SharpHound wrote 0 zips" in bloodhound_collect._why_not(outputs)
+
+
+def test_host_output_nested_deeper_than_the_parser_goes_is_no_answer():
+    outputs = {"run": {"stdout": "[" * 40_000, "stderr": "no collector"}}
+    assert bloodhound_collect._why_not(outputs) == "no collector"
+
+
+def test_anything_unexpected_in_a_host_s_output_is_that_host_s_row(monkeypatch, tmp_path):
+    def boom(outputs):
+        raise KeyError("x")
+
+    monkeypatch.setattr(bloodhound_collect, "_why_not", boom)
+    host = _hosts("dc1")[0]
+    row = bloodhound_collect._host_row(None, host, {"fetch": {"failed": True}}, tmp_path, "2.17.1")
+    assert row["status"] == "failed" and "unexpected KeyError" in row["detail"]

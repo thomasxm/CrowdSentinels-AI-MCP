@@ -151,6 +151,8 @@ def _members(bundle: zipfile.ZipFile) -> dict[str, zipfile.ZipInfo]:
         match = _MEMBER.fullmatch(info.filename)
         if not match or match.group(1) in members:
             raise CollectionRefused("it holds a file that is not one of SharpHound's (or one twice)")
+        if info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):  # what SharpHound writes
+            raise CollectionRefused("it is compressed in a way SharpHound does not write")
         members[match.group(1)] = info
     if sum(i.file_size for i in members.values()) > MAX_UNCOMPRESSED_BYTES:
         raise CollectionRefused(f"it unpacks to more than {MAX_UNCOMPRESSED_BYTES} bytes")
@@ -231,7 +233,9 @@ def parse_collection(data: bytes, domain: str) -> Collection:
     if str(props.get("name", "")).upper() != domain or not _DOMAIN_SID.fullmatch(sid):
         raise CollectionRefused("it describes another domain")
     collection = Collection(domain, sid, documents)
-    _trusts(domains[0], collection)
+    trusts = _trusts(domains[0], collection)
+    if trusts != domains[0].get("Trusts", []):  # repeats dropped: BloodHound ingests each trust once
+        documents = {**documents, "domains": {**documents["domains"], "data": [{**domains[0], "Trusts": trusts}]}}
     for kind, document in documents.items():
         kept = []
         for item in document["data"]:
@@ -249,13 +253,14 @@ def parse_collection(data: bytes, domain: str) -> Collection:
     return collection
 
 
-def _trusts(domain: dict[str, Any], collection: Collection) -> None:
+def _trusts(domain: dict[str, Any], collection: Collection) -> list[dict[str, Any]]:
     """A domain's trusts name and SID other domains' nodes in BloodHound: each must be a plain
-    trust entry, its target another domain by a domain SID and a DNS name."""
+    trust entry, its target another domain by a domain SID and a DNS name. Returns the entries
+    with repeats of a target dropped (AD replication-conflict copies can list one twice)."""
     trusts = domain.get("Trusts", [])
     if not isinstance(trusts, list):
         raise CollectionRefused("its domain's trusts are not SharpHound's shape")
-    seen = set(collection.trusts)
+    seen, unique = set(collection.trusts), []
     for trust in trusts:
         if not isinstance(trust, dict) or not _spelled(trust):
             raise CollectionRefused("its domain's trusts are not SharpHound's shape")
@@ -266,12 +271,14 @@ def _trusts(domain: dict[str, Any], collection: Collection) -> None:
             raise CollectionRefused("a trust in it names no plain domain")
         if target_sid == collection.sid or target_name == collection.domain:
             raise CollectionRefused("a trust in it names the collected domain itself")
-        if (target_sid, target_name) in seen:  # SharpHound lists each trust once
-            raise CollectionRefused("its domain lists the same trust twice")
+        if (target_sid, target_name) in seen:
+            continue
         seen.add((target_sid, target_name))
+        unique.append(trust)
         collection.trusts.append((target_sid, target_name))
         if len(collection.trusts) > MAX_TRUSTS:
             raise CollectionRefused(f"it names more than {MAX_TRUSTS} trusts")
+    return unique
 
 
 def _ask(api: Any, query: str) -> dict[str, Any]:

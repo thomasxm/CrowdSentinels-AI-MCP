@@ -440,11 +440,14 @@ GPO = {"ObjectIdentifier": "6AC1786C-016F-11D2-945F-00C04FB984F9", "Properties":
 
 class TestBoundedSummary:
     @pytest.mark.parametrize("times", [2, 50_000])
-    def test_a_trust_listed_twice_is_refused(self, times):
-        """SharpHound lists each trust once; repeats would reach BloodHound's ingest (review of ba55bad)."""
+    def test_a_trust_listed_twice_is_checked_and_sent_once(self, times):
+        """Repeats (AD replication-conflict copies can list one twice) are dropped from the query list
+        and from the file BloodHound ingests, without refusing the domain (reviews of ba55bad, 4c15a0b)."""
         repeated = [{"TargetDomainSid": OTHER_SID, "TargetDomainName": "B.EXAMPLE"}] * times
-        with pytest.raises(CollectionRefused, match="the same trust twice"):
-            check_isolated(_with_users(None, {"Trusts": repeated}), "corp.example")
+        collection, rebuilt = check_isolated(_with_users(None, {"Trusts": repeated}), "corp.example")
+        assert collection.trusts == [(OTHER_SID, "B.EXAMPLE")]
+        domains = json.loads(zipfile.ZipFile(io.BytesIO(rebuilt)).read("posture_domains.json"))
+        assert len(domains["data"][0]["Trusts"]) == 1
 
     def test_more_distinct_trusts_than_the_cap_are_refused(self):
         many = [{"TargetDomainSid": f"S-1-5-21-7-7-{n}", "TargetDomainName": f"D{n}.EXAMPLE"}
@@ -543,3 +546,12 @@ class TestRebuiltAndAnswers:
         collection = parse_collection(_collection("corp.example"), "corp.example")
         with pytest.raises(CollectionRefused, match="could not be read"):
             check_against_graph(_Odd(), collection)
+
+
+def test_a_zip_compressed_in_a_way_sharphound_does_not_write_is_refused():
+    bundle = io.BytesIO()
+    with zipfile.ZipFile(bundle, "w", zipfile.ZIP_LZMA) as archive:
+        for name, data in _members_of(_collection("corp.example")).items():
+            archive.writestr(name, data)
+    with pytest.raises(CollectionRefused, match="compressed in a way"):
+        parse_collection(bundle.getvalue(), "corp.example")
