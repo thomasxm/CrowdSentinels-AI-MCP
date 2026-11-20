@@ -1,0 +1,112 @@
+---
+# BloodHound collection (plan P6, src/posture/bloodhound_collect.py), as the scan identity:
+# posture's pinned, hash-verified SharpHound CE (run inputs, never extra vars) is copied into a
+# private temporary directory on a domain-joined Windows host and run there with DCOnly: LDAP to
+# the domain's controllers only (no sessions, no local groups, nothing on any other host), cache in
+# memory. The zip it writes is fetched when its size is within what posture reads, and the
+# directory is removed whatever happens: for the length of the run, the only change on the host.
+- name: Posture BloodHound collection (SharpHound CE, DCOnly, temporary)
+  hosts: all
+  gather_facts: false
+  pre_tasks:
+    - name: Posture scope pin
+      ansible.builtin.import_tasks: scope_pin.yml
+  tasks:
+    - name: SharpHound in a private temporary directory
+      block:
+        # created with its own rights (the scan identity and SYSTEM, nothing inherited): below a shared
+        # folder it would otherwise inherit that folder's (under ProgramData every user may read it
+        # and place a DLL beside SharpHound), even for a moment. A directory not empty at once is refused.
+        - name: Private temporary directory (below posture.yaml bloodhound.collection_dir when set)
+          ansible.windows.win_powershell:
+            parameters:
+              Parent: "{{ posture_collection_dir | default('', true) }}"
+            script: |
+              param([string]$Parent)
+              $ErrorActionPreference = 'Stop'
+              $Ansible.Changed = $false
+              if (-not $Parent) { $Parent = [System.IO.Path]::GetTempPath() }
+              $security = New-Object System.Security.AccessControl.DirectorySecurity
+              $security.SetAccessRuleProtection($true, $false)
+              $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+              $system = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-18')
+              foreach ($sid in @($me, $system)) {
+                  $security.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule(
+                      $sid, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')))
+              }
+              $path = Join-Path $Parent ('posture-bh.' + [Guid]::NewGuid().ToString('N'))
+              $made = [System.IO.Directory]::CreateDirectory($path, $security)
+              if (@(Get-ChildItem -LiteralPath $made.FullName -Force).Count) { throw 'the new directory is not empty' }
+              $made.FullName
+          register: posture_mkdir
+
+        - name: Remember the directory
+          ansible.builtin.set_fact:
+            posture_tmp:
+              path: "{{ posture_mkdir.output[0] }}"
+
+        - name: Copy the verified collector
+          ansible.windows.win_copy:
+            src: "{{ posture_run_dir }}/inputs/{{ item }}"
+            dest: "{{ posture_tmp.path }}\\{{ item }}"
+          loop:
+            - SharpHound.exe
+            - SharpHound.exe.config
+
+        - name: "collect: run"
+          timeout: 3600
+          ansible.windows.win_powershell:
+            parameters:
+              Directory: "{{ posture_tmp.path }}"
+              Domain: "{{ posture_ad_domain }}"
+            script: |
+              param([string]$Directory, [string]$Domain)
+              $ErrorActionPreference = 'Stop'
+              $Ansible.Changed = $false
+              $collector = Join-Path $Directory 'SharpHound.exe'
+              $blocked = $null
+              $said = @()
+              $code = $null
+              try {
+                  # Continue: in Windows PowerShell 5.1 a native program's stderr (2>&1) would stop a
+                  # Stop run at its first line; a program that cannot start still stops it
+                  $ErrorActionPreference = 'Continue'
+                  $said = & $collector --collectionmethods DCOnly --domain $Domain --outputdirectory $Directory `
+                      --zipfilename posture.zip --memcache 2>&1
+                  $code = $LASTEXITCODE
+              } catch {
+                  $blocked = ([string]$_.Exception.Message).Substring(0, [Math]::Min(300, ([string]$_.Exception.Message).Length))
+              }
+              $zips = @(Get-ChildItem -LiteralPath $Directory -Filter '*posture.zip' -File)
+              [ordered]@{
+                  blocked   = $blocked
+                  exit_code = $code
+                  zip       = if ($zips.Count -eq 1) { $zips[0].FullName } else { $null }
+                  zip_bytes = if ($zips.Count -eq 1) { $zips[0].Length } else { $null }
+                  zips      = $zips.Count
+                  said      = @(@($said) | Select-Object -Last 15 | ForEach-Object { ([string]$_).Substring(0, [Math]::Min(300, ([string]$_).Length)) })
+              } | ConvertTo-Json -Compress -Depth 3
+          register: posture_collect
+
+        - name: Read the collector's answer
+          ansible.builtin.set_fact:
+            posture_answer: "{{ posture_collect.output[0] | default('{}') | from_json }}"
+
+        # registered as `collect: fetch`: a failed fetch leaves what arrived unused
+        - name: "collect: fetch"
+          timeout: 600
+          ansible.builtin.fetch:
+            src: "{{ posture_answer.zip }}"
+            dest: "{{ posture_run_dir }}/collected/{{ inventory_hostname }}/collection.zip"
+            flat: true
+            validate_checksum: true
+          when:
+            - posture_answer.zip is not none
+            - (posture_answer.zip_bytes | int) <= (posture_collect_max_bytes | int)
+          ignore_errors: true  # noqa: ignore-errors (a failed fetch must stay visible: see above)
+      always:
+        - name: Remove the temporary directory
+          ansible.windows.win_file:
+            path: "{{ posture_tmp.path }}"
+            state: absent
+          when: posture_tmp.path is defined

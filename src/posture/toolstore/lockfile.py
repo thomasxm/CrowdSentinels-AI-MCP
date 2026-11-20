@@ -191,10 +191,17 @@ class ContentPack(_Strict):
     license: str
     url: str
     sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
-    format: Literal["tar.gz"] = "tar.gz"
-    root: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")  # the archive's top-level directory
+    format: Literal["tar.gz", "zip"] = "tar.gz"
+    # the archive's top-level directory; a zip may have none (a release zip of loose files)
+    root: str | None = Field(default=None, pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
     pinned: Literal["upstream-checksums", "lock-time"]
     checksums_url: str | None = None
+
+    @model_validator(mode="after")
+    def _rooted_tarball(self) -> ContentPack:
+        if self.format == "tar.gz" and self.root is None:
+            raise ValueError("a tar.gz content pack names its top-level directory (root)")
+        return self
 
     @field_validator("url", "checksums_url")
     @classmethod

@@ -565,6 +565,43 @@ class ElasticsearchStoreConfig(_Strict):
         return self
 
 
+class BloodHoundConfig(_Strict):
+    """A BloodHound CE instance the organisation runs (posture neither ships nor runs it). Two API
+    tokens, each in its own 0600 file as `<token id>:<token key>`, read at use: one whose user has
+    BloodHound's Read-Only role (posture's queries) and, optionally, one with the Upload-Only role
+    (collections posture ingests). A token whose user holds any other role is refused, so neither
+    can change the graph or BloodHound's settings."""
+
+    enabled: bool = False
+    url: str | None = None  # https, or http to a loopback address only
+    ca_cert: str | None = None  # PEM bundle for the server's CA; null = the system trust store
+    read_token_file: str | None = None
+    upload_token_file: str | None = None
+    timeout_seconds: int = Field(default=60, ge=1, le=600)
+    # where on a Windows host the collector runs (a per-run folder below it, removed afterwards):
+    # null = the scan identity's temporary folder. A fixed folder lets endpoint protection allow
+    # SharpHound there and nowhere else; the scan identity must be able to create folders in it.
+    collection_dir: str | None = Field(default=None, pattern=r"^[A-Za-z]:\\[A-Za-z0-9 ._\\-]{1,200}$")
+
+    @field_validator("url")
+    @classmethod
+    def _url(cls, value: str | None) -> str | None:
+        return None if value is None else _store_url(value)
+
+    @field_validator("ca_cert", "read_token_file", "upload_token_file")
+    @classmethod
+    def _absolute(cls, value: str | None) -> str | None:
+        if value is not None and not (value.startswith("/") or value.startswith("~")):
+            raise ValueError("must be an absolute path (or start with ~)")
+        return value
+
+    @model_validator(mode="after")
+    def _usable(self) -> BloodHoundConfig:
+        if self.enabled and (self.url is None or self.read_token_file is None):
+            raise ValueError("an enabled bloodhound needs url and read_token_file (a Read-Only user's token)")
+        return self
+
+
 class StoresConfig(_Strict):
     elasticsearch: ElasticsearchStoreConfig = Field(default_factory=ElasticsearchStoreConfig)
 
@@ -695,6 +732,7 @@ class PostureConfig(_Strict):
     benchmarks: BenchmarkConfig = Field(default_factory=BenchmarkConfig)
     network: NetworkConfig = Field(default_factory=NetworkConfig)
     upstreams: tuple[UpstreamConfig, ...] = ()
+    bloodhound: BloodHoundConfig = Field(default_factory=BloodHoundConfig)
 
     @field_validator("upstreams")
     @classmethod

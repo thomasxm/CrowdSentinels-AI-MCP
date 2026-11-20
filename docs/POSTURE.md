@@ -127,6 +127,7 @@ Every command takes `-o json|table|summary`.
 - `binaries`: checksec on service executables and setuid/setgid files.
 - `lynis`: posture's pinned Lynis, run unprivileged from a temporary directory.
 - `ad`: Active Directory (see below).
+- `bloodhound`: a SharpHound collection uploaded to your BloodHound CE (see below).
 
 ## Approver keys and the approval gate
 
@@ -221,6 +222,111 @@ it with Claude Code for you (`mcp_clients` in the answers).
   forest of its own.
 - AD remediation is guidance only (`crowdsentinel posture remediate guidance`). Posture never
   writes to the directory.
+
+## BloodHound CE
+
+Posture works with your own BloodHound CE; it neither ships nor runs one. It signs each API request
+with BloodHound's token scheme (no session, no password), using two least-privilege tokens:
+
+- a token whose BloodHound user has the **Read-Only** role, for posture's queries;
+- optionally, one whose user has the **Upload-Only** role, for collections posture ingests.
+
+A token whose user holds any other role is refused, so posture can never change the graph or
+BloodHound's settings. Create the users and their API tokens in BloodHound (Administration, Manage
+Users), and write each token to a file only the posture user can read, as `<token id>:<token key>`:
+
+```yaml
+bloodhound:
+  enabled: true
+  url: https://bloodhound.corp.example     # https, or http to a loopback address only
+  ca_cert: /etc/crowdsentinel/bloodhound-ca.pem   # optional
+  read_token_file: /etc/crowdsentinel/bloodhound-read.token
+  upload_token_file: /etc/crowdsentinel/bloodhound-upload.token   # optional
+```
+
+`crowdsentinel posture bloodhound check` (MCP: `posture_bloodhound_check`) confirms the server
+answers and shows each token's user and roles.
+
+`crowdsentinel posture scan <selector> --layer bloodhound` collects a domain for BloodHound. On
+one Windows host per domain whose inventory names that domain (`posture_ad_domain`), and on the
+next such host if a collection fails (up to 3 hosts per domain, one after another), posture's
+pinned, hash-verified SharpHound CE runs as the scan identity with `DCOnly`: LDAP to the domain
+controllers only, nothing on any other host. Both BloodHound tokens are checked before any host
+is contacted. It runs from a temporary folder that is removed
+afterwards. The zip is uploaded with the Upload-Only token only if it describes exactly that
+domain. Endpoint protection may block SharpHound; if it does, set `bloodhound.collection_dir` to a
+folder the scan identity can write to, and allow SharpHound there if your policy permits.
+
+`crowdsentinel posture bloodhound assess --domain <domain>` (MCP: `posture_bloodhound_assess`) asks
+your BloodHound a fixed set of read-only questions about one domain the inventory names, and files
+the answers as findings under the domain (scanner `bloodhound`):
+
+- non-Tier-Zero principals with an AD CS escalation to the domain (BloodHound's ESC edges);
+- non-Tier-Zero principals with DCSync rights;
+- computers outside Tier Zero trusted for unconstrained delegation;
+- Kerberoastable Tier Zero users;
+- rights that every user or computer of the domain holds over other objects.
+
+Earlier BloodHound findings are retired only when every question was answered in full.
+
+For your own questions, `crowdsentinel posture bloodhound query "<cypher>"` (MCP:
+`posture_bloodhound_query`) asks one read-only Cypher query with the Read-Only token, and
+`bloodhound lookup <name>` (MCP: `posture_bloodhound_lookup`) finds objects by name. Posture refuses
+a query before it reaches BloodHound unless it:
+- starts with `MATCH` or `OPTIONAL MATCH`;
+- outside its string literals and backtick-quoted names, holds only ASCII words, plain decimal
+  numbers (a number written against a letter, such as `0x1F`, `1_000` or `1SET`, is refused) and
+  Cypher's punctuation, with no `\u` escape anywhere and no `$` parameter: posture then reads the
+  query as Neo4j does;
+- is a single statement with no comments;
+- has no write or procedure keyword, `UNION`, or namespaced function outside its string literals
+  (`apoc.…`, `db.…` are refused), apart from Cypher's own temporal and spatial ones (`date.…`,
+  `datetime.…`, `localdatetime.…`, `time.…`, `localtime.…`, `duration.…`, `point.…`);
+- ends with `LIMIT n`, where n is at most 1000 rows. A row can still hold a collection; BloodHound's
+  reply is capped at 32 MiB.
+
+Results are graph data, kept to printable text and capped. Each call is recorded in the ledger by
+the query's SHA-256.
+
+What posture checks in a collection before it reaches BloodHound:
+- every object is the collecting host's domain's;
+- the domain SID and trust targets match what BloodHound already holds;
+- nothing DCOnly would not collect is present.
+
+The check runs in a separate process limited to 3 GiB of memory and 300 seconds, so a small zip that
+unpacks into millions of objects is refused instead of exhausting the controller. A collection may
+name at most 100 trusts (a repeated one is checked and sent once) and 200,000 distinct objects by
+GUID, its files compressed as SharpHound writes them (stored or deflate), which bounds the queries
+the check sends to BloodHound; the zip it receives is rebuilt in UTF-8 and is never larger unpacked
+than the 256 MiB posture reads. Whatever goes wrong with one host's collection is that host's row:
+the other domains' results are kept.
+
+BloodHound receives a zip rebuilt from the checked objects. What it cannot rule out without refusing
+real multi-domain data is a forged cross-domain group membership, which BloodHound's analysis can
+use to tag another domain's principal as Tier Zero. So collect from hosts you trust as you would
+BloodHound's own collectors.
+
+If a domain is rebuilt under the same name, it gets a new SID. Posture then refuses to collect it
+until BloodHound's old data for that name is cleared. Assess refuses only while BloodHound holds
+two collected domains of that name; before the rebuilt domain is collected, assess reads the old
+domain's data, so clear it when you rebuild.
+
+Limits:
+- A child domain's collection leaves out the objects it writes for the forest root: the
+  configuration partition's, and the root's well-known groups (Enterprise Domain Controllers, and
+  the Authenticated Users, Everyone and BUILTIN groups its ACLs name). The root's own collection
+  brings those objects, but not the child's domain controllers' membership of the root's
+  Enterprise Domain Controllers group: no DCOnly collection uploads it, so BloodHound misses the
+  paths through that membership.
+- Posture accepts SIDs, GUIDs and domain names only as SharpHound writes them (ASCII, upper case):
+  what it checks is what BloodHound stores. SharpHound upper-cases with the collector account's
+  culture, so a collector running with a Turkish or Azeri culture writes FİNANCE for finance and
+  its collection is refused; run it with another culture.
+- `DCOnly` reads the directory only. Sessions, local groups set outside GPOs, and the CA registry
+  settings behind some ESC6, ESC9 and ESC10 edges are not collected, so those are not assessed.
+- SharpHound authenticates to LDAP as the scan identity's logon on the host. Over PowerShell
+  remoting without delegation, that works on a domain controller. On a member server it needs
+  Kerberos delegation for the scan identity, so collect through a domain controller.
 
 ## What is pinned, and what is not
 

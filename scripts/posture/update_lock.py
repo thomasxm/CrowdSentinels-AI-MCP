@@ -146,11 +146,36 @@ CONTENT: dict[str, dict] = {
         "tag": "v.{v}",
         "root": "HardeningKitty-v.{v}",
     },
+    # SharpHound CE, the collector BloodHound CE reads: a release zip of loose files, pushed to a
+    # domain-joined host and run there as the scan account (collect_bloodhound.yml)
+    "sharphound": {
+        "repo": "SpecterOps/SharpHound",
+        "version": "2.17.1",
+        "license": "GPL-3.0",
+        "tag": "v{v}",
+        "asset": "SharpHound_v{v}_windows_x86.zip",
+    },
 }
 MAX_CONTENT_BYTES = 64 * 1024 * 1024
 
 
+def _asset_entry(spec: dict) -> dict:
+    """A release asset (a zip of loose files), pinned to the digest its own `.sha256` file lists."""
+    version = spec["version"]
+    asset = spec["asset"].format(v=version)
+    url = _release_url(spec["repo"], version, asset, spec["tag"])
+    digest = hashlib.sha256(_fetch(url, MAX_CONTENT_BYTES)).hexdigest()
+    checksums_url = f"{url}.sha256"
+    published = _checksums(checksums_url).get(asset)
+    if published != digest:
+        raise SystemExit(f"{url}: sha256 {digest} is not the one {checksums_url} lists ({published})")
+    return {"version": version, "license": spec["license"], "url": url, "sha256": digest, "format": "zip",
+            "root": None, "pinned": "upstream-checksums", "checksums_url": checksums_url}  # fmt: skip
+
+
 def _content_entry(spec: dict) -> dict:
+    if spec.get("asset"):
+        return _asset_entry(spec)
     version, tag = spec["version"], spec["tag"].format(v=spec["version"])
     url = f"https://github.com/{spec['repo']}/archive/refs/tags/{tag}.tar.gz"
     digest = hashlib.sha256(_fetch(url, MAX_CONTENT_BYTES)).hexdigest()

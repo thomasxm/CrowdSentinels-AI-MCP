@@ -2,7 +2,8 @@
 written in a scripting language.
 
 The archive is the only thing kept and trusted: `<home>/tool-store/content/<id>/<version>/<sha256>/
-archive.tar.gz`, its SHA-256 equal to the lockfile's (checked at download and on every use, with
+archive.tar.gz` (the name whatever the format: a tarball, or a zip of loose files), its SHA-256
+equal to the lockfile's (checked at download and on every use, with
 the slot's directory chain private to the posture user). Install also extracts it once to prove
 every member is acceptable (regular files and directories under the declared root; links that stay
 inside the pack are skipped; links leaving it, devices, absolute or `..` paths are refused; file
@@ -18,9 +19,12 @@ import hashlib
 import io
 import json
 import os
+import re
 import shutil
+import stat
 import tarfile
 import tempfile
+import zipfile
 import zlib
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -82,15 +86,75 @@ def _hard_inside(target: str, root: str) -> bool:
     return bool(parts) and not target.startswith("/") and parts[0] == root and ".." not in parts
 
 
-def extract(archive: Path | IO[bytes], root: str, destination: Path) -> tuple[int, int]:
-    """Every failure is a ToolStoreError: a refused member, a damaged or non-gzip archive, a
-    duplicate member, a full disk."""
+def extract(archive: Path | IO[bytes], root: str | None, destination: Path, fmt: str = "tar.gz") -> tuple[int, int]:
+    """Every failure is a ToolStoreError: a refused member, a damaged archive or one of the wrong
+    format, a duplicate member, a full disk."""
     try:
+        if fmt == "zip":
+            return _extract_zip(archive, root, destination)
+        if root is None:
+            raise ToolStoreError("a tar.gz content pack names its top-level directory")
         return _extract(archive, root, destination)
     except ToolStoreError:
         raise
-    except (OSError, EOFError, tarfile.TarError, zlib.error) as exc:
+    except (
+        OSError,
+        EOFError,
+        tarfile.TarError,
+        zlib.error,
+        zipfile.BadZipFile,
+        RuntimeError,
+        NotImplementedError,
+    ) as exc:
         raise ToolStoreError(f"archive refused: {exc}") from exc
+
+
+_DRIVE = re.compile(r"^[A-Za-z]:")
+
+
+def _zip_member_path(name: str, root: str | None) -> PurePosixPath | None:
+    """A zip member's path below the pack's root (or the archive's top when it has none), or None
+    for the root itself. Windows forms (backslashes, a drive) are refused as well."""
+    if "\\" in name or _DRIVE.match(name):
+        raise ToolStoreError(f"archive member {name[:120]!r} is outside the pack")
+    name = name.rstrip("/")
+    if root is not None:
+        return _member_path(name, root)
+    parts = PurePosixPath(name).parts
+    if not parts or any(p in {"..", ""} for p in parts) or name.startswith("/"):
+        raise ToolStoreError(f"archive member {name[:120]!r} is outside the pack")
+    return PurePosixPath(*parts)
+
+
+def _extract_zip(archive: Path | IO[bytes], root: str | None, destination: Path) -> tuple[int, int]:
+    """(files written, 0): regular files and directories of a zip into `destination`. Links and
+    other special members are refused (a zip pack holds none); the byte cap counts what is really
+    decompressed, not what the archive claims."""
+    files = total = 0
+    with zipfile.ZipFile(archive) as bundle:
+        for info in bundle.infolist():
+            relative = _zip_member_path(info.filename, root)
+            mode = info.external_attr >> 16
+            if info.is_dir():
+                if relative is not None:
+                    (destination / relative).mkdir(mode=0o700, parents=True, exist_ok=True)
+                continue
+            kind = stat.S_IFMT(mode)  # 0: no type recorded (Windows tools), regular
+            if relative is None or (kind and kind != stat.S_IFREG):
+                raise ToolStoreError(f"archive member {info.filename[:120]!r} is not a regular file: refused")
+            files += 1
+            if files > MAX_FILES:
+                raise ToolStoreError("archive holds more files or bytes than a content pack may")
+            target = destination / relative
+            target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            with bundle.open(info) as source, os.fdopen(fd, "wb") as out:
+                while chunk := source.read(1 << 16):
+                    total += len(chunk)
+                    if total > MAX_TOTAL_BYTES:
+                        raise ToolStoreError("archive holds more files or bytes than a content pack may")
+                    out.write(chunk)
+    return files, 0
 
 
 def _extract(archive: Path | IO[bytes], root: str, destination: Path) -> tuple[int, int]:
@@ -187,7 +251,7 @@ class ContentStore:
         tree = ensure_private_dir(destination / content_id)
         if any(tree.iterdir()):
             raise ToolStoreError(f"{content_id}: {tree} is not empty")
-        extract(io.BytesIO(data), pack.root, tree)
+        extract(io.BytesIO(data), pack.root, tree, pack.format)
         return tree
 
     def status(self) -> list[ContentStatus]:
@@ -258,7 +322,7 @@ class ContentStore:
         if fetched.sha256 != pack.sha256:
             raise ToolStoreError(f"{content_id}: downloaded sha256 {fetched.sha256} is not the pinned {pack.sha256}")
         trial = ensure_private_dir(staging / "trial")
-        files, skipped = extract(stage / ARCHIVE, pack.root, trial)  # proves every member is acceptable
+        files, skipped = extract(stage / ARCHIVE, pack.root, trial, pack.format)  # proves every member is acceptable
         marker = {"content": content_id, "version": pack.version, "archive_sha256": pack.sha256, "files": files,
                   "links_skipped": skipped}  # fmt: skip
         (stage / MARKER).write_text(json.dumps(marker, sort_keys=True))

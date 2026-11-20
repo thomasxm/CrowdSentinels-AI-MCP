@@ -31,7 +31,7 @@ def register(subparsers: Any, output_parent: argparse.ArgumentParser) -> None:
     commands = posture.add_subparsers(
         dest="posture_command",
         metavar="{setup,doctor,scope,inventory,check-access,scan,sbom,data,jobs,leads,holds,findings,token,network,"
-        "remediate,approvals,upstream,tools}",
+        "remediate,approvals,upstream,bloodhound,tools}",
     )
 
     _register_setup(commands, output_parent)
@@ -102,6 +102,9 @@ def register(subparsers: Any, output_parent: argparse.ArgumentParser) -> None:
     from src.posture import cli_upstreams
 
     cli_upstreams.register(commands, output_parent)
+    from src.posture import cli_bloodhound
+
+    cli_bloodhound.register(commands, output_parent)
 
     tools = commands.add_parser("tools", help="Pinned, hash-verified scanner binaries (tool store)")
     tools.set_defaults(func=_print_help(tools))
@@ -199,7 +202,18 @@ def _register_scan(commands: Any, output_parent: argparse.ArgumentParser) -> Non
     scan.add_argument(
         "--layer",
         action="append",
-        choices=["os_packages", "integrity", "config", "network", "kernel", "systemd", "binaries", "lynis", "ad"],
+        choices=[
+            "os_packages",
+            "integrity",
+            "config",
+            "network",
+            "kernel",
+            "systemd",
+            "binaries",
+            "lynis",
+            "ad",
+            "bloodhound",
+        ],
         help="os_packages (CVEs), integrity (integrity and hardening checks) and/or config (OpenSCAP benchmark"
         " with the host's own SCAP Security Guide content; on Windows hosts HardeningKitty's Microsoft security"
         " baseline or CIS list for the release, from registry values read here) and/or network (nmap from here, if the scope allows"
@@ -208,7 +222,8 @@ def _register_scan(commands: Any, output_parent: argparse.ArgumentParser) -> Non
         " (checksec on service executables and setuid/setgid files) and/or lynis (posture's pinned Lynis, run"
         " unprivileged from a temporary directory it removes) and/or ad (Active Directory posture read over LDAP"
         " from a domain-joined Windows host as its scan identity: Kerberoastable and AS-REP-roastable accounts,"
-        " delegation, krbtgt age, LAPS, ...); repeatable; default os_packages",
+        " delegation, krbtgt age, LAPS, ...) and/or bloodhound (posture's pinned SharpHound, DCOnly, on one"
+        " Windows host per domain, its collection uploaded to your BloodHound CE); repeatable; default os_packages",
     )
     scan.add_argument("--ack-hold", action="append", default=[], metavar="INVESTIGATION_ID", help="as for check-access")
     scan.add_argument("--hold-grant", metavar="GRANT_ID", help="as for check-access")
