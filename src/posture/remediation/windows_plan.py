@@ -141,7 +141,9 @@ def _prechecks(state: dict[str, Any], update: dict[str, Any], target_ubr: int, h
     if not _same_account(str(state.get("user") or ""), str(host.patch_user or "")):
         reasons.append(f"connected as {state.get('user')!s:.80}, not the patch account {host.patch_user}")
     line = str(build or "").split(".")[2:3]
-    if line and str(state.get("build")) != line[0]:
+    if not line:
+        reasons.append("the findings name no build line (their fixed version is missing): re-scan the host")
+    elif str(state.get("build")) != line[0]:
         reasons.append(
             f"the host is on build {state.get('build')!s:.12}, not the {line[0]} its findings name: re-scan it"
         )

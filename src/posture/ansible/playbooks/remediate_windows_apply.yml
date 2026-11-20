@@ -34,7 +34,9 @@
           $elevated = ([Security.Principal.WindowsPrincipal]$identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
           if (-not $elevated) { throw 'posture: the patch identity has no elevated token (an administrator over PSRP is needed)' }
           # a run stopped mid-copy leaves its folder behind: posture's own earlier ones are removed first
+          # (older than six hours: never the folder of an apply still running on this host)
           Get-ChildItem -LiteralPath ([IO.Path]::GetTempPath()) -Directory -Filter 'posture-update-*' -ErrorAction SilentlyContinue |
+              Where-Object { $_.CreationTimeUtc -lt [DateTime]::UtcNow.AddHours(-6) } |
               Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
           $work = Join-Path ([IO.Path]::GetTempPath()) ('posture-update-' + [guid]::NewGuid().ToString('N'))
           New-Item -ItemType Directory -Path $work | Out-Null
@@ -96,6 +98,10 @@
               $chain.ChainPolicy.VerificationFlags = 'IgnoreNotTimeValid'
               [void]$chain.ChainPolicy.ExtraStore.AddRange($embedded)
               [void]$chain.Build($signer)
+              # no signature or trust problem anywhere in the chain (time and revocation are judged above)
+              $tolerated = 'NoError', 'NotTimeValid', 'NotTimeNested', 'RevocationStatusUnknown', 'OfflineRevocation'
+              $problems = @($chain.ChainStatus | ForEach-Object { [string]$_.Status } | Where-Object { $tolerated -notcontains $_ })
+              if ($problems.Count) { throw "posture: the update's certificate chain is not sound ($($problems -join ', '))" }
               $root = $chain.ChainElements[$chain.ChainElements.Count - 1].Certificate
               $roots = @('3B1EFD3A66EA28B16697394703A72CA340A05BD5', '8F43288AD272F3103B6FB1428485EA3014C0BCFE')
               $selfSigned = $root.Subject -eq $root.Issuer -and $chain.ChainElements.Count -gt 1

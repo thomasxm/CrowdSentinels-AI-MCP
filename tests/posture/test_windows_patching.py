@@ -253,3 +253,17 @@ def test_a_windows_apply_runs_with_its_own_long_limits(monkeypatch):
     assert windows_apply.RUN_TIMEOUTS[0] >= 3 * windows_apply.APPLY_TIMEOUT, "copy, install and restart fit in one run"
     source = __import__("inspect").getsource(apply._batches)
     assert 'windows_apply.RUN_TIMEOUTS if plan["kind"] == "windows" else None' in source
+
+
+def test_the_host_check_refuses_an_unsound_chain_and_keeps_running_applies():
+    from pathlib import Path
+
+    text = (
+        Path(__file__).resolve().parents[2] / "src/posture/ansible/playbooks/remediate_windows_apply.yml"
+    ).read_text()
+    assert (
+        "$tolerated = 'NoError', 'NotTimeValid', 'NotTimeNested', 'RevocationStatusUnknown', 'OfflineRevocation'"
+        in text
+    )
+    assert "'3B1EFD3A66EA28B16697394703A72CA340A05BD5', '8F43288AD272F3103B6FB1428485EA3014C0BCFE'" in text
+    assert "CreationTimeUtc -lt [DateTime]::UtcNow.AddHours(-6)" in text, "only stale folders are removed"
