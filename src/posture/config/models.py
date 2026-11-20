@@ -10,6 +10,7 @@ import ipaddress
 import os
 import re
 from datetime import date
+from pathlib import Path
 from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit, urlunsplit
 
@@ -183,7 +184,8 @@ class ScopeFile(_Strict):
 def _own_home_only(value: str | None) -> str | None:
     """Relative paths keep their meaning here, but ~name/... is refused: when that user does not
     exist, the later expanduser() raises outside any check."""
-    if value is not None and value.startswith("~") and not (value == "~" or value.startswith("~/")):
+    first = Path(value).parts[:1] if value is not None else ()
+    if first and first[0].startswith("~") and first[0] != "~":  # ./~name/x too: pathlib drops the ./
         raise ValueError("~name/... is not supported: write the path out, or use ~/...")
     return value
 

@@ -367,7 +367,42 @@ def test_a_setup_answer_under_a_user_that_does_not_exist_is_a_config_error(tmp_p
     from src.posture.errors import ConfigError
     from src.posture.setup.answers import _path
 
-    for value in ("~nosuchuser42/inventory.yml", "~root/inventory.yml"):  # as posture.yaml: never ~name/
+    for value in (
+        "~nosuchuser42/inventory.yml",
+        "~root/inventory.yml",
+        "./~root/inventory.yml",
+        ".//~nosuchuser42/inventory.yml",
+        "./~root",
+    ):  # as posture.yaml: never ~name/, in any spelling
         with pytest.raises(ConfigError, match="~name/ is not supported"):
             _path(value, tmp_path)
     assert _path("inventory.yml", tmp_path) == tmp_path / "inventory.yml"
+
+
+def test_a_dot_slash_does_not_hide_another_user_s_home_in_posture_yaml():
+    from pydantic import ValidationError
+
+    from src.posture.config.models import InventoryConfig, OnboardingConfig
+
+    with pytest.raises(ValidationError, match="not supported"):
+        OnboardingConfig(ssh_user_ca_file="./~nosuchuser42/ca.pub")
+    with pytest.raises(ValidationError, match="not supported"):
+        InventoryConfig(sources=("./~root/inventory.yml",))
+    assert InventoryConfig(sources=("./inventory/hosts.yml", "~/inv.yml")).sources == (
+        "./inventory/hosts.yml",
+        "~/inv.yml",
+    )
+
+
+def test_setup_with_no_home_directory_is_a_config_error(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from src.posture.errors import ConfigError
+    from src.posture.setup import answers
+
+    def no_home(self):
+        raise RuntimeError("Could not determine home directory.")
+
+    monkeypatch.setattr(Path, "expanduser", no_home)
+    with pytest.raises(ConfigError, match="no home directory"):
+        answers._path("~/inventory.yml", tmp_path)

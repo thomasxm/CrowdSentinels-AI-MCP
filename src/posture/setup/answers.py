@@ -210,10 +210,19 @@ def read_source(settings: Settings, path: Path) -> bytes:
 def _path(raw: str | None, base: Path) -> Path | None:
     if raw is None:
         return None
-    if raw.startswith("~") and not (raw == "~" or raw.startswith("~/")):  # as posture.yaml's path settings
+    if _other_home(raw):  # as posture.yaml's path settings
         raise ConfigError(f"{raw}: ~name/ is not supported: write the path out, or use ~/")
-    path = Path(raw).expanduser()
+    try:
+        path = Path(raw).expanduser()
+    except RuntimeError:  # ~/ with no home directory (HOME unset, the uid not in passwd)
+        raise ConfigError(f"{raw}: no home directory to expand ~ in: write the path out") from None
     return path if path.is_absolute() else base / path
+
+
+def _other_home(raw: str) -> bool:
+    """`~name/...` in any spelling pathlib reads it as (`./~name/x` too: it drops the leading `./`)."""
+    first = Path(raw).parts[:1]
+    return bool(first) and first[0].startswith("~") and first[0] != "~"
 
 
 def _overrides(answers: Answers, base: Path) -> tuple[tuple[tuple[str, ...], Any], ...]:
