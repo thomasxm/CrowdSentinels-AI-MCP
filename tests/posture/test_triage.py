@@ -603,10 +603,12 @@ def test_quoted_and_equals_forms_are_read_as_sshd_reads_them(line):
     assert "triage.sshd_root_login" in [f["rule"]["id"] for f in triage.sshd("h", _sshd([line]))]
 
 
-def test_a_hash_inside_an_include_name_is_part_of_the_name():
-    listed = _sshd(["Include /etc/ssh/sshd_config.d/a#b.conf"], ("/etc/ssh/sshd_config.d/a", ["PermitRootLogin no"]),
-                   ("/etc/ssh/sshd_config.d/a#b.conf", ["PermitRootLogin yes"]))  # fmt: skip
-    assert triage.sshd_settings(listed)[0] == {"permitrootlogin": "yes"}
+def test_an_include_outside_the_plain_subset_is_a_gap_not_a_guess():
+    """`#`, backslashes, quotes or spaces in an Include: sshd's rules there are subtle, so posture
+    reports a gap (the host is partial) instead of reading a file sshd may not read."""
+    for include in ("/etc/ssh/sshd_config.d/a#b.conf", "sshd_config.d/[a-\\z].conf", '"sshd_config.d/a b.conf"'):
+        listed = _sshd([f"Include {include}"], ("/etc/ssh/sshd_config.d/a", ["PermitRootLogin no"]))
+        assert any("did not read" in g for g in triage.sshd_settings(listed)[2]), include
 
 
 def test_an_escaped_star_names_one_file_literally():
@@ -648,3 +650,48 @@ def test_more_drop_ins_than_a_host_has_is_a_gap_and_quick():
 def test_a_quoted_authorized_keys_command_is_seen():
     listed = _sshd(['"AuthorizedKeysCommand" /usr/local/bin/keys %u'])
     assert "AuthorizedKeysCommand" in (triage.keys_gap(listed) or "")
+
+
+# ── review of fc5465a: bounded matching, control characters, Match all from a conditional include ─
+def test_runs_of_stars_and_brackets_match_in_linear_time():
+    import time
+
+    drop_ins = [(f"/etc/ssh/sshd_config.d/{'a' * 60}{n}.conf", ["X11Forwarding no"]) for n in range(50)]
+    patterns = ["sshd_config.d/" + "*" * 40 + "x", "sshd_config.d/" + "*a" * 7 + "*b", "sshd_config.d/" + "[" * 1000]
+    started = time.monotonic()
+    for pattern in patterns:
+        triage.sshd_settings(_sshd([f"Include {pattern}"], *drop_ins))
+    assert time.monotonic() - started < 2
+
+
+@pytest.mark.parametrize("line", ["PermitRootLogin yes\f", "PermitRootLogin yes\r\t", "PermitRoot\x00", "#\x00"])
+def test_a_control_character_makes_the_file_a_gap_never_a_guess(line):
+    listed = _sshd([line, "PermitRootLogin no"])
+    assert any("control characters" in g for g in triage.sshd_settings(listed)[2])
+    assert triage.sshd("h", listed) == []
+
+
+def test_a_match_all_in_a_file_included_from_a_conditional_match_stays_conditional():
+    """sshd parses that file with SSHCFG_NEVERMATCH: its Match all never reaches other connections."""
+    listed = _sshd(["PermitRootLogin yes", "Match User nobody", "Include /etc/ssh/sshd_config.d/zz.conf"],
+                   ("/etc/ssh/sshd_config.d/zz.conf", ["Match all", "PermitRootLogin no", "PasswordAuthentication no"]))  # fmt: skip
+    values, matched, gaps = triage.sshd_settings(listed)
+    assert values == {"permitrootlogin": "yes"} and gaps == []
+    assert matched == {"permitrootlogin": ["no"], "passwordauthentication": ["no"]}
+
+
+def test_a_match_all_with_more_words_is_a_gap():
+    listed = _sshd(['Match all ""', "PasswordAuthentication no"])
+    assert any("Match all" in g for g in triage.sshd_settings(listed)[2]) and triage.sshd("h", listed) == []
+
+
+def test_a_keyword_whose_quote_is_not_closed_is_skipped_as_sshd_skips_it():
+    values, _, gaps = triage.sshd_settings(_sshd(['"Banner x', "PermitRootLogin yes"]))
+    assert values == {"permitrootlogin": "yes"} and gaps == []
+
+
+def test_many_drop_ins_are_a_gap_only_when_an_include_names_the_folder():
+    drop_ins = [(f"/etc/ssh/sshd_config.d/{n:06d}.conf", []) for n in range(triage.MAX_DROP_INS + 1)]
+    assert triage.sshd_settings(_sshd(["PermitRootLogin no"], *drop_ins))[2] == []
+    gaps = triage.sshd_settings(_sshd(["Include sshd_config.d/*.conf"], *drop_ins))[2]
+    assert any("more than" in g for g in gaps)
