@@ -73,7 +73,24 @@
               # the chain is built with them; validity was judged above (timestamps included), so
               # the chain only says whose root it ends at, and that root must be self-signed
               $embedded = New-Object Security.Cryptography.X509Certificates.X509Certificate2Collection
-              $embedded.Import($Path)
+              try { $embedded.Import($Path) } catch { }
+              if ($embedded.Count -eq 0) {
+                  # a signed cabinet (.msu): header flag 4 = a reserve; its first 12 bytes hold the
+                  # signature's offset and length; the signature is PKCS#7, with the certificates
+                  $stream = [IO.File]::Open($Path, 'Open', 'Read', 'Read')
+                  try {
+                      $reader = New-Object IO.BinaryReader($stream)
+                      $head = $reader.ReadBytes(52)
+                      if ($head.Length -eq 52 -and [Text.Encoding]::ASCII.GetString($head, 0, 4) -eq 'MSCF' -and
+                          ([BitConverter]::ToUInt16($head, 30) -band 4) -and [BitConverter]::ToUInt16($head, 36) -ge 20) {
+                          $offset = [BitConverter]::ToUInt32($head, 44); $length = [BitConverter]::ToUInt32($head, 48)
+                          if ($length -gt 0 -and $length -le 1MB -and $offset + $length -le $stream.Length) {
+                              [void]$stream.Seek($offset, 'Begin')
+                              $embedded.Import($reader.ReadBytes([int]$length))
+                          }
+                      }
+                  } finally { $stream.Dispose() }
+              }
               $chain = New-Object Security.Cryptography.X509Certificates.X509Chain
               $chain.ChainPolicy.RevocationMode = 'NoCheck'
               $chain.ChainPolicy.VerificationFlags = 'IgnoreNotTimeValid'
