@@ -534,9 +534,11 @@ def test_a_dot_file_in_the_drop_in_folder_is_not_read_as_sshd_skips_it():
     assert "triage.sshd_root_login" in [f["rule"]["id"] for f in triage.sshd("h", listed)]
 
 
-def test_a_caret_bracket_negates_as_in_sshd():
+def test_a_caret_in_brackets_is_a_plain_byte_as_in_sshd_s_glob():
+    """sshd's OpenBSD glob negates with `!` only: `[^.]` is the set {^, .}, so 50-x.conf is not read
+    (review of de2ee47: posture had read it as negation and invented root_login)."""
     listed = _sshd(["Include sshd_config.d/[^.]*.conf"], ("/etc/ssh/sshd_config.d/50-x.conf", ["PermitRootLogin yes"]))
-    assert triage.sshd_settings(listed)[0] == {"permitrootlogin": "yes"}
+    assert triage.sshd_settings(listed)[0] == {}
 
 
 @pytest.mark.parametrize("include", [
@@ -592,3 +594,57 @@ def test_a_collector_gap_also_keeps_defaults_out():
             "stderr": "find: '/etc/ssh/sshd_config.d': Permission denied"}  # fmt: skip
     _, found, gaps = _judge(_outputs(sshd=sshd))
     assert gaps["sshd"] and not [f for f in found if f["rule"]["id"] == "triage.sshd_password_auth"]
+
+
+# ── review of de2ee47: lines split as servconf.c splits them, OpenBSD glob, Match all ─────────────────
+@pytest.mark.parametrize("line", ['"PermitRootLogin" yes', "PermitRootLogin 'yes'", 'PermitRootLogin y"e"s',
+                                  "PermitRootLogin=yes", "  PermitRootLogin = yes  # root"])  # fmt: skip
+def test_quoted_and_equals_forms_are_read_as_sshd_reads_them(line):
+    assert "triage.sshd_root_login" in [f["rule"]["id"] for f in triage.sshd("h", _sshd([line]))]
+
+
+def test_a_hash_inside_an_include_name_is_part_of_the_name():
+    listed = _sshd(["Include /etc/ssh/sshd_config.d/a#b.conf"], ("/etc/ssh/sshd_config.d/a", ["PermitRootLogin no"]),
+                   ("/etc/ssh/sshd_config.d/a#b.conf", ["PermitRootLogin yes"]))  # fmt: skip
+    assert triage.sshd_settings(listed)[0] == {"permitrootlogin": "yes"}
+
+
+def test_an_escaped_star_names_one_file_literally():
+    listed = _sshd(["Include sshd_config.d/\\*.conf", "PermitRootLogin yes"],
+                   ("/etc/ssh/sshd_config.d/00.conf", ["PermitRootLogin no"]))  # fmt: skip
+    assert triage.sshd_settings(listed)[0] == {"permitrootlogin": "yes"}
+
+
+def test_a_character_class_is_a_gap_and_a_byte_is_not_a_character():
+    listed = _sshd(
+        ["Include sshd_config.d/[[:alpha:]]*.conf"], ("/etc/ssh/sshd_config.d/a.conf", ["PermitRootLogin yes"])
+    )
+    assert any("character class" in g for g in triage.sshd_settings(listed)[2]) and triage.sshd("h", listed) == []
+    listed = _sshd(["Include sshd_config.d/?.conf", "PermitRootLogin yes"],
+                   ("/etc/ssh/sshd_config.d/\u00e9.conf", ["PermitRootLogin no"]))  # fmt: skip
+    assert triage.sshd_settings(listed)[0] == {"permitrootlogin": "yes"}, "sshd's ? is one byte: é.conf is not read"
+
+
+def test_match_all_applies_to_every_connection_over_the_global_value():
+    """The common idiom: a Match block, then `Match all` to go back to settings for everyone."""
+    main = ["Match Group sftp", "  ForceCommand internal-sftp", "Match all", "PasswordAuthentication no"]
+    values, matched, gaps = triage.sshd_settings(_sshd(main))
+    assert values == {"passwordauthentication": "no"} and "passwordauthentication" not in matched and gaps == []
+    assert triage.sshd("h", _sshd(main)) == []
+    values, _, _ = triage.sshd_settings(_sshd(["PermitRootLogin no", "Match all", "PermitRootLogin yes"]))
+    assert values == {"permitrootlogin": "yes"}
+
+
+def test_more_drop_ins_than_a_host_has_is_a_gap_and_quick():
+    import time
+
+    drop_ins = [(f"/etc/ssh/sshd_config.d/{n:06d}.conf", []) for n in range(triage.MAX_DROP_INS + 1)]
+    listed = _sshd(["Include " + " ".join(f"sshd_config.d/x{n}*.conf" for n in range(256))], *drop_ins)
+    started = time.monotonic()
+    gaps = triage.sshd_settings(listed)[2]
+    assert time.monotonic() - started < 10 and any("more than" in g for g in gaps)
+
+
+def test_a_quoted_authorized_keys_command_is_seen():
+    listed = _sshd(['"AuthorizedKeysCommand" /usr/local/bin/keys %u'])
+    assert "AuthorizedKeysCommand" in (triage.keys_gap(listed) or "")

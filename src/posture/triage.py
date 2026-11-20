@@ -112,10 +112,11 @@ def _judge(
         return _row(host, "failed", "the account list could not be read"), {}
     listed = {name: triage.files(text.get(name, ""), marker) for name in _FILE_SETS}
     hid = host.host_id
+    sshd_partial = _gap("sshd", outputs, listed, marker) is not None  # no defaults on a partial read
     found = {"accounts": triage.accounts(hid, text["passwd"], text.get("group", "")),
              "keys": triage.keys(hid, listed["keys"], text["passwd"]), "sudo": triage.sudo(hid, listed["sudo"]),
              "cron": triage.cron(hid, listed["cron"]), "caps": triage.capabilities(hid, text.get("caps", "")),
-             "sockets": triage.listening(hid, listed["sockets"]), "sshd": triage.sshd(hid, listed["sshd"], partial=_gap("sshd", outputs, listed, marker) is not None)}  # fmt: skip
+             "sockets": triage.listening(hid, listed["sockets"]), "sshd": triage.sshd(hid, listed["sshd"], partial=sshd_partial)}  # fmt: skip
     families = {}
     for family, items in found.items():
         gap = _gap(family, outputs, listed, marker)
