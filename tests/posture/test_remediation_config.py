@@ -120,7 +120,7 @@ def configuring(configured_home, monkeypatch):
         "Sel", (), {"result": type("R", (), {"selector": type("S", (), {"raw": "all"})(), "in_scope": ()})()}
     )()
     monkeypatch.setattr(scanning, "_select", lambda c, s, a: selection)
-    monkeypatch.setattr(scanning, "scan_plan", lambda c, sel, a: ((host,), []))
+    monkeypatch.setattr(scanning, "scan_plan", lambda c, sel, a, windows=False: ((host,), []))
     monkeypatch.setattr(scanning, "_refused", lambda result: [])
     failed = {"rocky9": {"profile": "cis_server_l1", "rules": {
         "accounts_umask_etc_bashrc": ["aa" * 32], "use_pam_wheel_group_for_su": ["bb" * 32], "no_such_fix": ["cc" * 32]}}}  # fmt: skip

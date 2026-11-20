@@ -69,12 +69,13 @@ def _health_problems(ctx: ServiceContext, plan: dict[str, Any], done: list[dict[
     if not names:
         return []
     selection = scanning._select(ctx, plan["selector"], frozenset())
-    runnable, _ = scanning.scan_plan(ctx, selection, frozenset())
+    runnable, _ = scanning.scan_plan(ctx, selection, frozenset(), windows=plan.get("kind") == "windows")
     by_name = {h.name: h for h in runnable}
     missing = [n for n in names if n not in by_name]
     if missing:
         raise PostureError(f"health re-check refused (retry later): not runnable now: {', '.join(missing)}")
-    hosts = tuple(by_name[n] for n in names if by_name[n].health_checks)
+    # posture's health checks run on POSIX hosts; a Windows host's are the update revision it reports
+    hosts = tuple(by_name[n] for n in names if by_name[n].health_checks and not by_name[n].is_windows)
     if not hosts:
         return []
     extravars = {"posture_collect_health": {h.name: [list(c) for c in h.health_checks] for h in hosts}}

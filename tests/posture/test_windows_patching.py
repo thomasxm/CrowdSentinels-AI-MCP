@@ -229,3 +229,18 @@ def test_the_two_patch_identities_never_cross(playbook, identity, allowed):
     else:
         with pytest.raises(ValueError, match="identity"):
             runner._validate(request)
+
+
+def test_an_approver_sees_the_update_the_build_and_the_restart_policy():
+    from src.posture.output_remediation import _show_summary, _show_table
+
+    plan = {"kind": "windows", "policy": {"reboot": True}, "hosts": [
+        {"name": "dc1", "status": "ready", "kb": "5070884", "target_build": "10.0.20348.4405", "ubr_before": 2582,
+         "file": FILE, "sha256": "ab" * 32, "findings": ["aa" * 32, "bb" * 32], "reasons": []}]}  # fmt: skip
+    data = {"plan_id": "plan-x", "state": "pending_approval", "sha256": "cd" * 32, "ready_hosts": ["dc1"], "plan": plan,
+            "created_by": "alice", "created_at": "t", "expires_at": "t", "selector": "all", "packages": 0}  # fmt: skip
+    summary = _show_summary(data)
+    assert "KB5070884 to build 10.0.20348.4405 (now 2582)" in summary and "2 findings; may restart the host" in summary
+    assert "package versions" not in summary
+    never = _show_table({**data, "plan": {**plan, "policy": {"reboot": False}}})
+    assert "never restarts (restart it yourself)" in never and FILE in never

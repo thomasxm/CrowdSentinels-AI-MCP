@@ -71,7 +71,7 @@ def remediating(configured_home, monkeypatch):
                 connection=None, connect_target="192.0.2.1", patch_user="patch", patch_key=True,
                 health_checks=(("tcp", "22"),))  # fmt: skip
     monkeypatch.setattr(scanning, "_select", lambda c, s, a: "selection")
-    monkeypatch.setattr(scanning, "scan_plan", lambda c, sel, a: ((host,), []))
+    monkeypatch.setattr(scanning, "scan_plan", lambda c, sel, a, windows=False: ((host,), []))
     for module in (rollback, apply):
         monkeypatch.setattr(module, "_sha256", lambda content: "cd" * 32)
         monkeypatch.setattr(module, "read_limited", lambda path: b"scope")

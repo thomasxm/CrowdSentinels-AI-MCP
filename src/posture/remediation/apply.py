@@ -143,8 +143,9 @@ def _host_problem(
 def _current(ctx: ServiceContext, plan: dict[str, Any], names: list[str]) -> tuple[Any, dict[str, Host], list[str]]:
     """(selection, {name: host as the inventory has it now}, problems) for these plan hosts."""
     selection = scanning._select(ctx, plan["selector"], frozenset())
-    runnable, _ = scanning.scan_plan(ctx, selection, frozenset())
-    by_name = {h.name: h for h in runnable}
+    windows = plan.get("kind") == "windows"
+    runnable, _ = scanning.scan_plan(ctx, selection, frozenset(), windows=windows)
+    by_name = {h.name: h for h in runnable if h.is_windows == windows}  # a plan's own kind of host only
     entries = {e["name"]: e for e in plan["hosts"]}
     snapshots = load_posture_config(ctx.home).config.remediation.snapshots
     problems = [f"{n} {p}" for n in names if (p := _host_problem(entries[n], by_name.get(n), plan["kind"], snapshots))]

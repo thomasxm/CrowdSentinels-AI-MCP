@@ -325,7 +325,7 @@ def ring_rollout(configured_home, monkeypatch):
                      health_checks=(("tcp", "22"),)) for n in ("c1", "b1")}  # fmt: skip
     runnable = {"hosts": tuple(hosts.values())}
     monkeypatch.setattr(scanning, "_select", lambda c, s, a: "selection")
-    monkeypatch.setattr(scanning, "scan_plan", lambda c, sel, a: (runnable["hosts"], []))
+    monkeypatch.setattr(scanning, "scan_plan", lambda c, sel, a, windows=False: (runnable["hosts"], []))
     monkeypatch.setattr(apply, "_sha256", lambda content: "cd" * 32)
     monkeypatch.setattr(apply, "read_limited", lambda path: b"scope")
     runs: list[tuple[str, list[str], str]] = []
