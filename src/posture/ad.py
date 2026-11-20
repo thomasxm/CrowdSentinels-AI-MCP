@@ -76,7 +76,14 @@ def scan_ad(
         complete = not data["partial"]
         coverage.append({"host_id": ad.host_id(domain), "host_name": f"{domain} (Active Directory)", "layer": ad.LAYER,
                          "complete": complete})  # fmt: skip
-        note = "" if complete else "; partial: a list was cut short or missing (nothing retires)"
+        note = (
+            ""
+            if complete
+            else (
+                "; partial: a list was cut short or missing, the AD CS read failed, or the "
+                "domain SID was not read (nothing retires)"
+            )
+        )
         templates = len(data["adcs"]["published"]) if data["adcs"]["present"] else 0
         detail = (f"domain {domain} (as ad:{domain}): {len(found)} findings from {len(data['users'])} accounts, "
                   f"{len(data['computers'])} delegating computers and {templates} published certificate templates "
