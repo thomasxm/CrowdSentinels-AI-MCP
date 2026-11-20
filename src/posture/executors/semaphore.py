@@ -34,6 +34,7 @@ from pathlib import Path
 from typing import Any
 
 from src.posture.errors import ExecutorError
+from src.posture.regular import SAFE_READ, fdopen_regular
 
 SUPPORTED = frozenset({"check_access_posix.yml", "check_access_freebsd.yml", "collect_systemd.yml",
                        "collect_integrity.yml", "collect_health.yml", "collect_freebsd_os.yml",
@@ -59,12 +60,15 @@ def read_token(path: str) -> str:
     """The API token from a regular file only the posture user can read."""
     target = Path(path).expanduser()
     try:
-        fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        fd = os.open(target, SAFE_READ)
     except OSError as exc:
         raise SemaphoreError(f"token file {target}: {exc.strerror or exc}") from None
-    with os.fdopen(fd, "rb") as handle:
-        info = os.fstat(handle.fileno())
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
+    opened = fdopen_regular(fd)
+    if opened is None:
+        raise SemaphoreError(f"token file {target} is not a regular file owned by the posture user")
+    handle, info = opened
+    with handle:
+        if info.st_uid != os.geteuid():
             raise SemaphoreError(f"token file {target} is not a regular file owned by the posture user")
         if info.st_mode & (stat.S_IRWXG | stat.S_IRWXO):
             raise SemaphoreError(f"token file {target} is readable by others: chmod 600 it")

@@ -57,6 +57,7 @@ from typing import Any
 
 from src.posture.home import ensure_private_dir
 from src.posture.ledger import append_entry
+from src.posture.regular import SAFE_READ, fdopen_regular
 from src.posture.service import ServiceContext
 from src.posture.upstream_policy import (  # noqa: F401 - the policies are part of this module's interface
     CAC_TOOLS,
@@ -235,14 +236,15 @@ def copy_verified(source: Path, target: Path, sha256: str) -> str:
     """Copy `source` to `target` (0700) while hashing the same bytes; the copy only if it matches."""
     digest = hashlib.sha256()
     try:
-        source_fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        source_fd = os.open(source, SAFE_READ)
     except OSError as exc:
         raise UpstreamError(
             f"{source.name} is not there ({exc.strerror}): `posture setup` copies it from upstreams[].binary"
         ) from exc
-    with os.fdopen(source_fd, "rb") as reader:
-        if not stat.S_ISREG(os.fstat(reader.fileno()).st_mode):
-            raise UpstreamError(f"{source} is not a regular file")
+    opened = fdopen_regular(source_fd)
+    if opened is None:
+        raise UpstreamError(f"{source} is not a regular file")
+    with opened[0] as reader:
         _copy_hashing(reader, target, digest)
     os.chmod(target, 0o700)
     if digest.hexdigest() != sha256:

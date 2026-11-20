@@ -35,20 +35,17 @@ Statement = tuple[str, "tuple[str, str, str | None] | None", str]  # (CVE, (type
 def read_document(path: Any) -> bytes:
     """A VEX file: a regular file, opened without following a link or blocking, read to the cap."""
     import os
-    import stat
+
+    from src.posture.regular import SAFE_READ, fdopen_regular
 
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        fd = os.open(path, SAFE_READ)
     except OSError as exc:
         raise ExceptionError(f"{path}: {exc.strerror}") from None
-    try:  # checked before fdopen, which refuses a directory itself (and the fd would stay open)
-        regular = stat.S_ISREG(os.fstat(fd).st_mode)
-    except OSError:
-        regular = False
-    if not regular:
-        os.close(fd)
+    opened = fdopen_regular(fd)
+    if opened is None:
         raise ExceptionError(f"{path}: not a regular file")
-    with os.fdopen(fd, "rb") as handle:
+    with opened[0] as handle:
         content = handle.read(MAX_VEX_BYTES + 1)
     if len(content) > MAX_VEX_BYTES:
         raise ExceptionError(f"{path}: larger than {MAX_VEX_BYTES} bytes")

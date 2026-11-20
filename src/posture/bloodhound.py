@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from src.posture.errors import PostureError
+from src.posture.regular import SAFE_READ, fdopen_regular
 
 MAX_REPLY_BYTES = 32 * 1024 * 1024
 MAX_TOKEN_BYTES = 1024
@@ -57,13 +58,14 @@ def read_token(path: str) -> Token:
     """`<token id>:<token key>` from a file only the posture user can read."""
     target = Path(path).expanduser()
     try:
-        fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        fd = os.open(target, SAFE_READ)
     except OSError as exc:
         raise BloodHoundError(f"token file {target}: {exc.strerror or exc}") from None
-    with os.fdopen(fd, "rb") as handle:
-        info = os.fstat(handle.fileno())
-        if not stat.S_ISREG(info.st_mode):
-            raise BloodHoundError(f"token file {target} is not a regular file")
+    opened = fdopen_regular(fd)
+    if opened is None:
+        raise BloodHoundError(f"token file {target} is not a regular file")
+    handle, info = opened
+    with handle:
         if info.st_uid != os.geteuid():
             raise BloodHoundError(f"token file {target} is not owned by the posture user")
         if info.st_mode & (stat.S_IRWXG | stat.S_IRWXO):

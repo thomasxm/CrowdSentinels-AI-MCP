@@ -26,7 +26,6 @@ import json
 import os
 import re
 import shutil
-import stat
 import subprocess
 import tempfile
 from datetime import datetime, timezone
@@ -34,6 +33,7 @@ from pathlib import Path
 from typing import Any
 
 from src.posture.errors import PostureError
+from src.posture.regular import SAFE_READ, fdopen_regular
 
 NAMESPACE = "crowdsentinel-posture-bundle"
 MANIFEST, SUMS, SIGNATURE, SETUP = "manifest.json", "SHA256SUMS", "SHA256SUMS.sig", "setup.sh"
@@ -312,12 +312,13 @@ def _keygen(args: list[str], data: bytes | None = None) -> subprocess.CompletedP
 def _read_regular(path: Path, what: str, limit: int = MAX_LIST_BYTES) -> bytes:
     """A regular file's bytes, never through a link, at most `limit`."""
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)  # a FIFO never blocks it
+        fd = os.open(path, SAFE_READ)  # a FIFO never blocks it
     except OSError as exc:
         raise BundleError(f"{path.parent}: no readable {what} ({exc.strerror})") from None
-    with os.fdopen(fd, "rb") as handle:
-        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
-            raise BundleError(f"{path.parent}: {what} is not a regular file")
+    opened = fdopen_regular(fd)
+    if opened is None:
+        raise BundleError(f"{path.parent}: {what} is not a regular file")
+    with opened[0] as handle:
         raw = handle.read(limit + 1)
     if len(raw) > limit:
         raise BundleError(f"{path.parent}: {what} is larger than {limit} bytes")
