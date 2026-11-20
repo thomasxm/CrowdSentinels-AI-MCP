@@ -50,7 +50,7 @@ def _row(host: Host, status: str, detail: str | None, counts: dict[str, int] | N
     return {"host": host.name, "layer": "triage", "status": status, "detail": detail, "findings": counts or {}}
 
 
-_ABSENT = re.compile(r"^find: [‘'][^’']*[’']: No such file or directory$")  # a listed path that is not there
+_ABSENT = re.compile(r"^find: [‘']([^’']*)[’']: No such file or directory$")  # a listed path that is not there
 
 
 def _unsearched_homes(passwd: str) -> list[str]:
@@ -66,7 +66,16 @@ def _unsearched_homes(passwd: str) -> list[str]:
     return homes
 
 
-def _gap(family: str, outputs: dict[str, Any], listed: dict[str, list], marker: str = "") -> str | None:
+def _reported_absent(outputs: dict[str, Any], name: str, path: str) -> bool:
+    """Whether the collector reported `path` missing (`find: '<path>': No such file or directory`):
+    only that means absent; a path that is there but not a regular file is listed nowhere."""
+    stderr = str((outputs.get(name) or {}).get("stderr") or "").splitlines()
+    return any((match := _ABSENT.match(line.strip())) is not None and match[1] == path for line in stderr)
+
+
+def _gap(
+    family: str, outputs: dict[str, Any], listed: dict[str, list], marker: str = "", sshd: Any = None
+) -> str | None:
     """Why this family cannot claim complete coverage on this host, or None. Any error output
     (other than a listed path that does not exist) and any file that could not be read is a gap."""
     for name in FAMILIES[family][0]:
@@ -96,9 +105,9 @@ def _gap(family: str, outputs: dict[str, Any], listed: dict[str, list], marker: 
         skipped = _unsearched_homes(str(passwd.get("stdout") or ""))
         if skipped:
             return f"keys: the home of a user id 0 account was not searched ({skipped[0]})"
-        return triage.keys_gap(listed.get("sshd", []))
+        return triage.keys_gap(listed.get("sshd", []), sshd)
     if family == "sshd":
-        gaps = triage.sshd_gaps(listed.get("sshd", []))
+        gaps = triage.sshd_gaps(listed.get("sshd", []), sshd)
         return f"sshd: {gaps[0]}" if gaps else None
     return None
 
@@ -112,14 +121,15 @@ def _judge(
         return _row(host, "failed", "the account list could not be read"), {}
     listed = {name: triage.files(text.get(name, ""), marker) for name in _FILE_SETS}
     hid = host.host_id
-    sshd_partial = _gap("sshd", outputs, listed, marker) is not None  # no defaults on a partial read
+    sshd = triage.read_sshd(listed["sshd"], etc_absent=_reported_absent(outputs, "sshd", "/etc/ssh/sshd_config"))
+    sshd_partial = _gap("sshd", outputs, listed, marker, sshd) is not None  # no defaults on a partial read
     found = {"accounts": triage.accounts(hid, text["passwd"], text.get("group", "")),
              "keys": triage.keys(hid, listed["keys"], text["passwd"]), "sudo": triage.sudo(hid, listed["sudo"]),
              "cron": triage.cron(hid, listed["cron"]), "caps": triage.capabilities(hid, text.get("caps", "")),
-             "sockets": triage.listening(hid, listed["sockets"]), "sshd": triage.sshd(hid, listed["sshd"], partial=sshd_partial)}  # fmt: skip
+             "sockets": triage.listening(hid, listed["sockets"]), "sshd": triage.sshd(hid, listed["sshd"], partial=sshd_partial, config=sshd)}  # fmt: skip
     families = {}
     for family, items in found.items():
-        gap = _gap(family, outputs, listed, marker)
+        gap = _gap(family, outputs, listed, marker, sshd)
         if len(items) > triage.MAX_ITEMS:
             items, gap = triage.most_severe(items), gap or f"{family}: too many items, the most severe kept"
         families[family] = (items, gap)
@@ -154,7 +164,10 @@ def scan_triage(
         return outcome.summary(), "the run touched hosts outside the selection: nothing it collected is used", rows, {}
     batches: dict[str, tuple[list, list]] = {family: ([], []) for family in FAMILIES}
     for host in (h for h in hosts if h.name in {r.host for r in outcome.hosts if r.status == "ok"}):
-        row, families = _judge(host, outcome.outputs.get(host.name, {}), marker)
+        try:
+            row, families = _judge(host, outcome.outputs.get(host.name, {}), marker)
+        except Exception as exc:  # noqa: BLE001 - one host's output never stops the run (no host text in the row)
+            row, families = _row(host, "failed", f"its collected output could not be judged ({type(exc).__name__})"), {}
         rows.append(row)
         for family, (items, gap) in families.items():
             batches[family][0].extend(items)

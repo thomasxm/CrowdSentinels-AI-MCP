@@ -152,6 +152,16 @@ class TestLayer:
         assert first["posture_collect_marker"] != second["posture_collect_marker"]
         assert ingested["posture-triage-keys"]["counts"]["fixed"] == 2, "both keys gone, complete coverage: fixed"
 
+    def test_a_host_whose_output_cannot_be_judged_fails_alone_and_the_run_goes_on(self, configured_home, monkeypatch):
+        """One host's output must never stop the triage run for every host (review of 315377e)."""
+
+        def boom(*args, **kwargs):
+            raise UnicodeEncodeError("utf-8", "\ud800", 0, 1, "surrogates not allowed")
+
+        monkeypatch.setattr(layer.triage, "read_sshd", boom)
+        _, rows, _, _ = self._run(monkeypatch, {"h1": _outputs()})
+        assert rows["h1"]["status"] == "failed" and "UnicodeEncodeError" in rows["h1"]["detail"]
+
     def test_an_unreadable_family_does_not_stop_the_others_retiring(self, configured_home, monkeypatch):
         self._run(monkeypatch, {"h1": _outputs()})
         denied = {"rc": 1, "stdout": "", "stderr": "find: ‘/etc/sudoers.d’: Permission denied"}
@@ -760,3 +770,62 @@ def test_a_file_near_the_collector_cap_is_read_within_bounds():
     started = time.monotonic()
     values, _, gaps = triage.sshd_settings(_sshd(["AcceptEnv a"] * 512_000))
     assert time.monotonic() - started < 3 and any("more than" in g for g in gaps)
+
+
+# ── review of 315377e: bounded per host, the main file's shape, byte-ordered names ────────────────────
+def _timed_judge(sshd_files: tuple[tuple[str, str], ...]) -> float:
+    import time
+
+    started = time.monotonic()
+    _judge(_outputs(sshd={"rc": 0, "stdout": _files(*sshd_files)}))
+    return time.monotonic() - started
+
+
+def test_glob_quick_rejections_are_charged_too():
+    lines = "".join(f"Include /etc/ssh/sshd_config.d/{n:03d}{'a' * 990}\n" for n in range(256))
+    drop_ins = tuple((f"/etc/ssh/sshd_config.d/{n:04d}.conf", "") for n in range(1_000))
+    assert _timed_judge((("/etc/ssh/sshd_config", lines), *drop_ins)) < 3
+
+
+def test_long_lines_under_the_line_cap_are_charged_by_length():
+    long_line = "AcceptEnv " + " ".join(["a"] * 4_090) + "\n"
+    main = "Include /etc/ssh/sshd_config.d/*.conf\n"
+    assert _timed_judge((("/etc/ssh/sshd_config", main), ("/etc/ssh/sshd_config.d/x.conf", long_line * 768))) < 3
+
+
+def test_the_reader_is_built_once_per_host(monkeypatch):
+    built = []
+    real = layer.triage.read_sshd
+    monkeypatch.setattr(layer.triage, "read_sshd", lambda *a, **k: built.append(1) or real(*a, **k))
+    _judge(_outputs())
+    assert built == [1]
+
+
+@pytest.mark.parametrize("main_listed", [None, "/etc/ssh/sshd_config/stray"])
+def test_a_main_file_that_is_not_a_regular_file_is_a_gap_never_no_findings(main_listed):
+    """`ln -sf /dev/null /etc/ssh/sshd_config` (find lists nothing, and says nothing) or a folder:
+    sshd runs on its defaults, password logins included; posture must not call the family complete."""
+    files = [("/usr/etc/ssh/sshd_config", "PasswordAuthentication no\n")]
+    if main_listed:
+        files.append((main_listed, "PermitRootLogin no\n"))
+    _, found, gaps = _judge(_outputs(sshd={"rc": 0, "stdout": _files(*files)}))
+    assert gaps["sshd"] and gaps["keys"] and not [f for f in found if f["layer"] == "hardening"]
+
+
+def test_suse_s_vendor_file_counts_only_when_the_collector_says_etc_has_none():
+    vendor = ("/usr/etc/ssh/sshd_config", "PermitRootLogin yes\n")
+    absent = "find: '/etc/ssh/sshd_config': No such file or directory"
+    _, found, gaps = _judge(_outputs(sshd={"rc": 1, "stdout": _files(vendor), "stderr": absent}))
+    assert gaps["sshd"] is None and "triage.sshd_root_login" in [f["rule"]["id"] for f in found]
+    both = _files(("/etc/ssh/sshd_config", "PermitRootLogin no\nPasswordAuthentication no\n"), vendor)
+    _, found, gaps = _judge(_outputs(sshd={"rc": 0, "stdout": both}))
+    assert gaps["sshd"] is None and not [f for f in found if f["layer"] == "hardening"], "only /etc is read then"
+
+
+@pytest.mark.parametrize("name", ["\u00ff.conf", "\udcff.conf", "x\ud800.conf"])
+def test_a_drop_in_name_that_is_not_ascii_is_a_gap_and_never_a_crash(name):
+    """sshd sorts and matches bytes; a lone surrogate could not even be encoded (it crashed the run)."""
+    listed = _sshd(["Include /etc/ssh/sshd_config.d/*.conf"], (f"/etc/ssh/sshd_config.d/{name}", ["PermitRootLogin yes"]),
+                   ("/etc/ssh/sshd_config.d/a.conf", ["PermitRootLogin no"]))  # fmt: skip
+    config = triage.read_sshd(listed)
+    assert any("not ASCII" in g for g in config.gaps) and triage.sshd("h", listed, config=config) == []
