@@ -130,8 +130,21 @@ def _state(outputs: dict[str, Any]) -> dict[str, Any] | None:
     return state if isinstance(state, dict) else None
 
 
-def _prechecks(state: dict[str, Any], update: dict[str, Any], target_ubr: int) -> list[str]:
+def _same_account(reported: str, configured: str) -> bool:
+    """The account the host reports is the configured one (`DOMAIN\\user` or `user`)."""
+    have, want = str(reported or "").lower(), str(configured or "").lower()
+    return have == want or ("\\" not in want and have.rsplit("\\", 1)[-1] == want)
+
+
+def _prechecks(state: dict[str, Any], update: dict[str, Any], target_ubr: int, host: Host, build: str) -> list[str]:
     reasons = []
+    if not _same_account(str(state.get("user") or ""), str(host.patch_user or "")):
+        reasons.append(f"connected as {state.get('user')!s:.80}, not the patch account {host.patch_user}")
+    line = str(build or "").split(".")[2:3]
+    if line and str(state.get("build")) != line[0]:
+        reasons.append(
+            f"the host is on build {state.get('build')!s:.12}, not the {line[0]} its findings name: re-scan it"
+        )
     if not state.get("elevated"):
         reasons.append("the patch identity has no elevated token (an administrator over PSRP is needed)")
     arch = {"AMD64": "x64", "ARM64": "arm64"}.get(str(state.get("arch")), str(state.get("arch")))
@@ -163,7 +176,7 @@ def _entry(host: Host, wanted: dict[str, Any], update: dict[str, Any] | None, wh
     state = _state(outputs or {})
     if state is None:
         return {**base, "status": "failed", "reasons": ["the check's answer could not be read"]}
-    reasons = _prechecks(state, update or {}, wanted["ubr"])
+    reasons = _prechecks(state, update or {}, wanted["ubr"], host, wanted["build"])
     observed = {"user": state.get("user"), "ubr_before": state.get("ubr"), "product": state.get("product")}
     return {**base, **observed, "status": "not_ready" if reasons else "ready", "reasons": reasons}
 

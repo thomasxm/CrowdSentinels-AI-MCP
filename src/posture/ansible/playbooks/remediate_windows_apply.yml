@@ -20,9 +20,17 @@
   tasks:
     - name: "collect: workdir"
       ansible.windows.win_powershell:
+        parameters:
+          Expected: "{{ posture_patch_user }}"
         script: |
+          param([Parameter(Mandatory = $true)][string]$Expected)
           $ErrorActionPreference = 'Stop'
           $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+          # the account posture was told to use, and no other (the domain part may be left out)
+          $want = $Expected.Split('\')[-1]; $have = $identity.Name.Split('\')[-1]
+          if ($have -ine $want -or ($Expected.Contains('\') -and $identity.Name -ine $Expected)) {
+              throw "posture: connected as $($identity.Name), not the patch account $Expected"
+          }
           $elevated = ([Security.Principal.WindowsPrincipal]$identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
           if (-not $elevated) { throw 'posture: the patch identity has no elevated token (an administrator over PSRP is needed)' }
           $work = Join-Path ([IO.Path]::GetTempPath()) ('posture-update-' + [guid]::NewGuid().ToString('N'))
@@ -38,6 +46,7 @@
             src: "{{ posture_run_dir }}/inputs/{{ posture_update.file }}"
             dest: "{{ (posture_workdir.output[0] | from_json).work }}\\{{ posture_update.file }}"
           register: posture_copy
+          timeout: "{{ posture_remediate_timeout }}"
         - name: "collect: verify"
           ansible.windows.win_powershell:
             parameters:
@@ -49,21 +58,43 @@
               $digest = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
               if ($digest -ne $Sha256) { throw "posture: the copied update's SHA-256 is $digest, not the plan's" }
               $signature = Get-AuthenticodeSignature -LiteralPath $Path
-              $subject = [string]$signature.SignerCertificate.Subject
-              if ($signature.Status -ne 'Valid' -or $subject -notmatch 'O=Microsoft Corporation') {
-                  throw "posture: the update is not validly signed by Microsoft ($($signature.Status); $subject)"
+              $signer = $signature.SignerCertificate
+              if ($signature.Status -ne 'Valid' -or $null -eq $signer) {
+                  throw "posture: the update is not validly signed ($($signature.Status))"
               }
-              [ordered]@{ sha256 = $digest; signer = $subject } | ConvertTo-Json -Compress
+              # Microsoft's own signer: its organisation exactly, and a chain to one of Microsoft's
+              # code-signing roots (2010, 2011), not merely to any root this host trusts
+              $organisation = $signer.GetNameInfo([Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false)
+              $o = @($signer.SubjectName.Format($true) -split "`r?`n" | Where-Object { $_ -match '^O=' }) -replace '^O=', ''
+              $chain = New-Object Security.Cryptography.X509Certificates.X509Chain
+              $chain.ChainPolicy.RevocationMode = 'NoCheck'
+              [void]$chain.Build($signer)
+              $root = $chain.ChainElements[$chain.ChainElements.Count - 1].Certificate
+              $roots = @('3B1EFD3A66EA28B16697394703A72CA340A05BD5', '8F43288AD272F3103B6FB1428485EA3014C0BCFE')
+              if ($o.Count -ne 1 -or $o[0] -cne 'Microsoft Corporation' -or $roots -notcontains $root.Thumbprint) {
+                  throw "posture: the update is not signed by Microsoft (signer $($signer.Subject); root $($root.Subject) $($root.Thumbprint))"
+              }
+              [ordered]@{ sha256 = $digest; signer = $signer.Subject; root = $root.Subject; root_thumbprint = $root.Thumbprint;
+                          name = $organisation } | ConvertTo-Json -Compress
           register: posture_verify
           changed_when: false
         - name: "collect: install"
           ansible.windows.win_powershell:
             parameters:
               Path: "{{ (posture_workdir.output[0] | from_json).work }}\\{{ posture_update.file }}"
+              Sha256: "{{ posture_update.sha256 }}"
             script: |
-              param([Parameter(Mandatory = $true)][string]$Path)
+              param([Parameter(Mandatory = $true)][string]$Path, [Parameter(Mandatory = $true)][string]$Sha256)
               $ErrorActionPreference = 'Stop'
-              $result = Add-WindowsPackage -Online -PackagePath $Path -NoRestart -WarningAction SilentlyContinue
+              # held open for reading only, others may read but not change or delete it, while it is
+              # hashed again and installed: what DISM installs is what was checked
+              $lock = [IO.File]::Open($Path, 'Open', 'Read', 'Read')
+              try {
+                  $sha = [Security.Cryptography.SHA256]::Create()
+                  $digest = ([BitConverter]::ToString($sha.ComputeHash($lock)) -replace '-', '').ToLowerInvariant()
+                  if ($digest -ne $Sha256) { throw "posture: the update changed after its check ($digest)" }
+                  $result = Add-WindowsPackage -Online -PackagePath $Path -NoRestart -WarningAction SilentlyContinue
+              } finally { $lock.Dispose() }
               [ordered]@{ restart_needed = [bool]$result.RestartNeeded } | ConvertTo-Json -Compress
           register: posture_install
           timeout: "{{ posture_remediate_timeout }}"

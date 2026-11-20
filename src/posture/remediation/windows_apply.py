@@ -73,10 +73,10 @@ def result(entry: dict[str, Any], outputs: dict[str, Any], run_status: str) -> d
     if install.get("failed"):
         return {**base, "status": "failed", "reasons": [f"the install failed: {_said(outputs, 'install')}"]}
     restart_needed = bool(_json(outputs, "install").get("restart_needed"))
-    rebooted = (outputs.get("reboot") or {}) and not outputs["reboot"].get("skipped")
+    rebooted = bool(outputs.get("reboot")) and not outputs["reboot"].get("skipped")
     after = _json(outputs, "after")
-    if rebooted and outputs["reboot"].get("failed"):
-        return {**base, "status": "failed", "reasons": [f"the restart failed: {_said(outputs, 'reboot')}"]}
+    if rebooted and outputs["reboot"].get("failed"):  # installed; whether the host came back is not known
+        return {**base, "status": "unknown", "reasons": [f"the restart did not complete: {_said(outputs, 'reboot')}"]}
     if restart_needed and not rebooted:
         return {**base, "status": "applied", "reboot": "required", "ubr_after": after.get("ubr"),
                 "reasons": ["installed; it takes effect after a restart (remediation.windows_reboot is off)"]}  # fmt: skip

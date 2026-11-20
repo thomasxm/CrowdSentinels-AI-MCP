@@ -112,6 +112,8 @@ class TestPlan:
         ({"elevated": False}, "elevated"), ({"pending_reboot": ["component servicing"]}, "reboot is already pending"),
         ({"free_bytes": 1 << 30}, "free space"), ({"kb_installed": True}, "already"), ({"ubr": 4405}, "already"),
         ({"arch": "ARM64"}, "the file is for x64"), ({"installer": "Disabled"}, "Modules Installer"),
+        ({"user": "LAB\\Administrator"}, "not the patch account"), ({"user": "OTHER\\posture-patch"}, "not the patch account"),
+        ({"build": "26100"}, "not the 20348 its findings name"),
     ])  # fmt: skip
     def test_prechecks(self, windows, override, reason):
         ctx, _, outputs = windows
@@ -184,6 +186,10 @@ class TestApply:
         assert done["status"] == "applied" and done["reboot"] == "done" and done["ubr_after"] == 4405
         short = judge(self.ENTRY, {**installed, "reboot": self._out({}), "after": self._out({"ubr": 4294})}, "ok")
         assert short["status"] == "failed" and "4294" in short["reasons"][0]
+        lost = judge(
+            self.ENTRY, {**installed, "reboot": self._out(failed=True, msg="timed out"), "after": None}, "failed"
+        )
+        assert lost["status"] == "unknown", "installed; whether the host came back is not known"
 
 
 def test_identity_rules():
@@ -223,4 +229,3 @@ def test_the_two_patch_identities_never_cross(playbook, identity, allowed):
     else:
         with pytest.raises(ValueError, match="identity"):
             runner._validate(request)
-

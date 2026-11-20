@@ -873,8 +873,12 @@ window, rings and verification as a Linux plan.
   least 4 GB or three times the file), no restart already pending, the KB not yet installed, and
   the Windows Modules Installer service not disabled.
 - **Apply.** Posture checks the file again against the plan, copies it to a private folder on the
-  host, and checks it there again: the SHA-256, and a valid Authenticode signature from Microsoft
-  Corporation. It installs the file with DISM (`Add-WindowsPackage -NoRestart`) and removes it.
+  host, and checks it there again: the SHA-256, and a valid Authenticode signature whose signer's
+  organisation is exactly Microsoft Corporation and whose chain ends at one of Microsoft's code-signing
+  roots (Microsoft Root Certificate Authority 2010 or 2011), not merely at any root the host trusts.
+  It hashes the file once more while holding it open against changes, installs it with DISM
+  (`Add-WindowsPackage -NoRestart`), and removes it. The host must report the configured patch
+  account, and the build line its findings name, or nothing is installed.
   The host restarts only when the approved plan allowed it and
   `remediation.windows_reboot: true` still allows it; posture then waits for the host and reads
   its update revision. A host counts as patched only at the planned revision or later. Without a

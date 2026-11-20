@@ -353,7 +353,7 @@ def run_playbook(request: RunRequest, home: PostureHome, ee: EeRun | None = None
         for name, content in request.inputs.items():
             fd = os.open(inputs / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
             with os.fdopen(fd, "wb") as handle:
-                if isinstance(content, Path):  # copied, never linked: the run's copy is what the play sends
+                if isinstance(content, Path):  # copied, never linked (removed after the run): what the play sends
                     with open(os.open(content, os.O_RDONLY | os.O_NOFOLLOW), "rb") as source:  # noqa: PTH123
                         shutil.copyfileobj(source, handle, 1 << 20)
                 else:
@@ -374,6 +374,9 @@ def run_playbook(request: RunRequest, home: PostureHome, ee: EeRun | None = None
             runner = _invoke(ansible_runner, request, home, data_dir, managed_cfg, optional, ee)
     finally:
         _scrub_artifacts(data_dir)
+        for name, content in request.inputs.items():  # a large file's copy is not kept with the run
+            if isinstance(content, Path):
+                (data_dir / "inputs" / name).unlink(missing_ok=True)
     if not isinstance(runner, ansible_runner.Runner):  # streaming modes (Transmitter/Worker/...) are never used
         raise RuntimeError(f"unexpected ansible-runner result type {type(runner).__name__}")
     stats = runner.stats or {}
