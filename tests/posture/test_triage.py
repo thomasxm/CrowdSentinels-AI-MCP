@@ -480,8 +480,8 @@ def test_one_include_line_naming_thousands_of_patterns_is_bounded():
     listed = [("/etc/ssh/sshd_config", "0", "644", main), ("/etc/ssh/sshd_config.d/y.conf", "0", "644", many)]
     started = time.monotonic()
     _, _, gaps = triage.sshd_settings(listed)
-    assert time.monotonic() - started < 5 and any("more than" in g for g in gaps)
-    assert len(gaps) <= triage.MAX_INCLUDE_PATTERNS + 3  # one per distinct unread pattern, then the cut
+    assert time.monotonic() - started < 5 and gaps  # a 200 KiB line is not plain configuration: a gap
+    assert len(gaps) <= triage.MAX_INCLUDE_PATTERNS + 3
 
 
 @pytest.mark.parametrize(("lines", "gaps"), [(20_000, 0), (20_001, 1), (25_000, 1)])
@@ -667,7 +667,7 @@ def test_runs_of_stars_and_brackets_match_in_linear_time():
 @pytest.mark.parametrize("line", ["PermitRootLogin yes\f", "PermitRootLogin yes\r\t", "PermitRoot\x00", "#\x00"])
 def test_a_control_character_makes_the_file_a_gap_never_a_guess(line):
     listed = _sshd([line, "PermitRootLogin no"])
-    assert any("control characters" in g for g in triage.sshd_settings(listed)[2])
+    assert any("control character" in g for g in triage.sshd_settings(listed)[2])
     assert triage.sshd("h", listed) == []
 
 
@@ -682,7 +682,7 @@ def test_a_match_all_in_a_file_included_from_a_conditional_match_stays_condition
 
 def test_a_match_all_with_more_words_is_a_gap():
     listed = _sshd(['Match all ""', "PasswordAuthentication no"])
-    assert any("Match all" in g for g in triage.sshd_settings(listed)[2]) and triage.sshd("h", listed) == []
+    assert any("Match" in g for g in triage.sshd_settings(listed)[2]) and triage.sshd("h", listed) == []
 
 
 def test_a_keyword_whose_quote_is_not_closed_is_skipped_as_sshd_skips_it():
@@ -695,3 +695,68 @@ def test_many_drop_ins_are_a_gap_only_when_an_include_names_the_folder():
     assert triage.sshd_settings(_sshd(["PermitRootLogin no"], *drop_ins))[2] == []
     gaps = triage.sshd_settings(_sshd(["Include sshd_config.d/*.conf"], *drop_ins))[2]
     assert any("more than" in g for g in gaps)
+
+
+# ── review of 748cee9: no crash on a stray file, sticky NEVERMATCH, bounded glob, Match criteria, SUSE ──
+def test_a_stray_file_no_include_names_neither_crashes_nor_counts():
+    """A vim swap file in sshd_config.d (binary, control characters) crashed keys_gap and with it the
+    triage run for every host; sshd never reads it, so it is no gap either."""
+    swap = "b0VIM 9.0\x00\x00\x00\x0c"
+    listed = _sshd(["Include /etc/ssh/sshd_config.d/*.conf", "PasswordAuthentication no"],
+                   ("/etc/ssh/sshd_config.d/.50-cloud-init.conf.swp", [swap]),
+                   ("/etc/ssh/sshd_config.d/notes.txt", ["form\x0cfeed"]))  # fmt: skip
+    assert triage.keys_gap(listed) is None and triage.sshd_gaps(listed) == []
+    sshd = {"rc": 0, "stdout": _files(("/etc/ssh/sshd_config", "Include /etc/ssh/sshd_config.d/*.conf\n"),
+                                      ("/etc/ssh/sshd_config.d/.50-cloud-init.conf.swp", swap))}  # fmt: skip
+    row, _, gaps = _judge(_outputs(sshd=sshd))
+    assert row["status"] in ("scanned", "partial") and gaps["sshd"] is None
+
+
+@pytest.mark.parametrize("bad", ["yes", "no"])
+def test_a_file_included_from_a_conditional_match_stays_conditional_after_its_own_match_lines(bad):
+    listed = _sshd(["PermitRootLogin yes", "Match User x", "Include /etc/ssh/sshd_config.d/a.conf"],
+                   ("/etc/ssh/sshd_config.d/a.conf", ["Match User y", "Match all", f"PermitRootLogin {bad}"]))  # fmt: skip
+    values, matched, gaps = triage.sshd_settings(listed)
+    assert values == {"permitrootlogin": "yes"} and matched == {"permitrootlogin": [bad]} and gaps == []
+
+
+def test_glob_matching_against_long_names_is_bounded():
+    import time
+
+    drop_ins = [(f"/etc/ssh/sshd_config.d/{'a' * 250}{n:05d}", ["X11Forwarding no"]) for n in range(1_000)]
+    patterns = " ".join(f"sshd_config.d/*{'a' * 990}{n:03d}" for n in range(4))
+    started = time.monotonic()
+    triage.sshd_settings(_sshd([f"Include {patterns}"], *drop_ins))
+    assert time.monotonic() - started < 3
+
+
+@pytest.mark.parametrize("criteria", ["invalid-user", 'all ""', "Version x", "User"])
+def test_a_match_posture_does_not_read_exactly_is_a_gap(criteria):
+    listed = _sshd([f"Match {criteria}", "PasswordAuthentication no"])  # the default must not stand in
+    assert any("Match" in g for g in triage.sshd_settings(listed)[2])
+    assert triage.sshd("h", listed) == []
+
+
+def test_suse_s_vendor_file_is_read_when_etc_has_none():
+    """Tumbleweed, Leap 16, SLE 16: no /etc/ssh/sshd_config; sshd reads /usr/etc/ssh/sshd_config,
+    which includes its own and the admin's drop-ins."""
+    listed = [("/usr/etc/ssh/sshd_config", "0", "644", ["Include /usr/etc/ssh/sshd_config.d/*.conf",
+                                                        "Include /etc/ssh/sshd_config.d/*.conf"]),
+              ("/usr/etc/ssh/sshd_config.d/40-suse.conf", "0", "644", ["UsePAM yes"]),
+              ("/etc/ssh/sshd_config.d/50-admin.conf", "0", "644", ["PermitRootLogin yes"])]  # fmt: skip
+    values, _, gaps = triage.sshd_settings(listed)
+    assert values == {"usepam": "yes", "permitrootlogin": "yes"} and gaps == []
+    assert {f["rule"]["id"] for f in triage.sshd("h", listed)} == {
+        "triage.sshd_root_login",
+        "triage.sshd_password_auth",
+    }
+    collector = (Path(layer.__file__).parent / "ansible" / "playbooks" / "collect_triage.yml").read_text()
+    assert "/usr/etc/ssh/sshd_config" in collector and "/usr/etc/ssh/sshd_config.d" in collector
+
+
+def test_a_file_near_the_collector_cap_is_read_within_bounds():
+    import time
+
+    started = time.monotonic()
+    values, _, gaps = triage.sshd_settings(_sshd(["AcceptEnv a"] * 512_000))
+    assert time.monotonic() - started < 3 and any("more than" in g for g in gaps)

@@ -549,7 +549,9 @@ def listening(host_id: str, tables: list[tuple[str, str, str, list[str] | None]]
 MAX_SSHD_WORK = 20_000  # directives, include patterns and included files, each counted every time it is read
 MAX_INCLUDE_PATTERNS = 256  # distinct include patterns (a real configuration has one or two)
 MAX_INCLUDE_DEPTH = 16  # as sshd's own limit (servconf.c SERVCONF_MAX_DEPTH)
-SSHD_DROP_INS = "/etc/ssh/sshd_config.d"  # the collector lists this folder itself, one level deep
+SSHD_MAIN = ("/etc/ssh/sshd_config", "/usr/etc/ssh/sshd_config")  # SUSE: the vendor file when /etc has none
+# the collector lists these folders themselves, one level deep
+SSHD_DROP_INS = ("/etc/ssh/sshd_config.d", "/usr/etc/ssh/sshd_config.d")
 _WHITESPACE = " \t\r\n"
 
 
@@ -621,14 +623,27 @@ def _directive(line: str) -> tuple[str, list[str] | None] | None:
 # collector say anything, so exactness matters for real configurations, and boundedness for all.
 _CONTROL = re.compile(r"[\x00-\x08\x0a-\x1f\x7f]")  # NUL, form feed, ...: sshd cuts or glues lines
 _PLAIN_PATTERN = re.compile(r"[A-Za-z0-9._/@+,:=~%*?!\[\]-]{1,1024}")  # no quote, escape or space
-MAX_DROP_INS = 1_000  # files in sshd_config.d (a real host has a handful)
+_UNPLAIN = object()  # a line posture does not interpret (a control character, very long)
+MAX_SSHD_LINE = 8_192  # characters: longer is no plain configuration
+MAX_GLOB_STEPS = 200_000  # matching every include pattern against every drop-in name, together
+MAX_DROP_INS = 1_000  # files in a drop-in folder (a real host has a handful)
+# Match criteria posture reads as conditional; others (invalid-user, which sshd's first pass treats
+# as true, a newer one) are a gap
+MATCH_CRITERIA = frozenset({"user", "group", "host", "address", "localaddress", "localport", "rdomain"})
+KEYS_SETTINGS = frozenset({"authorizedkeysfile", "authorizedkeyscommand"})
+
+
+def sshd_main(listed: list[tuple[str, str, str, list[str] | None]]) -> str | None:
+    """The main file sshd reads: /etc/ssh/sshd_config, or (SUSE) the vendor file when /etc has none."""
+    present = {path for path, _u, _m, _lines in listed}
+    return next((path for path in SSHD_MAIN if path in present), None)
 
 
 def _glob_tokens(part: str) -> list[tuple[str, Any]] | None:
-    """One path part of a plain Include pattern as OpenBSD glob reads it: ("*",), ("?",), a set
-    ("set", negated, [(low, high)]) or a literal byte. A `]` first in a set is a member, `a-z` a
-    range unless `]` follows the `-`, `!` negates (`^` is a plain byte), a `[` with no closing `]`
-    is a plain byte. None for a character class ([:alpha:]), which posture does not model."""
+    """One path part of a plain Include pattern as OpenBSD glob reads it: ("*", None), ("?", None),
+    a set ("set", (negated, [(low, high)])) or ("byte", value). A `]` first in a set is a member,
+    `a-z` a range unless `]` follows the `-`, `!` negates (`^` is a plain byte), a `[` with no
+    closing `]` is a plain byte. None for a character class ([:alpha:]), not modelled here."""
     raw, tokens, i = part.encode(), [], 0
     if b"[:" in raw:
         return None
@@ -657,22 +672,26 @@ def _glob_tokens(part: str) -> list[tuple[str, Any]] | None:
     return tokens
 
 
-def _glob_match(tokens: list[tuple[str, Any]], name: bytes) -> bool:
-    """glob.c's match(): one backtrack point (the last star), so time is linear in the name for each
-    token, never exponential."""
+def _glob_match(tokens: list[tuple[str, Any]], name: bytes, steps: list[int]) -> bool | None:
+    """glob.c's match(): one backtrack point (the last star). Each step is charged to `steps`;
+    None when they run out."""
+    if sum(kind != "*" for kind, _ in tokens) > len(name):  # more fixed bytes than the name has
+        return False
     t = n = 0
     star_t, star_n = -1, 0
     while n < len(name):
+        steps[0] -= 1
+        if steps[0] < 0:
+            return None
         if t < len(tokens) and tokens[t][0] == "*":
             star_t, star_n, t = t, n, t + 1
-            continue
-        if t < len(tokens) and _one(tokens[t], name[n]):
+        elif t < len(tokens) and _one(tokens[t], name[n]):
             t, n = t + 1, n + 1
-            continue
-        if star_t < 0:
+        elif star_t < 0:
             return False
-        star_n += 1
-        t, n = star_t + 1, star_n
+        else:
+            star_n += 1
+            t, n = star_t + 1, star_n
     return all(kind == "*" for kind, _ in tokens[t:])
 
 
@@ -686,130 +705,159 @@ def _one(token: tuple[str, Any], byte: int) -> bool:
     return any(low <= byte <= high for low, high in spans) != negate
 
 
-def _include_targets(pattern: str, drop_ins: list[str], paths: set[str]) -> tuple[list[str], str | None]:
-    """(the collected files an sshd Include names, why posture cannot know them all or None). The
-    collector lists /etc/ssh/sshd_config, sshd_config.d (one level) and a few named files: another
-    folder, a wildcard in a folder, a `.` or `..` part (sshd resolves it on disk), a pattern outside
-    the plain subset or a character class names files posture did not see."""
-    full = pattern if pattern.startswith("/") else "/etc/ssh/" + pattern
-    unread = f"sshd includes {_text(full, 80)}, which posture did not read"
-    parts = full.split("/")[1:]
-    if not _PLAIN_PATTERN.fullmatch(full) or any(part in ("", ".", "..") for part in parts):
-        return [], unread + " (a path posture does not resolve)"
-    folder, name = "/" + "/".join(parts[:-1]), parts[-1]
-    if folder == SSHD_DROP_INS:
-        tokens = _glob_tokens(name)
-        if tokens is None:
-            return [], unread + " (a character class)"
-        if len(drop_ins) > MAX_DROP_INS:
-            return [], f"{SSHD_DROP_INS} holds more than {MAX_DROP_INS} files: posture did not read them"
-        dotted = name.startswith(".")  # glob: a leading dot only by a pattern's own dot
-        found = [f"{folder}/{d}" for d in drop_ins if (dotted or not d.startswith("."))
-                 and _glob_match(tokens, d.encode("utf-8", "surrogateescape"))]  # fmt: skip
-        return found, None
-    if re.search(r"[*?\[\]]", full):
-        return [], unread
-    return ([full], None) if full in paths else ([], unread)
-
-
-def _parsed(lines: list[str]) -> list[tuple[str, list[str] | None]] | None:
-    """(keyword, arguments) of each directive, parsed once per file; None when a line holds a
-    control character (sshd cuts a line at a NUL and strips some others): posture does not guess."""
-    if any(_CONTROL.search(line) for line in lines):
-        return None
-    return [found for found in map(_directive, lines) if found]
-
-
-def _scope(args: list[str], scope: str) -> str | None:
-    """The scope after a Match line: "all" for a plain `Match all` reached from the global part,
-    "some" otherwise; None for an `all` posture does not read exactly (`Match all ""`). A file
-    included from a conditional Match never applies to every connection (sshd: SSHCFG_NEVERMATCH)."""
+def _match_scope(args: list[str], never_all: bool) -> str | None:
+    """The scope after a Match line: "all" for a plain `Match all` (unless the file was included
+    from a conditional Match: sshd's SSHCFG_NEVERMATCH), "some" for criteria posture reads as
+    conditional, None for anything else (`Match all ""`, invalid-user, an unknown criterion)."""
     words = [a.lower() for a in args]
     if words == ["all"]:
-        return "some" if scope == "nevermatch" else "all"
-    if words and words[0] == "all":
+        return "some" if never_all else "all"
+    if not words or len(words) % 2 or any(word not in MATCH_CRITERIA for word in words[0::2]):
         return None
     return "some"
+
+
+class _SshdReader:
+    """sshd's configuration as servconf.c reads it, within bounds: every line, include pattern and
+    included file costs one of MAX_SSHD_WORK, glob matching costs MAX_GLOB_STEPS, and each line is
+    parsed once however often its file is included."""
+
+    def __init__(self, listed: list[tuple[str, str, str, list[str] | None]]) -> None:
+        self.by_path = {path: lines for path, _u, _m, lines in listed}
+        self.drop_ins = {folder: sorted(posixpath.basename(p) for p in self.by_path if posixpath.dirname(p) == folder)
+                         for folder in SSHD_DROP_INS}  # fmt: skip
+        self.values: dict[str, str] = {}
+        self.every: dict[str, str] = {}  # Match all: over the global value, for every connection
+        self.matched: dict[str, list[str]] = {}
+        self.keys: list[tuple[str, list[str]]] = []  # AuthorizedKeys* in the files sshd reads
+        self.gaps: list[str] = []
+        self.work, self.steps = [MAX_SSHD_WORK], [MAX_GLOB_STEPS]
+        self.parsed: dict[str, list[Any]] = {}
+        self.targets_of: dict[str, tuple[list[str], str | None]] = {}
+        main = sshd_main(listed)
+        if main is not None and self.by_path[main] is not None:
+            self.read(main, 0, "", False)
+
+    def gap(self, message: str) -> None:
+        if message not in self.gaps:
+            self.gaps.append(message)
+
+    def spend(self) -> bool:
+        self.work[0] -= 1
+        if self.work[0] < 0:
+            self.gap(f"sshd's configuration and includes hold more than {MAX_SSHD_WORK} lines, patterns and files: "
+                     "the rest was not read")  # fmt: skip
+        return self.work[0] >= 0
+
+    def line(self, path: str, index: int) -> Any:
+        cache, lines = self.parsed.setdefault(path, []), self.by_path[path] or []
+        while len(cache) <= index:
+            text = lines[len(cache)]
+            cache.append(_UNPLAIN if len(text) > MAX_SSHD_LINE or _CONTROL.search(text) else _directive(text))
+        return cache[index]
+
+    def read(self, path: str, depth: int, scope: str, never_all: bool) -> None:
+        """scope: "" the global part, "all" a plain Match all, "some" conditional settings."""
+        for index in range(len(self.by_path[path] or [])):
+            if not self.spend():
+                return
+            parsed = self.line(path, index)
+            if parsed is _UNPLAIN:
+                self.gap(f"{_text(path, 80)} holds a line posture does not interpret (a control character, "
+                         "or very long)")  # fmt: skip
+                return
+            scope = self.directive(path, parsed, depth, scope, never_all) if parsed else scope
+            if scope is None:
+                return
+
+    def directive(self, path: str, parsed: Any, depth: int, scope: str, never_all: bool) -> str | None:
+        key, args = parsed
+        if args is None:
+            self.gap(f"{_text(path, 80)} has a line with quotes sshd refuses")
+        elif key == "match":
+            after = _match_scope(args, never_all)
+            if after is None:
+                self.gap(f"{_text(path, 80)} has a Match posture does not read exactly")
+            return after
+        elif key == "include":
+            self.include(args, depth, scope, never_all)
+        elif args:
+            if key in KEYS_SETTINGS:
+                self.keys.append((key, args))
+            value = args[0].lower()
+            if scope == "some":
+                self.matched.setdefault(key, []).append(value)
+            else:
+                (self.every if scope == "all" else self.values).setdefault(key, value)
+        return scope
+
+    def include(self, patterns: list[str], depth: int, scope: str, never_all: bool) -> None:
+        if depth >= MAX_INCLUDE_DEPTH:
+            self.gap(f"sshd includes nest deeper than {MAX_INCLUDE_DEPTH}: the deeper files were not read")
+            return
+        for pattern in patterns:
+            if not self.spend():
+                return
+            for target in self.targets(pattern):
+                if not self.spend():
+                    return
+                if self.by_path[target] is None:
+                    self.gap(f"{_text(target, 80)} is not readable")
+                else:  # a file included from a conditional Match stays conditional, whole
+                    self.read(target, depth + 1, scope, never_all or scope == "some")
+
+    def targets(self, pattern: str) -> list[str]:
+        if pattern not in self.targets_of:
+            if len(self.targets_of) >= MAX_INCLUDE_PATTERNS:
+                self.gap(f"sshd includes more than {MAX_INCLUDE_PATTERNS} patterns: the rest was not read")
+                return []
+            self.targets_of[pattern] = self.resolve(pattern)
+        hits, why = self.targets_of[pattern]
+        if why:
+            self.gap(why)
+        return hits
+
+    def resolve(self, pattern: str) -> tuple[list[str], str | None]:
+        """(the collected files an Include names, why posture cannot know them all or None). The
+        collector lists the main files, the drop-in folders (one level) and a few named files:
+        another folder, a wildcard in a folder, a `.`/`..` part (sshd resolves it on disk), a
+        pattern outside the plain subset or a character class names files posture did not see."""
+        full = pattern if pattern.startswith("/") else "/etc/ssh/" + pattern
+        unread = f"sshd includes {_text(full, 80)}, which posture did not read"
+        parts = full.split("/")[1:]
+        if not _PLAIN_PATTERN.fullmatch(full) or any(part in ("", ".", "..") for part in parts):
+            return [], unread + " (a path posture does not resolve)"
+        folder, name = "/" + "/".join(parts[:-1]), parts[-1]
+        if folder not in self.drop_ins:
+            if re.search(r"[*?\[\]]", full):
+                return [], unread
+            return ([full], None) if full in self.by_path else ([], unread)
+        tokens, names = _glob_tokens(name), self.drop_ins[folder]
+        if tokens is None:
+            return [], unread + " (a character class)"
+        if len(names) > MAX_DROP_INS:
+            return [], f"{folder} holds more than {MAX_DROP_INS} files: posture did not read them"
+        found = []
+        for entry in names:
+            if entry.startswith(".") and not name.startswith("."):  # glob: a leading dot only by a dot
+                continue
+            hit = _glob_match(tokens, entry.encode("utf-8", "surrogateescape"), self.steps)
+            if hit is None:
+                return [], unread + " (matching it against the drop-ins took too long)"
+            if hit:
+                found.append(f"{folder}/{entry}")
+        return found, None
 
 
 def sshd_settings(
     listed: list[tuple[str, str, str, list[str] | None]],
 ) -> tuple[dict[str, str], dict[str, list[str]], list[str]]:
     """(values for every connection, {keyword: values set in conditional Match blocks}, gaps), as
-    sshd reads its files (servconf.c): Include in place (relative to /etc/ssh, OpenBSD glob), first
-    value wins, a Match ends the global part of the file it is in (an included file's Match ends at
-    that file's end), and `Match all` applies to every connection, over the global value. Bounded:
-    each file parsed once; directives, include patterns and included files cost MAX_SSHD_WORK."""
-    by_path = {path: lines for path, _u, _m, lines in listed}
-    paths, parsed_of, targets_of = set(by_path), {}, {}
-    drop_ins = sorted(posixpath.basename(p) for p in paths if posixpath.dirname(p) == SSHD_DROP_INS)
-    values: dict[str, str] = {}
-    every: dict[str, str] = {}  # Match all
-    matched: dict[str, list[str]] = {}
-    gaps: list[str] = []
-    budget = [MAX_SSHD_WORK]
-
-    def gap(message: str) -> None:
-        if message not in gaps:
-            gaps.append(message)
-
-    def spend() -> bool:
-        budget[0] -= 1
-        if budget[0] < 0:
-            gap(f"sshd's configuration and includes hold more than {MAX_SSHD_WORK} directives, patterns and "
-                "files: the rest was not read")  # fmt: skip
-        return budget[0] >= 0
-
-    def targets(pattern: str) -> list[str]:
-        if pattern not in targets_of:
-            if len(targets_of) >= MAX_INCLUDE_PATTERNS:
-                gap(f"sshd includes more than {MAX_INCLUDE_PATTERNS} patterns: the rest was not read")
-                return []
-            targets_of[pattern] = _include_targets(pattern, drop_ins, paths)
-        hits, why = targets_of[pattern]
-        if why:
-            gap(why)
-        return hits
-
-    def read(path: str, depth: int, scope: str) -> None:
-        # scope: "" the global part, "all" a plain Match all, "some" a conditional Match, and
-        # "nevermatch" a file included from a conditional Match (its settings are conditional too)
-        if path not in parsed_of:
-            parsed_of[path] = _parsed(by_path.get(path) or [])
-        if parsed_of[path] is None:
-            gap(f"{_text(path, 80)} holds control characters posture does not interpret")
-            return
-        for key, args in parsed_of[path]:
-            if not spend():
-                return
-            if args is None:
-                gap(f"{_text(path, 80)} has a line with quotes sshd refuses")
-            elif key == "match":
-                after = _scope(args, scope)
-                if after is None:
-                    gap(f"{_text(path, 80)} has a Match all posture does not read exactly")
-                    return
-                scope = after if scope != "nevermatch" or after == "some" else scope
-            elif key == "include":
-                if depth >= MAX_INCLUDE_DEPTH:
-                    gap(f"sshd includes nest deeper than {MAX_INCLUDE_DEPTH}: the deeper files were not read")
-                    continue
-                for target in (t for pattern in args if spend() for t in targets(pattern)):
-                    if not spend():
-                        return
-                    if by_path[target] is None:
-                        gap(f"{_text(target, 80)} is not readable")
-                    else:
-                        read(target, depth + 1, "nevermatch" if scope in ("some", "nevermatch") else scope)
-            elif args:
-                value = args[0].lower()
-                if scope in ("some", "nevermatch"):
-                    matched.setdefault(key, []).append(value)
-                else:
-                    (every if scope == "all" else values).setdefault(key, value)
-
-    read("/etc/ssh/sshd_config", 0, "")
-    return {**values, **every}, matched, gaps
+    sshd reads its files (servconf.c): the main file (/etc/ssh/sshd_config, or SUSE's vendor file),
+    Include in place (relative to /etc/ssh, OpenBSD glob), first value wins, a Match ends the global
+    part of the file it is in, and `Match all` applies to every connection, over the global value."""
+    reader = _SshdReader(listed)
+    return {**reader.values, **reader.every}, reader.matched, reader.gaps
 
 
 def sshd(
@@ -817,7 +865,8 @@ def sshd(
 ) -> list[dict[str, Any]]:
     """sshd's hardening findings. With a gap, from parsing or (`partial`) from the collector, a
     setting may be unread: no default stands in for it."""
-    if not any(path == "/etc/ssh/sshd_config" and lines is not None for path, _u, _m, lines in listed):
+    main = sshd_main(listed)
+    if main is None or not any(path == main and lines is not None for path, _u, _m, lines in listed):
         return []
     values, matched, gaps = sshd_settings(listed)
     checks = (("permitrootlogin", "yes", "triage.sshd_root_login", "medium", "sshd lets root log in with a password"),
@@ -840,24 +889,25 @@ def sshd(
 
 
 def sshd_gaps(listed: list[tuple[str, str, str, list[str] | None]]) -> list[str]:
-    return sshd_settings(listed)[2]
+    return _SshdReader(listed).gaps
 
 
 def keys_gap(sshd_listed: list[tuple[str, str, str, list[str] | None]]) -> str | None:
     """sshd reading keys from elsewhere (AuthorizedKeysFile, AuthorizedKeysCommand) or a
-    configuration posture could not read: the keys posture lists may not be all of them."""
-    if not any(p == "/etc/ssh/sshd_config" and lines is not None for p, _u, _m, lines in sshd_listed):
+    configuration posture could not read: the keys posture lists may not be all of them. Only the
+    files sshd reads count (a stray file in sshd_config.d that no Include names does not)."""
+    main = sshd_main(sshd_listed)
+    if main is None or not any(p == main and lines is not None for p, _u, _m, lines in sshd_listed):
         return "sshd's configuration was not readable: keys it reads from elsewhere are unknown"
-    unread = sshd_gaps(sshd_listed)
-    if unread:
-        return f"sshd reads files posture did not ({unread[0]}): keys it names there are unknown"
+    reader = _SshdReader(sshd_listed)
+    if reader.gaps:
+        return f"sshd reads files posture did not ({reader.gaps[0]}): keys it names there are unknown"
     files: set[str] = set()
-    for _p, _u, _m, lines in sshd_listed:
-        for key, args in _parsed(lines or []):  # as sshd splits them: quotes, `=`, comments
-            if key == "authorizedkeyscommand" and (args or ["none"])[0].lower() != "none":
-                return "sshd runs an AuthorizedKeysCommand: the keys it returns are not listed"
-            if key == "authorizedkeysfile":
-                files |= set(args or [])
+    for key, args in reader.keys:
+        if key == "authorizedkeyscommand" and args[0].lower() != "none":
+            return "sshd runs an AuthorizedKeysCommand: the keys it returns are not listed"
+        if key == "authorizedkeysfile":
+            files |= set(args)
     if files - DEFAULT_KEYS_FILE:
         return "sshd reads keys from another AuthorizedKeysFile: those are not listed"
     return None
