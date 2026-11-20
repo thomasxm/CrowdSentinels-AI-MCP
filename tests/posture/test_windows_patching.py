@@ -283,3 +283,18 @@ def test_the_update_is_installed_from_its_signed_packages_servicing_stack_first(
     assert "-notmatch '^WSUSSCAN'" in script and "if ($_.Name -match 'SSU') { 0 } else { 1 }" in script
     assert script.index("Get-AuthenticodeSignature") < script.index("Add-WindowsPackage"), "every package checked first"
     assert "$locks += [IO.File]::Open($package.FullName, 'Open', 'Read', 'Read')" in script
+
+
+def test_verify_rescans_windows_hosts_with_the_os_packages_scan(monkeypatch):
+    from src.posture.remediation import verify
+
+    asked = []
+    monkeypatch.setattr(
+        verify.scanning, "scan", lambda ctx, selector, actor, layers: asked.append(layers) or {"results": []}
+    )
+    verify._rescan(None, "dc1", "tester", "os_packages")
+    assert asked == [("os_packages",)]
+    source = __import__("inspect").getsource(verify.verify_plan)
+    assert 'layer = "config" if plan.get("kind") == "config" else "os_packages"' in source, (
+        "never the os_patches layer name"
+    )
