@@ -210,7 +210,10 @@ def read_source(settings: Settings, path: Path) -> bytes:
 def _path(raw: str | None, base: Path) -> Path | None:
     if raw is None:
         return None
-    path = Path(raw).expanduser()
+    try:
+        path = Path(raw).expanduser()
+    except RuntimeError:  # ~name/ for a user that does not exist
+        raise ConfigError(f"{raw}: no such user's home: write the path out, or use ~/") from None
     return path if path.is_absolute() else base / path
 
 

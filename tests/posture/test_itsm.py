@@ -361,3 +361,12 @@ def test_the_other_path_settings_refuse_another_user_s_home_and_keep_relative_pa
     field, value = next(iter(kwargs.items()))
     relative = ("inventory/hosts.yml",) if isinstance(value, tuple) else "relative/file"
     assert getattr(cls(**{field: relative}), field) == relative
+
+
+def test_a_setup_answer_under_a_user_that_does_not_exist_is_a_config_error(tmp_path):
+    from src.posture.errors import ConfigError
+    from src.posture.setup.answers import _path
+
+    with pytest.raises(ConfigError, match="no such user's home"):
+        _path("~nosuchuser42/inventory.yml", tmp_path)
+    assert _path("inventory.yml", tmp_path) == tmp_path / "inventory.yml"

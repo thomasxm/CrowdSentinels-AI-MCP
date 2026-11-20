@@ -489,6 +489,24 @@ class TestDownloadHardening:
         with pytest.raises(DownloadError, match="refusing redirect"):
             download(f"http://127.0.0.1:{port}/x", tmp_path / "x.part", max_bytes=1000, timeout=10)
 
+    def test_a_ca_bundle_under_the_operator_s_home_is_found(self, tmp_path, monkeypatch):
+        """`~/bundle.pem` is the operator's home, as the config's path rule says (review of 6104254)."""
+        import ssl
+
+        from src.shared import download as dl
+
+        seen, real = [], ssl.create_default_context
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.setattr(dl.ssl, "create_default_context", lambda cafile=None: seen.append(cafile) or real())
+        dl._opener("~/bundle.pem")
+        assert seen == [str(tmp_path / "bundle.pem")]
+
+    def test_a_ca_bundle_under_a_user_that_does_not_exist_is_a_clean_error(self):
+        from src.shared.download import DownloadError, _opener
+
+        with pytest.raises(DownloadError, match="CA bundle"):
+            _opener("~nosuchuser42/bundle.pem")
+
     def test_missing_ca_bundle_is_a_clean_error(self, tmp_path):
         from src.shared.download import DownloadError, download
 
