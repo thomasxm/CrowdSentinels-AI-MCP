@@ -371,7 +371,8 @@ def _recorded_run(
     actor: str,
     extravars: dict[str, Any] | None = None,
     identity: str = "scan",
-    inputs: dict[str, bytes] | None = None,
+    inputs: dict[str, Any] | None = None,
+    timeouts: tuple[int, int] | None = None,  # (whole run, silence) for runs known to go quiet for long
 ) -> tuple[RunOutcome, str | None]:
     """One playbook run, bracketed by ledger entries; returns (outcome, warning).
 
@@ -408,8 +409,8 @@ def _recorded_run(
         playbook=playbook,
         hosts=names,
         sources=_absolute_sources(selection.config),
-        job_timeout=settings.job_timeout_seconds,
-        idle_timeout=settings.idle_timeout_seconds,
+        job_timeout=max(settings.job_timeout_seconds, timeouts[0]) if timeouts else settings.job_timeout_seconds,
+        idle_timeout=max(settings.idle_timeout_seconds, timeouts[1]) if timeouts else settings.idle_timeout_seconds,
         forks=segments.forks(settings.forks, hosts, zones),
         pins=_pins(hosts),
         extravars=extravars or {},

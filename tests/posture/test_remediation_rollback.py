@@ -83,7 +83,7 @@ def remediating(configured_home, monkeypatch):
     applied = {"install_dnf": _out(), "health_pre_tcp": _out(), "health_post_tcp": _out(),
                "installed": _out("openssl:x86_64 1:3.5.5-6.el9_8\n"), "needs_restarting": _out(rc=0)}  # fmt: skip
 
-    def fake_run(context, selection, playbook, batch, actor, extravars, identity, inputs=None):
+    def fake_run(context, selection, playbook, batch, actor, extravars, identity, inputs=None, timeouts=None):
         runs.append({"playbook": playbook, "extravars": extravars, "identity": identity})
         outputs = {"rocky9": check if playbook == "remediate_check.yml" else applied}
         run_id = f"20261114T15000{len(runs)}Z-0000abcd"

@@ -76,7 +76,7 @@ def rollout(configured_home, monkeypatch):
     unhealthy: set[str] = set()
     runs = []
 
-    def fake_run(context, selection, playbook, batch, actor, extravars, identity="scan", inputs=None):
+    def fake_run(context, selection, playbook, batch, actor, extravars, identity="scan", inputs=None, timeouts=None):
         runs.append({"playbook": playbook, "hosts": [h.name for h in batch], "identity": identity})
         if playbook == "collect_health.yml":
             results = tuple(HostResult(h.name, "failed" if h.name in unhealthy else "ok") for h in batch)

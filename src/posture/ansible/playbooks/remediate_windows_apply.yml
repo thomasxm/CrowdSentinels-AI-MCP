@@ -33,6 +33,9 @@
           }
           $elevated = ([Security.Principal.WindowsPrincipal]$identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
           if (-not $elevated) { throw 'posture: the patch identity has no elevated token (an administrator over PSRP is needed)' }
+          # a run stopped mid-copy leaves its folder behind: posture's own earlier ones are removed first
+          Get-ChildItem -LiteralPath ([IO.Path]::GetTempPath()) -Directory -Filter 'posture-update-*' -ErrorAction SilentlyContinue |
+              Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
           $work = Join-Path ([IO.Path]::GetTempPath()) ('posture-update-' + [guid]::NewGuid().ToString('N'))
           New-Item -ItemType Directory -Path $work | Out-Null
           $cv = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'

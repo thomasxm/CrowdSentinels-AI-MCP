@@ -337,8 +337,9 @@ def _batches(ctx: ServiceContext, plan: dict[str, Any], hosts: tuple[Host, ...],
         playbook, extravars, inputs = _batch_run([entries[n] for n in batch_names], current, plan["kind"], plan["plan_id"],
                                                  policy.snapshots, ctx, plan)  # fmt: skip
         identity = {"onboard": "onboard", "windows": "winpatch"}.get(plan["kind"], "patch")
+        timeouts = windows_apply.RUN_TIMEOUTS if plan["kind"] == "windows" else None
         outcome, warning = _recorded_run(
-            ctx, selection, playbook, batch, actor, extravars, identity=identity, inputs=inputs
+            ctx, selection, playbook, batch, actor, extravars, identity=identity, inputs=inputs, timeouts=timeouts
         )
         judge = {"config": _config_result, "onboard": _onboard_result, "windows": windows_apply.result}.get(
             plan["kind"], _host_result

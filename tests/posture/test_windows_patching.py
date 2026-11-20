@@ -244,3 +244,12 @@ def test_an_approver_sees_the_update_the_build_and_the_restart_policy():
     assert "package versions" not in summary
     never = _show_table({**data, "plan": {**plan, "policy": {"reboot": False}}})
     assert "never restarts (restart it yourself)" in never and FILE in never
+
+
+def test_a_windows_apply_runs_with_its_own_long_limits(monkeypatch):
+    from src.posture.remediation import apply, windows_apply
+
+    assert windows_apply.RUN_TIMEOUTS[1] > windows_apply.APPLY_TIMEOUT, "silence outlasts one step's own timeout"
+    assert windows_apply.RUN_TIMEOUTS[0] >= 3 * windows_apply.APPLY_TIMEOUT, "copy, install and restart fit in one run"
+    source = __import__("inspect").getsource(apply._batches)
+    assert 'windows_apply.RUN_TIMEOUTS if plan["kind"] == "windows" else None' in source

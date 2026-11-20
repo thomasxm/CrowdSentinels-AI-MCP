@@ -129,7 +129,7 @@ def approved(configured_home, monkeypatch):
             "installed": _out("openssl:x86_64 1:3.5.8-2.el9_8\nkernel-core:x86_64 0:5.14.0-570.el9\n")}}  # fmt: skip
     outputs, runs = dict(good), []
 
-    def fake_run(context, selection, playbook, batch, actor, extravars, identity, inputs=None):
+    def fake_run(context, selection, playbook, batch, actor, extravars, identity, inputs=None, timeouts=None):
         runs.append(
             {"playbook": playbook, "hosts": [h.name for h in batch], "extravars": extravars, "identity": identity}
         )

@@ -115,7 +115,7 @@ class TestRunsAndPlans:
 
         hosts = []
 
-        def fake_run(context, selection, playbook, chosen, actor, extravars, identity="scan", inputs=None):
+        def fake_run(context, selection, playbook, chosen, actor, extravars, identity="scan", inputs=None, timeouts=None):
             assert (playbook, identity) == ("onboard_check.yml", "onboard")
             assert extravars == {
                 "posture_onboarding_scan_user": "posture-scan",

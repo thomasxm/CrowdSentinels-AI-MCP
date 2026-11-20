@@ -17,6 +17,8 @@ from src.posture.service import PostureError, ServiceContext
 
 PLAYBOOK = "remediate_windows_apply.yml"
 APPLY_TIMEOUT = 3600  # a cumulative update installs in tens of minutes; a restart waits as long
+# a copy of hundreds of MB, then DISM, report nothing for a long time: the run's own limits
+RUN_TIMEOUTS = (4 * 3600, APPLY_TIMEOUT + 600)  # (whole run, silence)
 
 
 def batch(ctx: ServiceContext, plan: dict[str, Any], entries: list[dict[str, Any]]) -> tuple[str, dict, dict]:
