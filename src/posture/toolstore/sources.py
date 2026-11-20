@@ -9,9 +9,9 @@ from __future__ import annotations
 
 import hashlib
 import os
-import stat
 from pathlib import Path
 
+from src.posture.regular import SAFE_READ, fdopen_regular
 from src.shared.download import CHUNK, Downloaded, DownloadError, download
 
 
@@ -46,13 +46,14 @@ def fetch(source: str, destination: Path, *, max_bytes: int, timeout: int, ca_bu
 
 def _copy(source: Path, destination: Path, max_bytes: int) -> Downloaded:
     try:
-        fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)  # a FIFO never blocks it
+        fd = os.open(source, SAFE_READ)  # a FIFO never blocks it
     except OSError as exc:
         raise DownloadError(f"{source}: not in the local mirror ({exc.strerror})") from None
     digest, size = hashlib.sha256(), 0
-    with os.fdopen(fd, "rb") as handle:
-        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
-            raise DownloadError(f"{source}: not a regular file")
+    opened = fdopen_regular(fd)
+    if opened is None:
+        raise DownloadError(f"{source}: not a regular file")
+    with opened[0] as handle:
         out = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         with os.fdopen(out, "wb") as target:
             for block in iter(lambda: handle.read(CHUNK), b""):

@@ -19,7 +19,6 @@ from __future__ import annotations
 import hashlib
 import os
 import re
-import stat
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
@@ -29,6 +28,7 @@ from src.posture.config.loader import load_posture_config
 from src.posture.findings.store import ACTIVE_STATES, Filters
 from src.posture.home import ensure_private_dir
 from src.posture.inventory.models import Host
+from src.posture.regular import SAFE_READ, fdopen_regular
 from src.posture.remediation import plans
 from src.posture.remediation.planner import Criteria, _wanted_fingerprint, require_policy
 from src.posture.service import ServiceContext, _recorded_run, _sha256, findings_query, read_limited
@@ -103,13 +103,16 @@ def update_file(ctx: ServiceContext, kb: str) -> tuple[dict[str, Any] | None, st
 def _checked_file(path: Path) -> dict[str, Any] | None:
     match = UPDATE_FILE.fullmatch(path.name)
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        fd = os.open(path, SAFE_READ)
     except OSError:
         return None
     sha1, sha256, size = hashlib.sha1(usedforsecurity=False), hashlib.sha256(), 0
-    with os.fdopen(fd, "rb") as handle:
-        info = os.fstat(handle.fileno())
-        if not match or not stat.S_ISREG(info.st_mode) or info.st_size > MAX_UPDATE_BYTES:
+    opened = fdopen_regular(fd)
+    if opened is None:
+        return None
+    handle, info = opened
+    with handle:
+        if not match or info.st_size > MAX_UPDATE_BYTES:
             return None
         for block in iter(lambda: handle.read(1 << 20), b""):
             sha1.update(block)
