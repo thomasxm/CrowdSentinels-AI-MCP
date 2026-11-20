@@ -547,7 +547,9 @@ def listening(host_id: str, tables: list[tuple[str, str, str, list[str] | None]]
     return found
 
 
-MAX_SSHD_LINES = 20_000  # every config line sshd reads, includes counted each time they are read
+MAX_SSHD_WORK = 20_000  # lines, include patterns and included files, each counted every time it is read
+MAX_INCLUDE_PATTERNS = 256  # distinct include patterns (a real configuration has one or two)
+MAX_INCLUDE_DEPTH = 16  # as sshd's own limit (servconf.c SERVCONF_MAX_DEPTH)
 
 
 def _directive(line: str) -> tuple[str, str] | None:
@@ -573,14 +575,43 @@ def sshd_settings(
     values: dict[str, str] = {}
     matched: dict[str, list[str]] = {}
     gaps: list[str] = []
-    budget = [MAX_SSHD_LINES]  # includes that include each other fan out: what is read is bounded
+    # what is read is bounded: every line, include pattern and included file costs one unit, so
+    # includes naming each other (or one line naming thousands of patterns) cannot stall a scan
+    budget = [MAX_SSHD_WORK]
+    hits_of: dict[str, list[str]] = {}
+
+    def gap(message: str) -> None:
+        if message not in gaps:
+            gaps.append(message)
+
+    def spend() -> bool:
+        budget[0] -= 1
+        if budget[0] < 0:
+            gap(
+                f"sshd's configuration and includes hold more than {MAX_SSHD_WORK} lines, patterns and files: "
+                "the rest was not read"
+            )
+            return False
+        return True
+
+    def included(pattern: str) -> list[str] | None:
+        """The listed files `pattern` names, or None when posture did not read them all."""
+        pattern = posixpath.normpath(pattern if pattern.startswith("/") else "/etc/ssh/" + pattern)
+        if pattern not in hits_of:
+            if len(hits_of) >= MAX_INCLUDE_PATTERNS:
+                gap(f"sshd includes more than {MAX_INCLUDE_PATTERNS} patterns: the rest was not read")
+                return None
+            hits_of[pattern] = sorted(p for p in by_path if fnmatch.fnmatchcase(p, pattern))
+        hits = hits_of[pattern]
+        # the collector lists /etc/ssh/sshd_config.d itself (one level): there, no file is no drop-in;
+        # anywhere else (a subfolder, `..`, another directory) it is a file posture did not read
+        if not hits and posixpath.dirname(pattern) != "/etc/ssh/sshd_config.d":
+            gap(f"sshd includes {_text(pattern, 80)}, which posture did not read")
+        return hits
 
     def read(lines: list[str], depth: int, in_match: bool) -> None:
         for line in lines:
-            budget[0] -= 1
-            if budget[0] < 0:
-                if budget[0] == -1:
-                    gaps.append(f"sshd's includes hold more than {MAX_SSHD_LINES} lines: the rest was not read")
+            if not spend():
                 return
             parsed = _directive(line)
             if parsed is None:
@@ -589,15 +620,18 @@ def sshd_settings(
             if key == "match":
                 in_match = True
                 continue
-            if key == "include" and depth < 8:
+            if key == "include":
+                if depth >= MAX_INCLUDE_DEPTH:
+                    gap(f"sshd includes nest deeper than {MAX_INCLUDE_DEPTH}: the deeper files were not read")
+                    continue
                 for pattern in re.split(r"\s+", re.sub(r"^\s*include\s*=?\s*", "", line, flags=re.I).strip()):
-                    pattern = pattern if pattern.startswith("/") else "/etc/ssh/" + pattern
-                    hits = sorted(p for p in by_path if fnmatch.fnmatchcase(p, pattern))
-                    if not hits and not pattern.startswith("/etc/ssh/sshd_config.d/"):
-                        gaps.append(f"sshd includes {_text(pattern, 80)}, which posture did not read")
-                    for path in hits:
+                    if not spend():
+                        return
+                    for path in included(pattern) or []:
+                        if not spend():
+                            return
                         if by_path[path] is None:
-                            gaps.append(f"{_text(path, 80)} is not readable")
+                            gap(f"{_text(path, 80)} is not readable")
                         else:
                             read(by_path[path] or [], depth + 1, in_match)
                 continue
@@ -613,7 +647,7 @@ def sshd_settings(
 def sshd(host_id: str, listed: list[tuple[str, str, str, list[str] | None]]) -> list[dict[str, Any]]:
     if not any(path == "/etc/ssh/sshd_config" and lines is not None for path, _u, _m, lines in listed):
         return []
-    values, matched, _gaps = sshd_settings(listed)
+    values, matched, gaps = sshd_settings(listed)
     checks = (("permitrootlogin", "yes", "triage.sshd_root_login", "medium", "sshd lets root log in with a password"),
               ("passwordauthentication", "yes", "triage.sshd_password_auth", "low", "sshd accepts password logins"),
               ("permitemptypasswords", "yes", "triage.sshd_empty_passwords", "high", "sshd accepts empty passwords"))  # fmt: skip
@@ -624,7 +658,8 @@ def sshd(host_id: str, listed: list[tuple[str, str, str, list[str] | None]]) -> 
         found.append(_finding(host_id, _rule("triage.sshd_user_ca", "info", f"sshd trusts user certificates signed by "
                                              f"the CA keys in {_text(ca, 100)}", TRIAGE), "sshd", ca))  # fmt: skip
     for key, bad, rule, severity, title in checks:
-        if values.get(key, defaults[key]) == bad:
+        # a read with gaps (the family is partial) may have missed the setting: no default stands in
+        if values.get(key, None if gaps else defaults[key]) == bad:
             found.append(_finding(host_id, _rule(rule, severity, title, HARDENING), "sshd", bad))
         elif bad in matched.get(key, []):
             found.append(_finding(host_id, _rule(rule, severity, f"{title} for some connections (a Match block)",

@@ -468,3 +468,51 @@ def test_includes_that_include_each_other_are_read_within_a_bound():
 def test_a_keyword_with_digits_is_read():
     values, _, _ = triage.sshd_settings([("/etc/ssh/sshd_config", "0", "644", ["X11Forwarding yes"])])
     assert values == {"x11forwarding": "yes"}
+
+
+# ── review of 595ce1e: the work is bounded, unread includes are gaps, no default on a partial read ──
+def test_one_include_line_naming_thousands_of_patterns_is_bounded():
+    import time
+
+    main = ["Include " + " ".join(["sshd_config.d/y.conf"] * 20_000)]
+    many = ["Include " + " ".join(f"n{n}" for n in range(2_000))]
+    listed = [("/etc/ssh/sshd_config", "0", "644", main), ("/etc/ssh/sshd_config.d/y.conf", "0", "644", many)]
+    started = time.monotonic()
+    _, _, gaps = triage.sshd_settings(listed)
+    assert time.monotonic() - started < 5 and any("more than" in g for g in gaps)
+    assert len(gaps) <= triage.MAX_INCLUDE_PATTERNS + 3  # one per distinct unread pattern, then the cut
+
+
+@pytest.mark.parametrize(("lines", "gaps"), [(20_000, 0), (20_001, 1), (25_000, 1)])
+def test_the_budget_edge_and_exactly_one_message(lines, gaps):
+    listed = [("/etc/ssh/sshd_config", "0", "644", ["# comment"] * (lines - 1) + ["PermitRootLogin yes"])]
+    values, _, found = triage.sshd_settings(listed)
+    assert len(found) == gaps and (values == {"permitrootlogin": "yes"}) == (gaps == 0)
+
+
+def _chain(depth: int) -> list[tuple[str, str, str, list[str] | None]]:
+    files = [("/etc/ssh/sshd_config", "0", "644", ["Include /etc/ssh/c1.conf"])]
+    files += [(f"/etc/ssh/c{n}.conf", "0", "644", [f"Include /etc/ssh/c{n + 1}.conf"]) for n in range(1, depth)]
+    return [*files, (f"/etc/ssh/c{depth}.conf", "0", "644", ["PermitRootLogin yes"])]
+
+
+def test_includes_as_deep_as_sshd_allows_are_read_and_deeper_ones_are_a_gap():
+    values, _, gaps = triage.sshd_settings(_chain(16))
+    assert values == {"permitrootlogin": "yes"} and gaps == []
+    values, _, gaps = triage.sshd_settings(_chain(17))
+    assert values == {} and any("nest deeper" in g for g in gaps)
+
+
+@pytest.mark.parametrize("include", ["/etc/ssh/sshd_config.d/../x.conf", "sshd_config.d/sub/*.conf", "/opt/x/*.conf"])
+def test_an_include_posture_did_not_collect_is_a_gap_and_no_default_stands_in(include):
+    """Without the gap, `PermitRootLogin yes` in the unread file was missed with the family complete
+    (an earlier root-login finding retired), and the password-login default made a false finding."""
+    listed = [("/etc/ssh/sshd_config", "0", "644", [f"Include {include}"])]
+    assert any("did not read" in g for g in triage.sshd_gaps(listed))
+    assert triage.sshd("h", listed) == []
+
+
+def test_an_empty_drop_in_folder_is_no_gap():
+    listed = [("/etc/ssh/sshd_config", "0", "644", ["Include /etc/ssh/sshd_config.d/*.conf"])]
+    assert triage.sshd_gaps(listed) == []
+    assert [f["rule"]["id"] for f in triage.sshd("h", listed)] == ["triage.sshd_password_auth"]  # the default
