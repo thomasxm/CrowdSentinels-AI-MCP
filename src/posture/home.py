@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 ENV_HOME = "CROWDSENTINEL_POSTURE_HOME"
-# Several teams on one controller (plan §14): each team's home is <posture home>/tenants/<name>,
+# Several teams on one controller: each team's home is <posture home>/tenants/<name>,
 # with its own scope, inventory, keys, approvals, ledger, findings and webhooks.
 ENV_TENANT = "CROWDSENTINEL_POSTURE_TENANT"
 TENANTS_DIR = "tenants"

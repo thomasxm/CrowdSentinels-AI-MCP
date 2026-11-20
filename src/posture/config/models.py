@@ -228,9 +228,7 @@ class SemaphoreConfig(_Strict):
     @field_validator("ca_cert", "token_file", "repository_path")
     @classmethod
     def _absolute(cls, value: str | None) -> str | None:
-        if value is not None and not (value.startswith("/") or value.startswith("~")):
-            raise ValueError("must be an absolute path (or start with ~)")
-        return value
+        return _absolute_path(value)
 
 
 class ExecutorConfig(_Strict):
@@ -294,6 +292,14 @@ class RingPolicy(_Strict):
     soak_hours: int = Field(default=0, ge=0, le=24 * 30)
 
 
+def _absolute_path(value: str | None) -> str | None:
+    """A secret or CA file is named by an absolute path (or ~): a relative one would be read from
+    wherever posture happens to be started."""
+    if value is not None and not (value.startswith("/") or value.startswith("~")):
+        raise ValueError("must be an absolute path (or start with ~)")
+    return value
+
+
 class ItsmConfig(_Strict):
     """The organisation's ITSM tool, which approves remediation plans through change tickets
     (src/posture/remediation/itsm.py): its base URL, a bearer token in a private file, and the
@@ -304,6 +310,11 @@ class ItsmConfig(_Strict):
     secret_file: str
     ca_cert: str | None = None
     timeout_seconds: int = Field(default=20, ge=1, le=120)
+
+    @field_validator("token_file", "secret_file", "ca_cert")
+    @classmethod
+    def _absolute(cls, value: str | None) -> str | None:
+        return _absolute_path(value)
 
 
 _POSIX_USER = r"^[a-z_][a-z0-9_.-]{0,31}$"
@@ -337,7 +348,7 @@ class OnboardingConfig(_Strict):
 
 
 class SnapshotPolicy(_Strict):
-    """Snapshots before patching (plan §7.7, §10.3): hosts whose posture_criticality is listed get an
+    """Snapshots before patching: hosts whose posture_criticality is listed get an
     LVM snapshot of `mount`'s logical volume before any package changes; if it cannot be taken the
     host is not patched. A listed host without a snapshot method is refused. Restore is a person's
     step (`lvconvert --merge`, then a reboot); the result names each snapshot."""
@@ -1009,6 +1020,11 @@ class WebhookConfig(_Strict):
     timeout_seconds: int = Field(default=10, ge=1, le=60)
     # an explicit egress proxy (http or https URL); the environment's http(s)_proxy is never used
     proxy: Annotated[str, AfterValidator(_proxy_url)] | None = None
+
+    @field_validator("secret_file", "ca_cert")
+    @classmethod
+    def _absolute(cls, value: str | None) -> str | None:
+        return _absolute_path(value)
 
 
 def _unique_webhooks(value: tuple[WebhookConfig, ...]) -> tuple[WebhookConfig, ...]:

@@ -1,4 +1,4 @@
-"""The posture activity index (plan §15.3): one Elasticsearch document per finished run or network
+"""The posture activity index: one Elasticsearch document per finished run or network
 scan, built from the ledger, so incident responders can tell posture's own work from an
 attacker's.
 
@@ -9,7 +9,8 @@ Each document says:
 - from which controller (`observer.hostname`, `observer.ip`);
 - the playbook, identity and outcome.
 
-The IR server's `posture_activity` tool asks whether posture was on a host at a given time.
+The IR server's `posture_activity_check` tool (CLI: `crowdsentinel handoff activity`) asks whether
+posture was on a host at a given time.
 
 Documents go to `<prefix>-activity-<tenant>`, a data stream: append-only, so a window is sent
 once, when it finishes. A cursor in the ledger (`<state>/activity-sync.json`) makes each sync send

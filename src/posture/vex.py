@@ -1,4 +1,4 @@
-"""VEX documents (plan §7.8): a vendor's or the organisation's statement that a vulnerability does
+"""VEX documents: a vendor's or the organisation's statement that a vulnerability does
 not affect a product. Read: OpenVEX, CycloneDX VEX and CSAF VEX (JSON).
 
 Each `not_affected` statement whose product is a package URL (purl) becomes a rule of one

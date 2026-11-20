@@ -1,4 +1,4 @@
-"""Several teams on one controller: each in its own home, <home>/tenants/<name> (plan §14)."""
+"""Several teams on one controller: each in its own home, <home>/tenants/<name>."""
 
 from __future__ import annotations
 

@@ -1,6 +1,7 @@
-"""`crowdsentinel handoff candidates | export | import-report`: the IR side of the IR <-> posture
-bridge (src/storage/posture_bridge.py). MCP: posture_handoff_candidates, export_posture_handoff,
-import_posture_report."""
+"""`crowdsentinel handoff candidates | export | import-report | activity | context`: the IR side of
+the IR <-> posture bridge (src/storage/posture_bridge.py, src/storage/posture_activity.py). MCP:
+posture_handoff_candidates, export_posture_handoff, import_posture_report, posture_activity_check,
+posture_context (tests/test_ir_posture_parity.py)."""
 
 from __future__ import annotations
 
@@ -15,7 +16,7 @@ from typing import Any
 
 def register(subparsers: Any) -> None:
     parser = subparsers.add_parser("handoff", help="Ask the posture toolset about hosts in an investigation")
-    sub = parser.add_subparsers(dest="handoff_command", metavar="{candidates,export,import-report}")
+    sub = parser.add_subparsers(dest="handoff_command", metavar="{candidates,export,import-report,activity,context}")
     candidates = sub.add_parser("candidates", help="The investigation's hostname IoCs (hosts you might hand over)")
     candidates.add_argument("--investigation", default=None)
     candidates.set_defaults(func=_cmd_candidates)
@@ -30,6 +31,15 @@ def register(subparsers: Any) -> None:
     report = sub.add_parser("import-report", help="Read posture's handoff report into its investigation")
     report.add_argument("file", type=Path)
     report.set_defaults(func=_cmd_import)
+    activity = sub.add_parser("activity", help="Was the posture toolset working on a host at a time (its runs and "
+                                               "network scans there)?")  # fmt: skip
+    activity.add_argument("--host", required=True, help="a host name, FQDN or address")
+    activity.add_argument("--start", required=True, help="ISO 8601, for example 2026-11-17T20:12:30Z")
+    activity.add_argument("--end", default=None, help="ISO 8601 (default: the start)")
+    activity.set_defaults(func=_cmd_activity)
+    context = sub.add_parser("context", help="What posture's findings say about a host (context, not evidence)")
+    context.add_argument("--host", required=True, help="a host name or FQDN")
+    context.set_defaults(func=_cmd_context)
     parser.set_defaults(func=lambda _a: (parser.print_help(), 0)[1])
 
 
@@ -84,3 +94,22 @@ def _cmd_import(args: argparse.Namespace) -> int:
     except (BridgeError, OSError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
+
+
+def _search_client() -> Any:
+    """The IR CLI's Elasticsearch client (the same settings as `crowdsentinel hunt`)."""
+    from src.cli.main import _create_client
+
+    return _create_client()
+
+
+def _cmd_activity(args: argparse.Namespace) -> int:
+    from src.storage import posture_activity
+
+    return _emit(posture_activity.activity(args.host, args.start, args.end, _search_client()))
+
+
+def _cmd_context(args: argparse.Namespace) -> int:
+    from src.storage import posture_activity
+
+    return _emit(posture_activity.context(args.host, _search_client()))

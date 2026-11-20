@@ -783,7 +783,7 @@ def _store_sync(ctx: ServiceContext, actor: str, *, full: bool = False) -> dict[
             result = sync_findings(ctx.home, store, config.tenant, ctx.now(), full=full, enrich=enrich)
         from src.posture.store.activity import sync_activity
 
-        try:  # posture's own runs, for IR to tell them from an attacker's (plan §15.3)
+        try:  # posture's own runs, for IR to tell them from an attacker's
             result = {**result, "activity": sync_activity(ctx.home, store, config.tenant)}
         except (PostureError, OSError) as exc:
             result = {**result, "activity": {"status": "failed", "errors": [str(exc)[:200]]}}

@@ -1,4 +1,4 @@
-"""Kibana saved objects for posture's indices (plan §13.7): `posture kibana objects`, to import in
+"""Kibana saved objects for posture's indices: `posture kibana objects`, to import in
 Kibana (Stack Management > Saved Objects > Import, or POST /api/saved_objects/_import). Optional:
 nothing in posture needs Kibana.
 

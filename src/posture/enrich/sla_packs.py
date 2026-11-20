@@ -1,4 +1,4 @@
-"""SLA policy packs besides BOD 26-04 (plan §9.3): data in posture.yaml, not code.
+"""SLA policy packs besides BOD 26-04: data in posture.yaml, not code.
 
 - `pci-dss-4` (PCI DSS v4.0.1, Requirement 6.3.3): patches for *critical* vulnerabilities,
   "identified according to the risk ranking process at Requirement 6.3.1", are installed within

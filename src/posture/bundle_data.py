@@ -1,4 +1,4 @@
-"""Vulnerability data in an offline bundle (plan §17.9, P9): the scanners' databases (Trivy,
+"""Vulnerability data in an offline bundle: the scanners' databases (Trivy,
 Grype) and the prioritisation feeds, fetched on the connected host exactly as
 `posture data refresh` fetches them, and imported on the offline controller by setup's data step
 with the refresh's own refusals: nothing dated in the future, older than what is installed (a

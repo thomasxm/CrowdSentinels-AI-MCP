@@ -1,4 +1,4 @@
-"""Exceptions in the findings store (plan §7.8, §8.3): the rules of the approved exceptions in
+"""Exceptions in the findings store: the rules of the approved exceptions in
 force, and the finding states they set.
 
 A rule names a fingerprint, or an issue (on one host, or on every host) optionally narrowed to

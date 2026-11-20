@@ -1,4 +1,4 @@
-"""Exceptions (plan §7.8): risk acceptance, VEX `not_affected` and false positives.
+"""Exceptions: risk acceptance, VEX `not_affected` and false positives.
 
 An exception says that certain findings are accepted (or do not apply) until a date:
 - why (`justification`), who owns the risk (`owner`), what compensates (`compensating`);

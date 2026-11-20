@@ -1,5 +1,5 @@
-"""Guidance for Active Directory findings imported from PingCastle, Locksmith and BloodHound (plan
-§10.7: finding -> recommended change, from the tool's own text, Locksmith's technique, BloodHound's
+"""Guidance for Active Directory findings imported from PingCastle, Locksmith and BloodHound
+(finding -> recommended change, from the tool's own text, Locksmith's technique, BloodHound's
 path). Guidance only, like posture's own AD guidance (src/posture/remediation/ad_guidance.py): posture
 never writes to the directory.
 

@@ -1,4 +1,4 @@
-"""The IR side of posture's activity index (plan §15.3, §15.4), behind CROWDSENTINEL_POSTURE_BRIDGE=1.
+"""The IR side of posture's activity index, behind CROWDSENTINEL_POSTURE_BRIDGE=1.
 
 - `windows(host, start, end)`: posture's runs and network scans on a host in a time range, from
   `<prefix>-activity-*`, which posture writes. So a hunt does not chase posture's own scanners.
@@ -70,6 +70,20 @@ def windows(host: str, start: str, end: str | None = None, client: Any = None) -
     reply = client.search_documents(f"{_prefix()}-activity-*", body, raw=True)
     hits = ((reply or {}).get("hits") or {}).get("hits") or []
     return [_summary(h.get("_source") or {}) for h in hits]
+
+
+def activity(host: str, start: str, end: str | None = None, client: Any = None) -> dict[str, Any]:
+    """posture_activity_check and `crowdsentinel handoff activity`: {host, windows}, or {error} for
+    input that cannot be searched (an empty answer would read as "posture was not there")."""
+    client = client or _client
+    if client is None:
+        return {"error": f"posture activity is off (set {ENV_FLAG}=1 on the IR server)"}
+    if not _names(host):
+        return {"error": "host: give a host name or address"}
+    for label, value in (("start", start), ("end", end)):
+        if value is not None and _time(value) is None:
+            return {"error": f"{label}: not an ISO 8601 time (for example 2026-11-17T20:12:30Z)"}
+    return {"host": host, "windows": windows(host, start, end, client)}
 
 
 def _summary(source: dict[str, Any]) -> dict[str, Any]:

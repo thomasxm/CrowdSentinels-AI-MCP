@@ -1,4 +1,4 @@
-"""Target onboarding (plan §17.10): plan as the organisation's admin account, approve, apply the exact
+"""Target onboarding: plan as the organisation's admin account, approve, apply the exact
 script (src/posture/onboarding.py, onboard_check.yml, onboard_apply.yml)."""
 
 from __future__ import annotations

@@ -228,6 +228,9 @@ def group_vars(request: Any, known_hosts_text: str) -> dict[str, Any]:
 
 def run_playbook(request: Any, home: Any, settings: Any, hosts: dict[str, Any]) -> Any:
     """Run `request` on Semaphore; the same RunOutcome the in-process runner returns."""
+    from src.posture.executors.runner import _validate
+
+    _validate(request)  # the in-process runner's rules: run id, identity <-> playbook, one pin per host
     if request.playbook not in SUPPORTED or request.inputs:
         raise SemaphoreError(f"{request.playbook} needs files to or from the controller: it runs in-process")
     api, project = client(settings), settings.project_id

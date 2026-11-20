@@ -1,4 +1,4 @@
-"""The `upstreams` setup step (plan §5.1, §17): the upstream MCP servers the answers name
+"""The `upstreams` setup step: the upstream MCP servers the answers name
 (`posture.upstreams`: name, preset, allowed tools) are in posture.yaml (the config step writes them),
 each has its private working directory `<home>/upstreams/<name>/artefacts`, and its preset's tool is
 in posture's tool store (the tool_store step installs bundled tools; a preset whose tool was left out

@@ -281,3 +281,15 @@ class TestReviewOf6739f48:
         with pytest.raises(ValidationError, match="credentials"):
             PostureConfig.model_validate({"webhooks": [{"name": "a", "url": "https://h.example", "events": ["test"],
                                                         "proxy": "http://u:p@proxy.example:3128"}]})  # fmt: skip
+
+
+@pytest.mark.parametrize("field", ["secret_file", "ca_cert"])
+def test_webhook_secret_and_ca_files_are_absolute_paths(field):
+    from pydantic import ValidationError
+
+    from src.posture.config.models import WebhookConfig
+
+    fields = {"name": "soc", "url": "https://soc.example.org/hook", "events": ["test"]}
+    WebhookConfig(**{**fields, field: "/etc/posture/x"})
+    with pytest.raises(ValidationError, match="absolute path"):
+        WebhookConfig(**{**fields, field: "relative/file"})

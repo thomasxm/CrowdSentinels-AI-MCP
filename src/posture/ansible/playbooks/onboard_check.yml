@@ -1,5 +1,5 @@
 ---
-# Target onboarding, read-only check (plan §17.10), as the organisation's own admin account
+# Target onboarding, read-only check, as the organisation's own admin account
 # (posture_onboard_user, sudo -n): what the host has now, so the plan shows what will change.
 # The script below is fixed; the account names are passed as arguments, never pasted into it.
 - name: Posture onboarding check (read-only)

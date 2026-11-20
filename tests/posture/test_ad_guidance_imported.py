@@ -1,4 +1,4 @@
-"""Guidance for AD findings imported from PingCastle, Locksmith and BloodHound (plan §10.7)."""
+"""Guidance for AD findings imported from PingCastle, Locksmith and BloodHound."""
 
 from __future__ import annotations
 

@@ -1,4 +1,4 @@
-"""The IR side of the IR <-> posture bridge (plan §15): hand an investigation's hosts to posture
+"""The IR side of the IR <-> posture bridge: hand an investigation's hosts to posture
 (src/shared/handoff_schema.py), and read posture's answer back into the investigation.
 
 The analyst names the hosts posture should examine (the organisation's own: the investigation's

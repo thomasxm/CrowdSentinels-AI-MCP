@@ -1,4 +1,4 @@
-"""The `triage` layer of `posture scan` (plan §14, exercise mode): in seconds per host, read-only,
+"""The `triage` layer of `posture scan` (exercise mode): in seconds per host, read-only,
 what an attacker changes first. Run it first in an exercise (`posture scan all --layer triage
 --layer integrity`), then the full layers.
 

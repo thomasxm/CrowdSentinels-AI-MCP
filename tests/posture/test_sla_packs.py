@@ -1,4 +1,4 @@
-"""SLA policy packs (plan §9.3): PCI DSS v4.0.1 Req. 6.3.3 and the organisation's own mapping."""
+"""SLA policy packs: PCI DSS v4.0.1 Req. 6.3.3 and the organisation's own mapping."""
 
 from __future__ import annotations
 

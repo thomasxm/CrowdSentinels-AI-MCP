@@ -1,6 +1,6 @@
 """IR tools over posture's indices (src/storage/posture_activity.py), registered only with
 CROWDSENTINEL_POSTURE_BRIDGE=1: was posture working on a host at a time, and what posture's
-findings say about a host (context, not evidence)."""
+findings say about a host (context, not evidence). CLI: `crowdsentinel handoff activity | context`."""
 
 from typing import Any
 
@@ -20,7 +20,7 @@ class PostureContextTools:
             between `start` and `end` (ISO 8601; end defaults to start)? Returns posture's runs and network scans
             there: playbook, identity, controller and its addresses, outcome. Events inside one are
             likely posture's own activity, not an attacker's. Hunts mark such hits by themselves."""
-            return {"host": host, "windows": posture_activity.windows(host, start, end, self.search_client)}
+            return posture_activity.activity(host, start, end, self.search_client)
 
         @mcp.tool()
         def posture_context(host: str) -> dict[str, Any]:

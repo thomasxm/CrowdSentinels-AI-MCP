@@ -1,4 +1,4 @@
-"""The execution-environment image in an offline bundle (plan §17.9, P9). Playbooks run in this
+"""The execution-environment image in an offline bundle. Playbooks run in this
 image when the controller has a container runtime; setup builds it from a base image pinned by
 digest, which needs a registry and a package index the offline controller does not have.
 

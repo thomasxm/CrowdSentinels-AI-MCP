@@ -1,4 +1,4 @@
-"""Exceptions and VEX (plan §7.8, §8.3): requested, approved by a person, in force until they end,
+"""Exceptions and VEX: requested, approved by a person, in force until they end,
 then the findings reopen."""
 
 from __future__ import annotations

@@ -1,4 +1,4 @@
-"""Read-only fleet views (plan §11): what posture knows, asked four ways.
+"""Read-only fleet views: what posture knows, asked four ways.
 
 - `scanners`: the catalogue. For each layer and platform, which scanner posture uses, how it gets
   it (bundled and hash-pinned, the organisation's own copy, or on the controller), and its

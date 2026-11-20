@@ -238,7 +238,7 @@ crowdsentinel posture executor status        # ready? (read-only; MCP: posture_e
 - Results come back as one JSON event per output line, so what a host prints cannot pose as a
   result.
 - Semaphore runs the playbooks that need no file to or from the controller: the POSIX and FreeBSD
-  access checks, and the systemd, integrity, health and FreeBSD OS collectors. Everything else
+  access checks, and the systemd, integrity, health, triage and FreeBSD OS collectors. Everything else
   (Windows, package lists, OpenSCAP, the kernel config, Lynis, BloodHound, remediation) runs in
   posture's own process. The ledger's `run_started` entry names the executor of every run.
 
@@ -596,6 +596,11 @@ server:
 - `posture_activity_check` answers "was posture on this host at this time?";
 - `posture_context` gives what posture's findings say about a host, labelled as context, not
   evidence.
+
+The same two questions from the command line (JSON out, the IR CLI's Elasticsearch settings):
+`crowdsentinel handoff activity --host <name> --start <ISO 8601> [--end <ISO 8601>]` and
+`crowdsentinel handoff context --host <name>`. A time that cannot be read is an error, not an empty
+answer.
 
 IR reads posture's indices with the reader role and never imports posture's code.
 

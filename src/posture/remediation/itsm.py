@@ -1,4 +1,4 @@
-"""Change-ticket approvals (remediation.approval_backend: itsm_webhook; plan §10.2).
+"""Change-ticket approvals (remediation.approval_backend: itsm_webhook).
 
 The organisation's ITSM tool approves remediation plans, not a person at posture's terminal.
 Posture speaks a small generic contract, which an adapter for any product (ServiceNow, Jira

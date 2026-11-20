@@ -1,4 +1,4 @@
-"""Signed offline bundles (plan §17.9, P9): everything posture installs, for a controller with no
+"""Signed offline bundles: everything posture installs, for a controller with no
 internet, built on a connected host from a checkout, signed with the organisation's SSH key, and
 checked before anything in it is used.
 

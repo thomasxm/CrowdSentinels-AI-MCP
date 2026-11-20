@@ -1,5 +1,5 @@
 ---
-# Target onboarding apply (plan §17.10) for one batch of an approved `onboard` plan, as the
+# Target onboarding apply for one batch of an approved `onboard` plan, as the
 # organisation's own admin account (posture_onboard_user, sudo -n). The script is the one in the
 # approved plan: posture writes it into the run's inputs and `copy: src:` transfers it verbatim
 # (never templated); its sha256 is checked on the host before it runs, as root, from a private

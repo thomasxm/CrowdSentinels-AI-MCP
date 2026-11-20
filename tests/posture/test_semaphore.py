@@ -12,6 +12,7 @@ import shlex
 import subprocess
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -130,7 +131,7 @@ KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEQoBVbqCJ1nW6Kp0zIjxZp4n1oZx3wqf1QJ0
 
 
 def _request(**extra) -> RunRequest:
-    fields = {"run_id": "r1", "playbook": "collect_integrity.yml", "hosts": ("h1", "h2"), "sources": (),
+    fields = {"run_id": "20261116T000001Z-0000abcd", "playbook": "collect_integrity.yml", "hosts": ("h1", "h2"), "sources": (),
               "job_timeout": 30, "idle_timeout": 30,
               "pins": {"h1": {"target": "192.0.2.1", "connection": "ssh"}, "h2": {"target": "192.0.2.2", "connection": "ssh"}},
               "extravars": {"posture_collect_x": 1, "ansible_ssh_args": "-o ProxyCommand=evil",
@@ -224,6 +225,23 @@ class TestRun:
         with pytest.raises(SemaphoreError):
             semaphore.run_playbook(request, _home(tmp_path, keys), fake.settings, _hosts())
         assert not any(m == "POST" and p.endswith("/tasks") for m, p, _ in fake.calls)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"run_id": "bad id"},
+        {"identity": "patch"},  # the patch identity runs remediate_* playbooks only
+        {"identity": "nobody"},
+        {"pins": {}},
+        {"hosts": ()},
+    ],
+)
+def test_the_in_process_runner_s_rules_hold_before_semaphore_is_asked(tmp_path, monkeypatch, change):
+    monkeypatch.setattr(semaphore, "client", lambda settings: pytest.fail("Semaphore is not asked"))
+    settings = SimpleNamespace(project_id=1, ssh_key="k", become_key=None)
+    with pytest.raises(ValueError):
+        semaphore.run_playbook(_request(**change), _home(tmp_path, {}), settings, _hosts())
 
 
 class TestHostKeys:

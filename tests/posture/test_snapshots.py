@@ -1,4 +1,4 @@
-"""Snapshots before patching (plan §7.7, §10.3): remediation.snapshots, the snapshot step of
+"""Snapshots before patching: remediation.snapshots, the snapshot step of
 remediate_apply.yml, and what the apply records (src/posture/remediation/apply.py)."""
 
 from __future__ import annotations

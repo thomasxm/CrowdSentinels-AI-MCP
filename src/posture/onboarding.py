@@ -1,4 +1,4 @@
-"""Target onboarding (plan §17.10): make Linux hosts scannable and patchable, on the same
+"""Target onboarding: make Linux hosts scannable and patchable, on the same
 plan -> approval -> apply path as remediation. Setup prepares the controller only; this prepares
 targets, and changes them, so nothing happens without a person's approval.
 

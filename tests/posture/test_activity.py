@@ -12,7 +12,7 @@ pytestmark = pytest.mark.skipif(sys.version_info < (3, 11), reason="posture extr
 
 
 def _entry(action, subject, ts, **detail):
-    return {"action": action, "subject": subject, "ts": ts, "actor": "kali@ctl", "sha256": f"{action}-{subject}",
+    return {"action": action, "subject": subject, "ts": ts, "actor": "operator@ctl", "sha256": f"{action}-{subject}",
             "detail": detail}  # fmt: skip
 
 

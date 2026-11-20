@@ -1,4 +1,4 @@
-"""Exercise triage (plan §14): what an attacker on a Linux host changes first, read in seconds.
+"""Exercise triage: what an attacker on a Linux host changes first, read in seconds.
 
 Input: the outputs of collect_triage.yml (getent, find + base64 with a per-run marker, getcap, the
 kernel's socket tables). Every byte comes from a host that may be compromised: data, never

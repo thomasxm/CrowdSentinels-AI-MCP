@@ -1,4 +1,4 @@
-"""Read-only fleet views and Kibana saved objects (plan §11, §13.7)."""
+"""Read-only fleet views and Kibana saved objects."""
 
 from __future__ import annotations
 

@@ -1,4 +1,4 @@
-"""Change-ticket approvals against a fake ITSM speaking posture's generic contract (plan §10.2)."""
+"""Change-ticket approvals against a fake ITSM speaking posture's generic contract."""
 
 from __future__ import annotations
 
@@ -301,3 +301,15 @@ def test_a_ticket_named_like_a_withdrawal_is_not_one(lab):
     assert "withdrawn" not in path.read_text()
     result = itsm.sync(ctx, PLAN_ID, "alice")
     assert result["state"] == "approved" and result["changed"] is False and "pending again" in result["problem"]
+
+
+@pytest.mark.parametrize("field", ["token_file", "secret_file", "ca_cert"])
+def test_itsm_secret_and_ca_files_are_absolute_paths(field):
+    from pydantic import ValidationError
+
+    from src.posture.config.models import ItsmConfig
+
+    fields = {"url": "https://itsm.example.org/api", "token_file": "/x/token", "secret_file": "~/secret"}
+    ItsmConfig(**fields)
+    with pytest.raises(ValidationError, match="absolute path"):
+        ItsmConfig(**{**fields, field: "relative/file"})

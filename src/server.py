@@ -177,7 +177,7 @@ class SearchMCPServer:
             # Smart Search Tools (token-efficient)
             SmartSearchTools,
         ]
-        if posture_activity.enabled():  # posture's activity and findings indices (plan §15.3, §15.4)
+        if posture_activity.enabled():  # posture's activity and findings indices
             from src.tools.posture_context_tools import PostureContextTools
 
             tool_classes.append(PostureContextTools)
@@ -219,7 +219,7 @@ class SearchMCPServer:
 
         with_exception_handling(investigation_state_tools, self.mcp)
 
-        # IR <-> posture bridge (plan §15): handoffs to posture, posture's reports back as context
+        # IR <-> posture bridge: handoffs to posture, posture's reports back as context
         from src.tools.posture_bridge_tools import PostureBridgeTools
 
         posture_bridge_tools = PostureBridgeTools()

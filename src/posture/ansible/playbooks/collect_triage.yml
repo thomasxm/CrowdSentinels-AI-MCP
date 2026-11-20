@@ -1,5 +1,5 @@
 ---
-# Exercise triage (plan §14): what an attacker changes first, read-only, as the scan identity.
+# Exercise triage: what an attacker changes first, read-only, as the scan identity.
 # Accounts and groups, authorized SSH keys, sudo rules, cron, sshd's settings, file capabilities
 # and the kernel's socket tables. Each file is printed as a header line carrying the marker
 # posture chose for this run (posture_collect_marker), then its content in base64 on one line:

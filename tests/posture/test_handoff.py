@@ -1,4 +1,4 @@
-"""IR -> posture handoffs: import, the `handoff:` selector, and posture's report (plan §15.1)."""
+"""IR -> posture handoffs: import, the `handoff:` selector, and posture's report."""
 
 from __future__ import annotations
 
