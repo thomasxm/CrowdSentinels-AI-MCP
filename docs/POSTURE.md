@@ -486,6 +486,11 @@ unprivileged scan identity cannot read those, and the host is reported partial, 
 not read. A file that could not be read gives no findings: posture never assumes sshd's defaults
 for a configuration it did not see.
 
+Each host's collected files are judged in a process of their own, limited to 3 seconds and 512 MB
+(a real host takes about a tenth of a second). A host whose files need more, which only crafted
+files do, is reported failed: nothing it collected retires a finding, and the scan goes on to the
+next host.
+
 Each file arrives as a header carrying a marker posture chose for that run, then its content in
 base64, so no file's content can pass for a header. (Nothing read from a host proves anything: a
 host whose `find` or `base64` has been replaced can still lie. Triage finds what an attacker left
@@ -507,7 +512,11 @@ interpreter or `source` runs, is under a temporary directory: through launchers 
 job that only cleans `/tmp` does not count. An SSH user CA (`TrustedUserCAKeys`) shows as an
 observation. sshd settings are read
 in every spelling (`Key value`, `Key=value`, quoted), with Includes in place; a `Match` block
-that allows root, password or empty-password logins is reported as such.
+that allows root, password or empty-password logins is reported as such. What posture cannot read
+exactly as sshd does makes the sshd family partial instead of guessing: an Include outside the
+drop-in folders, a `Match` criterion it does not model, a main file that is a link to `/dev/null`
+or a folder, a drop-in name that is not ASCII. On SUSE, `/usr/etc/ssh/sshd_config` is read only
+when the collector found no `/etc/ssh/sshd_config`.
 
 ## Several teams on one controller
 

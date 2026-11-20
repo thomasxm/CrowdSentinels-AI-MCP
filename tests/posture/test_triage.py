@@ -142,7 +142,8 @@ class TestLayer:
             return RunOutcome(f"20261117T00000{run}Z-0000abcd", playbook, "successful", 0, results, (), marked), None
 
         monkeypatch.setattr(layer, "_recorded_run", fake_run)
-        _summary, warning, rows, ingested = layer.scan_triage(ctx, None, (_host("h1"),), "tester")
+        hosts = tuple(_host(name) for name in outputs)
+        _summary, warning, rows, ingested = layer.scan_triage(ctx, None, hosts, "tester")
         return seen, {r["host"]: r for r in rows}, ingested, warning
 
     def test_each_run_has_its_own_marker_and_a_removed_key_is_fixed(self, configured_home, monkeypatch):
@@ -151,6 +152,50 @@ class TestLayer:
         second, _rows, ingested, _ = self._run(monkeypatch, {"h1": _outputs(keys={"rc": 0, "stdout": ""})}, run=2)
         assert first["posture_collect_marker"] != second["posture_collect_marker"]
         assert ingested["posture-triage-keys"]["counts"]["fixed"] == 2, "both keys gone, complete coverage: fixed"
+
+    def test_crafted_files_that_stall_the_reading_fail_that_host_in_bounded_time(self, configured_home, monkeypatch):
+        """Review of e7e3833: a sudo rule with 100,000 spaces costs the reading about 50 s. The
+        host's judgement stops at JUDGE_SECONDS, that host is failed, the next is judged as usual."""
+        import time
+
+        stall = {"rc": 0, "stdout": _files(("/etc/sudoers.d/x", "bob ALL=" + " " * 100_000 + "x\n"))}
+        started = time.monotonic()
+        _, rows, _, _ = self._run(monkeypatch, {"h1": _outputs(sudo=stall), "h2": _outputs()})
+        assert time.monotonic() - started < layer.JUDGE_SECONDS + 5
+        assert rows["h1"]["status"] == "failed" and "longer than" in rows["h1"]["detail"]
+        assert rows["h2"]["status"] == "scanned"
+
+    def test_a_judgement_that_needs_too_much_memory_fails_that_host_only(self, configured_home, monkeypatch):
+        real = layer._judge
+
+        def hog(host, outputs, marker):
+            if host.name == "h1":
+                bytearray(layer.JUDGE_MEMORY * 2)
+            return real(host, outputs, marker)
+
+        monkeypatch.setattr(layer, "_judge", hog)
+        _, rows, _, _ = self._run(monkeypatch, {"h1": _outputs(), "h2": _outputs()})
+        assert rows["h1"]["status"] == "failed" and "MB" in rows["h1"]["detail"]
+        assert rows["h2"]["status"] == "scanned"
+
+    def test_a_judgement_killed_outright_fails_that_host_only(self, configured_home, monkeypatch):
+        import os
+        import signal
+
+        real = layer._judge
+        monkeypatch.setattr(layer, "_judge", lambda h, o, m: os.kill(os.getpid(), signal.SIGKILL) if h.name == "h1"
+                            else real(h, o, m))  # fmt: skip
+        _, rows, _, _ = self._run(monkeypatch, {"h1": _outputs(), "h2": _outputs()})
+        assert rows["h1"]["status"] == "failed" and "stopped" in rows["h1"]["detail"]
+        assert rows["h2"]["status"] == "scanned"
+
+    def test_the_child_writes_nothing_to_the_controller_s_output(self, configured_home, monkeypatch, capfd):
+        """The MCP server speaks on stdout: a forked child must never write there (nor flush a
+        buffer it copied from the parent)."""
+        real = layer._judge
+        monkeypatch.setattr(layer, "_judge", lambda h, o, m: print("from the child") or real(h, o, m))
+        _, rows, _, _ = self._run(monkeypatch, {"h1": _outputs()})
+        assert rows["h1"]["status"] == "scanned" and "from the child" not in capfd.readouterr().out
 
     def test_a_host_whose_output_cannot_be_judged_fails_alone_and_the_run_goes_on(self, configured_home, monkeypatch):
         """One host's output must never stop the triage run for every host (review of 315377e)."""
