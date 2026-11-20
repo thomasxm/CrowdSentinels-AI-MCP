@@ -563,13 +563,15 @@ def sshd_settings(
     listed: list[tuple[str, str, str, list[str] | None]],
 ) -> tuple[dict[str, str], dict[str, list[str]], list[str]]:
     """(global values, {keyword: values set in Match blocks}, gaps), as sshd reads its files:
-    Include in place (relative to /etc/ssh, glob patterns), first value wins, Match ends the global part."""
+    Include in place (relative to /etc/ssh, glob patterns), first value wins, Match ends the global
+    part of the file it is in. A Match inside an included file ends at that file's end: the file
+    that included it goes on in the state it was in (as `sshd -T` shows)."""
     by_path = {path: lines for path, _u, _m, lines in listed}
     values: dict[str, str] = {}
     matched: dict[str, list[str]] = {}
     gaps: list[str] = []
 
-    def read(lines: list[str], depth: int, in_match: bool) -> bool:
+    def read(lines: list[str], depth: int, in_match: bool) -> None:
         for line in lines:
             parsed = _directive(line)
             if parsed is None:
@@ -588,13 +590,12 @@ def sshd_settings(
                         if by_path[path] is None:
                             gaps.append(f"{_text(path, 80)} is not readable")
                         else:
-                            in_match = read(by_path[path] or [], depth + 1, in_match)
+                            read(by_path[path] or [], depth + 1, in_match)
                 continue
             if in_match:
                 matched.setdefault(key, []).append(value.lower())
             else:
                 values.setdefault(key, value.lower())
-        return in_match
 
     read(by_path.get("/etc/ssh/sshd_config") or [], 0, False)
     return values, matched, gaps

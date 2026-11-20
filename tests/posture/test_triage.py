@@ -395,11 +395,20 @@ def test_sshd_settings_reads_includes_in_place_first_value_wins_and_match_blocks
     assert matched == {"permitrootlogin": ["yes"], "permitemptypasswords": ["yes"]} and gaps == []
 
 
-def test_sshd_settings_a_match_in_an_included_file_ends_the_global_part():
+def test_sshd_settings_a_match_in_an_included_file_ends_with_that_file():
+    """As `sshd -T` (OpenSSH 9.9p1) reads it: after the include, the main file is global again
+    (review of b08c135: the old reading turned every later setting into a Match one)."""
     included = ["Match Address 192.0.2.0/24", "PermitRootLogin yes"]
     listed = [("/etc/ssh/sshd_config", "0", "644", ["Include /etc/ssh/sshd_config.d/a.conf", "PermitRootLogin no"]),
               ("/etc/ssh/sshd_config.d/a.conf", "0", "644", included)]  # fmt: skip
-    assert triage.sshd_settings(listed) == ({}, {"permitrootlogin": ["yes", "no"]}, [])
+    assert triage.sshd_settings(listed) == ({"permitrootlogin": "no"}, {"permitrootlogin": ["yes"]}, [])
+
+
+def test_an_include_inside_a_match_block_stays_under_that_match():
+    included = ["PermitRootLogin yes"]
+    listed = [("/etc/ssh/sshd_config", "0", "644", ["Match User backup", "Include /etc/ssh/sshd_config.d/b.conf"]),
+              ("/etc/ssh/sshd_config.d/b.conf", "0", "644", included)]  # fmt: skip
+    assert triage.sshd_settings(listed) == ({}, {"permitrootlogin": ["yes"]}, [])
 
 
 def test_sshd_settings_names_what_it_could_not_read():
@@ -409,3 +418,14 @@ def test_sshd_settings_names_what_it_could_not_read():
     assert values == {"permitrootlogin": "no"} and matched == {}
     assert gaps == ["sshd includes /opt/ssh/*.conf, which posture did not read", "/etc/ssh/extra.conf is not readable"]
     assert triage.sshd_settings([]) == ({}, {}, []), "no sshd_config listed: nothing read, no gap of its own"
+
+
+def test_a_drop_in_with_a_match_block_hides_no_global_setting_of_the_main_file():
+    """Debian/Ubuntu: sshd_config starts with `Include sshd_config.d/*.conf`. A drop-in holding only
+    a Match block must not turn the main file's global TrustedUserCAKeys into a Match setting (it
+    applies to every user, so the finding must stay), nor a global `PasswordAuthentication no`
+    into a false password-login finding."""
+    main = ["Include /etc/ssh/sshd_config.d/*.conf", "TrustedUserCAKeys /etc/ssh/ca.pub", "PasswordAuthentication no"]
+    listed = [("/etc/ssh/sshd_config", "0", "644", main),
+              ("/etc/ssh/sshd_config.d/20-x11.conf", "0", "644", ["Match User nobody", "  X11Forwarding no"])]  # fmt: skip
+    assert [f["rule"]["id"] for f in triage.sshd("h", listed)] == ["triage.sshd_user_ca"]
