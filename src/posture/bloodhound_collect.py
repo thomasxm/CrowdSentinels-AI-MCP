@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from src.posture import bloodhound
-from src.posture.bloodhound_check import CollectionRefused, check_against_graph, parse_collection, rebuild
+from src.posture.bloodhound_check import CollectionRefused, check_against_graph, check_isolated
 from src.posture.inventory.models import Host
 from src.posture.service import PostureError, ServiceContext, _recorded_run, content_store
 
@@ -90,9 +90,8 @@ def _why_not(outputs: dict[str, Any]) -> str:
 
 def _upload_one(ctx: ServiceContext, host: Host, data: bytes, version: str) -> dict[str, Any]:
     try:
-        collection = parse_collection(data, host.ad_domain or "")
+        collection, checked = check_isolated(data, host.ad_domain or "")
         check_against_graph(bloodhound.client(ctx, "read"), collection)
-        checked = rebuild(collection)
     except (CollectionRefused, bloodhound.BloodHoundError) as exc:
         return _row(host, "failed", f"the collection is not uploaded: {exc} (the inventory gives this host "
                                     f"{host.ad_domain})")  # fmt: skip
@@ -138,6 +137,7 @@ def scan_bloodhound(
         return {"status": "not_run"}, None, rows, {}
     try:
         bloodhound.client(ctx, "upload")  # nowhere to send it: nothing is collected
+        bloodhound.client(ctx, "read")  # no way to check it against the graph: nothing is collected
         store = content_store(ctx)
         prepared = {"inputs": collector_files(store.archive_bytes(CONTENT)),
                     "version": store.lock.content[CONTENT].version}  # fmt: skip
@@ -152,7 +152,7 @@ def scan_bloodhound(
 
     prepared["extravars"] = {"posture_collect_max_bytes": bloodhound.MAX_UPLOAD_BYTES,
                              "posture_collection_dir": load_posture_config(ctx.home).config.bloodhound.collection_dir}  # fmt: skip
-    summaries, warnings, done = [], [], set()
+    summaries, warnings, done, stopped = [], [], set(), False
     for _ in range(ROUNDS):
         batch = tuple(q.pop(0) for d, q in sorted(queues.items()) if q and d not in done)
         if not batch:
@@ -163,10 +163,12 @@ def scan_bloodhound(
         rows += found
         done |= {h.ad_domain for h in batch for r in found if r["host"] == h.name and r["status"] == "scanned"}
         if warning:  # a run outside its selection: no further rounds
+            stopped = True
             break
     for domain, rest in queues.items():
-        reason = f"{domain} was collected through another host in this run" if domain in done else (
-            f"{domain}: no host was tried after {ROUNDS} attempts")  # fmt: skip
+        reason = (f"{domain} was collected through another host in this run" if domain in done else
+                  f"{domain}: not tried, posture stopped after a run went outside its selection" if stopped else
+                  f"{domain}: no further host is tried after {ROUNDS} attempts")  # fmt: skip
         rows += [_row(h, "not_run", reason) for h in rest]
     # the first run's summary (callers read its run_id), with every round's run named
     summary = {**summaries[0], "rounds": [s.get("run_id") for s in summaries]} if len(summaries) > 1 else summaries[0]

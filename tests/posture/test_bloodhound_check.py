@@ -11,10 +11,13 @@ import zipfile
 import pytest
 from tests.posture.test_bloodhound_collect import SID, _collection, _file, _zip
 
-from src.posture import bloodhound
+from src.posture import bloodhound, bloodhound_check
 from src.posture.bloodhound_check import (
     CollectionRefused,
+    _checked,
+    _document,
     check_against_graph,
+    check_isolated,
     parse_collection,
     rebuild,
 )
@@ -347,3 +350,85 @@ class TestFinalReview:
         )
         with pytest.raises(CollectionRefused, match="number"):
             parse_collection(_zip(members), "corp.example")
+
+
+def _members_of(data: bytes) -> dict[str, bytes]:
+    with zipfile.ZipFile(io.BytesIO(data)) as bundle:
+        return {i.filename: bundle.read(i) for i in bundle.infolist()}
+
+
+class TestIsolatedCheck:
+    """The check runs in a child process under a memory limit: the byte cap bounds what is read,
+    not the Python objects made from it (review of d5c93ca: a 64 KB zip took 1.76 GB)."""
+
+    def test_a_small_zip_unpacking_to_millions_of_objects_is_refused_within_the_limit(self, monkeypatch):
+        monkeypatch.setattr(bloodhound_check, "CHECK_MEMORY", 768 << 20)
+        users = b'{"data":[' + b"{}," * (22 << 20) + b'{}],"meta":{"type":"users","count":0}}'
+        domains = _file("domains", [{"ObjectIdentifier": SID, "Properties": {"name": "CORP.EXAMPLE"}}])
+        bundle = io.BytesIO()
+        with zipfile.ZipFile(bundle, "w", zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("20261116120000_domains.json", domains)
+            archive.writestr("20261116120000_users.json", users)
+        assert len(bundle.getvalue()) < 1 << 20 and len(users) > 64 << 20
+        with pytest.raises(CollectionRefused, match="needs more than"):
+            check_isolated(bundle.getvalue(), "corp.example")
+
+    def test_a_collection_comes_back_as_the_check_in_process_gives_it(self):
+        data = _collection("corp.example")
+        collection, checked = check_isolated(data, "corp.example")
+        direct = parse_collection(data, "corp.example")
+        assert (collection.domain, collection.sid, collection.guids, collection.trusts, collection.objects,
+                collection.left_out) == (direct.domain, direct.sid, direct.guids, direct.trusts, direct.objects,
+                                         direct.left_out)  # fmt: skip
+        assert collection.documents == {} and _members_of(checked) == _members_of(rebuild(direct))
+
+    def test_a_refusal_keeps_its_reason(self):
+        with pytest.raises(CollectionRefused, match="describes another domain"):
+            check_isolated(_collection("corp.example"), "other.example")
+
+    def test_a_check_that_takes_too_long_is_refused(self, monkeypatch):
+        monkeypatch.setattr(bloodhound_check, "CHECK_TIMEOUT", 0.001)
+        with pytest.raises(CollectionRefused, match="took too long"):
+            check_isolated(_collection("corp.example"), "corp.example")
+
+    def test_a_check_that_cannot_start_is_refused(self, monkeypatch):
+        monkeypatch.setattr(bloodhound_check.sys, "executable", "/nonexistent/python")
+        with pytest.raises(CollectionRefused, match="did not start"):
+            check_isolated(_collection("corp.example"), "corp.example")
+
+    def test_a_check_that_fails_otherwise_is_refused(self, monkeypatch):
+        monkeypatch.setattr(bloodhound_check, "_CHILD", "import sys; sys.exit(9)")
+        with pytest.raises(CollectionRefused, match="could not be checked"):
+            check_isolated(_collection("corp.example"), "corp.example")
+
+    @pytest.mark.parametrize(
+        "change",
+        [
+            {"domain": "OTHER.EXAMPLE"},
+            {"sid": "S-1-5-21-1-2-3' OR 1=1 //"},
+            {"guids": ["not-a-guid"]},
+            {"trusts": [["S-1-5-21-4-5-6", "A' OR 1=1"]]},
+            {"trusts": [["S-1-5-21-4-5-6", "A" * 250 + ".EXAMPLE"]]},
+            {"trusts": [("S-1-5-21-4-5-6",)]},
+            {"objects": True},
+            {"left_out": -1},
+            {"sid": None},
+        ],
+    )
+    def test_an_answer_out_of_pattern_never_reaches_a_query(self, change):
+        good = {"domain": "CORP.EXAMPLE", "sid": SID, "guids": [], "trusts": [], "objects": 1, "left_out": 0}
+        assert _checked(good, "corp.example").sid == SID
+        with pytest.raises(CollectionRefused, match="cannot use"):
+            _checked({**good, **change}, "corp.example")
+
+    def test_an_answer_missing_a_field_is_refused(self):
+        with pytest.raises(CollectionRefused, match="cannot use"):
+            _checked({"domain": "CORP.EXAMPLE"}, "corp.example")
+
+
+def test_the_read_budget_stops_a_member_read_past_it():
+    with zipfile.ZipFile(io.BytesIO(_collection("corp.example"))) as bundle:
+        info = bundle.getinfo("20261116120000_domains.json")
+        assert _document(bundle, info, "domains", [info.file_size])["meta"]["type"] == "domains"
+        with pytest.raises(CollectionRefused, match="unpacks to more than"):
+            _document(bundle, info, "domains", [info.file_size - 1])

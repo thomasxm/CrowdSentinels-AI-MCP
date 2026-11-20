@@ -243,9 +243,11 @@ bloodhound:
 answers and shows each token's user and roles.
 
 `crowdsentinel posture scan <selector> --layer bloodhound` collects a domain for BloodHound. On
-each Windows host whose inventory names its domain (`posture_ad_domain`), posture's pinned,
-hash-verified SharpHound CE runs as the scan identity with `DCOnly`: LDAP to the domain
-controllers only, nothing on any other host. It runs from a temporary folder that is removed
+one Windows host per domain whose inventory names that domain (`posture_ad_domain`), and on the
+next such host if a collection fails (up to 3 hosts per domain, one after another), posture's
+pinned, hash-verified SharpHound CE runs as the scan identity with `DCOnly`: LDAP to the domain
+controllers only, nothing on any other host. Both BloodHound tokens are checked before any host
+is contacted. It runs from a temporary folder that is removed
 afterwards. The zip is uploaded with the Upload-Only token only if it describes exactly that
 domain. Endpoint protection may block SharpHound; if it does, set `bloodhound.collection_dir` to a
 folder the scan identity can write to, and allow SharpHound there if your policy permits.
@@ -266,14 +268,15 @@ For your own questions, `crowdsentinel posture bloodhound query "<cypher>"` (MCP
 `posture_bloodhound_query`) asks one read-only Cypher query with the Read-Only token, and
 `bloodhound lookup <name>` (MCP: `posture_bloodhound_lookup`) finds objects by name. Posture refuses
 a query before it reaches BloodHound unless it:
-- starts with `MATCH`;
+- starts with `MATCH` or `OPTIONAL MATCH`;
 - outside its string literals and backtick-quoted names, holds only ASCII words, plain decimal
   numbers (a number written against a letter, such as `0x1F`, `1_000` or `1SET`, is refused) and
   Cypher's punctuation, with no `\u` escape anywhere and no `$` parameter: posture then reads the
   query as Neo4j does;
 - is a single statement with no comments;
-- has no write or procedure keyword, `UNION`, or namespaced function (`apoc.…`, `db.…`) outside
-  its string literals;
+- has no write or procedure keyword, `UNION`, or namespaced function outside its string literals
+  (`apoc.…`, `db.…` are refused), apart from Cypher's own temporal and spatial ones (`date.…`,
+  `datetime.…`, `localdatetime.…`, `time.…`, `localtime.…`, `duration.…`, `point.…`);
 - ends with `LIMIT n`, where n is at most 1000 rows. A row can still hold a collection; BloodHound's
   reply is capped at 32 MiB.
 
@@ -290,8 +293,10 @@ real multi-domain data is a forged cross-domain group membership, which BloodHou
 use to tag another domain's principal as Tier Zero. So collect from hosts you trust as you would
 BloodHound's own collectors.
 
-If a domain is rebuilt under the same name, it gets a new SID. Posture then refuses to collect or
-assess it until BloodHound's old data for that name is cleared.
+If a domain is rebuilt under the same name, it gets a new SID. Posture then refuses to collect it
+until BloodHound's old data for that name is cleared. Assess refuses only while BloodHound holds
+two collected domains of that name; before the rebuilt domain is collected, assess reads the old
+domain's data, so clear it when you rebuild.
 
 Limits:
 - `DCOnly` reads the directory only. Sessions, local groups set outside GPOs, and the CA registry

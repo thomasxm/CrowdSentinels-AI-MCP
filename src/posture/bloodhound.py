@@ -224,7 +224,9 @@ def upload(ctx: Any, data: bytes, name: str) -> dict[str, Any]:
         raise BloodHoundError("not a zip: BloodHound collections are uploaded as the collector's zip")
     upload_name = name if _UPLOAD_NAME.fullmatch(name) else "posture-collection.zip"
     api = client(ctx, "upload")
-    job = ((api.request("POST", "/api/v2/file-upload/start", {}) or {}).get("data") or {}).get("id")
+    answer = api.request("POST", "/api/v2/file-upload/start", {})
+    started = answer.get("data") if isinstance(answer, dict) else None
+    job = started.get("id") if isinstance(started, dict) else None
     if not isinstance(job, int) or isinstance(job, bool) or job < 0:
         raise BloodHoundError("BloodHound started no upload job (no job id in its answer)")
     try:

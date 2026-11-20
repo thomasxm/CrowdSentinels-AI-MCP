@@ -153,7 +153,7 @@ class TestLayer:
         run, sent, runs, _ = layer
         rows, _, _ = run({f"h{n}": None for n in range(5)})
         assert len(runs) == 3 and sent == []
-        assert rows["h3"]["status"] == "not_run" and "no host was tried after 3 attempts" in rows["h3"]["detail"]
+        assert rows["h3"]["status"] == "not_run" and "no further host is tried after 3 attempts" in rows["h3"]["detail"]
 
     @pytest.mark.parametrize("collection", [
         _collection("other.example"),
@@ -197,6 +197,13 @@ class TestLayer:
         rows, warning, _ = run({"dc1": _collection("corp.example")}, status="scope_violation", unexpected=("evil",))
         assert "outside the selection" in warning and sent == []
 
+    def test_hosts_left_after_a_run_outside_the_selection_say_why_they_were_not_tried(self, layer):
+        run, _, runs, _ = layer
+        rows, _, _ = run({"dc1": None, "dc2": _collection("corp.example")}, status="scope_violation",
+                         unexpected=("evil",))  # fmt: skip
+        assert len(runs) == 1 and rows["dc2"]["status"] == "not_run"
+        assert "stopped after a run went outside its selection" in rows["dc2"]["detail"]
+
     def test_an_upload_failure_is_reported_on_the_host(self, layer, monkeypatch):
         run, _, _, _ = layer
 
@@ -232,6 +239,25 @@ class TestNothingIsRun:
         monkeypatch.setattr(bloodhound, "client", no_token)
         _, _, rows, _ = bloodhound_collect.scan_bloodhound(ServiceContext.from_env(), None, _hosts("dc1"), "t")
         assert rows[0]["status"] == "not_run" and "no upload token" in rows[0]["detail"]
+
+    def test_a_read_token_of_the_wrong_role_is_found_before_any_host_is_contacted(self, configured_home,
+                                                                                  monkeypatch):  # fmt: skip
+        from src.posture.service import ServiceContext
+
+        self._forbid_runs(monkeypatch)
+        asked = []
+
+        def tokens(ctx, use):
+            asked.append(use)
+            if use == "read":
+                raise bloodhound.BloodHoundError("the read token's user has Administrator: posture uses a "
+                                                 "Read-Only user only (not used)")  # fmt: skip
+            return object()
+
+        monkeypatch.setattr(bloodhound, "client", tokens)
+        _, _, rows, _ = bloodhound_collect.scan_bloodhound(ServiceContext.from_env(), None, _hosts("dc1"), "t")
+        assert asked == ["upload", "read"]
+        assert rows[0]["status"] == "not_run" and "read token" in rows[0]["detail"]
 
     def test_a_pack_without_the_collector_runs_nothing(self, configured_home, monkeypatch):
         from src.posture.service import ServiceContext
@@ -314,3 +340,14 @@ def test_a_broken_connection_during_the_post_still_ends_the_job(monkeypatch):
     with pytest.raises(http.client.IncompleteRead):
         bloodhound.upload(None, _collection("corp.example"), "x.zip")
     assert api.calls[-1][1] == "/api/v2/file-upload/3/end"
+
+
+@pytest.mark.parametrize("answer", [[], {"data": []}, {"data": "x"}, "x", None])
+def test_an_upload_start_answer_of_another_shape_is_an_error_not_a_crash(monkeypatch, answer):
+    class _Odd(_Api):
+        def request(self, method, path, body=None, **_):
+            return answer
+
+    monkeypatch.setattr(bloodhound, "client", lambda ctx, use: _Odd())
+    with pytest.raises(bloodhound.BloodHoundError, match="no upload job"):
+        bloodhound.upload(None, _collection("corp.example"), "x.zip")

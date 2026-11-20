@@ -31,11 +31,21 @@ from __future__ import annotations
 import io
 import json
 import re
+import resource
+import subprocess
+import sys
+import tempfile
 import zipfile
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 MAX_UNCOMPRESSED_BYTES = 256 * 1024 * 1024  # all files together, as read (Python objects are bigger)
+# the check runs in a child process with these limits: Python objects outgrow the JSON they come
+# from (a users file of nothing but `{}` takes ~27 times its size), so the byte cap alone would let a
+# zip of a few hundred KB take the controller's memory
+CHECK_MEMORY = 3 << 30
+CHECK_TIMEOUT = 300
 # SharpHound CE's output files (SharpHoundCommon DataType): <timestamp>_<type>.json
 TYPES = ("users", "groups", "computers", "domains", "gpos", "ous", "containers", "rootcas", "aiacas",
          "ntauthstores", "enterprisecas", "certtemplates", "issuancepolicies", "sites", "siteservers",
@@ -308,3 +318,76 @@ def rebuild(collection: Collection) -> bytes:
         for kind, document in collection.documents.items():
             bundle.writestr(f"posture_{kind}.json", json.dumps(document, separators=(",", ":"), allow_nan=False))
     return buffer.getvalue()
+
+
+def _limit() -> None:
+    resource.setrlimit(resource.RLIMIT_AS, (CHECK_MEMORY, CHECK_MEMORY))
+    seconds = max(1, int(CHECK_TIMEOUT))
+    resource.setrlimit(resource.RLIMIT_CPU, (seconds, seconds))
+
+
+_REFUSED, _NO_MEMORY = 3, 4
+_CHILD = (
+    "import json, sys; from pathlib import Path\n"
+    "from src.posture.bloodhound_check import CollectionRefused, parse_collection, rebuild\n"
+    "try:\n"
+    "    c = parse_collection(Path(sys.argv[1]).read_bytes(), sys.argv[2])\n"
+    "    Path(sys.argv[3]).write_bytes(rebuild(c))\n"
+    "except CollectionRefused as exc:\n"
+    "    sys.stderr.write(str(exc)[:300]); sys.exit(3)\n"
+    "except MemoryError:\n"
+    "    sys.exit(4)\n"
+    "Path(sys.argv[4]).write_text(json.dumps({'domain': c.domain, 'sid': c.sid, 'guids': c.guids, "
+    "'trusts': c.trusts, 'objects': c.objects, 'left_out': c.left_out}))\n"
+)
+
+
+def check_isolated(data: bytes, domain: str) -> tuple[Collection, bytes]:
+    """Steps 1, 2 and 4 in a child process (memory, CPU and wall-clock limits; `-I`: no
+    environment, user site or working directory on its import path): (the collection without its
+    documents, which is what check_against_graph reads; the rebuilt zip). Raises CollectionRefused."""
+    with tempfile.TemporaryDirectory(prefix="posture-bh-check-") as scratch:
+        work = Path(scratch)
+        (work / "in.zip").write_bytes(data)
+        args = [str(work / n) for n in ("in.zip", "out.zip", "out.json")]
+        try:
+            done = subprocess.run(  # noqa: S603 - posture's own interpreter and module, fixed arguments
+                [sys.executable, "-I", "-c", _CHILD, args[0], domain, args[1], args[2]], cwd=work,
+                env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "PYTHONDONTWRITEBYTECODE": "1"},
+                capture_output=True, timeout=CHECK_TIMEOUT, check=False, preexec_fn=_limit,
+            )  # fmt: skip
+        except subprocess.TimeoutExpired:
+            raise CollectionRefused("checking it took too long") from None
+        except (OSError, subprocess.SubprocessError):
+            raise CollectionRefused("it could not be checked (the check did not start)") from None
+        if done.returncode == _REFUSED:  # posture's own reason (no host text in it)
+            reason = done.stderr.decode(errors="replace").strip().splitlines()[-1:] or ["no reason given"]
+            raise CollectionRefused(reason[0][:300])
+        if done.returncode == _NO_MEMORY:
+            raise CollectionRefused(f"checking it needs more than {CHECK_MEMORY} bytes of memory")
+        if done.returncode != 0:
+            raise CollectionRefused(f"it could not be checked (the check ended with {done.returncode})")
+        return _checked(json.loads((work / "out.json").read_text(encoding="utf-8")), domain), (
+            work / "out.zip"
+        ).read_bytes()
+
+
+def _checked(found: Any, domain: str) -> Collection:
+    """The child's summary, each value held to the pattern it must have before it reaches a query."""
+    try:
+        sid, guids, trusts = found["sid"], found["guids"], found["trusts"]
+        sound = (found["domain"] == domain.upper() and isinstance(sid, str) and _DOMAIN_SID.fullmatch(sid)
+                 and isinstance(guids, list) and all(isinstance(g, str) and _GUID.fullmatch(g) for g in guids)
+                 and isinstance(trusts, list)
+                 and all(isinstance(t, list) and len(t) == 2 and isinstance(t[0], str) and isinstance(t[1], str)
+                         and _DOMAIN_SID.fullmatch(t[0]) and ((_DNS.fullmatch(t[1]) and len(t[1]) <= 253)
+                                                         or _NETBIOS.fullmatch(t[1]))
+                         for t in trusts)
+                 and all(isinstance(found[k], int) and not isinstance(found[k], bool) and found[k] >= 0
+                         for k in ("objects", "left_out")))  # fmt: skip
+    except (KeyError, TypeError):
+        sound = False
+    if not sound:
+        raise CollectionRefused("its check gave an answer posture cannot use")
+    return Collection(found["domain"], sid, {}, guids, [(t[0], t[1]) for t in trusts], found["objects"],
+                      found["left_out"])  # fmt: skip
