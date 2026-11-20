@@ -230,6 +230,20 @@ def test_a_child_domain_has_no_schema_or_enterprise_admins_to_read_and_is_not_pa
     assert not [f for f in ad.findings(data, NOW) if f["rule"]["id"] == "ad.schema_or_enterprise_admins_not_empty"]
 
 
+def test_another_domain_of_the_forest_still_reports_members_it_does_send_and_stays_partial_on_others():
+    data = ad.parse(_answer(forest_root=False, groups={"512": 2, "518": 1, "525": 0}))
+    assert [f for f in ad.findings(data, NOW) if f["rule"]["id"] == "ad.schema_or_enterprise_admins_not_empty"]
+    assert ad.parse(_answer(forest_root=False, groups={"512": 2, "525": 0}, guest_uac=None))["partial"] is True
+
+
+def test_the_collector_says_whether_it_read_the_forest_root():
+    from pathlib import Path
+
+    playbook = (Path(ad.__file__).parent.parent / "ansible" / "playbooks" / "collect_windows_ad.yml").read_text()
+    assert "forest_root           = $forestRoot" in playbook
+    assert "$forestRoot = (-not $rootContext) -or ($rootContext -eq $base)" in playbook  # empty: the root
+
+
 @pytest.mark.parametrize("flag", [True, None, "false", 0])
 def test_only_a_collector_saying_child_domain_skips_the_two_groups(flag):
     override = {"groups": {"512": 2, "525": 0}} | ({} if flag is None else {"forest_root": flag})

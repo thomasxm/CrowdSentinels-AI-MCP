@@ -52,7 +52,9 @@
           $domainEntry = [adsi]"LDAP://$base"
           $domainSid = (New-Object System.Security.Principal.SecurityIdentifier($domainEntry.objectSid[0], 0)).Value
           # Schema Admins (518) and Enterprise Admins (519) exist in the forest root domain only
-          $forestRoot = ([string]$rootDse.rootDomainNamingContext) -eq $base
+          # an empty value is read as the forest root: the two groups are then looked up (fails safe)
+          $rootContext = [string]$rootDse.rootDomainNamingContext
+          $forestRoot = (-not $rootContext) -or ($rootContext -eq $base)
           $rids = if ($forestRoot) { 512, 518, 519, 525 } else { 512, 525 }
           $groups = [ordered]@{}
           foreach ($rid in $rids) {

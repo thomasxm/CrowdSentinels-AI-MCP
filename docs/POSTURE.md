@@ -197,7 +197,7 @@ it with Claude Code for you (`mcp_clients` in the answers).
   ESC9 and ESC15. The CA's own configuration (ESC6, ESC7, ESC8, ESC11) is not read. A value
   posture cannot use, or a list cut short, marks the domain partial, and then nothing is retired.
   Schema Admins and Enterprise Admins exist in the forest root domain only, so they are checked
-  when the forest root is scanned, not in a child domain.
+  when the forest root is scanned, not in any other domain of the forest.
 - PingCastle reports (bring your own; its licence keeps it out of posture's bundle): run
   `PingCastle.exe --healthcheck` on a domain-joined host, then
   `crowdsentinel posture findings import ad_hc_<domain>.xml --format pingcastle`. Each risk rule
