@@ -203,8 +203,9 @@ class TestLayer:
             return original(*args, **kwargs)
 
         monkeypatch.setattr(bloodhound_collect, "_round", second_fails)
-        rows, warning, _ = run({"h1": None, "h2": _collection("corp.example")})
+        rows, warning, _ = run({"h1": None, "h2": _collection("corp.example"), "h3": _collection("corp.example")})
         assert rows["h1"]["status"] == "failed" and "no collection" in rows["h1"]["detail"]
+        assert rows["h3"]["status"] == "not_run" and "a later collection round failed" in rows["h3"]["detail"]
         assert rows["h2"]["status"] == "failed" and "run failed: OSError" in rows["h2"]["detail"]
         assert "later BloodHound round failed" in warning
 
@@ -218,7 +219,7 @@ class TestLayer:
         rows, _, _ = run({"dc1": None, "dc2": _collection("corp.example")}, status="scope_violation",
                          unexpected=("evil",))  # fmt: skip
         assert len(runs) == 1 and rows["dc2"]["status"] == "not_run"
-        assert "stopped after a run went outside its selection" in rows["dc2"]["detail"]
+        assert "stopped after the previous run's warning" in rows["dc2"]["detail"]
 
     def test_an_upload_failure_is_reported_on_the_host(self, layer, monkeypatch):
         run, _, _, _ = layer

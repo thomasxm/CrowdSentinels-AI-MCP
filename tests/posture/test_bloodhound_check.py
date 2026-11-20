@@ -575,3 +575,48 @@ def test_every_kept_trust_entry_counts_against_the_cap(monkeypatch):
     trusts = [{"TargetDomainSid": OTHER_SID, "TargetDomainName": "B.EXAMPLE", "TrustType": n} for n in range(3)]
     with pytest.raises(CollectionRefused, match="more than 2 trusts"):
         parse_collection(_with_users(None, {"Trusts": trusts}), "corp.example")
+
+
+# ── review of d26f4f3: Python's upper() is not Go's (BloodHound): non-ASCII lookalikes are refused ──
+FINANCE_SID = "S-1-5-21-5-5-5"
+
+
+@pytest.mark.parametrize("name", ["\ufb01nance.example", "fina\u00dfe.example", 123, True, None])
+def test_a_trust_named_by_a_lookalike_or_not_text_is_refused(name):
+    """ﬁnance.example passes Python's upper() as FINANCE.EXAMPLE, but BloodHound keeps the ligature
+    and would rename the node it holds for that SID."""
+    trust = {"TargetDomainSid": FINANCE_SID, "TargetDomainName": name}
+    with pytest.raises(CollectionRefused, match="names no plain domain"):
+        parse_collection(_with_users(None, {"Trusts": [trust]}), "corp.example")
+
+
+def test_a_domain_or_object_named_by_a_lookalike_is_refused():
+    members = _members_of(_collection("finance.example"))
+    domains = json.loads(members["20261116120000_domains.json"])
+    domains["data"][0]["Properties"]["name"] = "\ufb01nance.example"
+    members["20261116120000_domains.json"] = json.dumps(domains).encode()
+    with pytest.raises(CollectionRefused, match="describes another domain"):
+        parse_collection(_zip(members), "finance.example")
+    user = {"ObjectIdentifier": f"{SID}-1105", "Properties": {"domain": "CORP.EXAMPLE"}}
+    for odd in (
+        {**user, "ObjectIdentifier": f"{SID}-11\u0130"},
+        {**user, "Properties": {"domain": "corp.exampl\u0435"}},
+    ):
+        with pytest.raises(CollectionRefused):
+            parse_collection(_with_users([odd]), "corp.example")
+
+
+def test_a_name_bloodhound_holds_as_a_lookalike_never_matches_the_plain_one():
+    class _Held:
+        def request(self, method, path, body=None, **_):
+            query = body["query"]
+            if FINANCE_SID in query:  # the trust target's node, renamed earlier to a lookalike
+                return {
+                    "data": {"nodes": {"1": {"objectId": FINANCE_SID, "properties": {"name": "\ufb01NANCE.EXAMPLE"}}}}
+                }
+            return {"data": {"nodes": {}}}
+
+    trust = {"TargetDomainSid": FINANCE_SID, "TargetDomainName": "FINANCE.EXAMPLE"}
+    collection = parse_collection(_with_users(None, {"Trusts": [trust]}), "corp.example")
+    with pytest.raises(CollectionRefused, match="under another name or SID"):
+        check_against_graph(_Held(), collection)

@@ -129,6 +129,15 @@ def _check_and_upload(ctx: ServiceContext, host: Host, data: bytes, version: str
                                  f"{sent['bytes'] // 1024} KiB uploaded to BloodHound (upload job {sent['job_id']})")  # fmt: skip
 
 
+def _left_reason(domain: str, done: set[str | None], stopped: str) -> str:
+    """Why a host still queued was not tried."""
+    if domain in done:
+        return f"{domain} was collected through another host in this run"
+    if stopped:
+        return f"{domain}: not tried, posture stopped after {stopped}"
+    return f"{domain}: no further host is tried after {ROUNDS} attempts"
+
+
 def _round(ctx: ServiceContext, selection: Any, hosts: tuple[Host, ...], actor: str, prepared: dict[str, Any]) -> tuple[
     dict[str, Any], str | None, list[dict[str, Any]]
 ]:  # fmt: skip
@@ -175,7 +184,7 @@ def scan_bloodhound(
 
     prepared["extravars"] = {"posture_collect_max_bytes": bloodhound.MAX_UPLOAD_BYTES,
                              "posture_collection_dir": load_posture_config(ctx.home).config.bloodhound.collection_dir}  # fmt: skip
-    summaries, warnings, done, stopped = [], [], set(), False
+    summaries, warnings, done, stopped = [], [], set(), ""
     for _ in range(ROUNDS):
         batch = tuple(q.pop(0) for d, q in sorted(queues.items()) if q and d not in done)
         if not batch:
@@ -187,19 +196,16 @@ def scan_bloodhound(
                 raise
             rows += [_row(h, "failed", f"run failed: {type(exc).__name__}") for h in batch]
             warnings.append(f"a later BloodHound round failed ({type(exc).__name__}): no further rounds")
+            stopped = "a later collection round failed"
             break
         summaries.append(summary)
         warnings += [warning] if warning else []
         rows += found
         done |= {h.ad_domain for h in batch for r in found if r["host"] == h.name and r["status"] == "scanned"}
-        if warning:  # a run outside its selection: no further rounds
-            stopped = True
+        if warning:  # a run outside its selection, or its ledger entry not written: no further rounds
+            stopped = "the previous run's warning"
             break
-    for domain, rest in queues.items():
-        reason = (f"{domain} was collected through another host in this run" if domain in done else
-                  f"{domain}: not tried, posture stopped after a run went outside its selection" if stopped else
-                  f"{domain}: no further host is tried after {ROUNDS} attempts")  # fmt: skip
-        rows += [_row(h, "not_run", reason) for h in rest]
+    rows += [_row(h, "not_run", _left_reason(d, done, stopped)) for d, rest in queues.items() for h in rest]
     # the first run's summary (callers read its run_id), with every round's run named
     summary = {**summaries[0], "rounds": [s.get("run_id") for s in summaries]} if len(summaries) > 1 else summaries[0]
     return summary, "; ".join(warnings) or None, rows, {}

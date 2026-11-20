@@ -47,7 +47,7 @@ MAX_UNCOMPRESSED_BYTES = 256 * 1024 * 1024  # all files together, as read (Pytho
 # zip of a few hundred KB take the controller's memory
 CHECK_MEMORY = 3 << 30
 CHECK_TIMEOUT = 300
-# what reaches BloodHound as queries: one per distinct trust, one per LOOKUP_CHUNK distinct GUIDs (a
+# what reaches BloodHound as queries: one per distinct trust target, one per LOOKUP_CHUNK distinct GUIDs (a
 # large real domain has a few dozen trusts and tens of thousands of GUID-named objects)
 MAX_TRUSTS = 100
 MAX_GUIDS = 200_000
@@ -184,8 +184,15 @@ def _gpo_changes(item: dict[str, Any], sid: str) -> bool:
         return True
     affected = changes.get("AffectedComputers", []) if isinstance(changes, dict) else None
     return isinstance(affected, list) and all(
-        isinstance(c, dict) and str(c.get("ObjectIdentifier", "")).upper().startswith(f"{sid}-") for c in affected
+        isinstance(c, dict) and (_ascii(c.get("ObjectIdentifier")) or "").startswith(f"{sid}-") for c in affected
     )
+
+
+def _ascii(value: Any) -> str | None:
+    """`value` upper-cased when it is ASCII text, else None. Python's upper() turns ligatures and ß
+    into plain letters (ﬁ -> FI, ß -> SS) where BloodHound's Go strings.ToUpper keeps them, so a
+    non-ASCII lookalike could pass a check here yet name a different node in BloodHound."""
+    return value.upper() if isinstance(value, str) and value.isascii() else None
 
 
 def _judge(item: Any, kind: str, collection: Collection) -> str:
@@ -196,10 +203,12 @@ def _judge(item: Any, kind: str, collection: Collection) -> str:
         return "refuse"  # SharpHound always writes Properties; DCOnly never writes the others
     if not _gpo_changes(item, collection.sid):
         return "refuse"
-    identifier, props = item["ObjectIdentifier"].upper(), item["Properties"]
+    identifier, props = _ascii(item["ObjectIdentifier"]), item["Properties"]
+    if identifier is None:
+        return "refuse"
     stated = [(props.get("domain"), collection.domain), (props.get("domainsid"), collection.sid),
               (item.get("DomainSID"), collection.sid)]  # fmt: skip
-    if any(value is not None and str(value).upper() != expected for value, expected in stated):
+    if any(value is not None and _ascii(value) != expected for value, expected in stated):
         forest_wide = kind in CONFIG_TYPES or bool(
             _CONFIGURATION.search(str(props.get("distinguishedname", "")).upper())
         )
@@ -229,12 +238,12 @@ def parse_collection(data: bytes, domain: str) -> Collection:
     if len(domains) != 1 or not isinstance(domains[0], dict):
         raise CollectionRefused("its domains file does not hold exactly one domain")
     props = domains[0].get("Properties") if isinstance(domains[0].get("Properties"), dict) else {}
-    sid = str(domains[0].get("ObjectIdentifier", "")).upper()
-    if str(props.get("name", "")).upper() != domain or not _DOMAIN_SID.fullmatch(sid):
+    sid = _ascii(domains[0].get("ObjectIdentifier")) or ""
+    if _ascii(props.get("name")) != domain or not _DOMAIN_SID.fullmatch(sid):
         raise CollectionRefused("it describes another domain")
     collection = Collection(domain, sid, documents)
     trusts = _trusts(domains[0], collection)
-    if trusts != domains[0].get("Trusts", []):  # repeats dropped: BloodHound ingests each trust once
+    if trusts != domains[0].get("Trusts", []):  # exact copies dropped: BloodHound ingests each entry once
         documents = {**documents, "domains": {**documents["domains"], "data": [{**domains[0], "Trusts": trusts}]}}
     for kind, document in documents.items():
         kept = []
@@ -261,13 +270,14 @@ def _trusts(domain: dict[str, Any], collection: Collection) -> list[dict[str, An
     trusts = domain.get("Trusts", [])
     if not isinstance(trusts, list):
         raise CollectionRefused("its domain's trusts are not SharpHound's shape")
-    seen, unique = set(collection.trusts), []
+    seen: set[tuple[str, str]] = set()
+    unique: list[dict[str, Any]] = []
     copies: set[str] = set()
     for trust in trusts:
         if not isinstance(trust, dict) or not _spelled(trust):
             raise CollectionRefused("its domain's trusts are not SharpHound's shape")
-        target_sid = str(trust.get("TargetDomainSid", "")).upper()
-        target_name = str(trust.get("TargetDomainName", "")).upper()
+        target_sid = _ascii(trust.get("TargetDomainSid")) or ""
+        target_name = _ascii(trust.get("TargetDomainName")) or ""
         plain_name = (_DNS.fullmatch(target_name) and len(target_name) <= 253) or _NETBIOS.fullmatch(target_name)
         if not _DOMAIN_SID.fullmatch(target_sid) or not plain_name:
             raise CollectionRefused("a trust in it names no plain domain")
@@ -309,7 +319,13 @@ def _node(node: Any) -> tuple[str, str]:
     if not isinstance(node, dict):
         raise CollectionRefused("BloodHound's answer about it could not be read")
     props = node.get("properties") if isinstance(node.get("properties"), dict) else {}
-    return str(props.get("name", "")).upper(), str(node.get("objectId") or "").upper()
+    return _held_text(props.get("name")), _held_text(node.get("objectId"))
+
+
+def _held_text(value: Any) -> str:
+    """A value BloodHound holds, upper-cased only when ASCII: a name it holds as a non-ASCII
+    lookalike (ﬁNANCE.EXAMPLE) never compares equal to the plain one."""
+    return _ascii(value) or ("" if value in (None, "") else str(value))
 
 
 def check_against_graph(api: Any, collection: Collection) -> None:
