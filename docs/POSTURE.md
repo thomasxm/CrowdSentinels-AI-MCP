@@ -599,8 +599,9 @@ server:
 
 The same two questions from the command line (JSON out, the IR CLI's Elasticsearch settings):
 `crowdsentinel handoff activity --host <name> --start <ISO 8601> [--end <ISO 8601>]` and
-`crowdsentinel handoff context --host <name>`. A time that cannot be read is an error, not an empty
-answer.
+`crowdsentinel handoff context --host <name>`. They need no `CROWDSENTINEL_POSTURE_BRIDGE` flag (running
+the command is the choice). A time that cannot be read, an end before the start or an empty host is
+an error, checked before Elasticsearch is asked, not an empty answer.
 
 IR reads posture's indices with the reader role and never imports posture's code.
 

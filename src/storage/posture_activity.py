@@ -15,7 +15,7 @@ IR reads posture's indices only (the reader role covers them) and never imports 
 from __future__ import annotations
 
 import os
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 ENV_FLAG = "CROWDSENTINEL_POSTURE_BRIDGE"
@@ -50,10 +50,15 @@ def _names(host: str) -> list[str]:
 
 
 def _time(value: Any) -> datetime | None:
+    """An ISO 8601 time (UTC when it names no zone), or None: also for a time so near year 1 or
+    9999 that the clock-skew margin cannot be applied (a log line can say anything)."""
     try:
-        return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-    except ValueError:
+        stamp = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        stamp = stamp if stamp.tzinfo else stamp.replace(tzinfo=timezone.utc)
+        stamp - MARGIN, stamp + MARGIN  # noqa: B018 - raises OverflowError at the calendar's ends
+    except (ValueError, OverflowError):
         return None
+    return stamp
 
 
 def windows(host: str, start: str, end: str | None = None, client: Any = None) -> list[dict[str, Any]]:
@@ -75,15 +80,26 @@ def windows(host: str, start: str, end: str | None = None, client: Any = None) -
 def activity(host: str, start: str, end: str | None = None, client: Any = None) -> dict[str, Any]:
     """posture_activity_check and `crowdsentinel handoff activity`: {host, windows}, or {error} for
     input that cannot be searched (an empty answer would read as "posture was not there")."""
+    problem = activity_problem(host, start, end)
+    if problem:
+        return {"error": problem}
     client = client or _client
     if client is None:
         return {"error": f"posture activity is off (set {ENV_FLAG}=1 on the IR server)"}
-    if not _names(host):
-        return {"error": "host: give a host name or address"}
-    for label, value in (("start", start), ("end", end)):
-        if value is not None and _time(value) is None:
-            return {"error": f"{label}: not an ISO 8601 time (for example 2026-11-17T20:12:30Z)"}
     return {"host": host, "windows": windows(host, start, end, client)}
+
+
+def activity_problem(host: str, start: str, end: str | None = None) -> str | None:
+    """What is wrong with an activity question, checked before anything is searched."""
+    if not _names(host):
+        return "host: give a host name or address"
+    begin, finish = _time(start), _time(end) if end is not None else None
+    for label, value, parsed in (("start", start, begin), ("end", end, finish)):
+        if value is not None and parsed is None:
+            return f"{label}: not a usable ISO 8601 time (for example 2026-11-17T20:12:30Z)"
+    if begin is not None and finish is not None and finish < begin:
+        return "end: before start"
+    return None
 
 
 def _summary(source: dict[str, Any]) -> dict[str, Any]:
@@ -168,6 +184,8 @@ def annotate(results: dict[str, Any]) -> dict[str, Any]:
 
 def context(host: str, client: Any = None) -> dict[str, Any]:
     """What posture's findings say about `host`, labelled as context."""
+    if not _names(host):  # no host would match nothing and read as "no findings"
+        return {"error": "host: give a host name"}
     client = client or _client
     if client is None:
         return {"error": f"posture context is off (set {ENV_FLAG}=1 on the IR server)"}

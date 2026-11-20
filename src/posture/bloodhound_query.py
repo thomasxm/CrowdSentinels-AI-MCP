@@ -1,5 +1,5 @@
-"""Read-only questions to the organisation's BloodHound CE, for a person or an AI client (plan P5/P6:
-the owner chose these over mounting the community bloodhound_mcp, whose third-party code would
+"""Read-only questions to the organisation's BloodHound CE, for a person or an AI client
+(chosen over mounting the community bloodhound_mcp, whose third-party code would
 hold the token). Through posture's role-checked client with the Read-Only token only.
 
 Posture's own policy in front of BloodHound's (a Read-Only user; Cypher mutations off by default):

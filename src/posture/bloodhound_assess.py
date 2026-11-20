@@ -1,4 +1,4 @@
-"""posture's assessment of the organisation's BloodHound CE graph (plan P6): a fixed set of read-only
+"""posture's assessment of the organisation's BloodHound CE graph: a fixed set of read-only
 Cypher queries, asked with the Read-Only token, turned into findings for one domain (host id
 `ad:<domain>`, layer `active_directory`, scanner `bloodhound`). They are exposures BloodHound sees
 across objects: what Tier Zero is reachable from, not single settings (those are posture's own AD

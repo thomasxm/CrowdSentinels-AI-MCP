@@ -106,10 +106,15 @@ def _search_client() -> Any:
 def _cmd_activity(args: argparse.Namespace) -> int:
     from src.storage import posture_activity
 
+    problem = posture_activity.activity_problem(args.host, args.start, args.end)  # before connecting
+    if problem:
+        return _emit({"error": problem})
     return _emit(posture_activity.activity(args.host, args.start, args.end, _search_client()))
 
 
 def _cmd_context(args: argparse.Namespace) -> int:
     from src.storage import posture_activity
 
+    if not args.host.strip():  # before connecting
+        return _emit({"error": "host: give a host name"})
     return _emit(posture_activity.context(args.host, _search_client()))

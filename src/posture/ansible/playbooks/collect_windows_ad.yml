@@ -1,5 +1,5 @@
 ---
-# Active Directory posture (plan P6, src/posture/ad.py, src/posture/scanners/ad.py): LDAP reads of
+# Active Directory posture (src/posture/ad.py, src/posture/scanners/ad.py): LDAP reads of
 # the host's domain, as the scan identity (a domain user: any authenticated user may read what is
 # asked here), through System.DirectoryServices on the host itself, so nothing new listens or is
 # reached from the controller. Read-only: searches and binds only; secrets (LAPS passwords, hashes)

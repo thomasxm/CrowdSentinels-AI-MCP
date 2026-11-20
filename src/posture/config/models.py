@@ -205,7 +205,7 @@ class AnsibleRunnerConfig(_Strict):
 
 
 class SemaphoreConfig(_Strict):
-    """A Semaphore UI the organisation runs (plan P9, D1). Posture still selects, scope-checks, pins
+    """A Semaphore UI the organisation runs. Posture still selects, scope-checks, pins
     and ledgers every run; Semaphore only runs the playbooks posture can hand it whole (no files to
     or from the controller), in a project posture's `executor sync` prepares. The API token, from a
     Semaphore user who can run tasks and manage inventories in that project, sits in a 0600 file."""
@@ -232,7 +232,7 @@ class SemaphoreConfig(_Strict):
 
 
 class ExecutorConfig(_Strict):
-    # owner decision D1: ansible_runner first; Semaphore (P9) runs what it can and the rest runs here
+    # ansible_runner first; Semaphore runs what it can and the rest runs here
     default: Literal["ansible_runner", "semaphore"] = "ansible_runner"
     ansible_runner: AnsibleRunnerConfig = Field(default_factory=AnsibleRunnerConfig)
     semaphore: SemaphoreConfig = Field(default_factory=SemaphoreConfig)
@@ -293,10 +293,10 @@ class RingPolicy(_Strict):
 
 
 def _absolute_path(value: str | None) -> str | None:
-    """A secret or CA file is named by an absolute path (or ~): a relative one would be read from
-    wherever posture happens to be started."""
-    if value is not None and not (value.startswith("/") or value.startswith("~")):
-        raise ValueError("must be an absolute path (or start with ~)")
+    """A secret or CA file is named by an absolute path (or ~/...): a relative one would be read
+    from wherever posture happens to be started; ~name/... fails later if that user does not exist."""
+    if value is not None and not (value.startswith("/") or value == "~" or value.startswith("~/")):
+        raise ValueError("must be an absolute path (or start with ~/)")
     return value
 
 

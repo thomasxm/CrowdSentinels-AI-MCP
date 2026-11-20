@@ -1,4 +1,4 @@
-"""Running posture playbooks on the organisation's Semaphore UI (plan P9, owner decision D1).
+"""Running posture playbooks on the organisation's Semaphore UI.
 
 Posture still selects, scope-checks, pins and ledgers every run; Semaphore only runs it, on a
 template `posture executor sync` prepared, against a per-run inventory posture writes:

@@ -1,5 +1,5 @@
 ---
-# BloodHound collection (plan P6, src/posture/bloodhound_collect.py), as the scan identity:
+# BloodHound collection (src/posture/bloodhound_collect.py), as the scan identity:
 # posture's pinned, hash-verified SharpHound CE (run inputs, never extra vars) is copied into a
 # private temporary directory on a domain-joined Windows host and run there with DCOnly: LDAP to
 # the domain's controllers only (no sessions, no local groups, nothing on any other host), cache in

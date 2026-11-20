@@ -1,4 +1,4 @@
-"""BloodHound CE, the organisation's own (plan P5/P6): posture talks to its API with BloodHound's
+"""BloodHound CE, the organisation's own: posture talks to its API with BloodHound's
 signed requests (an HMAC chain over the method and path, the hour, and the body: no session, no
 password), using the least-privilege tokens posture.yaml `bloodhound` names, each read from a
 0600 file at use. `check` confirms the server answers and that each token's user holds exactly the

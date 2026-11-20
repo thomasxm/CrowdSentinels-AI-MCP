@@ -1,4 +1,4 @@
-"""The `ad` layer of `posture scan` (plan P6): Active Directory posture read over LDAP from a
+"""The `ad` layer of `posture scan`: Active Directory posture read over LDAP from a
 domain-joined Windows host as its scan identity (collect_windows_ad.yml), evaluated on the
 controller (src/posture/scanners/ad.py). Findings belong to the domain (host id `ad:<domain>`,
 layer `active_directory`, scanner `posture-ad`). Only hosts whose inventory names the domain they

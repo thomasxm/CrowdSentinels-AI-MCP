@@ -1,4 +1,4 @@
-"""The `bloodhound` layer of `posture scan` (plan P6): the organisation's BloodHound CE fed from the
+"""The `bloodhound` layer of `posture scan`: the organisation's BloodHound CE fed from the
 domain itself. For each domain the selected Windows hosts' inventory names (`posture_ad_domain`),
 one host runs posture's pinned SharpHound CE as the scan identity with DCOnly
 (collect_bloodhound.yml); when it gives no usable collection, the next host of that domain tries

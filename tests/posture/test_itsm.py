@@ -313,3 +313,5 @@ def test_itsm_secret_and_ca_files_are_absolute_paths(field):
     ItsmConfig(**fields)
     with pytest.raises(ValidationError, match="absolute path"):
         ItsmConfig(**{**fields, field: "relative/file"})
+    with pytest.raises(ValidationError, match="absolute path"):
+        ItsmConfig(**{**fields, field: "~nosuchuser/file"})  # expanduser would fail later, outside any check

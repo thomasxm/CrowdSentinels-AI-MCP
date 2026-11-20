@@ -157,3 +157,15 @@ def test_a_hit_is_posture_s_only_from_the_controller(monkeypatch, address, verdi
     }
     out = posture_activity.annotate({"events": [hit]})
     assert (out["events"][0].get("_posture_activity") or {}).get("verdict") == verdict
+
+
+def test_a_log_time_at_the_calendar_s_end_is_skipped_not_the_whole_annotation(monkeypatch):
+    """A log line can say year 1: that hit has no usable time, the others are still marked."""
+    monkeypatch.setenv(posture_activity.ENV_FLAG, "1")
+    monkeypatch.setattr(posture_activity, "_client", None)
+    posture_activity.configure(Client([WINDOW]))
+    results = {"events": [{"@timestamp": "0001-01-01T00:00:00Z", "host": {"name": "debian12"}},
+                          {"@timestamp": "2026-11-17T20:12:30Z", "host": {"name": "debian12"}}]}  # fmt: skip
+    out = posture_activity.annotate(results)
+    assert "error" not in out["posture_activity"] and out["posture_activity"]["annotated_hits"] == 1
+    assert out["events"][1]["_posture_activity"]["run"] == "run-1"

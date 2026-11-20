@@ -1,4 +1,4 @@
-"""The administrator half of the Windows `config` layer (plan P4): HardeningKitty's administrator-only
+"""The administrator half of the Windows `config` layer: HardeningKitty's administrator-only
 checks (audit policy, user rights, security options, account policy, built-in accounts, Defender
 ASR, services, and the registry keys only an administrator may open), read on hosts that name an
 audit identity (`posture_audit_user`, `posture_audit_password_file`: an administrator account over

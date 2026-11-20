@@ -1,5 +1,5 @@
-"""`crowdsentinel posture executor sync | status`: the Semaphore project posture runs on (plan P9,
-D1; src/posture/executors/semaphore_sync.py). MCP: `posture_executor_status` (read-only) and
+"""`crowdsentinel posture executor sync | status`: the Semaphore project posture runs on
+(src/posture/executors/semaphore_sync.py). MCP: `posture_executor_status` (read-only) and
 `posture_executor_sync` (a queued operation)."""
 
 from __future__ import annotations

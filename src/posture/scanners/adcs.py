@@ -1,4 +1,4 @@
-"""Active Directory Certificate Services posture (plan P6), evaluated on the controller from what
+"""Active Directory Certificate Services posture, evaluated on the controller from what
 collect_windows_ad.yml read over LDAP as a domain user: each CA's published templates, and every
 certificate template's flags, EKUs and access rules (its DACL).
 

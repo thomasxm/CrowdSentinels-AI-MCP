@@ -8,6 +8,7 @@ import asyncio
 import json
 from types import SimpleNamespace
 
+import pytest
 from fastmcp import Client, FastMCP
 
 from src.cli import handoff_cli
@@ -95,10 +96,41 @@ def test_a_time_that_cannot_be_read_is_an_error_not_an_empty_answer(monkeypatch,
     assert code == 2 and "end" in out["error"] and search.asked == []
 
 
-def test_activity_without_a_host_or_a_client_is_an_error():
+def test_activity_without_a_host_or_a_client_is_an_error(monkeypatch):
     assert "host" in posture_activity.activity("  ", "2026-11-17T20:12:30Z", None, _Search({}))["error"]
-    posture_activity.configure(None)
+    monkeypatch.setattr(posture_activity, "_client", None)
     assert "off" in posture_activity.activity("ws-042", "2026-11-17T20:12:30Z")["error"]
+
+
+@pytest.mark.parametrize(
+    ("argv", "word"),
+    [
+        (["--host", "ws-042", "--start", "nonsense"], "start"),
+        (["--host", "ws-042", "--start", "0001-01-01T00:00:00Z"], "start"),
+        (["--host", "ws-042", "--start", "9999-12-31T23:59:59Z"], "start"),
+        (["--host", "ws-042", "--start", "2026-11-17T20:12:30Z", "--end", "2026-11-17T20:00:00Z"], "before start"),
+        (["--host", " ", "--start", "2026-11-17T20:12:30Z"], "host"),
+    ],
+)
+def test_bad_activity_input_is_reported_before_elasticsearch_is_asked(monkeypatch, capsys, argv, word):
+    monkeypatch.setattr(handoff_cli, "_search_client", lambda: pytest.fail("Elasticsearch is not asked"))
+    parser = argparse.ArgumentParser()
+    handoff_cli.register(parser.add_subparsers())
+    args = parser.parse_args(["handoff", "activity", *argv])
+    assert args.func(args) == 2 and word in json.loads(capsys.readouterr().out)["error"]
+
+
+def test_context_without_a_host_is_an_error_not_no_findings(monkeypatch, capsys):
+    monkeypatch.setattr(handoff_cli, "_search_client", lambda: pytest.fail("Elasticsearch is not asked"))
+    parser = argparse.ArgumentParser()
+    handoff_cli.register(parser.add_subparsers())
+    args = parser.parse_args(["handoff", "context", "--host", "  "])
+    assert args.func(args) == 2 and "host" in json.loads(capsys.readouterr().out)["error"]
+    assert "host" in posture_activity.context("", _Search({}))["error"]
+
+
+def test_a_time_without_a_zone_is_utc():
+    assert posture_activity._time("2026-11-17T20:12:30") == posture_activity._time("2026-11-17T20:12:30Z")
 
 
 def test_the_mcp_tool_gives_the_same_error_for_an_unreadable_time():
