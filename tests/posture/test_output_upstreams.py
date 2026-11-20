@@ -45,3 +45,60 @@ def test_odd_values_from_the_upstream_never_crash_the_rendering():
     reply = json.dumps({"findings": odd, "complete": True})
     for fmt in ("table", "summary"):
         assert "2 findings" in render("upstream_call", _call(reply), fmt)
+
+
+# ── direct tests (CI policy: every public function named by a test) ──
+
+HEAD = "trivy.scan_filesystem, upstream data (untrusted)"
+
+
+def _table(headers, rows) -> str:
+    """A stand-in for the CLI's table: shows exactly the headers and rows render_call hands it."""
+    return "\n".join(" | ".join(row) for row in (headers, *rows))
+
+
+def test_render_call_tabulates_trivy_findings_most_severe_first():
+    from src.posture.output_upstreams import render_call
+
+    out = render_call(_call(json.dumps({"findings": FINDINGS, "complete": True})), "table", _table)
+    head, headers, *rows = out.splitlines()
+    assert head == f"{HEAD}: 3 findings"
+    assert headers == "SEVERITY | CATEGORY | ID | PACKAGE / RULE | FIXED IN | WHERE"
+    assert [row.split(" | ")[:2] for row in rows] == [["CRITICAL", "secret"], ["HIGH", "misconfiguration"],
+                                                      ["MEDIUM", "vulnerability"]]  # fmt: skip
+    assert rows[0] == "CRITICAL | secret | github-pat | github-pat |  | deploy.env:1"
+    assert rows[2] == "MEDIUM | vulnerability | CVE-2026-0001 | django 3.2.0 | 3.2.5 | requirements.txt"
+
+
+def test_render_call_caps_the_table_and_says_how_many_more_or_that_there_are_none():
+    from src.posture.output_upstreams import MAX_ROWS, render_call
+
+    many = [{"c": 0, "s": 1, "id": f"CVE-2026-{i:05d}"} for i in range(MAX_ROWS + 5)]
+    out = render_call(_call(json.dumps({"findings": many, "complete": True})), "table", _table)
+    assert out.count("CVE-2026-") == MAX_ROWS and out.endswith("\n... 5 more (-o json)")
+    empty = render_call(_call(json.dumps({"findings": [], "complete": True})), "table", _table)
+    assert empty == f"{HEAD}: 0 findings\nNo findings."
+
+
+def test_render_call_summary_counts_by_severity_and_category():
+    from src.posture.output_upstreams import render_call
+
+    reply = json.dumps({"findings": [*FINDINGS, FINDINGS[0]], "complete": True})
+    assert render_call(_call(reply), "summary", _table).splitlines() == [
+        f"{HEAD}: 4 findings",
+        "  CRITICAL secret: 1",
+        "  HIGH misconfiguration: 1",
+        "  MEDIUM vulnerability: 2",
+    ]
+
+
+def test_render_call_prints_a_truncated_or_other_reply_as_cleaned_lines_never_as_a_table():
+    from src.posture.output_upstreams import render_call
+
+    def no_table(headers, rows):
+        raise AssertionError("a reply posture does not parse is never tabulated")
+
+    truncated = render_call(_call('{"findings": []}', truncated=True), "table", no_table)
+    assert truncated == 'trivy.scan_filesystem (truncated), upstream data (untrusted):\n{"findings": []}'
+    other = {"upstream": "osv", "tool": "query", "untrusted": "a\x1bb\nc", "truncated": False}
+    assert render_call(other, "table", no_table) == "osv.query, upstream data (untrusted):\na b\nc"

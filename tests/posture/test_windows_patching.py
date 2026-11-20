@@ -329,3 +329,18 @@ def test_one_signature_check_serves_the_update_and_every_package_inside_it():
     assert "(posture_install.output[0] | from_json).failure is none" in reboot["when"], (
         "no restart after a partial install"
     )
+
+
+# ── direct tests (CI policy: every public function named by a test) ──
+
+
+def test_has_windows_patch_identity_needs_psrp_a_patch_user_and_its_password():
+    from dataclasses import replace
+
+    host = _host("w1")
+    assert host.has_windows_patch_identity is True
+    assert replace(host, patch_password=False).has_windows_patch_identity is False
+    assert replace(host, patch_user=None).has_windows_patch_identity is False
+    assert replace(host, patch_user="").has_windows_patch_identity is False
+    for connection in ("winrm", "ssh", None):  # updates go over PSRP only
+        assert _host("w1", connection=connection).has_windows_patch_identity is False

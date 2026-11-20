@@ -433,3 +433,30 @@ class TestReviewFixes:
         holds_path.unlink()
         check = {c["name"]: c for c in doctor(ServiceContext.from_env())["checks"]}["ir_holds"]
         assert check["status"] == "warn" and "does not exist" in check["detail"]
+
+
+# ── direct tests (CI policy: every public function named by a test) ──
+
+
+@pytest.mark.parametrize("named, host, expected", [
+    ({"id": "ABC-123", "name": "other"}, _host("x", host_id="abc-123"), True),  # the inventory id, any case
+    ({"name": "WS-042"}, _host("ws-042.corp.example", fqdn="ws-042.corp.example"), True),  # short name, FQDN's label
+    ({"fqdn": "ws-042.corp.example"}, _host("ws-042.lab.example", fqdn="ws-042.lab.example"), False),
+    ({"addresses": ["192.0.2.55"]}, _host("x", connect_name="x.corp.example", resolved=["192.0.2.55"]), True),
+    ({"addresses": ["192.0.2.55"]}, _host("x", addresses=["192.0.2.56"]), False),
+    ({"id": "other", "name": "web01"}, _host("web01"), True),  # an id that differs still leaves the name
+])  # fmt: skip
+def test_identifies_matches_a_hold_s_host_by_id_name_fqdn_or_address(named, host, expected):
+    from src.posture.holds import identifies
+    from src.shared.holds_schema import HeldHost
+
+    assert identifies(HeldHost(**named), host) is expected
+
+
+def test_identifies_reads_a_handoff_s_host_the_same_way():
+    from src.posture.holds import identifies
+    from src.shared.handoff_schema import HandoffHost
+
+    named = HandoffHost(name="web01", reason="beaconing")
+    assert identifies(named, _host("web01.corp.example", fqdn="web01.corp.example"))
+    assert not identifies(named, _host("web02", addresses=["192.0.2.10"]))

@@ -626,3 +626,32 @@ class TestReviewOf1149ef3:
             ee=False,
         )
         assert (tmp_path / "new" / "tree" / "b" / bundle.SUMS).is_file() and result["files"] > 3
+
+
+# ── direct tests (CI policy: every public function named by a test) ──
+
+
+def test_verify_with_approvers_trusts_the_approver_keys_posture_yaml_names(approver, built):
+    ctx, alice, mallory = approver
+    _, target, _, _ = built
+    bundle.sign(target, alice)
+    assert bundle.verify_with_approvers(ctx, target)["signed_by"] == "alice@corp"
+    bundle.sign(target, mallory)
+    with pytest.raises(BundleError, match="no trusted key's"):
+        bundle.verify_with_approvers(ctx, target)
+
+
+def test_verify_with_approvers_checks_only_against_a_key_it_is_given(approver, built):
+    ctx, alice, mallory = approver
+    _, target, _, _ = built
+    bundle.sign(target, mallory)
+    assert bundle.verify_with_approvers(ctx, target, Path(f"{mallory}.pub"))["signed_by"] == "bundle-key"
+    bundle.sign(target, alice)
+    with pytest.raises(BundleError, match="no trusted key's"):  # the given key replaces the approvers
+        bundle.verify_with_approvers(ctx, target, Path(f"{mallory}.pub"))
+
+
+def test_verify_with_approvers_needs_a_key_when_posture_yaml_names_no_approver(signed):
+    target, _, ctx = signed
+    with pytest.raises(BundleError, match="give --pubkey"):
+        bundle.verify_with_approvers(ctx, target)

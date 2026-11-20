@@ -171,3 +171,29 @@ def test_a_short_name_never_selects_several_hosts(configured_home):
     assert matched(HandoffHost(name="web"), inventory) == []  # ambiguous: not both
     assert [h.name for h in matched(HandoffHost(name="db"), inventory)] == ["db.a.example"]  # the only one
     assert [h.name for h in matched(HandoffHost(fqdn="web.b.example"), inventory)] == ["web.b.example"]
+
+
+# ── direct tests (CI policy: every public function named by a test) ──
+
+
+def test_list_handoffs_is_empty_before_any_import(configured_home):
+    from src.posture.handoff import list_handoffs
+
+    assert list_handoffs(_ctx()) == {"handoffs": []}
+
+
+def test_list_handoffs_lists_each_import_by_id_and_names_a_file_it_cannot_trust(configured_home):
+    from src.posture.handoff import list_handoffs
+
+    ctx = _ctx()
+    _import(ctx, _handoff())
+    _import(ctx, _handoff(investigation_id="INV-2026-0001", created_by="lead@soc", hosts=[{"name": "db01"}]))
+    shared = configured_home / "handoffs" / "INV-2026-0099.json"
+    shared.write_text((configured_home / "handoffs" / "INV-2026-0001.json").read_text())
+    shared.chmod(0o644)  # readable by others: never read as a handoff
+    rows = list_handoffs(ctx)["handoffs"]
+    assert [r["investigation_id"] for r in rows] == ["INV-2026-0001", "INV-2026-0042", "INV-2026-0099"]
+    assert rows[0] == {"investigation_id": "INV-2026-0001", "created_at": NOW.isoformat(), "created_by": "lead@soc",
+                       "hosts": 1, "selector": "handoff:INV-2026-0001"}  # fmt: skip
+    assert rows[1]["hosts"] == 3 and rows[1]["selector"] == "handoff:INV-2026-0042"
+    assert set(rows[2]) == {"investigation_id", "problem"} and "private regular file" in rows[2]["problem"]

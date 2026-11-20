@@ -503,3 +503,57 @@ class TestReviewOf2d20705:
             )
         assert not any(m == "POST" and p.endswith("/tasks") for m, p, _ in fake.calls)
         assert not [i for i in fake.objects["inventory"] if i["name"].startswith("posture-run-")]
+
+
+# ── direct tests (CI policy: every public function named by a test) ──
+
+
+def test_inventory_document_pins_each_requested_host_and_keeps_posture_s_settings_at_group_level():
+    hosts = {**_hosts(), "h3": _hosts()["h1"]}  # a host the request does not name stays out
+    hosts["h1"] = Host(name="h1", host_id="h1", fqdn=None, addresses=(), groups=(), asset_class="server",
+                       connection="ssh", connect_vars=(("ansible_host", "198.51.100.9"), ("ansible_port", 2222)))  # fmt: skip
+    text = semaphore.inventory_document(_request(), hosts, {"posture_collect_x": 1})
+    document = json.loads(text)
+    assert document == {"all": {"vars": {"posture_collect_x": 1}, "hosts": {
+        "h1": {"ansible_host": "192.0.2.1", "ansible_port": 2222, "ansible_connection": "ssh"},  # the pin wins
+        "h2": {"ansible_user": "scan", "ansible_port": 22, "ansible_host": "192.0.2.2", "ansible_connection": "ssh"}}}}  # fmt: skip
+    assert text == json.dumps(document, sort_keys=True)  # stable text: the drift check compares it
+
+
+def test_outcome_from_events_reads_results_from_the_jsonl_and_skips_semaphore_s_own_lines():
+    lines = ["Task added to queue", "[1, 2]", *_events(
+        {"_event": "v2_runner_on_ok", "task": {"name": "collect: suid"}, "hosts": {"h1": {"stdout": "/usr/bin/su\n", "rc": 0}}},
+        {"_event": "v2_runner_on_ok", "task": {"name": "Gather facts"}, "hosts": {"h1": {"stdout": "not collected"}}},
+        {"_event": "v2_runner_on_failed", "task": {"name": "x"}, "hosts": {"h2": {"msg": "no\n  sudo"}, "zz": {}, "aa": {}}},
+        {"_event": "v2_playbook_on_stats", "stats": {"h1": {"ok": 2}, "h2": {"failures": 1}}})]  # fmt: skip
+    outcome = semaphore.outcome_from_events(_request(), lines, "success")
+    assert (outcome.run_id, outcome.playbook, outcome.status, outcome.rc) == (
+        "20261116T000001Z-0000abcd", "collect_integrity.yml", "successful", 0)  # fmt: skip
+    assert [(h.host, h.status, h.detail) for h in outcome.hosts] == [("h1", "ok", None), ("h2", "failed", "no sudo")]
+    assert set(outcome.outputs) == {"h1"} and set(outcome.outputs["h1"]) == {"suid"}
+    assert outcome.outputs["h1"]["suid"]["stdout"] == "/usr/bin/su\n" and outcome.unexpected_hosts == ("aa", "zz")
+
+
+@pytest.mark.parametrize("task_status, stats, status, rc", [
+    ("success", {"h1": {"ok": 1}}, "successful", 0),
+    ("success", {}, "failed", 0),  # no summary: nothing says any host ran
+    ("stopped", {"h1": {"ok": 1}}, "canceled", 2),
+    ("error", {"h1": {"ok": 1}}, "failed", 2),
+])  # fmt: skip
+def test_outcome_from_events_maps_the_task_status(task_status, stats, status, rc):
+    lines = _events({"_event": "v2_playbook_on_stats", "stats": stats}) if stats else _events()
+    outcome = semaphore.outcome_from_events(_request(), lines, task_status)
+    assert (outcome.status, outcome.rc) == (status, rc)
+    assert [h.status for h in outcome.hosts] == ["ok" if stats else "not_run", "not_run"]
+
+
+def test_run_inventory_drift_names_each_field_changed_or_added_since_posture_wrote_it(fake):
+    api = semaphore.client(fake.settings)
+    body = {"name": "posture-run-x", "project_id": PROJECT, "inventory": "{}", "type": "static-yaml", "ssh_key_id": 1,
+            "become_key_id": 2}  # fmt: skip
+    created = api.call("POST", f"/project/{PROJECT}/inventory", body)
+    assert semaphore_sync.run_inventory_drift(api, PROJECT, created["id"], body) == []
+    stored = next(i for i in fake.objects["inventory"] if i["id"] == created["id"])
+    stored.update({"ssh_key_id": 99, "pre_run_hook": "/usr/bin/id", "description": "bookkeeping is not drift"})
+    drift = semaphore_sync.run_inventory_drift(api, PROJECT, created["id"], body)
+    assert sorted(drift) == ["run inventory pre_run_hook", "run inventory ssh_key_id"]

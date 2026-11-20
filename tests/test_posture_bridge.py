@@ -169,3 +169,32 @@ def test_a_log_time_at_the_calendar_s_end_is_skipped_not_the_whole_annotation(mo
     out = posture_activity.annotate(results)
     assert "error" not in out["posture_activity"] and out["posture_activity"]["annotated_hits"] == 1
     assert out["events"][1]["_posture_activity"]["run"] == "run-1"
+
+
+# ── direct tests (CI policy: every public function named by a test) ──
+
+
+@pytest.mark.parametrize(
+    ("host", "start", "end", "problem"),
+    [("debian12", "2026-11-17T20:12:30Z", None, None),
+     ("debian12.corp.example", "2026-11-17T20:00:00+00:00", "2026-11-17T21:00:00", None),  # no zone: UTC
+     ("debian12", "2026-11-17T20:00:00Z", "2026-11-17T20:00:00Z", None),
+     ("  ", "2026-11-17T20:12:30Z", None, "host: give a host name or address"),
+     ("debian12", "yesterday", None, "start: not a usable ISO 8601 time"),
+     ("debian12", "0001-01-01T00:00:00Z", None, "start: not a usable ISO 8601 time"),  # no room for the margin
+     ("debian12", "2026-11-17T20:00:00Z", "soon", "end: not a usable ISO 8601 time"),
+     ("debian12", "2026-11-17T21:00:00Z", "2026-11-17T20:00:00Z", "end: before start")],
+)  # fmt: skip
+def test_activity_problem_says_what_is_wrong_with_the_question(host, start, end, problem):
+    found = posture_activity.activity_problem(host, start, end)
+    if problem is None:
+        assert found is None
+    else:
+        assert found is not None and found.startswith(problem), found
+
+
+def test_activity_problem_is_checked_before_anything_is_searched():
+    client = Client([WINDOW])
+    assert posture_activity.activity("", "2026-11-17T20:12:30Z", client=client) == {
+        "error": "host: give a host name or address"}  # fmt: skip
+    assert client.calls == []

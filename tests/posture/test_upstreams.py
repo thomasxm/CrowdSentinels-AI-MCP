@@ -314,3 +314,27 @@ async def test_fixed_only_drops_vulnerabilities_without_a_fix_the_server_ignores
     assert [f["i"] for f in reply["findings"]] == ["1", "3"], "secrets have no fix: kept"
     everything = json.loads(await upstreams._trivy_findings(client, scanned, {**asked, "fixedOnly": False}))
     assert len(everything["findings"]) == 3
+
+
+# ── direct tests (CI policy: every public function named by a test) ──
+
+
+def test_byo_path_is_the_preset_s_binary_under_the_upstream_s_bin(tmp_path):
+    fleet = upstreams.PRESETS["fleet"]
+    assert fleet.byo and upstreams.byo_path(tmp_path, fleet) == tmp_path / "bin" / "fleet-mcp"
+    assert upstreams.byo_path(tmp_path / "w", upstreams.PRESETS["osv"]) == tmp_path / "w" / "bin" / "osv-scanner"
+
+
+def test_byo_path_is_where_posture_looks_for_the_pinned_binary(ctx):
+    import hashlib
+    from types import SimpleNamespace
+
+    preset = upstreams.PRESETS["fleet"]
+    upstream = SimpleNamespace(name="fleet", binary_sha256=hashlib.sha256(b"#!/bin/sh\n").hexdigest())
+    assert not upstreams._ready(ctx, upstream, preset), "nothing copied in yet"
+    path = upstreams.byo_path(upstreams.upstream_dir(ctx, "fleet"), preset)
+    path.parent.mkdir()
+    path.write_bytes(b"#!/bin/sh\n")
+    assert upstreams._ready(ctx, upstream, preset)
+    path.write_bytes(b"another build")
+    assert not upstreams._ready(ctx, upstream, preset), "only the pinned build"

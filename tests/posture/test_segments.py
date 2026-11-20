@@ -380,3 +380,26 @@ class TestThroughARealJumpHost:
         row = check_access(ctx, "all", actor="tester@test")["results"][0]
         assert row["status"] == "unreachable" and "Host key verification failed" in row["detail"], row
         assert "Accepted publickey" not in jump_lab.jump.log.read_text()
+
+
+# ── direct tests (CI policy: every public function named by a test) ──
+
+
+def test_identity_path_is_the_jump_key_under_the_home_s_ssh_folder(tmp_path):
+    zone = _segments({"name": "dmz", "networks": ["192.0.2.0/24"], "jump": JUMP})[0]
+    home = _home(tmp_path)
+    assert segments.identity_path(home, zone.jump) == tmp_path / "home" / "ssh" / "jump_key"
+    assert f"-i {segments.identity_path(home, zone.jump)} " in segments.proxy_command(zone, home, "/usr/bin/ssh")
+
+
+def test_jump_networks_lists_each_network_behind_a_jump_host_only():
+    import ipaddress
+
+    zones = _segments({"name": "dmz", "networks": ["192.0.2.0/24", "2001:db8::/64"], "jump": {**JUMP, "host": "192.0.2.5"}},
+                      {"name": "lan", "networks": ["203.0.113.0/24"]},  # reached directly
+                      {"name": "ot", "networks": ["198.51.100.0/24"], "jump": JUMP})  # fmt: skip
+    assert segments.jump_networks(zones) == [("dmz", ipaddress.ip_network("192.0.2.0/24")),
+                                             ("dmz", ipaddress.ip_network("2001:db8::/64")),
+                                             ("ot", ipaddress.ip_network("198.51.100.0/24"))]  # fmt: skip
+    assert segments.jump_networks(_segments({"name": "lan", "networks": ["203.0.113.0/24"]})) == []
+    assert segments.jump_networks(()) == []

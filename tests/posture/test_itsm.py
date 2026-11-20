@@ -406,3 +406,62 @@ def test_setup_with_no_home_directory_is_a_config_error(tmp_path, monkeypatch):
     monkeypatch.setattr(Path, "expanduser", no_home)
     with pytest.raises(ConfigError, match="no home directory"):
         answers._path("~/inventory.yml", tmp_path)
+
+
+# ── direct tests (CI policy: every public function named by a test) ──
+
+OTHER_PLAN, UNTICKETED_PLAN = "plan-20261114T140000Z-0000beef", "plan-20261114T140000Z-0000cafe"
+
+
+def test_ticket_record_is_none_until_a_ticket_is_opened_then_is_the_record_the_ledger_backs(lab):
+    ctx, _fake, digest = lab
+    assert itsm.ticket_record(ctx.home, PLAN_ID) is None
+    opened = itsm.open_ticket(ctx, PLAN_ID, digest, "alice")
+    record = itsm.ticket_record(ctx.home, PLAN_ID)
+    assert (record["ticket"], record["plan_id"], record["sha256"]) == (opened["ticket"], PLAN_ID, digest)
+    assert record["opened_at"] == opened["opened_at"]
+
+
+@pytest.mark.parametrize("content", ["not json", json.dumps({"plan_id": PLAN_ID}), json.dumps(["a", "list"])])
+def test_ticket_record_refuses_a_record_posture_did_not_write(lab, content):
+    ctx, _fake, digest = lab
+    itsm.open_ticket(ctx, PLAN_ID, digest, "alice")
+    path = plans._dir(ctx.home, PLAN_ID) / "ticket.json"
+    path.chmod(0o600)
+    path.write_text(content)
+    with pytest.raises(itsm.ItsmError, match="not one posture wrote"):
+        itsm.ticket_record(ctx.home, PLAN_ID)
+
+
+def test_sync_all_reads_every_ticketed_plan_skips_the_rest_and_reports_each_failure(lab):
+    ctx, fake, digest = lab
+    other = plans.store(ctx.home, _plan(OTHER_PLAN), "alice")
+    plans.store(ctx.home, _plan(UNTICKETED_PLAN), "alice")  # no ticket: nothing to read
+    fake.decide(itsm.open_ticket(ctx, PLAN_ID, digest, "alice")["ticket"], "approved")
+    fake.decide(itsm.open_ticket(ctx, OTHER_PLAN, other, "alice")["ticket"], "approved", plan_sha256="0" * 64)
+    result = itsm.sync_all(ctx, "alice")
+    by_plan = {row["plan_id"]: row for row in result["plans"]}
+    assert set(by_plan) == {PLAN_ID, OTHER_PLAN}
+    assert by_plan[PLAN_ID]["state"] == "approved" and by_plan[PLAN_ID]["changed"] is True
+    assert "another plan hash" in by_plan[OTHER_PLAN]["error"]  # one bad ticket never stops the others
+
+
+def test_sync_all_with_no_ticket_anywhere_reads_nothing(lab):
+    ctx, fake, _digest = lab
+    assert itsm.sync_all(ctx, "alice") == {"plans": []}
+    assert fake.requests == []
+
+
+def test_ticket_sync_reads_the_named_plan_or_else_every_ticketed_plan(lab):
+    from src.posture.remediation import commands
+
+    ctx, fake, digest = lab
+    plans.store(ctx.home, _plan(UNTICKETED_PLAN), "alice")
+    ticket = itsm.open_ticket(ctx, PLAN_ID, digest, "alice")["ticket"]
+    pending = {"plan_id": PLAN_ID, "ticket": ticket, "state": "pending_approval", "changed": False}
+    assert commands.ticket_sync(ctx, PLAN_ID, "alice") == {"plans": [pending]}
+    with pytest.raises(itsm.ItsmError, match="no change ticket"):  # named: a plan without a ticket is an error
+        commands.ticket_sync(ctx, UNTICKETED_PLAN, "alice")
+    fake.decide(ticket, "approved")
+    every = commands.ticket_sync(ctx, None, "alice")  # unnamed: the plan without a ticket is skipped
+    assert [(p["plan_id"], p["state"], p["changed"]) for p in every["plans"]] == [(PLAN_ID, "approved", True)]

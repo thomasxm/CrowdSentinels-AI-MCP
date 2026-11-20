@@ -650,3 +650,29 @@ class TestReviewFindings:
         config = ElasticsearchStoreConfig()
         component = next(a for a in desired_assets(config, "default") if a.kind == "component_template")
         assert component.body["template"]["mappings"]["dynamic"] == "false"
+
+
+# ── direct tests (CI policy: every public function named by a test) ──
+
+
+def test_activity_stream_and_pattern_are_under_the_index_prefix():
+    from fnmatch import fnmatchcase
+
+    from src.posture.store.assets import activity_pattern, activity_stream, findings_pattern
+
+    config = ElasticsearchStoreConfig(index_prefix="corp-posture")
+    assert activity_stream(config, "default") == "corp-posture-activity-default"
+    assert activity_stream(config, "blue1") == "corp-posture-activity-blue1"
+    assert activity_pattern(config) == "corp-posture-activity-*"
+    assert fnmatchcase(activity_stream(config, "blue1"), activity_pattern(config))
+    assert not fnmatchcase(activity_stream(config, "blue1"), findings_pattern(config)), "the families stay apart"
+
+
+def test_writer_role_name_is_the_documented_name_per_tenant():
+    """docs/POSTURE.md: the default home's writer is `<prefix>-writer`, team blue1's `<prefix>-writer-blue1`."""
+    from src.posture.store.assets import DEFAULT_TENANT, writer_role_name
+
+    config = ElasticsearchStoreConfig()
+    assert writer_role_name(config, DEFAULT_TENANT) == "crowdsentinel-posture-writer"
+    assert writer_role_name(config, "blue1") == "crowdsentinel-posture-writer-blue1"
+    assert writer_role_name(ElasticsearchStoreConfig(index_prefix="corp-posture"), "red") == "corp-posture-writer-red"

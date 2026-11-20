@@ -230,3 +230,31 @@ def test_the_binary_must_be_a_regular_file(tmp_path):
     os.mkfifo(fifo, 0o600)
     with pytest.raises(upstreams.UpstreamError, match="not a regular file"):
         upstreams.copy_verified(fifo, tmp_path / "copy", "a" * 64)
+
+
+# ── direct tests (CI policy: every public function named by a test) ──
+
+
+@pytest.mark.asyncio
+async def test_register_fleet_adds_only_allowed_read_tools_named_after_the_upstream(ctx, monkeypatch):
+    from fastmcp import FastMCP
+
+    from src.posture.tools.upstreams_fleet import register_fleet
+
+    seen = []
+
+    async def fake(c, name, tool, arguments, actor):
+        seen.append((name, tool, arguments))
+        return {"upstream": name, "tool": tool, "untrusted": "ok", "truncated": False}
+
+    monkeypatch.setattr(upstreams, "acall", fake)
+    mcp = FastMCP("direct")
+    register_fleet(mcp, ctx, "corpfleet", ("get_host", "get_labels", "run_live_query"))
+    async with Client(mcp) as client:
+        tools = {t.name: t for t in await client.list_tools()}
+        assert sorted(tools) == ["corpfleet_get_host", "corpfleet_get_labels"], "never a live query"
+        assert all(t.annotations.readOnlyHint and t.annotations.openWorldHint for t in tools.values())
+        await client.call_tool("corpfleet_get_host", {"host_id": "12"})
+        with pytest.raises(ToolError):
+            await client.call_tool("corpfleet_get_host", {"host_id": "../1"})
+    assert seen == [("corpfleet", "get_host", {"host_id": "12"})], "a refusal never reaches the upstream"

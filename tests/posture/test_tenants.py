@@ -141,3 +141,37 @@ class TestReviewOfD04e250:
         monkeypatch.setattr(jobs, "_worker_active", lambda unit: asked.append(unit) or True)
         assert jobs.kick(ServiceContext(home=home)) == "worker unit (crowdsentinel-posture-worker-blue1.path)"
         assert asked == ["crowdsentinel-posture-worker-blue1.path"]
+
+
+# ── direct tests (CI policy: every public function named by a test) ──
+
+
+def test_list_tenants_reads_the_base_home_and_each_team_folder_only(tmp_path, write_yaml):
+    from src.posture.tenants import list_tenants
+
+    base = PostureHome(tmp_path / "base")
+    write_yaml(base.root / "tenants" / "blue1" / "config" / "posture.yaml", {"config_version": 1, "tenant": "blue1"})
+    (base.root / "tenants" / "Not_A_Team").mkdir()  # not a tenant name
+    (base.root / "tenants" / "loose-file").write_text("x")
+    (base.root / "tenants" / "linked").symlink_to(base.root / "tenants" / "blue1")
+    listed = list_tenants(base)
+    assert listed["base"] == str(base.root) and listed["ok"] is True
+    assert [(r["tenant"], r["home"], r["configured_tenant"]) for r in listed["tenants"]] == [
+        ("default", str(base.root), "default"), ("blue1", str(base.root / "tenants" / "blue1"), "blue1")]  # fmt: skip
+    assert all(r["problems"] == [] and r["scope"] is False and r["findings_store"] is False for r in listed["tenants"])
+
+
+def test_list_tenants_names_a_home_that_claims_another_team_and_two_homes_claiming_one(tmp_path, write_yaml):
+    from src.posture.tenants import list_tenants
+
+    base = PostureHome(tmp_path / "base")
+    write_yaml(base.posture_file, {"config_version": 1, "tenant": "blue1"})  # the base home says blue1 too
+    write_yaml(base.root / "tenants" / "blue1" / "config" / "posture.yaml", {"config_version": 1, "tenant": "blue1"})
+    write_yaml(base.root / "tenants" / "red2" / "config" / "posture.yaml", {"config_version": 1, "tenant": "blue1"})
+    listed = list_tenants(base)
+    rows = {r["tenant"]: r for r in listed["tenants"]}
+    assert listed["ok"] is False and set(rows) == {"default", "blue1", "red2"}
+    assert "this is tenant 'red2'" in rows["red2"]["problems"][0] and "configured_tenant" not in rows["red2"]
+    for name in ("default", "blue1"):
+        assert rows[name]["problems"] == ["another home also says tenant 'blue1': their findings and Elasticsearch "
+                                          "stream would mix"]  # fmt: skip

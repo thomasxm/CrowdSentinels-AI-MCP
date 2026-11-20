@@ -357,3 +357,28 @@ class TestRestore:
 
         with pytest.raises(BundleError, match="build exploded"):
             TestCollect()._collect(ee_ctx, tmp_path, monkeypatch, BuildFailsThenInspectRaises(None))
+
+
+# ── direct tests (CI policy: every public function named by a test) ──
+
+
+def test_build_runtime_is_podman_then_docker_else_none():
+    both = {"podman": "/usr/bin/podman", "docker": "/usr/bin/docker"}
+    assert bundle_ee.build_runtime(both.get) == "/usr/bin/podman"
+    assert bundle_ee.build_runtime({"docker": "/usr/bin/docker"}.get) == "/usr/bin/docker"
+    assert bundle_ee.build_runtime({}.get) is None
+
+
+def test_archive_in_gives_the_saved_image_only_when_it_is_a_regular_file(tmp_path):
+    archive = tmp_path / bundle_ee.ARCHIVE
+    assert bundle_ee.archive_in(None) is None
+    assert bundle_ee.archive_in(tmp_path) is None, "a bundle without an image"
+    archive.mkdir(parents=True)
+    assert bundle_ee.archive_in(tmp_path) is None, "a directory is no image"
+    archive.rmdir()
+    archive.write_bytes(b"image")
+    assert bundle_ee.archive_in(tmp_path) == archive
+    archive.unlink()
+    (tmp_path / "elsewhere.tar").write_bytes(b"image")
+    archive.symlink_to(tmp_path / "elsewhere.tar")
+    assert bundle_ee.archive_in(tmp_path) is None, "never through a link"

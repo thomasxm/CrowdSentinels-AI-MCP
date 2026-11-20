@@ -380,3 +380,32 @@ def test_su_to_a_user_alone_is_not_a_lead():
 )
 def test_minus_c_counts_only_where_it_is_a_command(line):
     assert triage.cron("h", [("/etc/cron.d/x", "0", "644", [f"* * * * * root {line}"])]) == [], line
+
+
+# ── direct tests (CI policy: every public function named by a test) ──
+
+
+def test_sshd_settings_reads_includes_in_place_first_value_wins_and_match_blocks_apart():
+    main = ["# PermitRootLogin yes", "Include sshd_config.d/*.conf", "PasswordAuthentication yes", "PermitRootLogin=No",
+            "Match User backup", "  PermitRootLogin yes", "  PermitEmptyPasswords YES"]  # fmt: skip
+    listed = [("/etc/ssh/sshd_config", "0", "644", main),
+              ("/etc/ssh/sshd_config.d/50-cloud.conf", "0", "644", ['PasswordAuthentication "no"'])]  # fmt: skip
+    values, matched, gaps = triage.sshd_settings(listed)
+    assert values == {"passwordauthentication": "no", "permitrootlogin": "no"}, "the include came first"
+    assert matched == {"permitrootlogin": ["yes"], "permitemptypasswords": ["yes"]} and gaps == []
+
+
+def test_sshd_settings_a_match_in_an_included_file_ends_the_global_part():
+    included = ["Match Address 192.0.2.0/24", "PermitRootLogin yes"]
+    listed = [("/etc/ssh/sshd_config", "0", "644", ["Include /etc/ssh/sshd_config.d/a.conf", "PermitRootLogin no"]),
+              ("/etc/ssh/sshd_config.d/a.conf", "0", "644", included)]  # fmt: skip
+    assert triage.sshd_settings(listed) == ({}, {"permitrootlogin": ["yes", "no"]}, [])
+
+
+def test_sshd_settings_names_what_it_could_not_read():
+    main = ["Include /opt/ssh/*.conf extra.conf", "Include sshd_config.d/*.conf", "PermitRootLogin no"]
+    listed = [("/etc/ssh/sshd_config", "0", "644", main), ("/etc/ssh/extra.conf", "0", "600", None)]
+    values, matched, gaps = triage.sshd_settings(listed)
+    assert values == {"permitrootlogin": "no"} and matched == {}
+    assert gaps == ["sshd includes /opt/ssh/*.conf, which posture did not read", "/etc/ssh/extra.conf is not readable"]
+    assert triage.sshd_settings([]) == ({}, {}, []), "no sshd_config listed: nothing read, no gap of its own"

@@ -228,3 +228,41 @@ def test_a_long_running_server_rehashes_only_after_a_change(tmp_path, monkeypatc
     constants = root / "data" / "ssg-source" / "ssg" / "constants.py"
     constants.write_text("X = 2\n")
     assert "manifest" in upstream_runtime.problem(root, runtime, store), "a change is hashed and refused"
+
+
+# ── direct tests (CI policy: every public function named by a test) ──
+
+
+@pytest.mark.asyncio
+async def test_register_cac_adds_only_allowed_lookups_named_after_the_upstream(ctx, monkeypatch):
+    from fastmcp import FastMCP
+
+    from src.posture.tools.upstreams_cac import register_cac
+
+    seen = []
+
+    async def fake(c, name, tool, arguments, actor):
+        seen.append((name, tool, arguments))
+        return {"upstream": name, "tool": tool, "untrusted": "ok", "truncated": False}
+
+    monkeypatch.setattr(upstreams, "acall", fake)
+    mcp = FastMCP("direct")
+    register_cac(mcp, ctx, "content", ("list_products", "search_rules", "parse_policy_document"))
+    async with Client(mcp) as client:
+        tools = {t.name: t for t in await client.list_tools()}
+        assert sorted(tools) == ["content_list_products", "content_search_rules"], "never a tool the preset lacks"
+        assert all(t.annotations.readOnlyHint and t.annotations.openWorldHint is False for t in tools.values())
+        await client.call_tool("content_search_rules", {"query": " sshd ", "severity": "HIGH"})
+    assert seen == [("content", "search_rules", {"query": "sshd", "severity": "high"})]
+
+
+@pytest.mark.asyncio
+async def test_register_cac_with_nothing_allowed_registers_nothing(ctx):
+    from fastmcp import FastMCP
+
+    from src.posture.tools.upstreams_cac import register_cac
+
+    mcp = FastMCP("direct")
+    register_cac(mcp, ctx, "cac", ())
+    async with Client(mcp) as client:
+        assert await client.list_tools() == []

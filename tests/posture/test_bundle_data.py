@@ -507,3 +507,22 @@ class TestReviewOf91070cc:
         with pytest.raises(BundleError, match=r"installed data is at .*\.old-db"):
             bundle_data._swap(tmp_path / "staging", cache)
         assert (cache / ".old-db" / "trivy.db").read_text() == "installed"
+
+
+# ── direct tests (CI policy: every public function named by a test) ──
+
+
+def test_manifest_of_reads_the_manifest_and_an_odd_one_offers_nothing(tmp_path):
+    document = {"bundle_version": 1, "data": {"feed:kev": {"built": "2026-11-17T00:00:00+00:00"}}}
+    (tmp_path / "manifest.json").write_text(json.dumps(document))
+    assert bundle_data.manifest_of(tmp_path) == document
+    (tmp_path / "manifest.json").write_text("[1, 2]")
+    assert bundle_data.manifest_of(tmp_path) == {}, "valid JSON but not an object"
+
+
+@pytest.mark.parametrize("problem", ["missing", "not-json"])
+def test_manifest_of_refuses_a_manifest_it_cannot_read(tmp_path, problem):
+    if problem == "not-json":
+        (tmp_path / "manifest.json").write_text("{not json")
+    with pytest.raises(BundleError, match="manifest.json cannot be read"):
+        bundle_data.manifest_of(tmp_path)

@@ -293,3 +293,38 @@ def test_webhook_secret_and_ca_files_are_absolute_paths(field):
     WebhookConfig(**{**fields, field: "/etc/posture/x"})
     with pytest.raises(ValidationError, match="absolute path"):
         WebhookConfig(**{**fields, field: "relative/file"})
+
+
+# ── direct tests (CI policy: every public function named by a test) ──
+
+
+def test_deliver_quietly_sends_what_a_webhook_has_not_received(configured_home, write_yaml, inventory_file, receiver):
+    ctx = _configure(configured_home, write_yaml, inventory_file,
+                     [{"name": "soc", "url": receiver.url, "events": ["approvals"]}])  # fmt: skip
+    webhooks.deliver(ctx)  # a new webhook starts after the history
+    append_entry(ctx.home.ledger_file, actor="t", action="plan_approved", subject="plan-1", detail={})
+    assert webhooks.deliver_quietly(ctx) is None
+    assert receiver.events() == ["plan_approved"]
+    assert webhooks.deliver(ctx)["sent"] == 0  # recorded as delivered
+
+
+def test_deliver_quietly_does_nothing_without_webhooks(configured_home, monkeypatch):
+    from src.posture.service import ServiceContext
+
+    monkeypatch.setattr(webhooks, "deliver", lambda *a, **k: pytest.fail("no webhook: nothing to deliver"))
+    assert webhooks.deliver_quietly(ServiceContext.from_env()) is None
+
+
+def test_deliver_quietly_never_fails_its_caller(configured_home, write_yaml, inventory_file, receiver, monkeypatch):
+    ctx = _configure(configured_home, write_yaml, inventory_file,
+                     [{"name": "soc", "url": receiver.url, "events": ["approvals"]}])  # fmt: skip
+    asked = []
+
+    def broken(*args, **kwargs):
+        asked.append(kwargs)
+        raise webhooks.WebhookError("receiver gone")
+
+    monkeypatch.setattr(webhooks, "deliver", broken)
+    assert webhooks.deliver_quietly(ctx) is None and asked == [{"quiet": True}]  # quiet: skip a busy webhook
+    (configured_home / "config" / "posture.yaml").write_text("webhooks: [unclosed\n")  # posture.yaml unreadable
+    assert webhooks.deliver_quietly(ctx) is None and len(asked) == 1

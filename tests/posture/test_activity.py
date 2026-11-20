@@ -95,3 +95,19 @@ def test_a_window_elasticsearch_keeps_refusing_is_skipped_counted(tmp_path, monk
     results = [activity.sync_activity(home, config, "t") for _ in range(activity.MAX_ATTEMPTS)]
     assert [r["skipped"] for r in results] == [0] * (activity.MAX_ATTEMPTS - 1) + [2]
     assert activity.sync_activity(home, config, "t")["pending"] == 0  # moved past, never stuck
+
+
+# ── direct tests (CI policy: every public function named by a test) ──
+
+
+def test_activity_stream_is_the_tenant_s_stream_the_writer_role_and_reader_pattern_cover():
+    from fnmatch import fnmatchcase
+
+    from src.posture.config.models import ElasticsearchStoreConfig
+    from src.posture.store import assets
+
+    config = ElasticsearchStoreConfig(index_prefix="corp-posture")
+    stream = activity.activity_stream(config, "blue1")
+    assert stream == "corp-posture-activity-blue1" == assets.activity_stream(config, "blue1")
+    assert stream in assets.writer_role(config, "blue1")["indices"][0]["names"]
+    assert fnmatchcase(stream, assets.activity_pattern(config))
