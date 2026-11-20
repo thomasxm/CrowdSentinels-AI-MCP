@@ -691,10 +691,21 @@ def test_the_root_s_enterprise_dcs_group_in_a_child_domain_is_left_out_not_refus
     assert all(g["ObjectIdentifier"] != "ROOT.EXAMPLE-S-1-5-9" for g in collection.documents["groups"]["data"])
 
 
+@pytest.mark.parametrize("identifier", ["ROOT.EXAMPLE-S-1-5-11", "ROOT.EXAMPLE-S-1-1-0",
+                                        "ROOT.EXAMPLE-S-1-5-32-544", "ROOT.EXAMPLE-S-1-5-32-554"])  # fmt: skip
+def test_the_root_s_well_known_groups_named_by_configuration_acls_are_left_out(identifier):
+    """A real child-domain DCOnly collection: sites and certificate templates live in the
+    configuration partition, and SharpHound writes the principals their ACLs name under the root
+    (review of 9f6462c)."""
+    collection = parse_collection(_child_with_root_enterprise_dcs("ROOT.EXAMPLE", identifier), "corp.example")
+    assert collection.left_out == 1
+
+
 @pytest.mark.parametrize(("domain", "identifier"), [("OTHER.EXAMPLE", "ROOT.EXAMPLE-S-1-5-9"),
-                                                    ("ROOT.EXAMPLE", "ROOT.EXAMPLE-S-1-5-32-544"),
-                                                    ("root.example", "root.example-S-1-5-9")])  # fmt: skip
-def test_only_that_group_under_its_own_root_name_is_left_out(domain, identifier):
+                                                    ("root.example", "root.example-S-1-5-9"),
+                                                    ("ROOT.EXAMPLE", "ROOT.EXAMPLE-S-1-5-21-9"),
+                                                    ("ROOT.EXAMPLE", "ROOT.EXAMPLE-S-1-5-X")])  # fmt: skip
+def test_only_a_well_known_principal_under_its_own_root_name_is_left_out(domain, identifier):
     with pytest.raises(CollectionRefused, match="its groups file holds objects of another domain"):
         parse_collection(_child_with_root_enterprise_dcs(domain, identifier), "corp.example")
 
@@ -737,3 +748,13 @@ def test_a_trust_target_bloodhound_holds_under_another_case_is_refused():
     trust = {"TargetDomainSid": FINANCE_SID, "TargetDomainName": "FINANCE.EXAMPLE"}
     with pytest.raises(CollectionRefused, match="under another name or SID"):
         check_against_graph(_Held(), parse_collection(_with_users(None, {"Trusts": [trust]}), "corp.example"))
+
+
+def test_the_collected_domain_s_own_well_known_group_stating_another_sid_is_refused_not_left_out():
+    members = _members_of(_collection("corp.example"))
+    groups = json.loads(members["20261116120000_groups.json"])
+    groups["data"].append({"ObjectIdentifier": "CORP.EXAMPLE-S-1-5-9",
+                           "Properties": {"domain": "CORP.EXAMPLE", "domainsid": "S-1-5-21-9-9-9"}})  # fmt: skip
+    members["20261116120000_groups.json"] = json.dumps(groups).encode()
+    with pytest.raises(CollectionRefused, match="its groups file holds objects of another domain"):
+        parse_collection(_zip(members), "corp.example")

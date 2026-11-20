@@ -307,9 +307,12 @@ two collected domains of that name; before the rebuilt domain is collected, asse
 domain's data, so clear it when you rebuild.
 
 Limits:
-- A child domain's collection leaves out the objects it writes for the forest root (the
-  configuration partition, and the root's Enterprise Domain Controllers group); the root's own
-  collection brings them.
+- A child domain's collection leaves out the objects it writes for the forest root: the
+  configuration partition's, and the root's well-known groups (Enterprise Domain Controllers, and
+  the Authenticated Users, Everyone and BUILTIN groups its ACLs name). The root's own collection
+  brings those objects, but not the child's domain controllers' membership of the root's
+  Enterprise Domain Controllers group: no DCOnly collection uploads it, so BloodHound misses the
+  paths through that membership.
 - Posture accepts SIDs, GUIDs and domain names only as SharpHound writes them (ASCII, upper case):
   what it checks is what BloodHound stores. SharpHound upper-cases with the collector account's
   culture, so a collector running with a Turkish or Azeri culture writes FİNANCE for finance and

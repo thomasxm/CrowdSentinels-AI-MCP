@@ -62,6 +62,7 @@ _DOMAIN_SID = re.compile(r"S-1-5-21-[0-9]{1,10}-[0-9]{1,10}-[0-9]{1,10}")
 _GUID = re.compile(r"[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}")
 _DNS = re.compile(r"[A-Z0-9](?:[A-Z0-9-]{0,62}[.])+[A-Z0-9-]{1,63}")
 _CONFIGURATION = re.compile(r"(^|,)CN=CONFIGURATION,DC=")  # the configuration partition, its root included
+_WELL_KNOWN_RID = re.compile(r"[0-9]{1,10}(?:-[0-9]{1,10}){0,3}")  # the part after S-1- of a well-known SID
 _NETBIOS = re.compile(r"[A-Z0-9][A-Z0-9-]{0,14}")  # a downlevel trust names its target so
 # forest-wide objects (the configuration partition): a child domain's collection names the forest
 # root for them; they are left out of its upload (the root's own collection brings them)
@@ -197,6 +198,22 @@ def _as_written(value: Any) -> str | None:
     return value if isinstance(value, str) and value.isascii() and value == value.upper() else None
 
 
+def _root_well_known(identifier: str, props: dict[str, Any], collection: Collection) -> bool:
+    """A well-known principal SharpHound names by the forest root in a child domain's collection:
+    the root's Enterprise Domain Controllers group (GetEnterpriseDCGroups), and the principals the
+    configuration partition's ACLs name (Authenticated Users, Everyone, BUILTIN groups), each
+    `<ROOT>-S-1-...` with the root as its domain. Left out, not uploaded: another domain's."""
+    root, marker, rest = identifier.partition("-S-1-")
+    return (
+        bool(marker)
+        and _WELL_KNOWN_RID.fullmatch(rest) is not None
+        and not rest.startswith("5-21-")  # a domain SID's principals are never well-known ones
+        and _DNS.fullmatch(root) is not None
+        and root != collection.domain
+        and _as_written(props.get("domain")) == root
+    )
+
+
 def _judge(item: Any, kind: str, collection: Collection) -> str:
     """keep, leave_out (a forest-wide object naming another domain) or refuse."""
     if not isinstance(item, dict) or not _spelled(item) or not isinstance(item.get("ObjectIdentifier"), str):
@@ -216,17 +233,7 @@ def _judge(item: Any, kind: str, collection: Collection) -> str:
         )
         if forest_wide and _GUID.fullmatch(identifier):
             return "leave_out"
-        # the forest root's Enterprise Domain Controllers group, which a child domain's collection
-        # writes under the root's name and domain: the root's own collection brings it
-        root = identifier.removesuffix("-S-1-5-9")
-        if (
-            kind == "groups"
-            and root != identifier
-            and _DNS.fullmatch(root)
-            and _as_written(props.get("domain")) == root
-        ):
-            return "leave_out"
-        return "refuse"
+        return "leave_out" if kind in SID_TYPES and _root_well_known(identifier, props, collection) else "refuse"
     if kind == "domains":
         return "keep" if identifier == collection.sid else "refuse"
     if kind in SID_TYPES:
