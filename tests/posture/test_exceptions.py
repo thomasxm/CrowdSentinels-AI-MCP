@@ -455,3 +455,155 @@ def test_rules_mixing_missing_and_present_values_sort_without_error():
         {"vulnerability": {"name": "CVE-2024-3094"}, "status": "not_affected", "products": [{"@id": "pkg:deb/d/xz-utils"}]},
         {"vulnerability": {"name": "CVE-2024-3094"}, "status": "not_affected", "products": [{"@id": "pkg:deb/d/xz-utils@5"}]}]}  # fmt: skip
     assert len(vex.parse(json.dumps(document).encode())["statements"]) == 2
+
+
+# ── direct tests (CI policy: every public function named by a test) ──
+
+NOON = datetime(2026, 11, 20, 12, 0, tzinfo=timezone.utc)
+
+
+def test_parse_until_takes_a_date_or_a_zoned_datetime_ahead_of_now_within_a_year():
+    assert exceptions.parse_until("2027-03-31", NOON) == datetime(2027, 3, 31, tzinfo=timezone.utc), "start of day"
+    assert exceptions.parse_until(" 2026-12-01T10:00:00Z ", NOON) == datetime(2026, 12, 1, 10, tzinfo=timezone.utc)
+    shifted = exceptions.parse_until("2026-12-01T10:00:00+02:00", NOON)
+    assert shifted == datetime(2026, 12, 1, 8, tzinfo=timezone.utc) and shifted.utcoffset() == timedelta(0)
+    assert exceptions.parse_until("2027-11-20", NOON) <= NOON + timedelta(days=exceptions.MAX_DAYS)
+
+
+@pytest.mark.parametrize("value, message", [
+    ("2026-11-20T12:00:00Z", "in the past"),  # exactly now
+    ("2026-11-19", "in the past"),
+    ("2027-11-21", "365 days"),
+    ("2026-12-01T10:00:00", "give the zone"),
+    ("next week", "a date"),
+    ("", "a date"),
+    (None, "a date"),
+])  # fmt: skip
+def test_parse_until_refuses_past_far_off_zoneless_and_unreadable_ends(value, message):
+    with pytest.raises(exceptions.ExceptionError, match=message):
+        exceptions.parse_until(value, NOON)
+
+
+def test_none_safe_sorts_none_first_and_never_compares_none_with_text():
+    rows = [("exc-1", "deb"), ("exc-1", None), ("exc-0", "rpm"), (None, "x")]
+    with pytest.raises(TypeError):
+        sorted(rows)  # what the key is for
+    assert sorted(rows, key=exceptions.none_safe) == [(None, "x"), ("exc-0", "rpm"), ("exc-1", None), ("exc-1", "deb")]
+    assert exceptions.none_safe((None, 3, "a")) == ((False, ""), (True, "3"), (True, "a"))
+
+
+def test_exception_ids_lists_only_exception_folders_newest_first(configured_home, tmp_path):
+    ctx = _ctx()
+    assert exceptions.exception_ids(ctx.home) == [], "no exceptions folder yet"
+    _seed(ctx, tmp_path)
+    made = _accepted_xz(ctx)["exception_id"]
+    folder = ctx.home.state_dir / "exceptions"
+    for name in ("exc-20260101T000000Z-aaaaaaaa", "exc-29990101T000000Z-bbbbbbbb", "exc-bad", "notes"):
+        (folder / name).mkdir()
+    assert exceptions.exception_ids(ctx.home) == [
+        "exc-29990101T000000Z-bbbbbbbb",
+        made,
+        "exc-20260101T000000Z-aaaaaaaa",
+    ]
+
+
+def test_in_force_gives_the_rules_of_approved_exceptions_of_this_tenant_until_they_end(configured_home, tmp_path):
+    import yaml
+
+    from src.posture.findings.store import ts
+
+    ctx = _ctx()
+    _seed(ctx, tmp_path)
+    requested = _accepted_xz(ctx)
+    (ctx.home.state_dir / "exceptions" / "exc-20260101T000000Z-deadbeef").mkdir()  # unreadable: applies nothing
+    assert exceptions.in_force(ctx) == [], "a request is not in force"
+    exceptions.approve(ctx, requested["exception_id"], requested["sha256"], "manager")
+    until = ts(datetime.fromisoformat(requested["until"]))
+    assert exceptions.in_force(ctx) == [{**requested["rules"][0], "exception_id": requested["exception_id"],
+                                         "kind": "accepted", "until": until}]  # fmt: skip
+    assert exceptions.in_force(_ctx(days=31)) == [], "ended"
+    config_file = ctx.home.root / "config" / "posture.yaml"
+    document = yaml.safe_load(config_file.read_text())
+    config_file.write_text(yaml.safe_dump({**document, "tenant": "blue"}))
+    assert exceptions.in_force(ctx) == [], "another tenant's exception"
+    config_file.write_text(yaml.safe_dump(document))
+    exceptions.revoke(ctx, requested["exception_id"], "fixed upstream", "manager")
+    assert exceptions.in_force(ctx) == [], "revoked"
+
+
+def test_store_approval_writes_the_approval_once_ledgers_it_and_applies_it(configured_home, tmp_path):
+    from src.posture.ledger import read_entries
+
+    ctx = _ctx()
+    _seed(ctx, tmp_path)
+    requested = _accepted_xz(ctx)
+    exception_id = requested["exception_id"]
+    core = exceptions.approval_core(ctx, exception_id, requested["sha256"], "manager", "terminal")
+    stored = exceptions.store_approval(ctx, core, "manager", b"signature bytes")
+    assert {k: stored[k] for k in core} == core and stored["applied"]["excepted"] == 2
+    folder = ctx.home.state_dir / "exceptions" / exception_id
+    assert json.loads((folder / "approval.json").read_bytes()) == core
+    assert (folder / "approval.sig").read_bytes() == b"signature bytes"
+    (entry,) = [e for e in read_entries(ctx.home.ledger_file) if e["action"] == "exception_approved"]
+    assert entry["subject"] == exception_id and entry["actor"] == "manager"
+    assert entry["detail"] == {"sha256": requested["sha256"], "method": "terminal", "signer": None}
+    assert exceptions.status(ctx, exception_id)["state"] == "approved"
+    with pytest.raises(exceptions.ExceptionError, match="written once"):
+        exceptions.store_approval(ctx, core, "manager")
+    with pytest.raises(exceptions.ExceptionError, match="no exception"):
+        exceptions.store_approval(ctx, {**core, "exception_id": "exc-20260101T000000Z-00000000"}, "manager")
+
+
+def test_read_document_reads_a_regular_file_and_refuses_links_fifos_and_oversize(tmp_path, monkeypatch):
+    import os
+
+    document = tmp_path / "vex.json"
+    document.write_bytes(json.dumps(OPENVEX).encode())
+    assert vex.read_document(document) == document.read_bytes()
+    (tmp_path / "link.json").symlink_to(document)
+    os.mkfifo(tmp_path / "fifo")  # no writer: a blocking open would hang
+    for path, message in ((tmp_path / "link.json", "link.json: "), (tmp_path / "fifo", "not a regular file"),
+                          (tmp_path / "absent.json", "No such file")):  # fmt: skip
+        with pytest.raises(exceptions.ExceptionError, match=message):
+            vex.read_document(path)
+    monkeypatch.setattr(vex, "MAX_VEX_BYTES", len(document.read_bytes()))
+    assert vex.read_document(document) == document.read_bytes(), "exactly the cap is read"
+    monkeypatch.setattr(vex, "MAX_VEX_BYTES", len(document.read_bytes()) - 1)
+    with pytest.raises(exceptions.ExceptionError, match="larger than"):
+        vex.read_document(document)
+
+
+@pytest.mark.asyncio
+async def test_register_exception_tools_adds_the_exception_and_vex_tools(configured_home):
+    from fastmcp import Client, FastMCP
+    from fastmcp.exceptions import ToolError
+
+    from src.posture.tools.exceptions import register_exception_tools
+
+    mcp = FastMCP("test")
+    register_exception_tools(mcp, _ctx())
+    async with Client(mcp) as client:
+        tools = {t.name: t for t in await client.list_tools()}
+        listed = json.loads((await client.call_tool("posture_exceptions", {}))[0].text)
+        with pytest.raises(ToolError, match="not an exception id"):
+            await client.call_tool("posture_exception_show", {"exception_id": "../../etc"})
+    assert set(tools) == {"posture_exception_request", "posture_exceptions", "posture_exception_show",
+                          "posture_exception_revoke", "posture_exception_approve_request",
+                          "posture_exception_approve", "posture_vex_import"}  # fmt: skip
+    assert tools["posture_exceptions"].annotations.readOnlyHint is True
+    assert tools["posture_exception_show"].annotations.readOnlyHint is True
+    assert tools["posture_exception_request"].annotations.readOnlyHint is False, "it records a request"
+    assert listed == {"exceptions": []}
+
+
+def test_a_vex_path_that_is_a_directory_is_refused_and_leaves_no_file_open(tmp_path):
+    """fdopen refused a directory before the regular-file check ran, and the fd stayed open."""
+    import os
+
+    from src.posture import vex
+
+    before = len(os.listdir("/proc/self/fd"))
+    for _ in range(5):
+        with pytest.raises(vex.ExceptionError, match="not a regular file"):
+            vex.read_document(tmp_path)
+    assert len(os.listdir("/proc/self/fd")) == before
