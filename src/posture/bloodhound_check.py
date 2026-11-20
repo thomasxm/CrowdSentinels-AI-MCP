@@ -189,10 +189,12 @@ def _gpo_changes(item: dict[str, Any], sid: str) -> bool:
 
 
 def _ascii(value: Any) -> str | None:
-    """`value` upper-cased when it is ASCII text, else None. Python's upper() turns ligatures and ß
-    into plain letters (ﬁ -> FI, ß -> SS) where BloodHound's Go strings.ToUpper keeps them, so a
-    non-ASCII lookalike could pass a check here yet name a different node in BloodHound."""
-    return value.upper() if isinstance(value, str) and value.isascii() else None
+    """`value` when it is ASCII text already in upper case (as SharpHound writes SIDs, GUIDs and
+    domain names), else None. What is checked is then exactly what is sent: BloodHound upper-cases
+    only some fields (a lower-case domainsid or domain would be stored as sent, on another
+    domain's node too), and Python's upper() turns ligatures and ß into plain letters (ﬁ -> FI)
+    where BloodHound's Go strings.ToUpper keeps them."""
+    return value if isinstance(value, str) and value.isascii() and value == value.upper() else None
 
 
 def _judge(item: Any, kind: str, collection: Collection) -> str:

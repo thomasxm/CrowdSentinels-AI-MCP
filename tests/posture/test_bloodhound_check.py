@@ -562,7 +562,7 @@ def test_two_different_entries_for_one_target_are_both_sent_and_queried_once():
     reach BloodHound (review of 6ae28dc)."""
     trusts = [{"TargetDomainSid": OTHER_SID, "TargetDomainName": "B.EXAMPLE", "TrustDirection": "Outbound",
                "SidFilteringEnabled": True},
-              {"TargetDomainSid": OTHER_SID, "TargetDomainName": "b.example", "TrustDirection": "Inbound",
+              {"TargetDomainSid": OTHER_SID, "TargetDomainName": "B.EXAMPLE", "TrustDirection": "Inbound",
                "SidFilteringEnabled": False}]  # fmt: skip
     collection, rebuilt = check_isolated(_with_users(None, {"Trusts": trusts}), "corp.example")
     assert collection.trusts == [(OTHER_SID, "B.EXAMPLE")]
@@ -620,3 +620,54 @@ def test_a_name_bloodhound_holds_as_a_lookalike_never_matches_the_plain_one():
     collection = parse_collection(_with_users(None, {"Trusts": [trust]}), "corp.example")
     with pytest.raises(CollectionRefused, match="under another name or SID"):
         check_against_graph(_Held(), collection)
+
+
+# ── review of 1106d31: what is checked is exactly what is sent (SharpHound writes these upper-case) ──
+@pytest.mark.parametrize(
+    "trust",
+    [
+        {"TargetDomainSid": "s-1-5-21-7-7-7", "TargetDomainName": "B.EXAMPLE"},
+        {"TargetDomainSid": OTHER_SID, "TargetDomainName": "b.example"},
+    ],
+)
+def test_a_trust_not_written_as_sharphound_writes_it_is_refused(trust):
+    """BloodHound stores a trust target's domainsid as sent: a lower-case copy checked as upper-case
+    would overwrite another domain's node."""
+    with pytest.raises(CollectionRefused, match="names no plain domain"):
+        parse_collection(_with_users(None, {"Trusts": [trust]}), "corp.example")
+
+
+@pytest.mark.parametrize(
+    "props",
+    [
+        {"domain": "corp.example"},
+        {"domain": "\ufb01nance.example".upper()},
+        {"domain": "CORP.EXAMPLE", "domainsid": SID.lower()},
+    ],
+)
+def test_a_stated_domain_or_sid_not_written_as_sharphound_writes_it_is_refused(props):
+    user = {"ObjectIdentifier": f"{SID}-1105", "Properties": props}
+    with pytest.raises(CollectionRefused, match="another domain"):
+        parse_collection(_with_users([user]), "corp.example")
+
+
+def test_a_stated_domain_that_python_but_not_go_upper_cases_alike_is_refused():
+    """The case Python and Go disagree on: ﬁnance.example upper-cases to FINANCE.EXAMPLE in Python only."""
+    members = _members_of(_collection("finance.example"))
+    users = json.loads(members["20261116120000_users.json"])
+    users["data"][0]["Properties"]["domain"] = "\ufb01NANCE.EXAMPLE"
+    members["20261116120000_users.json"] = json.dumps(users).encode()
+    with pytest.raises(CollectionRefused, match="another domain"):
+        parse_collection(_zip(members), "finance.example")
+
+
+def test_a_gpo_target_not_written_as_sharphound_writes_it_is_refused():
+    gpo_target = {"ObjectIdentifier": f"{SID}-1105".lower()}
+    domain_extra = {"GPOChanges": {"AffectedComputers": [gpo_target]}}
+    with pytest.raises(CollectionRefused):
+        parse_collection(_with_users(None, domain_extra), "corp.example")
+
+
+def test_an_object_id_bloodhound_holds_in_another_case_never_matches():
+    assert bloodhound_check._held_text("s-1-5-21-5-5-5") == "s-1-5-21-5-5-5" != FINANCE_SID
+    assert bloodhound_check._held_text(None) == "" and bloodhound_check._held_text(FINANCE_SID) == FINANCE_SID
