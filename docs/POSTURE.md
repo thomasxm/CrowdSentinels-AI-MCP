@@ -1143,9 +1143,12 @@ each upstream, its readiness and what it offers.
   account quota and missing LAPS.
 - The same read covers AD CS: the certificate templates a CA publishes, their flags, EKUs, owner
   and access rules. Templates that low-privileged groups (Domain Users, Domain Computers,
-  Authenticated Users, Everyone) can enrol in or change are reported as ESC1, ESC2, ESC3, ESC4,
+  Authenticated Users, Everyone, Anonymous Logon, BUILTIN\Users) can enrol in or change are
+  reported as ESC1, ESC2, ESC3, ESC4,
   ESC9 and ESC15. The CA's own configuration (ESC6, ESC7, ESC8, ESC11) is not read. A value
   posture cannot use, or a list cut short, marks the domain partial, and then nothing is retired.
+  Schema Admins and Enterprise Admins exist in the forest root domain only, so they are checked
+  when the forest root is scanned, not in any other domain of the forest.
 - PingCastle reports (bring your own; its licence keeps it out of posture's bundle): run
   `PingCastle.exe --healthcheck` on a domain-joined host, then
   `crowdsentinel posture findings import ad_hc_<domain>.xml --format pingcastle`. Each risk rule
@@ -1159,8 +1162,10 @@ each upstream, its readiness and what it offers.
   ESC16), ESC13, ESC17 and CA auditing. A Locksmith CSV records neither when it ran, nor which
   scans ran, nor (when it found nothing) the forest. So you give the time with its zone (the file
   name has the date and a 12-hour time) and the forest, and earlier Locksmith findings are retired
-  only with `--complete` (a full `-Scans All` run). The same file imported again under another
-  time is refused. The Fix column is never read.
+  only with `--complete` (a full `-Scans All` run). The same file imported again at the same time
+  (to the second) and with the same `--complete` changes nothing; a time earlier than one already imported is refused, so give the time the run
+  really happened (an old copy imported with a later time would count as a new run). The Fix
+  column is never read.
 - An MCP client imports PingCastle and Locksmith reports from the posture home's `imports` folder,
   which only a person (or a shell) can write to. For a Locksmith report it supplies the forest, the
   time and `complete` like the CLI does, so ask the person who ran it; an empty report names no
@@ -1207,9 +1212,11 @@ bloodhound:
 answers and shows each token's user and roles.
 
 `crowdsentinel posture scan <selector> --layer bloodhound` collects a domain for BloodHound. On
-each Windows host whose inventory names its domain (`posture_ad_domain`), posture's pinned,
-hash-verified SharpHound CE runs as the scan identity with `DCOnly`: LDAP to the domain
-controllers only, nothing on any other host. It runs from a temporary folder that is removed
+one Windows host per domain whose inventory names that domain (`posture_ad_domain`), and on the
+next such host if a collection fails (up to 3 hosts per domain, one after another), posture's
+pinned, hash-verified SharpHound CE runs as the scan identity with `DCOnly`: LDAP to the domain
+controllers only, nothing on any other host. Both BloodHound tokens are checked before any host
+is contacted. It runs from a temporary folder that is removed
 afterwards. The zip is uploaded with the Upload-Only token only if it describes exactly that
 domain. Endpoint protection may block SharpHound; if it does, set `bloodhound.collection_dir` to a
 folder the scan identity can write to, and allow SharpHound there if your policy permits.
@@ -1230,14 +1237,15 @@ For your own questions, `crowdsentinel posture bloodhound query "<cypher>"` (MCP
 `posture_bloodhound_query`) asks one read-only Cypher query with the Read-Only token, and
 `bloodhound lookup <name>` (MCP: `posture_bloodhound_lookup`) finds objects by name. Posture refuses
 a query before it reaches BloodHound unless it:
-- starts with `MATCH`;
+- starts with `MATCH` or `OPTIONAL MATCH`;
 - outside its string literals and backtick-quoted names, holds only ASCII words, plain decimal
   numbers (a number written against a letter, such as `0x1F`, `1_000` or `1SET`, is refused) and
   Cypher's punctuation, with no `\u` escape anywhere and no `$` parameter: posture then reads the
   query as Neo4j does;
 - is a single statement with no comments;
-- has no write or procedure keyword, `UNION`, or namespaced function (`apoc.…`, `db.…`) outside
-  its string literals;
+- has no write or procedure keyword, `UNION`, or namespaced function outside its string literals
+  (`apoc.…`, `db.…` are refused), apart from Cypher's own temporal and spatial ones (`date.…`,
+  `datetime.…`, `localdatetime.…`, `time.…`, `localtime.…`, `duration.…`, `point.…`);
 - ends with `LIMIT n`, where n is at most 1000 rows. A row can still hold a collection; BloodHound's
   reply is capped at 32 MiB.
 
@@ -1249,15 +1257,35 @@ What posture checks in a collection before it reaches BloodHound:
 - the domain SID and trust targets match what BloodHound already holds;
 - nothing DCOnly would not collect is present.
 
+The check runs in a separate process limited to 3 GiB of memory and 300 seconds, so a small zip that
+unpacks into millions of objects is refused instead of exhausting the controller. A collection may
+name at most 100 trusts (a repeated one is checked and sent once) and 200,000 distinct objects by
+GUID, its files compressed as SharpHound writes them (stored or deflate), which bounds the queries
+the check sends to BloodHound; the zip it receives is rebuilt in UTF-8 and is never larger unpacked
+than the 256 MiB posture reads. Whatever goes wrong with one host's collection is that host's row:
+the other domains' results are kept.
+
 BloodHound receives a zip rebuilt from the checked objects. What it cannot rule out without refusing
 real multi-domain data is a forged cross-domain group membership, which BloodHound's analysis can
 use to tag another domain's principal as Tier Zero. So collect from hosts you trust as you would
 BloodHound's own collectors.
 
-If a domain is rebuilt under the same name, it gets a new SID. Posture then refuses to collect or
-assess it until BloodHound's old data for that name is cleared.
+If a domain is rebuilt under the same name, it gets a new SID. Posture then refuses to collect it
+until BloodHound's old data for that name is cleared. Assess refuses only while BloodHound holds
+two collected domains of that name; before the rebuilt domain is collected, assess reads the old
+domain's data, so clear it when you rebuild.
 
 Limits:
+- A child domain's collection leaves out the objects it writes for the forest root: the
+  configuration partition's, and the root's well-known groups (Enterprise Domain Controllers, and
+  the Authenticated Users, Everyone and BUILTIN groups its ACLs name). The root's own collection
+  brings those objects, but not the child's domain controllers' membership of the root's
+  Enterprise Domain Controllers group: no DCOnly collection uploads it, so BloodHound misses the
+  paths through that membership.
+- Posture accepts SIDs, GUIDs and domain names only as SharpHound writes them (ASCII, upper case):
+  what it checks is what BloodHound stores. SharpHound upper-cases with the collector account's
+  culture, so a collector running with a Turkish or Azeri culture writes FİNANCE for finance and
+  its collection is refused; run it with another culture.
 - `DCOnly` reads the directory only. Sessions, local groups set outside GPOs, and the CA registry
   settings behind some ESC6, ESC9 and ESC10 edges are not collected, so those are not assessed.
 - SharpHound authenticates to LDAP as the scan identity's logon on the host. Over PowerShell

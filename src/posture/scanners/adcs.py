@@ -19,9 +19,11 @@ Checked, for templates a CA publishes (an unpublished template cannot be enrolle
 Not assessed here: what lives in the CA's own configuration rather than the directory (ESC6, ESC7,
 ESC8, ESC11: EDITF flags, CA officer rights, web enrolment, RPC encryption), nor the CA's own
 enrolment permissions, Enrollment Agent restrictions (ESC3) or whether the November 2024 updates are
-installed (ESC15). Only Allow entries are counted (a Deny is not evaluated), and low-privileged means
-the fixed set below: each can over-report, never under-report. A value posture cannot use makes the
-template, and so the domain, partial: nothing retires on a doubtful read. Rule texts are
+installed (ESC15). Only Allow entries are counted (a Deny is not evaluated: this can over-report),
+and low-privileged means the fixed set below (this can under-report: a broad group outside it is
+not counted, for example another domain's Domain Users or Domain Computers in a multi-domain
+forest, This Organization, Pre-Windows 2000 Compatible Access, or a custom group). A value posture
+cannot use makes the template, and so the domain, partial: nothing retires on a doubtful read. Rule texts are
 posture's own; the ESC numbering follows the SpecterOps "Certified Pre-Owned" research.
 """
 
@@ -110,14 +112,6 @@ class _Unread(ValueError):
 def _int(value: Any) -> int | None:
     text = str(value) if isinstance(value, (str, int)) and not isinstance(value, bool) else ""
     return int(text) if re.fullmatch(r"-?[0-9]{1,11}", text) else None
-
-
-def _strings(value: Any, pattern: re.Pattern[str], limit: int = 64) -> list[str] | None:
-    """A list of strings matching `pattern` (a lone string is a one-element list), else None."""
-    items = [value] if isinstance(value, str) else value
-    if not isinstance(items, list):
-        return None
-    return [v for v in items[:limit] if isinstance(v, str) and pattern.fullmatch(v)]
 
 
 def _all_strings(value: Any, pattern: re.Pattern[str], limit: int) -> list[str]:

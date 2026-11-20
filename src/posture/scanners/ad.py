@@ -127,6 +127,9 @@ def parse(stdout: str) -> dict[str, Any]:
     groups_raw = data.get("groups")
     groups: dict[str, Any] = groups_raw if isinstance(groups_raw, dict) else {}
     counts = {rid: _int(groups.get(rid)) for rid in ("512", "518", "519", "525")}
+    # Schema and Enterprise Admins live in the forest root only: a child domain has neither (a
+    # collector that does not say is read as the forest root's, so a missing count stays partial)
+    forest_root = data.get("forest_root") is not False
     guest = _int(data.get("guest_uac"))
     laps = data.get("laps")
     sid = data.get("domain_sid")
@@ -152,8 +155,8 @@ def parse(stdout: str) -> dict[str, Any]:
         or not isinstance(users_raw, list)
         or not isinstance(computers_raw, list)
         or not isinstance(laps, list)
-        or counts["518"] is None  # a value that could not be read: what it would show must not retire
-        or counts["519"] is None
+        # a value that could not be read: what it would show must not retire
+        or (forest_root and (counts["518"] is None or counts["519"] is None))
         or guest is None,
     }
 

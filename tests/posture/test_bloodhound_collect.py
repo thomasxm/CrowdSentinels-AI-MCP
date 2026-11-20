@@ -153,7 +153,7 @@ class TestLayer:
         run, sent, runs, _ = layer
         rows, _, _ = run({f"h{n}": None for n in range(5)})
         assert len(runs) == 3 and sent == []
-        assert rows["h3"]["status"] == "not_run" and "no host was tried after 3 attempts" in rows["h3"]["detail"]
+        assert rows["h3"]["status"] == "not_run" and "no further host is tried after 3 attempts" in rows["h3"]["detail"]
 
     @pytest.mark.parametrize("collection", [
         _collection("other.example"),
@@ -192,10 +192,34 @@ class TestLayer:
         run({"dc1": _collection("corp.example")})
         assert runs[-1]["extra"]["posture_collection_dir"] == "C:\\ProgramData\\posture-bh"
 
+    def test_a_later_round_that_fails_keeps_the_earlier_rounds_rows(self, layer, monkeypatch):
+        run, _, _, _ = layer
+        original, calls = bloodhound_collect._round, []
+
+        def second_fails(*args, **kwargs):
+            calls.append(1)
+            if len(calls) == 2:
+                raise OSError("the ledger could not be written")
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(bloodhound_collect, "_round", second_fails)
+        rows, warning, _ = run({"h1": None, "h2": _collection("corp.example"), "h3": _collection("corp.example")})
+        assert rows["h1"]["status"] == "failed" and "no collection" in rows["h1"]["detail"]
+        assert rows["h3"]["status"] == "not_run" and "a later collection round failed" in rows["h3"]["detail"]
+        assert rows["h2"]["status"] == "failed" and "run failed: OSError" in rows["h2"]["detail"]
+        assert "later BloodHound round failed" in warning
+
     def test_a_run_outside_the_selection_uses_nothing(self, layer):
         run, sent, _, _ = layer
         rows, warning, _ = run({"dc1": _collection("corp.example")}, status="scope_violation", unexpected=("evil",))
         assert "outside the selection" in warning and sent == []
+
+    def test_hosts_left_after_a_run_outside_the_selection_say_why_they_were_not_tried(self, layer):
+        run, _, runs, _ = layer
+        rows, _, _ = run({"dc1": None, "dc2": _collection("corp.example")}, status="scope_violation",
+                         unexpected=("evil",))  # fmt: skip
+        assert len(runs) == 1 and rows["dc2"]["status"] == "not_run"
+        assert "stopped after the previous run's warning" in rows["dc2"]["detail"]
 
     def test_an_upload_failure_is_reported_on_the_host(self, layer, monkeypatch):
         run, _, _, _ = layer
@@ -232,6 +256,25 @@ class TestNothingIsRun:
         monkeypatch.setattr(bloodhound, "client", no_token)
         _, _, rows, _ = bloodhound_collect.scan_bloodhound(ServiceContext.from_env(), None, _hosts("dc1"), "t")
         assert rows[0]["status"] == "not_run" and "no upload token" in rows[0]["detail"]
+
+    def test_a_read_token_of_the_wrong_role_is_found_before_any_host_is_contacted(self, configured_home,
+                                                                                  monkeypatch):  # fmt: skip
+        from src.posture.service import ServiceContext
+
+        self._forbid_runs(monkeypatch)
+        asked = []
+
+        def tokens(ctx, use):
+            asked.append(use)
+            if use == "read":
+                raise bloodhound.BloodHoundError("the read token's user has Administrator: posture uses a "
+                                                 "Read-Only user only (not used)")  # fmt: skip
+            return object()
+
+        monkeypatch.setattr(bloodhound, "client", tokens)
+        _, _, rows, _ = bloodhound_collect.scan_bloodhound(ServiceContext.from_env(), None, _hosts("dc1"), "t")
+        assert asked == ["upload", "read"]
+        assert rows[0]["status"] == "not_run" and "read token" in rows[0]["detail"]
 
     def test_a_pack_without_the_collector_runs_nothing(self, configured_home, monkeypatch):
         from src.posture.service import ServiceContext
@@ -314,3 +357,45 @@ def test_a_broken_connection_during_the_post_still_ends_the_job(monkeypatch):
     with pytest.raises(http.client.IncompleteRead):
         bloodhound.upload(None, _collection("corp.example"), "x.zip")
     assert api.calls[-1][1] == "/api/v2/file-upload/3/end"
+
+
+@pytest.mark.parametrize("answer", [[], {"data": []}, {"data": "x"}, "x", None])
+def test_an_upload_start_answer_of_another_shape_is_an_error_not_a_crash(monkeypatch, answer):
+    class _Odd(_Api):
+        def request(self, method, path, body=None, **_):
+            return answer
+
+    monkeypatch.setattr(bloodhound, "client", lambda ctx, use: _Odd())
+    with pytest.raises(bloodhound.BloodHoundError, match="no upload job"):
+        bloodhound.upload(None, _collection("corp.example"), "x.zip")
+
+
+def test_anything_unexpected_while_checking_is_that_host_s_failed_row(monkeypatch):
+    def boom(data, domain):
+        raise RecursionError("deep")
+
+    monkeypatch.setattr(bloodhound_collect, "check_isolated", boom)
+    host = _hosts("dc1")[0]
+    row = bloodhound_collect._upload_one(None, host, b"PK", "2.6.0")
+    assert row["status"] == "failed" and "unexpected RecursionError" in row["detail"]
+
+
+@pytest.mark.parametrize("said", [5, True, {"x": 1}, "text"])
+def test_whatever_a_host_says_is_read_as_text_never_a_crash(said):
+    outputs = {"run": {"stdout": json.dumps({"said": said, "zips": 0, "exit_code": 1})}, "fetch": {"failed": True}}
+    assert "SharpHound wrote 0 zips" in bloodhound_collect._why_not(outputs)
+
+
+def test_host_output_nested_deeper_than_the_parser_goes_is_no_answer():
+    outputs = {"run": {"stdout": "[" * 40_000, "stderr": "no collector"}}
+    assert bloodhound_collect._why_not(outputs) == "no collector"
+
+
+def test_anything_unexpected_in_a_host_s_output_is_that_host_s_row(monkeypatch, tmp_path):
+    def boom(outputs):
+        raise KeyError("x")
+
+    monkeypatch.setattr(bloodhound_collect, "_why_not", boom)
+    host = _hosts("dc1")[0]
+    row = bloodhound_collect._host_row(None, host, {"fetch": {"failed": True}}, tmp_path, "2.17.1")
+    assert row["status"] == "failed" and "unexpected KeyError" in row["detail"]

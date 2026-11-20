@@ -12,6 +12,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import http.client
 import json
 import os
 import re
@@ -89,10 +90,12 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 def _message(raw: bytes) -> str:
     try:
-        errors = json.loads(raw).get("errors") or []
-        text = "; ".join(str(e.get("message", "")) for e in errors if isinstance(e, dict))
-    except (ValueError, AttributeError):
-        text = ""
+        body = json.loads(raw)
+    except (ValueError, RecursionError):
+        body = None
+    errors = body.get("errors") if isinstance(body, dict) else None
+    listed = errors if isinstance(errors, list) else []
+    text = "; ".join(str(e.get("message", "")) for e in listed if isinstance(e, dict))
     return "".join(c for c in text if c.isprintable())[:200] or "no message"
 
 
@@ -128,17 +131,21 @@ class Client:
             with self._opener.open(request, timeout=self.timeout) as reply:
                 raw = reply.read(MAX_REPLY_BYTES + 1)
         except urllib.error.HTTPError as exc:
-            raise BloodHoundError(
-                f"BloodHound {method} {path}: HTTP {exc.code}: {_message(exc.read(4096))}", exc.code
-            ) from None
+            try:
+                said = _message(exc.read(4096))
+            except (OSError, http.client.HTTPException):  # an error reply that broke off or stalled
+                said = "(its reply broke off)"
+            raise BloodHoundError(f"BloodHound {method} {path}: HTTP {exc.code}: {said}", exc.code) from None
         except (urllib.error.URLError, OSError) as exc:
             reason = getattr(exc, "reason", exc)
             raise BloodHoundError(f"BloodHound unreachable at {self.base}: {reason}") from None
+        except http.client.HTTPException as exc:  # a reply that broke off (IncompleteRead), a bad status line
+            raise BloodHoundError(f"BloodHound {method} {path}: the reply broke off ({type(exc).__name__})") from None
         if len(raw) > MAX_REPLY_BYTES:
             raise BloodHoundError(f"BloodHound {method} {path}: reply larger than {MAX_REPLY_BYTES} bytes")
         try:
             return json.loads(raw) if raw else None
-        except ValueError:
+        except (ValueError, RecursionError):  # RecursionError: nesting deeper than Python's parser goes
             raise BloodHoundError(f"BloodHound {method} {path}: reply is not JSON") from None
 
 
@@ -156,7 +163,8 @@ def _who(api: Client) -> tuple[str, list[str]]:
     reply = api.request("GET", "/api/v2/self")
     me = reply.get("data") if isinstance(reply, dict) else None
     me = me if isinstance(me, dict) else {}  # a reply of another shape names no role: refused
-    roles = sorted(str(r.get("name", "")) for r in me.get("roles") or [] if isinstance(r, dict))
+    listed = me.get("roles")
+    roles = sorted(str(r.get("name", "")) for r in listed if isinstance(r, dict)) if isinstance(listed, list) else []
     return "".join(c for c in str(me.get("principal_name", "")) if c.isprintable())[:128], roles
 
 
@@ -224,7 +232,9 @@ def upload(ctx: Any, data: bytes, name: str) -> dict[str, Any]:
         raise BloodHoundError("not a zip: BloodHound collections are uploaded as the collector's zip")
     upload_name = name if _UPLOAD_NAME.fullmatch(name) else "posture-collection.zip"
     api = client(ctx, "upload")
-    job = ((api.request("POST", "/api/v2/file-upload/start", {}) or {}).get("data") or {}).get("id")
+    answer = api.request("POST", "/api/v2/file-upload/start", {})
+    started = answer.get("data") if isinstance(answer, dict) else None
+    job = started.get("id") if isinstance(started, dict) else None
     if not isinstance(job, int) or isinstance(job, bool) or job < 0:
         raise BloodHoundError("BloodHound started no upload job (no job id in its answer)")
     try:

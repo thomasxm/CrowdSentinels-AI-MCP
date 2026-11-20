@@ -11,10 +11,13 @@ import zipfile
 import pytest
 from tests.posture.test_bloodhound_collect import SID, _collection, _file, _zip
 
-from src.posture import bloodhound
+from src.posture import bloodhound, bloodhound_check
 from src.posture.bloodhound_check import (
     CollectionRefused,
+    _checked,
+    _document,
     check_against_graph,
+    check_isolated,
     parse_collection,
     rebuild,
 )
@@ -347,3 +350,411 @@ class TestFinalReview:
         )
         with pytest.raises(CollectionRefused, match="number"):
             parse_collection(_zip(members), "corp.example")
+
+
+def _members_of(data: bytes) -> dict[str, bytes]:
+    with zipfile.ZipFile(io.BytesIO(data)) as bundle:
+        return {i.filename: bundle.read(i) for i in bundle.infolist()}
+
+
+class TestIsolatedCheck:
+    """The check runs in a child process under a memory limit: the byte cap bounds what is read,
+    not the Python objects made from it (review of d5c93ca: a 64 KB zip took 1.76 GB)."""
+
+    def test_a_small_zip_unpacking_to_millions_of_objects_is_refused_within_the_limit(self, monkeypatch):
+        monkeypatch.setattr(bloodhound_check, "CHECK_MEMORY", 768 << 20)
+        users = b'{"data":[' + b"{}," * (22 << 20) + b'{}],"meta":{"type":"users","count":0}}'
+        domains = _file("domains", [{"ObjectIdentifier": SID, "Properties": {"name": "CORP.EXAMPLE"}}])
+        bundle = io.BytesIO()
+        with zipfile.ZipFile(bundle, "w", zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("20261116120000_domains.json", domains)
+            archive.writestr("20261116120000_users.json", users)
+        assert len(bundle.getvalue()) < 1 << 20 and len(users) > 64 << 20
+        with pytest.raises(CollectionRefused, match="needs more memory than the check may use .768 MiB"):
+            check_isolated(bundle.getvalue(), "corp.example")
+
+    def test_a_collection_comes_back_as_the_check_in_process_gives_it(self):
+        data = _collection("corp.example")
+        collection, checked = check_isolated(data, "corp.example")
+        direct = parse_collection(data, "corp.example")
+        assert (collection.domain, collection.sid, collection.guids, collection.trusts, collection.objects,
+                collection.left_out) == (direct.domain, direct.sid, direct.guids, direct.trusts, direct.objects,
+                                         direct.left_out)  # fmt: skip
+        assert collection.documents == {} and _members_of(checked) == _members_of(rebuild(direct))
+
+    def test_a_refusal_keeps_its_reason(self):
+        with pytest.raises(CollectionRefused, match="describes another domain"):
+            check_isolated(_collection("corp.example"), "other.example")
+
+    def test_a_check_that_takes_too_long_is_refused(self, monkeypatch):
+        monkeypatch.setattr(bloodhound_check, "CHECK_TIMEOUT", 0.001)
+        with pytest.raises(CollectionRefused, match="took too long"):
+            check_isolated(_collection("corp.example"), "corp.example")
+
+    def test_a_check_that_cannot_start_is_refused(self, monkeypatch):
+        monkeypatch.setattr(bloodhound_check.sys, "executable", "/nonexistent/python")
+        with pytest.raises(CollectionRefused, match="did not start"):
+            check_isolated(_collection("corp.example"), "corp.example")
+
+    def test_a_check_that_fails_otherwise_is_refused(self, monkeypatch):
+        monkeypatch.setattr(bloodhound_check, "_CHILD", "import sys; sys.exit(9)")
+        with pytest.raises(CollectionRefused, match="could not be checked"):
+            check_isolated(_collection("corp.example"), "corp.example")
+
+    @pytest.mark.parametrize(
+        "change",
+        [
+            {"domain": "OTHER.EXAMPLE"},
+            {"sid": "S-1-5-21-1-2-3' OR 1=1 //"},
+            {"guids": ["not-a-guid"]},
+            {"trusts": [["S-1-5-21-4-5-6", "A' OR 1=1"]]},
+            {"trusts": [["S-1-5-21-4-5-6", "A" * 250 + ".EXAMPLE"]]},
+            {"trusts": [("S-1-5-21-4-5-6",)]},
+            {"objects": True},
+            {"left_out": -1},
+            {"sid": None},
+        ],
+    )
+    def test_an_answer_out_of_pattern_never_reaches_a_query(self, change):
+        good = {"domain": "CORP.EXAMPLE", "sid": SID, "guids": [], "trusts": [], "objects": 1, "left_out": 0}
+        assert _checked(good, "corp.example").sid == SID
+        with pytest.raises(CollectionRefused, match="cannot use"):
+            _checked({**good, **change}, "corp.example")
+
+    def test_an_answer_missing_a_field_is_refused(self):
+        with pytest.raises(CollectionRefused, match="cannot use"):
+            _checked({"domain": "CORP.EXAMPLE"}, "corp.example")
+
+
+def test_the_read_budget_stops_a_member_read_past_it():
+    with zipfile.ZipFile(io.BytesIO(_collection("corp.example"))) as bundle:
+        info = bundle.getinfo("20261116120000_domains.json")
+        assert _document(bundle, info, "domains", [info.file_size])["meta"]["type"] == "domains"
+        with pytest.raises(CollectionRefused, match="unpacks to more than"):
+            _document(bundle, info, "domains", [info.file_size - 1])
+
+
+# ── review of a50efeb: what the child hands back is bounded too (queries, memory, the temp folder) ──
+GPO = {"ObjectIdentifier": "6AC1786C-016F-11D2-945F-00C04FB984F9", "Properties": {"domain": "CORP.EXAMPLE"}}
+
+
+class TestBoundedSummary:
+    @pytest.mark.parametrize("times", [2, 50_000])
+    def test_a_trust_listed_twice_is_checked_and_sent_once(self, times):
+        """Repeats (AD replication-conflict copies can list one twice) are dropped from the query list
+        and from the file BloodHound ingests, without refusing the domain (reviews of ba55bad, 4c15a0b)."""
+        repeated = [{"TargetDomainSid": OTHER_SID, "TargetDomainName": "B.EXAMPLE"}] * times
+        collection, rebuilt = check_isolated(_with_users(None, {"Trusts": repeated}), "corp.example")
+        assert collection.trusts == [(OTHER_SID, "B.EXAMPLE")]
+        domains = json.loads(zipfile.ZipFile(io.BytesIO(rebuilt)).read("posture_domains.json"))
+        assert len(domains["data"][0]["Trusts"]) == 1
+
+    def test_more_distinct_trusts_than_the_cap_are_refused(self):
+        many = [{"TargetDomainSid": f"S-1-5-21-7-7-{n}", "TargetDomainName": f"D{n}.EXAMPLE"}
+                for n in range(bloodhound_check.MAX_TRUSTS + 1)]  # fmt: skip
+        with pytest.raises(CollectionRefused, match=r"more than 100 trusts"):
+            check_isolated(_with_users(None, {"Trusts": many}), "corp.example")
+
+    def test_one_guid_repeated_is_one_guid(self):
+        data = _collection("corp.example", extra={"20261116120000_ous.json": _file("ous", [GPO] * 20_000)})
+        assert parse_collection(data, "corp.example").guids.count(GPO["ObjectIdentifier"]) == 1
+        collection, _ = check_isolated(data, "corp.example")
+        assert collection.guids.count(GPO["ObjectIdentifier"]) == 1
+
+    def test_more_distinct_guids_than_the_cap_are_refused(self, monkeypatch):
+        monkeypatch.setattr(bloodhound_check, "MAX_GUIDS", 1)
+        data = _collection("corp.example", extra={"20261116120000_ous.json": _file("ous", [GPO])})
+        with pytest.raises(CollectionRefused, match="distinct objects by GUID"):
+            parse_collection(data, "corp.example")
+
+    @pytest.mark.parametrize("field", ["guids", "trusts"])
+    def test_an_answer_over_a_cap_never_reaches_a_query(self, monkeypatch, field):
+        monkeypatch.setattr(bloodhound_check, "MAX_GUIDS", 1)
+        monkeypatch.setattr(bloodhound_check, "MAX_TRUSTS", 1)
+        values = {"guids": [GPO["ObjectIdentifier"], "31B2F340-016D-11D2-945F-00C04FB984F9"],
+                  "trusts": [[OTHER_SID, "B.EXAMPLE"], ["S-1-5-21-8-8-8", "C.EXAMPLE"]]}  # fmt: skip
+        good = {"domain": "CORP.EXAMPLE", "sid": SID, "guids": [], "trusts": [], "objects": 1, "left_out": 0}
+        with pytest.raises(CollectionRefused, match="cannot use"):
+            _checked({**good, field: values[field]}, "corp.example")
+
+    def test_a_domain_that_is_not_a_dns_name_never_reaches_a_query(self):
+        good = {"domain": "CORP' OR 1=1", "sid": SID, "guids": [], "trusts": [], "objects": 1, "left_out": 0}
+        with pytest.raises(CollectionRefused, match="cannot use"):
+            _checked(good, "corp' or 1=1")
+
+    def test_a_summary_larger_than_its_cap_is_not_read(self, monkeypatch):
+        monkeypatch.setattr(bloodhound_check, "MAX_SUMMARY_BYTES", 10)
+        with pytest.raises(CollectionRefused, match="summary is larger than"):
+            check_isolated(_collection("corp.example"), "corp.example")
+
+    def test_a_temporary_folder_that_cannot_be_used_is_a_refusal_not_a_crash(self, monkeypatch):
+        monkeypatch.setattr(bloodhound_check.tempfile, "tempdir", "/proc")
+        with pytest.raises(CollectionRefused, match="temporary folder"):
+            check_isolated(_collection("corp.example"), "corp.example")
+
+
+def test_the_limits_never_ask_above_a_lower_hard_limit_and_no_core_file(monkeypatch):
+    import resource
+
+    hard = {resource.RLIMIT_AS: 1 << 30, resource.RLIMIT_CPU: resource.RLIM_INFINITY,
+            resource.RLIMIT_CORE: resource.RLIM_INFINITY}  # fmt: skip
+    asked = {}
+    monkeypatch.setattr(bloodhound_check.resource, "getrlimit", lambda kind: (0, hard[kind]))
+    monkeypatch.setattr(bloodhound_check.resource, "setrlimit", lambda kind, pair: asked.__setitem__(kind, pair))
+    bloodhound_check._limit(bloodhound_check.CHECK_MEMORY, bloodhound_check.CHECK_TIMEOUT)
+    assert asked[resource.RLIMIT_AS] == (1 << 30, 1 << 30)
+    assert asked[resource.RLIMIT_CPU] == (bloodhound_check.CHECK_TIMEOUT,) * 2
+    assert asked[resource.RLIMIT_CORE] == (0, 0)
+
+
+# ── review of ba55bad: the rebuilt zip is bounded; BloodHound's odd answers are refusals ─────────────
+class TestRebuiltAndAnswers:
+    def test_the_rebuilt_files_are_utf8_not_escapes(self):
+        user = {"ObjectIdentifier": f"{SID}-1105", "Properties": {"domain": "CORP.EXAMPLE", "name": "用户@CORP"}}
+        rebuilt = rebuild(parse_collection(_with_users([user]), "corp.example"))
+        assert "用户@CORP".encode() in zipfile.ZipFile(io.BytesIO(rebuilt)).read("posture_users.json")
+
+    def test_a_rebuild_larger_than_posture_reads_is_refused(self, monkeypatch):
+        collection = parse_collection(_collection("corp.example"), "corp.example")
+        monkeypatch.setattr(bloodhound_check, "MAX_UNCOMPRESSED_BYTES", 100)
+        with pytest.raises(CollectionRefused, match="rebuilt, it would unpack to more than"):
+            rebuild(collection)
+
+    def test_a_rebuilt_zip_larger_than_posture_reads_is_not_read(self, monkeypatch):
+        monkeypatch.setattr(bloodhound_check, "MAX_UNCOMPRESSED_BYTES", 10)
+        with pytest.raises(CollectionRefused, match="rebuilt, it is larger than"):
+            check_isolated(_collection("corp.example"), "corp.example")
+
+    def test_text_that_is_not_valid_unicode_is_refused(self):
+        users = _file("users", []).replace(b'"data": []', b'"data": [{"ObjectIdentifier": "' + SID.encode()
+                                           + b'-1105", "Properties": {"domain": "CORP.EXAMPLE", "name": "\\ud800"}}]')  # fmt: skip
+        members = _members_of(_collection("corp.example"))
+        members["20261116120000_users.json"] = users
+        with pytest.raises(CollectionRefused, match="not valid Unicode"):
+            rebuild(parse_collection(_zip(members), "corp.example"))
+
+    def test_a_child_killed_by_its_limit_says_so(self, monkeypatch):
+        monkeypatch.setattr(bloodhound_check, "_CHILD", "import os, signal; os.kill(os.getpid(), signal.SIGKILL)")
+        with pytest.raises(CollectionRefused, match="stopped by its time or memory limit"):
+            check_isolated(_collection("corp.example"), "corp.example")
+
+    def test_a_node_of_another_shape_is_a_refusal_not_a_crash(self):
+        class _Odd:
+            def request(self, method, path, body=None, **_):
+                return {"data": {"nodes": {"1": "not a node"}}}
+
+        collection = parse_collection(_collection("corp.example"), "corp.example")
+        with pytest.raises(CollectionRefused, match="could not be read"):
+            check_against_graph(_Odd(), collection)
+
+
+def test_a_zip_compressed_in_a_way_sharphound_does_not_write_is_refused():
+    bundle = io.BytesIO()
+    with zipfile.ZipFile(bundle, "w", zipfile.ZIP_LZMA) as archive:
+        for name, data in _members_of(_collection("corp.example")).items():
+            archive.writestr(name, data)
+    with pytest.raises(CollectionRefused, match="compressed in a way"):
+        parse_collection(bundle.getvalue(), "corp.example")
+
+
+def test_two_different_entries_for_one_target_are_both_sent_and_queried_once():
+    """Only exact copies are dropped: a weaker second entry (inbound, no SID filtering) must still
+    reach BloodHound (review of 6ae28dc)."""
+    trusts = [{"TargetDomainSid": OTHER_SID, "TargetDomainName": "B.EXAMPLE", "TrustDirection": "Outbound",
+               "SidFilteringEnabled": True},
+              {"TargetDomainSid": OTHER_SID, "TargetDomainName": "B.EXAMPLE", "TrustDirection": "Inbound",
+               "SidFilteringEnabled": False}]  # fmt: skip
+    collection, rebuilt = check_isolated(_with_users(None, {"Trusts": trusts}), "corp.example")
+    assert collection.trusts == [(OTHER_SID, "B.EXAMPLE")]
+    sent = json.loads(zipfile.ZipFile(io.BytesIO(rebuilt)).read("posture_domains.json"))["data"][0]["Trusts"]
+    assert [t["TrustDirection"] for t in sent] == ["Outbound", "Inbound"]
+
+
+def test_every_kept_trust_entry_counts_against_the_cap(monkeypatch):
+    monkeypatch.setattr(bloodhound_check, "MAX_TRUSTS", 2)
+    trusts = [{"TargetDomainSid": OTHER_SID, "TargetDomainName": "B.EXAMPLE", "TrustType": n} for n in range(3)]
+    with pytest.raises(CollectionRefused, match="more than 2 trusts"):
+        parse_collection(_with_users(None, {"Trusts": trusts}), "corp.example")
+
+
+# ── review of d26f4f3: Python's upper() is not Go's (BloodHound): non-ASCII lookalikes are refused ──
+FINANCE_SID = "S-1-5-21-5-5-5"
+
+
+@pytest.mark.parametrize("name", ["\ufb01nance.example", "fina\u00dfe.example", 123, True, None])
+def test_a_trust_named_by_a_lookalike_or_not_text_is_refused(name):
+    """ﬁnance.example passes Python's upper() as FINANCE.EXAMPLE, but BloodHound keeps the ligature
+    and would rename the node it holds for that SID."""
+    trust = {"TargetDomainSid": FINANCE_SID, "TargetDomainName": name}
+    with pytest.raises(CollectionRefused, match="names no plain domain"):
+        parse_collection(_with_users(None, {"Trusts": [trust]}), "corp.example")
+
+
+def test_a_domain_or_object_named_by_a_lookalike_is_refused():
+    members = _members_of(_collection("finance.example"))
+    domains = json.loads(members["20261116120000_domains.json"])
+    domains["data"][0]["Properties"]["name"] = "\ufb01nance.example"
+    members["20261116120000_domains.json"] = json.dumps(domains).encode()
+    with pytest.raises(CollectionRefused, match="describes another domain"):
+        parse_collection(_zip(members), "finance.example")
+    user = {"ObjectIdentifier": f"{SID}-1105", "Properties": {"domain": "CORP.EXAMPLE"}}
+    for odd in (
+        {**user, "ObjectIdentifier": f"{SID}-11\u0130"},
+        {**user, "Properties": {"domain": "corp.exampl\u0435"}},
+    ):
+        with pytest.raises(CollectionRefused):
+            parse_collection(_with_users([odd]), "corp.example")
+
+
+def test_a_name_bloodhound_holds_as_a_lookalike_never_matches_the_plain_one():
+    class _Held:
+        def request(self, method, path, body=None, **_):
+            query = body["query"]
+            if FINANCE_SID in query:  # the trust target's node, renamed earlier to a lookalike
+                return {
+                    "data": {"nodes": {"1": {"objectId": FINANCE_SID, "properties": {"name": "\ufb01NANCE.EXAMPLE"}}}}
+                }
+            return {"data": {"nodes": {}}}
+
+    trust = {"TargetDomainSid": FINANCE_SID, "TargetDomainName": "FINANCE.EXAMPLE"}
+    collection = parse_collection(_with_users(None, {"Trusts": [trust]}), "corp.example")
+    with pytest.raises(CollectionRefused, match="under another name or SID"):
+        check_against_graph(_Held(), collection)
+
+
+# ── review of 1106d31: what is checked is exactly what is sent (SharpHound writes these upper-case) ──
+@pytest.mark.parametrize(
+    "trust",
+    [
+        {"TargetDomainSid": "s-1-5-21-7-7-7", "TargetDomainName": "B.EXAMPLE"},
+        {"TargetDomainSid": OTHER_SID, "TargetDomainName": "b.example"},
+    ],
+)
+def test_a_trust_not_written_as_sharphound_writes_it_is_refused(trust):
+    """BloodHound stores a trust target's domainsid as sent: a lower-case copy checked as upper-case
+    would overwrite another domain's node."""
+    with pytest.raises(CollectionRefused, match="names no plain domain"):
+        parse_collection(_with_users(None, {"Trusts": [trust]}), "corp.example")
+
+
+@pytest.mark.parametrize(
+    "props",
+    [
+        {"domain": "corp.example"},
+        {"domain": "Corp.Example"},
+        {"domain": "CORP.EXAMPLE", "domainsid": SID.lower()},
+    ],
+)
+def test_a_stated_domain_or_sid_not_written_as_sharphound_writes_it_is_refused(props):
+    user = {"ObjectIdentifier": f"{SID}-1105", "Properties": props}
+    with pytest.raises(CollectionRefused, match="another domain"):
+        parse_collection(_with_users([user]), "corp.example")
+
+
+def test_a_stated_domain_that_python_but_not_go_upper_cases_alike_is_refused():
+    """The case Python and Go disagree on: ﬁnance.example upper-cases to FINANCE.EXAMPLE in Python only."""
+    members = _members_of(_collection("finance.example"))
+    users = json.loads(members["20261116120000_users.json"])
+    users["data"][0]["Properties"]["domain"] = "\ufb01NANCE.EXAMPLE"
+    members["20261116120000_users.json"] = json.dumps(users).encode()
+    with pytest.raises(CollectionRefused, match="another domain"):
+        parse_collection(_zip(members), "finance.example")
+
+
+def test_a_gpo_target_not_written_as_sharphound_writes_it_is_refused():
+    gpo_target = {"ObjectIdentifier": f"{SID}-1105".lower()}
+    domain_extra = {"GPOChanges": {"AffectedComputers": [gpo_target]}}
+    with pytest.raises(CollectionRefused, match="its domains file holds objects of another domain"):
+        parse_collection(_with_users(None, domain_extra), "corp.example")
+
+
+def test_an_object_id_bloodhound_holds_in_another_case_never_matches():
+    assert bloodhound_check._held_text("s-1-5-21-5-5-5") == "s-1-5-21-5-5-5" != FINANCE_SID
+    assert bloodhound_check._held_text(None) == "" and bloodhound_check._held_text(FINANCE_SID) == FINANCE_SID
+
+
+# ── review of 8bcdc88: a child domain's collection is not refused for the root's Enterprise DCs ────
+def _child_with_root_enterprise_dcs(domain: str = "ROOT.EXAMPLE", identifier: str = "ROOT.EXAMPLE-S-1-5-9") -> bytes:
+    """SharpHound's GetEnterpriseDCGroups: in a child domain, the forest root's Enterprise Domain
+    Controllers group, under the root's name and domain, with the child's DCs as members."""
+    members = _members_of(_collection("corp.example"))
+    groups = json.loads(members["20261116120000_groups.json"])
+    groups["data"].append({"ObjectIdentifier": identifier, "Properties": {"domain": domain, "name": f"ENTERPRISE DOMAIN CONTROLLERS@{domain}"},
+                           "Members": [{"ObjectIdentifier": f"{SID}-1000", "ObjectType": "Computer"}]})  # fmt: skip
+    members["20261116120000_groups.json"] = json.dumps(groups).encode()
+    return _zip(members)
+
+
+def test_the_root_s_enterprise_dcs_group_in_a_child_domain_is_left_out_not_refused():
+    collection = parse_collection(_child_with_root_enterprise_dcs(), "corp.example")
+    assert collection.left_out == 1
+    assert all(g["ObjectIdentifier"] != "ROOT.EXAMPLE-S-1-5-9" for g in collection.documents["groups"]["data"])
+
+
+@pytest.mark.parametrize("identifier", ["ROOT.EXAMPLE-S-1-5-11", "ROOT.EXAMPLE-S-1-1-0",
+                                        "ROOT.EXAMPLE-S-1-5-32-544", "ROOT.EXAMPLE-S-1-5-32-554"])  # fmt: skip
+def test_the_root_s_well_known_groups_named_by_configuration_acls_are_left_out(identifier):
+    """A real child-domain DCOnly collection: sites and certificate templates live in the
+    configuration partition, and SharpHound writes the principals their ACLs name under the root
+    (review of 9f6462c)."""
+    collection = parse_collection(_child_with_root_enterprise_dcs("ROOT.EXAMPLE", identifier), "corp.example")
+    assert collection.left_out == 1
+
+
+@pytest.mark.parametrize(("domain", "identifier"), [("OTHER.EXAMPLE", "ROOT.EXAMPLE-S-1-5-9"),
+                                                    ("root.example", "root.example-S-1-5-9"),
+                                                    ("ROOT.EXAMPLE", "ROOT.EXAMPLE-S-1-5-21-9"),
+                                                    ("ROOT.EXAMPLE", "ROOT.EXAMPLE-S-1-5-X")])  # fmt: skip
+def test_only_a_well_known_principal_under_its_own_root_name_is_left_out(domain, identifier):
+    with pytest.raises(CollectionRefused, match="its groups file holds objects of another domain"):
+        parse_collection(_child_with_root_enterprise_dcs(domain, identifier), "corp.example")
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        (lambda d: d["data"][0].update(ObjectIdentifier=SID.lower()), "describes another domain"),
+        (lambda d: d["data"][0]["Properties"].update(name="corp.example"), "describes another domain"),
+    ],
+)
+def test_the_domain_object_not_written_as_sharphound_writes_it_is_refused(change, reason):
+    members = _members_of(_collection("corp.example"))
+    domains = json.loads(members["20261116120000_domains.json"])
+    change(domains)
+    members["20261116120000_domains.json"] = json.dumps(domains).encode()
+    with pytest.raises(CollectionRefused, match=reason):
+        parse_collection(_zip(members), "corp.example")
+
+
+@pytest.mark.parametrize("user", [{"ObjectIdentifier": f"{SID}-1105".lower(), "Properties": {"domain": "CORP.EXAMPLE"}},
+                                  {"ObjectIdentifier": f"{SID}-1105", "Properties": {"domain": "CORP.EXAMPLE"},
+                                   "DomainSID": SID.lower()}])  # fmt: skip
+def test_an_object_id_or_domain_sid_not_written_as_sharphound_writes_it_is_refused(user):
+    with pytest.raises(CollectionRefused, match="its users file holds objects of another domain"):
+        parse_collection(_with_users([user]), "corp.example")
+
+
+def test_a_trust_target_bloodhound_holds_under_another_case_is_refused():
+    class _Held:
+        def request(self, method, path, body=None, **_):
+            if FINANCE_SID in body["query"]:
+                return {
+                    "data": {
+                        "nodes": {"1": {"objectId": FINANCE_SID.lower(), "properties": {"name": "FINANCE.EXAMPLE"}}}
+                    }
+                }
+            return {"data": {"nodes": {}}}
+
+    trust = {"TargetDomainSid": FINANCE_SID, "TargetDomainName": "FINANCE.EXAMPLE"}
+    with pytest.raises(CollectionRefused, match="under another name or SID"):
+        check_against_graph(_Held(), parse_collection(_with_users(None, {"Trusts": [trust]}), "corp.example"))
+
+
+def test_the_collected_domain_s_own_well_known_group_stating_another_sid_is_refused_not_left_out():
+    members = _members_of(_collection("corp.example"))
+    groups = json.loads(members["20261116120000_groups.json"])
+    groups["data"].append({"ObjectIdentifier": "CORP.EXAMPLE-S-1-5-9",
+                           "Properties": {"domain": "CORP.EXAMPLE", "domainsid": "S-1-5-21-9-9-9"}})  # fmt: skip
+    members["20261116120000_groups.json"] = json.dumps(groups).encode()
+    with pytest.raises(CollectionRefused, match="its groups file holds objects of another domain"):
+        parse_collection(_zip(members), "corp.example")

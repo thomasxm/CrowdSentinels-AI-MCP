@@ -51,8 +51,13 @@
           $krbtgt = @(Find-DirectoryEntry $base '(&(objectCategory=person)(sAMAccountName=krbtgt))' @('pwdLastSet'))
           $domainEntry = [adsi]"LDAP://$base"
           $domainSid = (New-Object System.Security.Principal.SecurityIdentifier($domainEntry.objectSid[0], 0)).Value
+          # Schema Admins (518) and Enterprise Admins (519) exist in the forest root domain only
+          # an empty value is read as the forest root: the two groups are then looked up (fails safe)
+          $rootContext = [string]$rootDse.rootDomainNamingContext
+          $forestRoot = (-not $rootContext) -or ($rootContext -eq $base)
+          $rids = if ($forestRoot) { 512, 518, 519, 525 } else { 512, 525 }
           $groups = [ordered]@{}
-          foreach ($rid in 512, 518, 519, 525) {
+          foreach ($rid in $rids) {
               try { $groups["$rid"] = ([adsi]"LDAP://<SID=$domainSid-$rid>").Properties['member'].Count } catch { $groups["$rid"] = $null }
           }
           $guest = $null
@@ -142,6 +147,7 @@
               users_truncated       = $users.Count -gt $limit
               computers             = $computers
               computers_truncated   = $computers.Count -gt $limit
+              forest_root           = $forestRoot
               groups                = $groups
               guest_uac             = $guest
               laps                  = $laps
