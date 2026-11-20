@@ -4,7 +4,8 @@
 # from the Update Catalog, checked on the controller (its SHA-1, which Microsoft puts in the file
 # name, and the plan's SHA-256), copied to a private folder under the account's temporary
 # directory, checked again on the host (SHA-256, and a valid Microsoft Authenticode signature),
-# installed with DISM (Add-WindowsPackage -NoRestart), and removed. The host restarts only when the
+# expanded into its .cab packages (DISM does not service a .msu online on Server 2022), each checked
+# (a valid Microsoft signature) and added with DISM (Add-WindowsPackage -NoRestart), then removed. The host restarts only when the
 # plan allows it (remediation.windows_reboot) and the install asks for it; posture then waits for it
 # and reads the update revision again. A failed check stops the host before anything is installed.
 - name: Posture Windows update install (approved plan)
@@ -117,19 +118,43 @@
             parameters:
               Path: "{{ (posture_workdir.output[0] | from_json).work }}\\{{ posture_update.file }}"
               Sha256: "{{ posture_update.sha256 }}"
+              Work: "{{ (posture_workdir.output[0] | from_json).work }}"
             script: |
-              param([Parameter(Mandatory = $true)][string]$Path, [Parameter(Mandatory = $true)][string]$Sha256)
+              param([Parameter(Mandatory = $true)][string]$Path, [Parameter(Mandatory = $true)][string]$Sha256,
+                    [Parameter(Mandatory = $true)][string]$Work)
               $ErrorActionPreference = 'Stop'
-              # held open for reading only, others may read but not change or delete it, while it is
-              # hashed again and installed: what DISM installs is what was checked
-              $lock = [IO.File]::Open($Path, 'Open', 'Read', 'Read')
+              # DISM services .cab packages online, not .msu (Server 2022): the update is expanded and its
+              # packages added, the servicing stack's first. Every file stays held open for reading only
+              # (others may read, not change or delete) from its check to its install.
+              $locks = @()
               try {
+                  $locks += [IO.File]::Open($Path, 'Open', 'Read', 'Read')
                   $sha = [Security.Cryptography.SHA256]::Create()
-                  $digest = ([BitConverter]::ToString($sha.ComputeHash($lock)) -replace '-', '').ToLowerInvariant()
+                  $digest = ([BitConverter]::ToString($sha.ComputeHash($locks[0])) -replace '-', '').ToLowerInvariant()
                   if ($digest -ne $Sha256) { throw "posture: the update changed after its check ($digest)" }
-                  $result = Add-WindowsPackage -Online -PackagePath $Path -NoRestart -WarningAction SilentlyContinue
-              } finally { $lock.Dispose() }
-              [ordered]@{ restart_needed = [bool]$result.RestartNeeded } | ConvertTo-Json -Compress
+                  $cabs = Join-Path $Work 'packages'
+                  New-Item -ItemType Directory -Path $cabs | Out-Null
+                  & "$env:SystemRoot\System32\expand.exe" -F:* $Path $cabs | Out-Null
+                  if ($LASTEXITCODE -ne 0) { throw "posture: expanding the update failed (exit $LASTEXITCODE)" }
+                  $packages = @(Get-ChildItem -LiteralPath $cabs -Filter '*.cab' | Where-Object { $_.Name -notmatch '^WSUSSCAN' } |
+                      Sort-Object @{ Expression = { if ($_.Name -match 'SSU') { 0 } else { 1 } } }, Name)
+                  if (-not $packages) { throw 'posture: the update holds no package to install' }
+                  foreach ($package in $packages) {
+                      $locks += [IO.File]::Open($package.FullName, 'Open', 'Read', 'Read')
+                      $signature = Get-AuthenticodeSignature -LiteralPath $package.FullName
+                      $o = @($signature.SignerCertificate.SubjectName.Format($true) -split "`r?`n" | Where-Object { $_ -match '^O=' }) -replace '^O=', ''
+                      if ($signature.Status -ne 'Valid' -or $o.Count -ne 1 -or $o[0] -cne 'Microsoft Corporation') {
+                          throw "posture: $($package.Name) inside the update is not validly signed by Microsoft ($($signature.Status))"
+                      }
+                  }
+                  $restart = $false; $installed = @()
+                  foreach ($package in $packages) {
+                      $result = Add-WindowsPackage -Online -PackagePath $package.FullName -NoRestart -WarningAction SilentlyContinue
+                      $restart = $restart -or [bool]$result.RestartNeeded
+                      $installed += $package.Name
+                  }
+              } finally { $locks | ForEach-Object { $_.Dispose() } }
+              [ordered]@{ restart_needed = $restart; packages = $installed } | ConvertTo-Json -Compress
           register: posture_install
           timeout: "{{ posture_remediate_timeout }}"
         - name: "collect: reboot"

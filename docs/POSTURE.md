@@ -876,8 +876,10 @@ window, rings and verification as a Linux plan.
   host, and checks it there again: the SHA-256, and a valid Authenticode signature whose signer's
   organisation is exactly Microsoft Corporation and whose chain ends at one of Microsoft's code-signing
   roots (Microsoft Root Certificate Authority 2010 or 2011), not merely at any root the host trusts.
-  It hashes the file once more while holding it open against changes, installs it with DISM
-  (`Add-WindowsPackage -NoRestart`), and removes it. The host must report the configured patch
+  It hashes the file once more while holding it open against changes, expands it into its `.cab`
+  packages (DISM does not service a `.msu` online on Server 2022), checks each package's Microsoft
+  signature, adds them with DISM (`Add-WindowsPackage -NoRestart`, the servicing stack's first), and
+  removes the folder. The host must report the configured patch
   account, and the build line its findings name, or nothing is installed.
   The host restarts only when the approved plan allowed it and
   `remediation.windows_reboot: true` still allows it; posture then waits for the host and reads
