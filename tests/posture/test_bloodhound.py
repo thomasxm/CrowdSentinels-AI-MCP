@@ -208,6 +208,49 @@ class TestClient:
         with pytest.raises(bloodhound.BloodHoundError, match="broke off"):
             api.request("GET", "/api/v2/self")
 
+    def test_an_error_reply_that_breaks_off_is_a_bloodhound_error(self, monkeypatch):
+        import http.client
+        import urllib.error
+
+        class _Body:
+            def read(self, size=-1):
+                raise http.client.IncompleteRead(b"", 10)
+
+            def close(self):
+                pass
+
+        def fail(request, timeout):
+            raise urllib.error.HTTPError(request.full_url, 500, "boom", {}, _Body())
+
+        api = bloodhound.Client("https://bh.example", bloodhound.Token(*READ), None, 5)
+        monkeypatch.setattr(api._opener, "open", fail)
+        with pytest.raises(bloodhound.BloodHoundError, match="HTTP 500: .its reply broke off"):
+            api.request("GET", "/api/v2/self")
+
+    def test_a_reply_nested_deeper_than_the_parser_goes_is_a_bloodhound_error(self, monkeypatch):
+        class _Reply:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def read(self, size=-1):
+                return b"[" * 100_000
+
+        api = bloodhound.Client("https://bh.example", bloodhound.Token(*READ), None, 5)
+        monkeypatch.setattr(api._opener, "open", lambda request, timeout: _Reply())
+        with pytest.raises(bloodhound.BloodHoundError, match="not JSON"):
+            api.request("GET", "/api/v2/self")
+
+    @pytest.mark.parametrize("roles", [5, "Read-Only", {"name": "Read-Only"}])
+    def test_roles_of_another_shape_name_no_role(self, roles):
+        class _Api:
+            def request(self, method, path, body=None, **_):
+                return {"data": {"principal_name": "x", "roles": roles}}
+
+        assert bloodhound._who(_Api())[1] == []
+
     def test_the_signature_follows_bloodhound_s_chain(self):
         when = "2026-11-16T12:34:56.789+00:00"
         assert base64.b64decode(bloodhound.signature("k", "POST", "/api/v2/x", when, b"{}")) == _expected(

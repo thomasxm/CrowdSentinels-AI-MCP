@@ -351,3 +351,13 @@ def test_an_upload_start_answer_of_another_shape_is_an_error_not_a_crash(monkeyp
     monkeypatch.setattr(bloodhound, "client", lambda ctx, use: _Odd())
     with pytest.raises(bloodhound.BloodHoundError, match="no upload job"):
         bloodhound.upload(None, _collection("corp.example"), "x.zip")
+
+
+def test_anything_unexpected_while_checking_is_that_host_s_failed_row(monkeypatch):
+    def boom(data, domain):
+        raise RecursionError("deep")
+
+    monkeypatch.setattr(bloodhound_collect, "check_isolated", boom)
+    host = _hosts("dc1")[0]
+    row = bloodhound_collect._upload_one(None, host, b"PK", "2.6.0")
+    assert row["status"] == "failed" and "unexpected RecursionError" in row["detail"]

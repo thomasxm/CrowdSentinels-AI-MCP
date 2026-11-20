@@ -89,6 +89,15 @@ def _why_not(outputs: dict[str, Any]) -> str:
 
 
 def _upload_one(ctx: ServiceContext, host: Host, data: bytes, version: str) -> dict[str, Any]:
+    """One host's collection checked and uploaded: whatever goes wrong is that host's row, never
+    the layer's (the other domains' rows are kept)."""
+    try:
+        return _check_and_upload(ctx, host, data, version)
+    except Exception as exc:  # noqa: BLE001 - reported on the host's row, by type only (no host text)
+        return _row(host, "failed", f"the collection is not uploaded: unexpected {type(exc).__name__}")
+
+
+def _check_and_upload(ctx: ServiceContext, host: Host, data: bytes, version: str) -> dict[str, Any]:
     try:
         collection, checked = check_isolated(data, host.ad_domain or "")
         check_against_graph(bloodhound.client(ctx, "read"), collection)

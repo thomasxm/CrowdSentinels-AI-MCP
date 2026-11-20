@@ -290,8 +290,10 @@ What posture checks in a collection before it reaches BloodHound:
 
 The check runs in a separate process limited to 3 GiB of memory and 300 seconds, so a small zip
 that unpacks into millions of objects is refused instead of exhausting the controller. A
-collection may name at most 1,000 distinct trusts and 200,000 distinct objects by GUID (repeats
-count once), which bounds the queries the check sends to BloodHound.
+collection may name at most 100 trusts (each once, as SharpHound lists them) and 200,000 distinct
+objects by GUID, which bounds the queries the check sends to BloodHound; the zip it receives is
+rebuilt in UTF-8 and is never larger unpacked than the 256 MiB posture reads. Whatever goes wrong
+with one host's collection is that host's row: the other domains' results are kept.
 
 BloodHound receives a zip rebuilt from the checked objects. What it cannot rule out without refusing
 real multi-domain data is a forged cross-domain group membership, which BloodHound's analysis can

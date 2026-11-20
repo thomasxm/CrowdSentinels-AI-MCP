@@ -370,7 +370,7 @@ class TestIsolatedCheck:
             archive.writestr("20261116120000_domains.json", domains)
             archive.writestr("20261116120000_users.json", users)
         assert len(bundle.getvalue()) < 1 << 20 and len(users) > 64 << 20
-        with pytest.raises(CollectionRefused, match="needs more than"):
+        with pytest.raises(CollectionRefused, match="needs more memory than the check may use .768 MiB"):
             check_isolated(bundle.getvalue(), "corp.example")
 
     def test_a_collection_comes_back_as_the_check_in_process_gives_it(self):
@@ -439,15 +439,17 @@ GPO = {"ObjectIdentifier": "6AC1786C-016F-11D2-945F-00C04FB984F9", "Properties":
 
 
 class TestBoundedSummary:
-    def test_one_trust_repeated_thousands_of_times_is_one_trust_and_one_query(self):
-        repeated = [{"TargetDomainSid": OTHER_SID, "TargetDomainName": "B.EXAMPLE"}] * 50_000
-        collection, _ = check_isolated(_with_users(None, {"Trusts": repeated}), "corp.example")
-        assert collection.trusts == [(OTHER_SID, "B.EXAMPLE")]
+    @pytest.mark.parametrize("times", [2, 50_000])
+    def test_a_trust_listed_twice_is_refused(self, times):
+        """SharpHound lists each trust once; repeats would reach BloodHound's ingest (review of ba55bad)."""
+        repeated = [{"TargetDomainSid": OTHER_SID, "TargetDomainName": "B.EXAMPLE"}] * times
+        with pytest.raises(CollectionRefused, match="the same trust twice"):
+            check_isolated(_with_users(None, {"Trusts": repeated}), "corp.example")
 
     def test_more_distinct_trusts_than_the_cap_are_refused(self):
         many = [{"TargetDomainSid": f"S-1-5-21-7-7-{n}", "TargetDomainName": f"D{n}.EXAMPLE"}
                 for n in range(bloodhound_check.MAX_TRUSTS + 1)]  # fmt: skip
-        with pytest.raises(CollectionRefused, match="distinct trusts"):
+        with pytest.raises(CollectionRefused, match=r"more than 100 trusts"):
             check_isolated(_with_users(None, {"Trusts": many}), "corp.example")
 
     def test_one_guid_repeated_is_one_guid(self):
@@ -496,7 +498,48 @@ def test_the_limits_never_ask_above_a_lower_hard_limit_and_no_core_file(monkeypa
     asked = {}
     monkeypatch.setattr(bloodhound_check.resource, "getrlimit", lambda kind: (0, hard[kind]))
     monkeypatch.setattr(bloodhound_check.resource, "setrlimit", lambda kind, pair: asked.__setitem__(kind, pair))
-    bloodhound_check._limit()
+    bloodhound_check._limit(bloodhound_check.CHECK_MEMORY, bloodhound_check.CHECK_TIMEOUT)
     assert asked[resource.RLIMIT_AS] == (1 << 30, 1 << 30)
     assert asked[resource.RLIMIT_CPU] == (bloodhound_check.CHECK_TIMEOUT,) * 2
     assert asked[resource.RLIMIT_CORE] == (0, 0)
+
+
+# ── review of ba55bad: the rebuilt zip is bounded; BloodHound's odd answers are refusals ─────────────
+class TestRebuiltAndAnswers:
+    def test_the_rebuilt_files_are_utf8_not_escapes(self):
+        user = {"ObjectIdentifier": f"{SID}-1105", "Properties": {"domain": "CORP.EXAMPLE", "name": "用户@CORP"}}
+        rebuilt = rebuild(parse_collection(_with_users([user]), "corp.example"))
+        assert "用户@CORP".encode() in zipfile.ZipFile(io.BytesIO(rebuilt)).read("posture_users.json")
+
+    def test_a_rebuild_larger_than_posture_reads_is_refused(self, monkeypatch):
+        collection = parse_collection(_collection("corp.example"), "corp.example")
+        monkeypatch.setattr(bloodhound_check, "MAX_UNCOMPRESSED_BYTES", 100)
+        with pytest.raises(CollectionRefused, match="rebuilt, it would unpack to more than"):
+            rebuild(collection)
+
+    def test_a_rebuilt_zip_larger_than_posture_reads_is_not_read(self, monkeypatch):
+        monkeypatch.setattr(bloodhound_check, "MAX_UNCOMPRESSED_BYTES", 10)
+        with pytest.raises(CollectionRefused, match="rebuilt, it is larger than"):
+            check_isolated(_collection("corp.example"), "corp.example")
+
+    def test_text_that_is_not_valid_unicode_is_refused(self):
+        users = _file("users", []).replace(b'"data": []', b'"data": [{"ObjectIdentifier": "' + SID.encode()
+                                           + b'-1105", "Properties": {"domain": "CORP.EXAMPLE", "name": "\\ud800"}}]')  # fmt: skip
+        members = _members_of(_collection("corp.example"))
+        members["20261116120000_users.json"] = users
+        with pytest.raises(CollectionRefused, match="not valid Unicode"):
+            rebuild(parse_collection(_zip(members), "corp.example"))
+
+    def test_a_child_killed_by_its_limit_says_so(self, monkeypatch):
+        monkeypatch.setattr(bloodhound_check, "_CHILD", "import os, signal; os.kill(os.getpid(), signal.SIGKILL)")
+        with pytest.raises(CollectionRefused, match="stopped by its time or memory limit"):
+            check_isolated(_collection("corp.example"), "corp.example")
+
+    def test_a_node_of_another_shape_is_a_refusal_not_a_crash(self):
+        class _Odd:
+            def request(self, method, path, body=None, **_):
+                return {"data": {"nodes": {"1": "not a node"}}}
+
+        collection = parse_collection(_collection("corp.example"), "corp.example")
+        with pytest.raises(CollectionRefused, match="could not be read"):
+            check_against_graph(_Odd(), collection)

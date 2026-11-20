@@ -32,6 +32,7 @@ import io
 import json
 import re
 import resource
+import signal
 import subprocess
 import sys
 import tempfile
@@ -48,7 +49,7 @@ CHECK_MEMORY = 3 << 30
 CHECK_TIMEOUT = 300
 # what reaches BloodHound as queries: one per distinct trust, one per LOOKUP_CHUNK distinct GUIDs (a
 # large real domain has a few dozen trusts and tens of thousands of GUID-named objects)
-MAX_TRUSTS = 1_000
+MAX_TRUSTS = 100
 MAX_GUIDS = 200_000
 MAX_SUMMARY_BYTES = 32 << 20  # the child's summary (200,000 GUIDs take ~8 MB)
 # SharpHound CE's output files (SharpHoundCommon DataType): <timestamp>_<type>.json
@@ -265,11 +266,12 @@ def _trusts(domain: dict[str, Any], collection: Collection) -> None:
             raise CollectionRefused("a trust in it names no plain domain")
         if target_sid == collection.sid or target_name == collection.domain:
             raise CollectionRefused("a trust in it names the collected domain itself")
-        if (target_sid, target_name) not in seen:
-            seen.add((target_sid, target_name))
-            collection.trusts.append((target_sid, target_name))
+        if (target_sid, target_name) in seen:  # SharpHound lists each trust once
+            raise CollectionRefused("its domain lists the same trust twice")
+        seen.add((target_sid, target_name))
+        collection.trusts.append((target_sid, target_name))
         if len(collection.trusts) > MAX_TRUSTS:
-            raise CollectionRefused(f"it names more than {MAX_TRUSTS} distinct trusts")
+            raise CollectionRefused(f"it names more than {MAX_TRUSTS} trusts")
 
 
 def _ask(api: Any, query: str) -> dict[str, Any]:
@@ -289,6 +291,15 @@ def _ask(api: Any, query: str) -> dict[str, Any]:
     return nodes
 
 
+def _node(node: Any) -> tuple[str, str]:
+    """(name, object id) of a node BloodHound returned; a node of another shape is a refusal (it
+    could hide the binding being checked)."""
+    if not isinstance(node, dict):
+        raise CollectionRefused("BloodHound's answer about it could not be read")
+    props = node.get("properties") if isinstance(node.get("properties"), dict) else {}
+    return str(props.get("name", "")).upper(), str(node.get("objectId") or "").upper()
+
+
 def check_against_graph(api: Any, collection: Collection) -> None:
     """Step 3: the domain SID and the GUID objects bound to what BloodHound already holds.
     Values reach the queries only after their strict patterns (domain names are checked by the
@@ -297,8 +308,7 @@ def check_against_graph(api: Any, collection: Collection) -> None:
     # every Domain node, collected or known only through a trust: either binds a name to a SID
     held = _ask(api, f"MATCH (d:Domain) WHERE d.name = '{domain}' OR d.objectid = '{sid}' RETURN d LIMIT 10")
     for node in held.values():
-        props = node.get("properties") if isinstance(node, dict) and isinstance(node.get("properties"), dict) else {}
-        name, objectid = str(props.get("name", "")).upper(), str(node.get("objectId") or "").upper()
+        name, objectid = _node(node)
         if (name == domain) != (objectid == sid):
             raise CollectionRefused(
                 "its domain SID is not the one BloodHound holds for this domain (a domain keeps "
@@ -314,10 +324,7 @@ def check_against_graph(api: Any, collection: Collection) -> None:
         found = _ask(api, f"MATCH (d:Domain) WHERE d.objectid = '{target_sid}' OR d.name = '{target_name}' "
                           "RETURN d LIMIT 10")  # fmt: skip
         for node in found.values():
-            props = (
-                node.get("properties") if isinstance(node, dict) and isinstance(node.get("properties"), dict) else {}
-            )
-            name, objectid = str(props.get("name", "")).upper(), str(node.get("objectId") or "").upper()
+            name, objectid = _node(node)
             if (objectid == target_sid and name not in {"", target_name}) or (
                 name == target_name and objectid != target_sid
             ):
@@ -325,11 +332,19 @@ def check_against_graph(api: Any, collection: Collection) -> None:
 
 
 def rebuild(collection: Collection) -> bytes:
-    """Step 4: a fresh zip of the checked documents, for BloodHound."""
-    buffer = io.BytesIO()
+    """Step 4: a fresh zip of the checked documents, for BloodHound: UTF-8 as SharpHound writes it
+    (escaping would grow non-ASCII text up to six times), no larger unpacked than posture reads."""
+    buffer, total = io.BytesIO(), 0
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as bundle:
         for kind, document in collection.documents.items():
-            bundle.writestr(f"posture_{kind}.json", json.dumps(document, separators=(",", ":"), allow_nan=False))
+            try:
+                text = json.dumps(document, separators=(",", ":"), allow_nan=False, ensure_ascii=False).encode()
+            except UnicodeEncodeError:
+                raise CollectionRefused(f"its {kind} file holds text that is not valid Unicode") from None
+            total += len(text)
+            if total > MAX_UNCOMPRESSED_BYTES:
+                raise CollectionRefused(f"rebuilt, it would unpack to more than {MAX_UNCOMPRESSED_BYTES} bytes")
+            bundle.writestr(f"posture_{kind}.json", text)
     return buffer.getvalue()
 
 
@@ -340,16 +355,19 @@ def _cap(kind: int, want: int) -> None:
     resource.setrlimit(kind, (value, value))
 
 
-def _limit() -> None:
-    _cap(resource.RLIMIT_AS, CHECK_MEMORY)
-    _cap(resource.RLIMIT_CPU, max(1, int(CHECK_TIMEOUT)))
+def _limit(memory: int, seconds: int) -> None:
+    """Set by the child itself, first thing (no preexec_fn: posture may run inside the MCP server's
+    threads, where a fork-time callback is unsafe)."""
+    _cap(resource.RLIMIT_AS, memory)
+    _cap(resource.RLIMIT_CPU, max(1, seconds))
     _cap(resource.RLIMIT_CORE, 0)  # a crash never writes the directory data to a core file
 
 
 _REFUSED, _NO_MEMORY = 3, 4
 _CHILD = (
     "import json, sys; from pathlib import Path\n"
-    "from src.posture.bloodhound_check import CollectionRefused, parse_collection, rebuild\n"
+    "from src.posture.bloodhound_check import CollectionRefused, _limit, parse_collection, rebuild\n"
+    "_limit(int(sys.argv[5]), int(sys.argv[6]))\n"
     "try:\n"
     "    c = parse_collection(Path(sys.argv[1]).read_bytes(), sys.argv[2])\n"
     "    Path(sys.argv[3]).write_bytes(rebuild(c))\n"
@@ -374,6 +392,8 @@ def check_isolated(data: bytes, domain: str) -> tuple[Collection, bytes]:
             summary = work / "out.json"
             if summary.stat().st_size > MAX_SUMMARY_BYTES:
                 raise CollectionRefused(f"its check summary is larger than {MAX_SUMMARY_BYTES} bytes")
+            if (work / "out.zip").stat().st_size > MAX_UNCOMPRESSED_BYTES:
+                raise CollectionRefused(f"rebuilt, it is larger than {MAX_UNCOMPRESSED_BYTES} bytes")
             found = json.loads(summary.read_text(encoding="utf-8"))
             return _checked(found, domain), (work / "out.zip").read_bytes()
     except CollectionRefused:
@@ -388,9 +408,10 @@ def _run_check(work: Path, domain: str) -> subprocess.CompletedProcess[bytes]:
     args = [str(work / n) for n in ("in.zip", "out.zip", "out.json")]
     try:
         done = subprocess.run(  # noqa: S603 - posture's own interpreter and module, fixed arguments
-            [sys.executable, "-I", "-c", _CHILD, args[0], domain, args[1], args[2]], cwd=work,
+            [sys.executable, "-I", "-c", _CHILD, args[0], domain, args[1], args[2], str(CHECK_MEMORY),
+             str(int(CHECK_TIMEOUT))], cwd=work,
             env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "PYTHONDONTWRITEBYTECODE": "1"},
-            capture_output=True, timeout=CHECK_TIMEOUT, check=False, preexec_fn=_limit,
+            capture_output=True, timeout=CHECK_TIMEOUT, check=False,
         )  # fmt: skip
     except subprocess.TimeoutExpired:
         raise CollectionRefused("checking it took too long") from None
@@ -400,7 +421,10 @@ def _run_check(work: Path, domain: str) -> subprocess.CompletedProcess[bytes]:
         reason = done.stderr.decode(errors="replace").strip().splitlines()[-1:] or ["no reason given"]
         raise CollectionRefused(reason[0][:300])
     if done.returncode == _NO_MEMORY:
-        raise CollectionRefused(f"checking it needs more than {CHECK_MEMORY >> 30} GiB of memory")
+        raise CollectionRefused(f"checking it needs more memory than the check may use ({CHECK_MEMORY >> 20} MiB, "
+                                "or the controller's lower limit)")  # fmt: skip
+    if done.returncode in (-signal.SIGXCPU, -signal.SIGKILL):
+        raise CollectionRefused("checking it was stopped by its time or memory limit")
     if done.returncode != 0:
         raise CollectionRefused(f"it could not be checked (the check ended with {done.returncode})")
     return done

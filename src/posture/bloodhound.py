@@ -129,9 +129,11 @@ class Client:
             with self._opener.open(request, timeout=self.timeout) as reply:
                 raw = reply.read(MAX_REPLY_BYTES + 1)
         except urllib.error.HTTPError as exc:
-            raise BloodHoundError(
-                f"BloodHound {method} {path}: HTTP {exc.code}: {_message(exc.read(4096))}", exc.code
-            ) from None
+            try:
+                said = _message(exc.read(4096))
+            except (OSError, http.client.HTTPException):  # an error reply that broke off or stalled
+                said = "(its reply broke off)"
+            raise BloodHoundError(f"BloodHound {method} {path}: HTTP {exc.code}: {said}", exc.code) from None
         except (urllib.error.URLError, OSError) as exc:
             reason = getattr(exc, "reason", exc)
             raise BloodHoundError(f"BloodHound unreachable at {self.base}: {reason}") from None
@@ -141,7 +143,7 @@ class Client:
             raise BloodHoundError(f"BloodHound {method} {path}: reply larger than {MAX_REPLY_BYTES} bytes")
         try:
             return json.loads(raw) if raw else None
-        except ValueError:
+        except (ValueError, RecursionError):  # RecursionError: nesting deeper than Python's parser goes
             raise BloodHoundError(f"BloodHound {method} {path}: reply is not JSON") from None
 
 
@@ -159,7 +161,8 @@ def _who(api: Client) -> tuple[str, list[str]]:
     reply = api.request("GET", "/api/v2/self")
     me = reply.get("data") if isinstance(reply, dict) else None
     me = me if isinstance(me, dict) else {}  # a reply of another shape names no role: refused
-    roles = sorted(str(r.get("name", "")) for r in me.get("roles") or [] if isinstance(r, dict))
+    listed = me.get("roles")
+    roles = sorted(str(r.get("name", "")) for r in listed if isinstance(r, dict)) if isinstance(listed, list) else []
     return "".join(c for c in str(me.get("principal_name", "")) if c.isprintable())[:128], roles
 
 
