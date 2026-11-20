@@ -256,11 +256,13 @@ def parse_collection(data: bytes, domain: str) -> Collection:
 def _trusts(domain: dict[str, Any], collection: Collection) -> list[dict[str, Any]]:
     """A domain's trusts name and SID other domains' nodes in BloodHound: each must be a plain
     trust entry, its target another domain by a domain SID and a DNS name. Returns the entries
-    with repeats of a target dropped (AD replication-conflict copies can list one twice)."""
+    with exact copies dropped (AD replication-conflict copies can list one twice); two different
+    entries for one target are both kept, so neither direction or filtering setting is hidden."""
     trusts = domain.get("Trusts", [])
     if not isinstance(trusts, list):
         raise CollectionRefused("its domain's trusts are not SharpHound's shape")
     seen, unique = set(collection.trusts), []
+    copies: set[str] = set()
     for trust in trusts:
         if not isinstance(trust, dict) or not _spelled(trust):
             raise CollectionRefused("its domain's trusts are not SharpHound's shape")
@@ -271,13 +273,16 @@ def _trusts(domain: dict[str, Any], collection: Collection) -> list[dict[str, An
             raise CollectionRefused("a trust in it names no plain domain")
         if target_sid == collection.sid or target_name == collection.domain:
             raise CollectionRefused("a trust in it names the collected domain itself")
-        if (target_sid, target_name) in seen:
+        exact = json.dumps(trust, sort_keys=True)
+        if exact in copies:
             continue
-        seen.add((target_sid, target_name))
+        copies.add(exact)
         unique.append(trust)
-        collection.trusts.append((target_sid, target_name))
-        if len(collection.trusts) > MAX_TRUSTS:
+        if len(unique) > MAX_TRUSTS:
             raise CollectionRefused(f"it names more than {MAX_TRUSTS} trusts")
+        if (target_sid, target_name) not in seen:  # one graph query per target
+            seen.add((target_sid, target_name))
+            collection.trusts.append((target_sid, target_name))
     return unique
 
 

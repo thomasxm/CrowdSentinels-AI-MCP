@@ -180,7 +180,14 @@ def scan_bloodhound(
         batch = tuple(q.pop(0) for d, q in sorted(queues.items()) if q and d not in done)
         if not batch:
             break
-        summary, warning, found = _round(ctx, selection, batch, actor, prepared)
+        try:
+            summary, warning, found = _round(ctx, selection, batch, actor, prepared)
+        except Exception as exc:  # an executor or ledger failure in a later round: earlier rows are kept
+            if not summaries:
+                raise
+            rows += [_row(h, "failed", f"run failed: {type(exc).__name__}") for h in batch]
+            warnings.append(f"a later BloodHound round failed ({type(exc).__name__}): no further rounds")
+            break
         summaries.append(summary)
         warnings += [warning] if warning else []
         rows += found

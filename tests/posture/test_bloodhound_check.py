@@ -555,3 +555,23 @@ def test_a_zip_compressed_in_a_way_sharphound_does_not_write_is_refused():
             archive.writestr(name, data)
     with pytest.raises(CollectionRefused, match="compressed in a way"):
         parse_collection(bundle.getvalue(), "corp.example")
+
+
+def test_two_different_entries_for_one_target_are_both_sent_and_queried_once():
+    """Only exact copies are dropped: a weaker second entry (inbound, no SID filtering) must still
+    reach BloodHound (review of 6ae28dc)."""
+    trusts = [{"TargetDomainSid": OTHER_SID, "TargetDomainName": "B.EXAMPLE", "TrustDirection": "Outbound",
+               "SidFilteringEnabled": True},
+              {"TargetDomainSid": OTHER_SID, "TargetDomainName": "b.example", "TrustDirection": "Inbound",
+               "SidFilteringEnabled": False}]  # fmt: skip
+    collection, rebuilt = check_isolated(_with_users(None, {"Trusts": trusts}), "corp.example")
+    assert collection.trusts == [(OTHER_SID, "B.EXAMPLE")]
+    sent = json.loads(zipfile.ZipFile(io.BytesIO(rebuilt)).read("posture_domains.json"))["data"][0]["Trusts"]
+    assert [t["TrustDirection"] for t in sent] == ["Outbound", "Inbound"]
+
+
+def test_every_kept_trust_entry_counts_against_the_cap(monkeypatch):
+    monkeypatch.setattr(bloodhound_check, "MAX_TRUSTS", 2)
+    trusts = [{"TargetDomainSid": OTHER_SID, "TargetDomainName": "B.EXAMPLE", "TrustType": n} for n in range(3)]
+    with pytest.raises(CollectionRefused, match="more than 2 trusts"):
+        parse_collection(_with_users(None, {"Trusts": trusts}), "corp.example")

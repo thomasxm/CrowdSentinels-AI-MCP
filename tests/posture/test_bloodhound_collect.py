@@ -192,6 +192,22 @@ class TestLayer:
         run({"dc1": _collection("corp.example")})
         assert runs[-1]["extra"]["posture_collection_dir"] == "C:\\ProgramData\\posture-bh"
 
+    def test_a_later_round_that_fails_keeps_the_earlier_rounds_rows(self, layer, monkeypatch):
+        run, _, _, _ = layer
+        original, calls = bloodhound_collect._round, []
+
+        def second_fails(*args, **kwargs):
+            calls.append(1)
+            if len(calls) == 2:
+                raise OSError("the ledger could not be written")
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(bloodhound_collect, "_round", second_fails)
+        rows, warning, _ = run({"h1": None, "h2": _collection("corp.example")})
+        assert rows["h1"]["status"] == "failed" and "no collection" in rows["h1"]["detail"]
+        assert rows["h2"]["status"] == "failed" and "run failed: OSError" in rows["h2"]["detail"]
+        assert "later BloodHound round failed" in warning
+
     def test_a_run_outside_the_selection_uses_nothing(self, layer):
         run, sent, _, _ = layer
         rows, warning, _ = run({"dc1": _collection("corp.example")}, status="scope_violation", unexpected=("evil",))
