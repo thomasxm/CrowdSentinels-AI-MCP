@@ -18,6 +18,59 @@
       ansible.builtin.import_tasks: winpatch_identity.yml
   vars:
     posture_update: "{{ posture_remediate_windows[inventory_hostname] }}"
+    # Microsoft's own signature on a file: valid (timestamps included), the signer's organisation
+    # exactly Microsoft Corporation, and a sound chain, built with the certificates the file
+    # carries, that ends at one of Microsoft's code-signing roots (2010, 2011)
+    posture_signature_check: |
+      function Assert-MicrosoftSigned([string]$File) {
+          $signature = Get-AuthenticodeSignature -LiteralPath $File
+          $signer = $signature.SignerCertificate
+          if ($signature.Status -ne 'Valid' -or $null -eq $signer) {
+              throw "posture: $(Split-Path $File -Leaf) is not validly signed ($($signature.Status))"
+          }
+          # Microsoft's own signer: its organisation exactly, and a chain to one of Microsoft's
+          # code-signing roots (2010, 2011), not merely to any root this host trusts
+          $organisation = $signer.GetNameInfo([Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false)
+          $o = @($signer.SubjectName.Format($true) -split "`r?`n" | Where-Object { $_ -match '^O=' }) -replace '^O=', ''
+          # the file carries its intermediate certificates (an offline host may not have them):
+          # the chain is built with them; validity was judged above (timestamps included), so
+          # the chain only says whose root it ends at, and that root must be self-signed
+          $embedded = New-Object Security.Cryptography.X509Certificates.X509Certificate2Collection
+          try { $embedded.Import($File) } catch { }
+          if ($embedded.Count -eq 0) {
+              # a signed cabinet (.msu): header flag 4 = a reserve; its first 12 bytes hold the
+              # signature's offset and length; the signature is PKCS#7, with the certificates
+              $stream = [IO.File]::Open($File, 'Open', 'Read', 'Read')
+              try {
+                  $reader = New-Object IO.BinaryReader($stream)
+                  $head = $reader.ReadBytes(52)
+                  if ($head.Length -eq 52 -and [Text.Encoding]::ASCII.GetString($head, 0, 4) -eq 'MSCF' -and
+                      ([BitConverter]::ToUInt16($head, 30) -band 4) -and [BitConverter]::ToUInt16($head, 36) -ge 20) {
+                      $offset = [BitConverter]::ToUInt32($head, 44); $length = [BitConverter]::ToUInt32($head, 48)
+                      if ($length -gt 0 -and $length -le 1MB -and $offset + $length -le $stream.Length) {
+                          [void]$stream.Seek($offset, 'Begin')
+                          $embedded.Import($reader.ReadBytes([int]$length))
+                      }
+                  }
+              } finally { $stream.Dispose() }
+          }
+          $chain = New-Object Security.Cryptography.X509Certificates.X509Chain
+          $chain.ChainPolicy.RevocationMode = 'NoCheck'
+          $chain.ChainPolicy.VerificationFlags = 'IgnoreNotTimeValid'
+          [void]$chain.ChainPolicy.ExtraStore.AddRange($embedded)
+          [void]$chain.Build($signer)
+          # no signature or trust problem anywhere in the chain (time and revocation are judged above)
+          $tolerated = 'NoError', 'NotTimeValid', 'NotTimeNested', 'RevocationStatusUnknown', 'OfflineRevocation'
+          $problems = @($chain.ChainStatus | ForEach-Object { [string]$_.Status } | Where-Object { $tolerated -notcontains $_ })
+          if ($problems.Count) { throw "posture: $(Split-Path $File -Leaf): its certificate chain is not sound ($($problems -join ', '))" }
+          $root = $chain.ChainElements[$chain.ChainElements.Count - 1].Certificate
+          $roots = @('3B1EFD3A66EA28B16697394703A72CA340A05BD5', '8F43288AD272F3103B6FB1428485EA3014C0BCFE')
+          $selfSigned = $root.Subject -eq $root.Issuer -and $chain.ChainElements.Count -gt 1
+          if ($o.Count -ne 1 -or $o[0] -cne 'Microsoft Corporation' -or $roots -notcontains $root.Thumbprint -or -not $selfSigned) {
+              throw "posture: $(Split-Path $File -Leaf) is not signed by Microsoft (signer $($signer.Subject); root $($root.Subject) $($root.Thumbprint))"
+          }
+          [ordered]@{ signer = $signer.Subject; root = $root.Subject; root_thumbprint = $root.Thumbprint; name = $organisation }
+      }
   tasks:
     - name: "collect: workdir"
       ansible.windows.win_powershell:
@@ -63,54 +116,10 @@
               $ErrorActionPreference = 'Stop'
               $digest = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
               if ($digest -ne $Sha256) { throw "posture: the copied update's SHA-256 is $digest, not the plan's" }
-              $signature = Get-AuthenticodeSignature -LiteralPath $Path
-              $signer = $signature.SignerCertificate
-              if ($signature.Status -ne 'Valid' -or $null -eq $signer) {
-                  throw "posture: the update is not validly signed ($($signature.Status))"
-              }
-              # Microsoft's own signer: its organisation exactly, and a chain to one of Microsoft's
-              # code-signing roots (2010, 2011), not merely to any root this host trusts
-              $organisation = $signer.GetNameInfo([Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false)
-              $o = @($signer.SubjectName.Format($true) -split "`r?`n" | Where-Object { $_ -match '^O=' }) -replace '^O=', ''
-              # the file carries its intermediate certificates (an offline host may not have them):
-              # the chain is built with them; validity was judged above (timestamps included), so
-              # the chain only says whose root it ends at, and that root must be self-signed
-              $embedded = New-Object Security.Cryptography.X509Certificates.X509Certificate2Collection
-              try { $embedded.Import($Path) } catch { }
-              if ($embedded.Count -eq 0) {
-                  # a signed cabinet (.msu): header flag 4 = a reserve; its first 12 bytes hold the
-                  # signature's offset and length; the signature is PKCS#7, with the certificates
-                  $stream = [IO.File]::Open($Path, 'Open', 'Read', 'Read')
-                  try {
-                      $reader = New-Object IO.BinaryReader($stream)
-                      $head = $reader.ReadBytes(52)
-                      if ($head.Length -eq 52 -and [Text.Encoding]::ASCII.GetString($head, 0, 4) -eq 'MSCF' -and
-                          ([BitConverter]::ToUInt16($head, 30) -band 4) -and [BitConverter]::ToUInt16($head, 36) -ge 20) {
-                          $offset = [BitConverter]::ToUInt32($head, 44); $length = [BitConverter]::ToUInt32($head, 48)
-                          if ($length -gt 0 -and $length -le 1MB -and $offset + $length -le $stream.Length) {
-                              [void]$stream.Seek($offset, 'Begin')
-                              $embedded.Import($reader.ReadBytes([int]$length))
-                          }
-                      }
-                  } finally { $stream.Dispose() }
-              }
-              $chain = New-Object Security.Cryptography.X509Certificates.X509Chain
-              $chain.ChainPolicy.RevocationMode = 'NoCheck'
-              $chain.ChainPolicy.VerificationFlags = 'IgnoreNotTimeValid'
-              [void]$chain.ChainPolicy.ExtraStore.AddRange($embedded)
-              [void]$chain.Build($signer)
-              # no signature or trust problem anywhere in the chain (time and revocation are judged above)
-              $tolerated = 'NoError', 'NotTimeValid', 'NotTimeNested', 'RevocationStatusUnknown', 'OfflineRevocation'
-              $problems = @($chain.ChainStatus | ForEach-Object { [string]$_.Status } | Where-Object { $tolerated -notcontains $_ })
-              if ($problems.Count) { throw "posture: the update's certificate chain is not sound ($($problems -join ', '))" }
-              $root = $chain.ChainElements[$chain.ChainElements.Count - 1].Certificate
-              $roots = @('3B1EFD3A66EA28B16697394703A72CA340A05BD5', '8F43288AD272F3103B6FB1428485EA3014C0BCFE')
-              $selfSigned = $root.Subject -eq $root.Issuer -and $chain.ChainElements.Count -gt 1
-              if ($o.Count -ne 1 -or $o[0] -cne 'Microsoft Corporation' -or $roots -notcontains $root.Thumbprint -or -not $selfSigned) {
-                  throw "posture: the update is not signed by Microsoft (signer $($signer.Subject); root $($root.Subject) $($root.Thumbprint))"
-              }
-              [ordered]@{ sha256 = $digest; signer = $signer.Subject; root = $root.Subject; root_thumbprint = $root.Thumbprint;
-                          name = $organisation } | ConvertTo-Json -Compress
+              {{ posture_signature_check }}
+              $signed = Assert-MicrosoftSigned $Path
+              [ordered]@{ sha256 = $digest; signer = $signed.signer; root = $signed.root; root_thumbprint = $signed.root_thumbprint;
+                          name = $signed.name } | ConvertTo-Json -Compress
           register: posture_verify
           changed_when: false
         - name: "collect: install"
@@ -123,6 +132,7 @@
               param([Parameter(Mandatory = $true)][string]$Path, [Parameter(Mandatory = $true)][string]$Sha256,
                     [Parameter(Mandatory = $true)][string]$Work)
               $ErrorActionPreference = 'Stop'
+              {{ posture_signature_check }}
               # DISM services .cab packages online, not .msu (Server 2022): the update is expanded and its
               # packages added, the servicing stack's first. Every file stays held open for reading only
               # (others may read, not change or delete) from its check to its install.
@@ -141,20 +151,24 @@
                   if (-not $packages) { throw 'posture: the update holds no package to install' }
                   foreach ($package in $packages) {
                       $locks += [IO.File]::Open($package.FullName, 'Open', 'Read', 'Read')
-                      $signature = Get-AuthenticodeSignature -LiteralPath $package.FullName
-                      $o = @($signature.SignerCertificate.SubjectName.Format($true) -split "`r?`n" | Where-Object { $_ -match '^O=' }) -replace '^O=', ''
-                      if ($signature.Status -ne 'Valid' -or $o.Count -ne 1 -or $o[0] -cne 'Microsoft Corporation') {
-                          throw "posture: $($package.Name) inside the update is not validly signed by Microsoft ($($signature.Status))"
+                      [void](Assert-MicrosoftSigned $package.FullName)
+                  }
+                  # what went in is reported even when a later package fails; an empty answer from DISM
+                  # counts as a restart needed (never silently none)
+                  $restart = $false; $installed = @(); $failure = $null
+                  foreach ($package in $packages) {
+                      try {
+                          $result = Add-WindowsPackage -Online -PackagePath $package.FullName -NoRestart -WarningAction SilentlyContinue
+                          $restart = $restart -or $null -eq $result -or [bool]$result.RestartNeeded
+                          $installed += $package.Name
+                      } catch {
+                          $failure = "$($package.Name): $($_.Exception.Message)"
+                          $restart = $restart -or $installed.Count -gt 0
+                          break
                       }
                   }
-                  $restart = $false; $installed = @()
-                  foreach ($package in $packages) {
-                      $result = Add-WindowsPackage -Online -PackagePath $package.FullName -NoRestart -WarningAction SilentlyContinue
-                      $restart = $restart -or [bool]$result.RestartNeeded
-                      $installed += $package.Name
-                  }
               } finally { $locks | ForEach-Object { $_.Dispose() } }
-              [ordered]@{ restart_needed = $restart; packages = $installed } | ConvertTo-Json -Compress
+              [ordered]@{ restart_needed = $restart; packages = $installed; failure = $failure } | ConvertTo-Json -Compress
           register: posture_install
           timeout: "{{ posture_remediate_timeout }}"
         - name: "collect: reboot"
@@ -165,6 +179,7 @@
           when:
             - posture_update.reboot | bool
             - (posture_install.output[0] | from_json).restart_needed
+            - (posture_install.output[0] | from_json).failure is none
       always:
         - name: "collect: cleanup"
           ansible.windows.win_powershell:

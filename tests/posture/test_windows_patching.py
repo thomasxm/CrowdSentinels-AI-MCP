@@ -186,6 +186,11 @@ class TestApply:
         assert done["status"] == "applied" and done["reboot"] == "done" and done["ubr_after"] == 4405
         short = judge(self.ENTRY, {**installed, "reboot": self._out({}), "after": self._out({"ubr": 4294})}, "ok")
         assert short["status"] == "failed" and "4294" in short["reasons"][0]
+        partial = {**ok, "install": self._out({"restart_needed": True, "packages": ["SSU-20348.5859-x64.cab"],
+                                                "failure": "Windows10.0-KB5131090-x64.cab: 0x800f0922\x1b[31m"})}  # fmt: skip
+        half = judge(self.ENTRY, partial, "ok")
+        assert half["status"] == "failed" and half["reboot"] == "required" and "\x1b" not in half["reasons"][0]
+        assert "installed SSU-20348.5859-x64.cab, then: Windows10.0-KB5131090-x64.cab: 0x800f0922" in half["reasons"][0]
         lost = judge(
             self.ENTRY, {**installed, "reboot": self._out(failed=True, msg="timed out"), "after": None}, "failed"
         )
@@ -281,7 +286,9 @@ def test_the_update_is_installed_from_its_signed_packages_servicing_stack_first(
     script = next(t for t in block if t["name"] == "collect: install")["ansible.windows.win_powershell"]["script"]
     assert "expand.exe" in script and "Add-WindowsPackage -Online -PackagePath $package.FullName" in script
     assert "-notmatch '^WSUSSCAN'" in script and "if ($_.Name -match 'SSU') { 0 } else { 1 }" in script
-    assert script.index("Get-AuthenticodeSignature") < script.index("Add-WindowsPackage"), "every package checked first"
+    assert script.index("Assert-MicrosoftSigned $package.FullName") < script.index("Add-WindowsPackage"), (
+        "every package checked first"
+    )
     assert "$locks += [IO.File]::Open($package.FullName, 'Open', 'Read', 'Read')" in script
 
 
@@ -297,4 +304,28 @@ def test_verify_rescans_windows_hosts_with_the_os_packages_scan(monkeypatch):
     source = __import__("inspect").getsource(verify.verify_plan)
     assert 'layer = "config" if plan.get("kind") == "config" else "os_packages"' in source, (
         "never the os_patches layer name"
+    )
+
+
+def test_one_signature_check_serves_the_update_and_every_package_inside_it():
+    from pathlib import Path
+
+    import yaml as yaml_module
+
+    play = yaml_module.safe_load(
+        (Path(__file__).resolve().parents[2] / "src/posture/ansible/playbooks/remediate_windows_apply.yml").read_text()
+    )[0]
+    check = play["vars"]["posture_signature_check"]
+    assert check.startswith("function Assert-MicrosoftSigned([string]$File)") and "{{" not in check
+    assert "'3B1EFD3A66EA28B16697394703A72CA340A05BD5', '8F43288AD272F3103B6FB1428485EA3014C0BCFE'" in check
+    block = next(t for t in play["tasks"] if "block" in t)["block"]
+    scripts = {
+        t["name"]: t["ansible.windows.win_powershell"]["script"] for t in block if "ansible.windows.win_powershell" in t
+    }
+    assert "Assert-MicrosoftSigned $Path" in scripts["collect: verify"]
+    assert "[void](Assert-MicrosoftSigned $package.FullName)" in scripts["collect: install"]
+    assert "$null -eq $result" in scripts["collect: install"], "an empty answer from DISM counts as a restart needed"
+    reboot = next(t for t in block if t["name"] == "collect: reboot")
+    assert "(posture_install.output[0] | from_json).failure is none" in reboot["when"], (
+        "no restart after a partial install"
     )

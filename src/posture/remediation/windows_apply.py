@@ -74,7 +74,13 @@ def result(entry: dict[str, Any], outputs: dict[str, Any], run_status: str) -> d
         return {**base, "status": "unknown", "reasons": [reason]}
     if install.get("failed"):
         return {**base, "status": "failed", "reasons": [f"the install failed: {_said(outputs, 'install')}"]}
-    restart_needed = bool(_json(outputs, "install").get("restart_needed"))
+    installed = _json(outputs, "install")
+    restart_needed = bool(installed.get("restart_needed"))
+    if installed.get("failure"):  # some packages went in before one failed: the host changed
+        went_in = ", ".join(str(p) for p in installed.get("packages") or []) or "none"
+        failure = " ".join("".join(c if c.isprintable() else " " for c in str(installed["failure"])).split())[:300]
+        return {**base, "status": "failed", "reboot": "required" if restart_needed else "unknown",
+                "reasons": [f"installed {went_in}, then: {failure}"]}  # fmt: skip
     rebooted = bool(outputs.get("reboot")) and not outputs["reboot"].get("skipped")
     after = _json(outputs, "after")
     if rebooted and outputs["reboot"].get("failed"):  # installed; whether the host came back is not known
