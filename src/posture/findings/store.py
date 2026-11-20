@@ -598,8 +598,8 @@ class FindingsStore:
 
     def count_matching(self, tenant: str, filters: Filters) -> int:
         where, params = filters.where(tenant)
-        with self._reader() as db:  # nosemgrep - Filters.where: fixed clauses, every value a parameter
-            return int(db.execute(f"SELECT count(*) FROM findings f WHERE {where}", params).fetchone()[0])  # noqa: S608
+        with self._reader() as db:  # Filters.where: fixed clauses and columns, every value a parameter
+            return int(db.execute(f"SELECT count(*) FROM findings f WHERE {where}", params).fetchone()[0])  # noqa: S608 # nosemgrep
 
     def iter_matching(self, tenant: str, filters: Filters, cap: int, batch: int = 500) -> Iterator[dict[str, Any]]:
         """Every finding `filters` select (no paging), most severe first, at most `cap`, read a
