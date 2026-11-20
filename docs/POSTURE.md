@@ -190,6 +190,35 @@ it with Claude Code for you (`mcp_clients` in the answers).
   the domain it may speak for (`posture_ad_domain`). It finds Kerberoastable and
   AS-REP-roastable accounts, unconstrained delegation, the krbtgt password age, the machine
   account quota and missing LAPS.
+- The same read covers AD CS: the certificate templates a CA publishes, their flags, EKUs, owner
+  and access rules. Templates that low-privileged groups (Domain Users, Domain Computers,
+  Authenticated Users, Everyone, Anonymous Logon, BUILTIN\Users) can enrol in or change are
+  reported as ESC1, ESC2, ESC3, ESC4,
+  ESC9 and ESC15. The CA's own configuration (ESC6, ESC7, ESC8, ESC11) is not read. A value
+  posture cannot use, or a list cut short, marks the domain partial, and then nothing is retired.
+  Schema Admins and Enterprise Admins exist in the forest root domain only, so they are checked
+  when the forest root is scanned, not in any other domain of the forest.
+- PingCastle reports (bring your own; its licence keeps it out of posture's bundle): run
+  `PingCastle.exe --healthcheck` on a domain-joined host, then
+  `crowdsentinel posture findings import ad_hc_<domain>.xml --format pingcastle`. Each risk rule
+  becomes a finding under the domain, scored from its points. Only a domain that an inventory host
+  names (`posture_ad_domain`) is accepted, and a later report retires only PingCastle's own
+  findings. A risk rule posture cannot use is dropped, and then that report retires nothing.
+- Locksmith reports (bring your own; MIT with the Commons Clause): run `Invoke-Locksmith -Mode 2`
+  (or `-Mode 3`) on a domain-joined host, then
+  `crowdsentinel posture findings import "<file> ADCSIssues.CSV" --format locksmith --domain <forest> --observed-at <when>`.
+  This adds the CA side that posture's own read does not cover (ESC5, ESC6, ESC7, ESC8, ESC11,
+  ESC16), ESC13, ESC17 and CA auditing. A Locksmith CSV records neither when it ran, nor which
+  scans ran, nor (when it found nothing) the forest. So you give the time with its zone (the file
+  name has the date and a 12-hour time) and the forest, and earlier Locksmith findings are retired
+  only with `--complete` (a full `-Scans All` run). The same file imported again at the same time
+  (to the second) and with the same `--complete` changes nothing; a time earlier than one already imported is refused, so give the time the run
+  really happened (an old copy imported with a later time would count as a new run). The Fix
+  column is never read.
+- An MCP client imports PingCastle and Locksmith reports from the posture home's `imports` folder,
+  which only a person (or a shell) can write to. For a Locksmith report it supplies the forest, the
+  time and `complete` like the CLI does, so ask the person who ran it; an empty report names no
+  forest of its own.
 - AD remediation is guidance only (`crowdsentinel posture remediate guidance`). Posture never
   writes to the directory.
 

@@ -39,6 +39,7 @@ def _answer(**override) -> str:
                       {"sAMAccountName": "APP1$", "userAccountControl": str(0x1000 | 0x80000)}],
         "computers_truncated": False,
         "groups": {"512": 2, "518": 1, "519": 0, "525": 0}, "guest_uac": str(0x222), "laps": [],
+        "domain_sid": "S-1-5-21-1-2-3", "adcs": {"present": False},
     }  # fmt: skip
     return json.dumps({**data, **override})
 
@@ -169,8 +170,9 @@ def test_the_playbook_only_reads_the_directory():
 # ── Guidance (src/posture/remediation/ad_guidance.py) ────────────────────────────────────────────
 def test_every_ad_rule_has_guidance():
     from src.posture.remediation.ad_guidance import GUIDANCE
+    from src.posture.scanners import adcs
 
-    assert set(GUIDANCE) == set(ad.RULES)
+    assert set(GUIDANCE) == set(ad.RULES) | set(adcs.RULES), "guidance for every AD and AD CS rule, nothing else"
 
 
 @pytest.mark.parametrize(
@@ -218,6 +220,33 @@ def test_a_lone_result_is_a_one_element_list_and_an_empty_group_raises_nothing()
 
 @pytest.mark.parametrize("override", [{"groups": {"518": None, "519": 0}}, {"guest_uac": None}])
 def test_a_value_that_could_not_be_read_makes_the_domain_partial(override):
+    assert ad.parse(_answer(**override))["partial"] is True
+
+
+def test_a_child_domain_has_no_schema_or_enterprise_admins_to_read_and_is_not_partial_for_it():
+    """Both groups live in the forest root: a child domain's collector does not look them up."""
+    data = ad.parse(_answer(forest_root=False, groups={"512": 2, "525": 0}))
+    assert data["partial"] is False
+    assert not [f for f in ad.findings(data, NOW) if f["rule"]["id"] == "ad.schema_or_enterprise_admins_not_empty"]
+
+
+def test_another_domain_of_the_forest_still_reports_members_it_does_send_and_stays_partial_on_others():
+    data = ad.parse(_answer(forest_root=False, groups={"512": 2, "518": 1, "525": 0}))
+    assert [f for f in ad.findings(data, NOW) if f["rule"]["id"] == "ad.schema_or_enterprise_admins_not_empty"]
+    assert ad.parse(_answer(forest_root=False, groups={"512": 2, "525": 0}, guest_uac=None))["partial"] is True
+
+
+def test_the_collector_says_whether_it_read_the_forest_root():
+    from pathlib import Path
+
+    playbook = (Path(ad.__file__).parent.parent / "ansible" / "playbooks" / "collect_windows_ad.yml").read_text()
+    assert "forest_root           = $forestRoot" in playbook
+    assert "$forestRoot = (-not $rootContext) -or ($rootContext -eq $base)" in playbook  # empty: the root
+
+
+@pytest.mark.parametrize("flag", [True, None, "false", 0])
+def test_only_a_collector_saying_child_domain_skips_the_two_groups(flag):
+    override = {"groups": {"512": 2, "525": 0}} | ({} if flag is None else {"forest_root": flag})
     assert ad.parse(_answer(**override))["partial"] is True
 
 
@@ -278,3 +307,28 @@ def test_guidance_reads_only_postures_own_ad_scanner(configured_home):
                            "rule": {"id": "ad.asrep_roastable", "severity": "high"}, "package": {"name": "eve"}}]}  # fmt: skip
     ingest_batch(ServiceContext.from_env(), json.dumps(batch).encode(), "test", "t", sync=False)
     assert guidance(ServiceContext.from_env())["items"] == []
+
+
+def test_a_run_label_keeps_short_domains_and_tells_long_ones_apart():
+    from src.posture.scanners.ad import run_label
+
+    assert run_label("corp.example") == "corp.example"
+    first, second = run_label("a" * 70 + ".one"), run_label("a" * 70 + ".two")
+    assert len(first) == 60 and first != second
+
+
+def test_clean_text_is_what_the_store_keeps():
+    from src.posture.findings.models import clean_text
+
+    assert clean_text(" T\u200b\u202e\x07 ") == "T" and clean_text("\u200b") == ""
+
+
+@pytest.mark.parametrize(("text", "expected"), [
+    ("2026-11-16T13:05:00Z", "2026-11-16T13:05:00+00:00"),
+    ("2026-11-16T14:05:00+0100", "2026-11-16T14:05:00+01:00"),
+    ("2026-11-16T13:05:00.5-0230", "2026-11-16T13:05:00.500000-02:30"),
+])  # fmt: skip
+def test_iso_text_is_what_python_3_10_reads(text, expected):
+    from src.posture.scanners.ad import iso_text
+
+    assert iso_text(text) == expected

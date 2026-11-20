@@ -10,11 +10,14 @@ capped, and a list the host says it cut short makes the domain partial (nothing 
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
+
+from src.posture.scanners import adcs
 
 LAYER = "active_directory"
 MAX_BYTES = 8 << 20
@@ -124,8 +127,13 @@ def parse(stdout: str) -> dict[str, Any]:
     groups_raw = data.get("groups")
     groups: dict[str, Any] = groups_raw if isinstance(groups_raw, dict) else {}
     counts = {rid: _int(groups.get(rid)) for rid in ("512", "518", "519", "525")}
+    # Schema and Enterprise Admins live in the forest root only: a child domain has neither (a
+    # collector that does not say is read as the forest root's, so a missing count stays partial)
+    forest_root = data.get("forest_root") is not False
     guest = _int(data.get("guest_uac"))
     laps = data.get("laps")
+    sid = data.get("domain_sid")
+    certificates = adcs.parse(data.get("adcs"))  # absent (an older collector) or failed: partial
     return {
         "joined": True,
         "domain": domain.lower(),
@@ -137,13 +145,18 @@ def parse(stdout: str) -> dict[str, Any]:
         "groups": counts,
         "guest_uac": guest,
         "laps": [n for n in laps if isinstance(n, str)][:4] if isinstance(laps, list) else None,
-        "partial": bool(data.get("users_truncated"))
+        "domain_sid": sid if isinstance(sid, str) and len(sid) < 128 else None,
+        "adcs": certificates,
+        "partial": certificates["partial"]
+        # published templates, but no domain SID: Domain Users / Domain Computers cannot be judged
+        or (bool(certificates["published"]) and not adcs.usable_domain_sid(sid))
+        or bool(data.get("users_truncated"))
         or bool(data.get("computers_truncated"))
         or not isinstance(users_raw, list)
         or not isinstance(computers_raw, list)
         or not isinstance(laps, list)
-        or counts["518"] is None  # a value that could not be read: what it would show must not retire
-        or counts["519"] is None
+        # a value that could not be read: what it would show must not retire
+        or (forest_root and (counts["518"] is None or counts["519"] is None))
         or guest is None,
     }
 
@@ -207,6 +220,25 @@ def host_id(domain: str) -> str:
     return f"ad:{domain}"
 
 
+def six_digit_fraction(text: str) -> str:
+    """.NET writes 1 to 7 fraction digits; Python 3.10's fromisoformat reads exactly 3 or 6: pad
+    or cut the first fraction to 6."""
+    return re.sub(r"\.([0-9]+)", lambda m: "." + (m.group(1) + "000000")[:6], text, count=1)
+
+
+def iso_text(text: str) -> str:
+    """ISO 8601 as any Python from 3.10 reads it: Z as +00:00, a +0100 zone as +01:00, and the
+    fraction padded or cut to six digits."""
+    text = re.sub(r"([+-][0-9]{2})([0-9]{2})$", r"\1:\2", text.strip().replace("Z", "+00:00"))
+    return six_digit_fraction(text)
+
+
+def run_label(domain: str) -> str:
+    """The domain as part of a run id (at most 128 characters in all): whole up to 60 characters,
+    else cut, with a hash of the whole name so two long domains never share one."""
+    return domain if len(domain) <= 60 else f"{domain[:51]}-{hashlib.sha256(domain.encode()).hexdigest()[:8]}"
+
+
 def _finding(domain: str, rule: str, account: str = "", value: str = "", subject: str = "") -> dict[str, Any]:
     severity, template, refs = RULES[rule]
     finding: dict[str, Any] = {
@@ -233,4 +265,4 @@ def findings(data: dict[str, Any], now: datetime) -> list[dict[str, Any]]:
         if computer.uac & UAC["trusted_for_delegation"] and not computer.uac & UAC["server_trust"]:
             found.append(_finding(domain, "ad.unconstrained_delegation", computer.name))
     found += [_finding(domain, rule, value=value, subject=subject) for rule, value, subject in _domain_rules(data, now)]
-    return found
+    return found + adcs.findings(domain, data["adcs"], data["domain_sid"])

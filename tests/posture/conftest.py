@@ -222,3 +222,19 @@ def approver(configured_home: Path, tmp_path: Path) -> tuple[Any, Path, Path]:
                                "approver_keys": [{"identity": "alice@corp", "key": alice_pub}]}  # fmt: skip
     config_file.write_text(yaml.safe_dump(document))
     return ServiceContext.from_env(), alice, mallory
+
+
+@pytest.fixture
+def ad_home(configured_home: Path, write_yaml, tmp_path: Path) -> Path:
+    """The configured home, its inventory naming corp.example as ws01's domain (posture_ad_domain):
+    the domain a PingCastle or Locksmith report may be imported for."""
+    import json
+
+    inventory = json.loads(json.dumps(INVENTORY))
+    inventory["all"]["children"]["windows"]["hosts"]["ws01.corp.example"]["posture_ad_domain"] = "corp.example"
+    source = write_yaml(tmp_path / "inventory" / "ad-hosts.yml", inventory)
+    config_file = configured_home / "config" / "posture.yaml"
+    document = yaml.safe_load(config_file.read_text())
+    document["inventory"]["sources"] = [str(source)]
+    config_file.write_text(yaml.safe_dump(document))
+    return configured_home

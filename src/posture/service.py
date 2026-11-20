@@ -609,9 +609,49 @@ def _read_batch(source: Path) -> bytes:
         raise FindingsError(f"{source}: cannot read ({exc.strerror})") from exc
 
 
-def findings_import(ctx: ServiceContext, source: Path, actor: str) -> dict[str, Any]:
-    """Ingest one scanner batch file into the findings store and record it in the ledger."""
-    return ingest_batch(ctx, _read_batch(source), str(source), actor)
+IMPORT_FORMATS = ("batch", "pingcastle", "locksmith")
+
+
+def inventory_ad_domains(ctx: ServiceContext) -> frozenset[str]:
+    """The AD domains the inventory names (posture_ad_domain): the only ones a report may speak for."""
+    config = load_posture_config(ctx.home).config
+    hosts = load_inventory(_absolute_sources(config), config.inventory.timeout_seconds, workdir=PLAYBOOK_DIR,
+                           ansible_config=_managed_cfg(ctx))  # fmt: skip
+    return frozenset(h.ad_domain.lower() for h in hosts if h.ad_domain)
+
+
+def findings_import(
+    ctx: ServiceContext,
+    source: Path,
+    actor: str,
+    fmt: str = "batch",
+    *,
+    domain: str | None = None,
+    complete: bool = False,
+    observed_at: str | None = None,
+) -> dict[str, Any]:
+    """Ingest one file into the findings store and record it in the ledger: a posture batch, a
+    PingCastle health-check XML, or a Locksmith CSV (both converted first, for a domain the
+    inventory names). `domain`, `complete` and `observed_at` are Locksmith's: the forest the CSV
+    covers, whether it was a full run (only then does it retire earlier Locksmith findings), and
+    when it ran (the CSV holds no time)."""
+    if fmt not in IMPORT_FORMATS:
+        raise FindingsError(f"format: one of {', '.join(IMPORT_FORMATS)}")
+    if fmt != "locksmith" and (domain is not None or complete or observed_at is not None):
+        raise FindingsError("domain, complete and observed_at: only for the locksmith format")
+    content = _read_batch(source)
+    if fmt == "pingcastle":
+        from src.posture.scanners import pingcastle
+
+        content = pingcastle.to_batch(content, inventory_ad_domains(ctx))
+    elif fmt == "locksmith":
+        from src.posture.scanners import locksmith
+
+        observed = locksmith.parse_observed(observed_at)
+        content = locksmith.to_batch(
+            content, inventory_ad_domains(ctx), domain=domain or "", complete=complete, observed=observed
+        )
+    return ingest_batch(ctx, content, str(source), actor)
 
 
 def ingest_batch(ctx: ServiceContext, content: bytes, source: str, actor: str, *, sync: bool = True) -> dict[str, Any]:
