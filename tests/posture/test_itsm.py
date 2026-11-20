@@ -367,6 +367,7 @@ def test_a_setup_answer_under_a_user_that_does_not_exist_is_a_config_error(tmp_p
     from src.posture.errors import ConfigError
     from src.posture.setup.answers import _path
 
-    with pytest.raises(ConfigError, match="no such user's home"):
-        _path("~nosuchuser42/inventory.yml", tmp_path)
+    for value in ("~nosuchuser42/inventory.yml", "~root/inventory.yml"):  # as posture.yaml: never ~name/
+        with pytest.raises(ConfigError, match="~name/ is not supported"):
+            _path(value, tmp_path)
     assert _path("inventory.yml", tmp_path) == tmp_path / "inventory.yml"

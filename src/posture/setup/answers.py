@@ -210,10 +210,9 @@ def read_source(settings: Settings, path: Path) -> bytes:
 def _path(raw: str | None, base: Path) -> Path | None:
     if raw is None:
         return None
-    try:
-        path = Path(raw).expanduser()
-    except RuntimeError:  # ~name/ for a user that does not exist
-        raise ConfigError(f"{raw}: no such user's home: write the path out, or use ~/") from None
+    if raw.startswith("~") and not (raw == "~" or raw.startswith("~/")):  # as posture.yaml's path settings
+        raise ConfigError(f"{raw}: ~name/ is not supported: write the path out, or use ~/")
+    path = Path(raw).expanduser()
     return path if path.is_absolute() else base / path
 
 
