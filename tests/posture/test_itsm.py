@@ -315,3 +315,25 @@ def test_itsm_secret_and_ca_files_are_absolute_paths(field):
         ItsmConfig(**{**fields, field: "relative/file"})
     with pytest.raises(ValidationError, match="absolute path"):
         ItsmConfig(**{**fields, field: "~nosuchuser/file"})  # expanduser would fail later, outside any check
+
+
+@pytest.mark.parametrize(
+    ("model", "fields", "path_field"),
+    [
+        ("BloodHoundConfig", {}, "read_token_file"),
+        ("BloodHoundConfig", {}, "ca_cert"),
+        ("ElasticsearchStoreConfig", {}, "ca_cert"),
+        ("ServiceAuthConfig", {}, "public_key_file"),
+        ("ServiceConfig", {}, "tls_cert_file"),
+        ("IrBridgeConfig", {}, "holds_file"),
+        ("SemaphoreConfig", {}, "token_file"),
+    ],
+)
+def test_every_path_setting_refuses_another_user_s_home(model, fields, path_field):
+    """~name/... fails later, outside any check, when that user does not exist (review of 97fbae3)."""
+    from pydantic import ValidationError
+
+    from src.posture.config import models
+
+    with pytest.raises(ValidationError, match="absolute path"):
+        getattr(models, model)(**{**fields, path_field: "~nosuchuser42/file"})

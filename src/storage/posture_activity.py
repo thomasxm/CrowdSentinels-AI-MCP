@@ -54,11 +54,20 @@ def _time(value: Any) -> datetime | None:
     9999 that the clock-skew margin cannot be applied (a log line can say anything)."""
     try:
         stamp = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-        stamp = stamp if stamp.tzinfo else stamp.replace(tzinfo=timezone.utc)
-        stamp - MARGIN, stamp + MARGIN  # noqa: B018 - raises OverflowError at the calendar's ends
-    except (ValueError, OverflowError):
+    except ValueError:
         return None
-    return stamp
+    stamp = stamp if stamp.tzinfo else stamp.replace(tzinfo=timezone.utc)
+    return stamp if _shiftable(stamp) else None
+
+
+def _shiftable(stamp: datetime) -> bool:
+    """Whether the clock-skew margin can be applied both ways (not within it of year 1 or 9999)."""
+    try:
+        stamp - MARGIN
+        stamp + MARGIN
+    except OverflowError:
+        return False
+    return True
 
 
 def windows(host: str, start: str, end: str | None = None, client: Any = None) -> list[dict[str, Any]]:

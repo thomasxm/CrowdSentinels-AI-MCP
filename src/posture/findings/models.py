@@ -1,7 +1,7 @@
 """Findings batches, fingerprints and the stored finding.
 
 A *batch* is what one scanner reports for one run: the hosts × layers it covered (and whether
-that coverage was complete) plus one *observation* per issue it saw. Scanner parsers (P2+) emit
+that coverage was complete) plus one *observation* per issue it saw. Scanner parsers emit
 batches; `posture findings import` accepts the same format from elsewhere. The store turns
 batches into findings with a lifecycle (store.py).
 

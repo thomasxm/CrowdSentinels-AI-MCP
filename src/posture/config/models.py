@@ -444,9 +444,10 @@ class IrBridgeConfig(_Strict):
     @field_validator("holds_file")
     @classmethod
     def _absolute(cls, value: str | None) -> str | None:
-        if value is not None and not (value.startswith("/") or value.startswith("~")):
-            raise ValueError("holds_file must be an absolute path (or start with ~)")
-        return value
+        try:
+            return _absolute_path(value)
+        except ValueError:
+            raise ValueError("holds_file must be an absolute path (or start with ~/)") from None
 
     @model_validator(mode="after")
     def _required_needs_file(self) -> IrBridgeConfig:
@@ -830,9 +831,7 @@ class ElasticsearchStoreConfig(_Strict):
     @field_validator("ca_cert", "api_key_file")
     @classmethod
     def _absolute(cls, value: str | None) -> str | None:
-        if value is not None and not (value.startswith("/") or value.startswith("~")):
-            raise ValueError("must be an absolute path (or start with ~)")
-        return value
+        return _absolute_path(value)
 
     @model_validator(mode="after")
     def _reachable(self) -> ElasticsearchStoreConfig:
@@ -869,9 +868,7 @@ class BloodHoundConfig(_Strict):
     @field_validator("ca_cert", "read_token_file", "upload_token_file")
     @classmethod
     def _absolute(cls, value: str | None) -> str | None:
-        if value is not None and not (value.startswith("/") or value.startswith("~")):
-            raise ValueError("must be an absolute path (or start with ~)")
-        return value
+        return _absolute_path(value)
 
     @model_validator(mode="after")
     def _usable(self) -> BloodHoundConfig:
@@ -912,9 +909,7 @@ class ServiceAuthConfig(_Strict):
     @field_validator("public_key_file")
     @classmethod
     def _absolute_key(cls, value: str | None) -> str | None:
-        if value is not None and not (value.startswith("/") or value.startswith("~")):
-            raise ValueError("must be an absolute path (or start with ~)")
-        return value
+        return _absolute_path(value)
 
     @model_validator(mode="after")
     def _one_source(self) -> ServiceAuthConfig:
@@ -969,9 +964,7 @@ class ServiceConfig(_Strict):
     @field_validator("tls_cert_file", "tls_key_file")
     @classmethod
     def _absolute_tls(cls, value: str | None) -> str | None:
-        if value is not None and not (value.startswith("/") or value.startswith("~")):
-            raise ValueError("must be an absolute path (or start with ~)")
-        return value
+        return _absolute_path(value)
 
     @model_validator(mode="after")
     def _tls_off_loopback(self) -> ServiceConfig:

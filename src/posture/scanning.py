@@ -15,7 +15,7 @@
 Coverage is claimed complete for a host, which retires findings it no longer shows, only when
 the OS was recognised, the package list is not empty and it did not shrink below half of the
 previous scan's (a second scan confirms a real shrink). Anything less is ingested as partial.
-Windows hosts are scanned by their own collectors (P2, Windows slice) and are reported not_run.
+Windows hosts are scanned by their own collectors and are reported not_run.
 """
 
 from __future__ import annotations
