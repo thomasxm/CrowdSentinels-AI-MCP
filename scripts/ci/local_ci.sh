@@ -32,8 +32,9 @@ job_lint() {  # ci.yml lint: ruff check gates; ruff format only warns
   uvx ruff format --check src/ tests/ >/dev/null 2>&1 || echo "warning (non-blocking, as in CI): ruff format would change files"
 }
 
-job_types() {  # ci.yml typecheck: pyright basic, non-blocking in CI
-  uvx pyright src/ --level basic >"${WORK}/pyright.txt" 2>&1 || echo "warning (non-blocking, as in CI): $(tail -1 "${WORK}/pyright.txt")"
+job_types() {  # ci.yml typecheck, non-blocking there. CI passes `--level basic`, which pyright
+  # refuses ("specify error or warning"), so CI never type-checks; here pyright runs at --level error
+  uvx pyright src/ --level error >"${WORK}/pyright.txt" 2>&1 || echo "warning (non-blocking, as in CI): pyright reports errors"
   tail -1 "${WORK}/pyright.txt"
 }
 
@@ -68,13 +69,21 @@ job_posture_static() {  # ci.yml posture-static
   uvx --from ansible-lint==26.11.0 ansible-galaxy collection install ansible.windows:==3.9.2 >/dev/null || return 1
   uvx --from ansible-lint==26.11.0 ansible-lint src/posture/ansible/playbooks/ || return 1
   uv run --no-project --with pyyaml python scripts/ci/extract_posture_powershell.py "${WORK}/posture-ps" || return 1
-  pwsh -NoProfile -Command "
+  # PSScriptAnalyzer 1.22 needs PowerShell 7.2.11 or later: an older local pwsh runs it in a container
+  local analyze="\$ErrorActionPreference = 'Stop'
     if (-not (Get-Module -ListAvailable PSScriptAnalyzer | Where-Object Version -eq '1.22.0')) {
       Install-Module PSScriptAnalyzer -RequiredVersion 1.22.0 -Force -Scope CurrentUser }
     Import-Module PSScriptAnalyzer -RequiredVersion 1.22.0
-    \$found = @(Invoke-ScriptAnalyzer -Path '${WORK}/posture-ps' -Severity Error,Warning)
+    \$found = @(Invoke-ScriptAnalyzer -Path /ps -Severity Error,Warning)
     if (\$found.Count -gt 0) { \$found | Format-Table RuleName,ScriptName,Line,Message -AutoSize | Out-String -Width 220; exit 1 }
-    'PSScriptAnalyzer: no findings in ' + @(Get-ChildItem '${WORK}/posture-ps').Count + ' scripts'" || return 1
+    'PSScriptAnalyzer: no findings in ' + @(Get-ChildItem /ps).Count + ' scripts'"
+  # shellcheck disable=SC2016  # a PowerShell expression, not a shell one
+  if pwsh -NoProfile -Command '$PSVersionTable.PSVersion -ge [version]"7.2.11"' 2>/dev/null | grep -q True; then
+    pwsh -NoProfile -Command "${analyze//\/ps/${WORK}/posture-ps}" || return 1
+  else
+    docker run --rm -v "${WORK}/posture-ps:/ps:ro" mcr.microsoft.com/powershell:7.4-ubuntu-22.04 \
+      pwsh -NoProfile -Command "${analyze}" || return 1
+  fi
   shellcheck setup.sh scripts/posture/acceptance/*.sh
 }
 
@@ -154,7 +163,7 @@ job_dast() {  # ci.yml dast-nuclei: findings are warnings, as in CI
     sleep 2
   done
   nuclei -t tests/dast/nuclei-templates/ -u "http://127.0.0.1:${port}" -jsonl -o "${WORK}/nuclei.jsonl" \
-    -severity info,low,medium,high,critical -timeout 10 -retries 1 -rate-limit 10 -duc -silent || true
+    -severity info,low,medium,high,critical -timeout 10 -retries 1 -rate-limit 10 -duc -silent >/dev/null || true
   kill "${server}" 2>/dev/null; docker stop "${es}" >/dev/null 2>&1
   python3 - "${WORK}/nuclei.jsonl" <<'PYEOF'
 import json, os, sys
