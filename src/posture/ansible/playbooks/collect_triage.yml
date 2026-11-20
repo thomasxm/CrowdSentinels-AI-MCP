@@ -61,7 +61,8 @@
 
     - name: "collect: sshd"
       ansible.builtin.command:
-        argv: "{{ ['find', '-L', '/etc/ssh/sshd_config', '/etc/ssh/sshd_config.d', '-maxdepth', '1', '-type', 'f'] + posture_framed }}"
+        # the crypto-policies file: what RHEL, Fedora and Alma include from sshd_config.d/50-redhat.conf
+        argv: "{{ ['find', '-L', '/etc/ssh/sshd_config', '/etc/ssh/sshd_config.d', '/etc/crypto-policies/back-ends/opensshserver.config', '-maxdepth', '1', '-type', 'f'] + posture_framed }}"
       environment: {PATH: /usr/bin:/bin:/usr/sbin:/sbin, LC_ALL: C}
       changed_when: false
       failed_when: false

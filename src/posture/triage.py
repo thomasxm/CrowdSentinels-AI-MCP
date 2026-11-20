@@ -115,7 +115,7 @@ def _judge(
     found = {"accounts": triage.accounts(hid, text["passwd"], text.get("group", "")),
              "keys": triage.keys(hid, listed["keys"], text["passwd"]), "sudo": triage.sudo(hid, listed["sudo"]),
              "cron": triage.cron(hid, listed["cron"]), "caps": triage.capabilities(hid, text.get("caps", "")),
-             "sockets": triage.listening(hid, listed["sockets"]), "sshd": triage.sshd(hid, listed["sshd"])}  # fmt: skip
+             "sockets": triage.listening(hid, listed["sockets"]), "sshd": triage.sshd(hid, listed["sshd"], partial=_gap("sshd", outputs, listed, marker) is not None)}  # fmt: skip
     families = {}
     for family, items in found.items():
         gap = _gap(family, outputs, listed, marker)

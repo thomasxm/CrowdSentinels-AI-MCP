@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import base64
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -485,9 +486,10 @@ def test_one_include_line_naming_thousands_of_patterns_is_bounded():
 
 @pytest.mark.parametrize(("lines", "gaps"), [(20_000, 0), (20_001, 1), (25_000, 1)])
 def test_the_budget_edge_and_exactly_one_message(lines, gaps):
-    listed = [("/etc/ssh/sshd_config", "0", "644", ["# comment"] * (lines - 1) + ["PermitRootLogin yes"])]
+    # directives cost one unit each (comments and blank lines are parsed once and cost nothing)
+    listed = [("/etc/ssh/sshd_config", "0", "644", ["AcceptEnv LANG"] * (lines - 1) + ["PermitRootLogin yes"])]
     values, _, found = triage.sshd_settings(listed)
-    assert len(found) == gaps and (values == {"permitrootlogin": "yes"}) == (gaps == 0)
+    assert len(found) == gaps and (values.get("permitrootlogin") == "yes") == (gaps == 0)
 
 
 def _chain(depth: int) -> list[tuple[str, str, str, list[str] | None]]:
@@ -516,3 +518,77 @@ def test_an_empty_drop_in_folder_is_no_gap():
     listed = [("/etc/ssh/sshd_config", "0", "644", ["Include /etc/ssh/sshd_config.d/*.conf"])]
     assert triage.sshd_gaps(listed) == []
     assert [f["rule"]["id"] for f in triage.sshd("h", listed)] == ["triage.sshd_password_auth"]  # the default
+
+
+# ── review of 5a5b646: Include as sshd's glob(3) reads it; parsing once; the collector's gaps ──────
+def _sshd(main: list[str], *drop_ins: tuple[str, list[str]]) -> list[tuple[str, str, str, list[str] | None]]:
+    return [("/etc/ssh/sshd_config", "0", "644", main), *((path, "0", "644", lines) for path, lines in drop_ins)]
+
+
+def test_a_dot_file_in_the_drop_in_folder_is_not_read_as_sshd_skips_it():
+    listed = _sshd(["Include /etc/ssh/sshd_config.d/*.conf"],
+                   ("/etc/ssh/sshd_config.d/.00.conf", ["PermitRootLogin no"]),
+                   ("/etc/ssh/sshd_config.d/50-x.conf", ["PermitRootLogin yes"]))  # fmt: skip
+    values, _, gaps = triage.sshd_settings(listed)
+    assert values["permitrootlogin"] == "yes" and gaps == []
+    assert "triage.sshd_root_login" in [f["rule"]["id"] for f in triage.sshd("h", listed)]
+
+
+def test_a_caret_bracket_negates_as_in_sshd():
+    listed = _sshd(["Include sshd_config.d/[^.]*.conf"], ("/etc/ssh/sshd_config.d/50-x.conf", ["PermitRootLogin yes"]))
+    assert triage.sshd_settings(listed)[0] == {"permitrootlogin": "yes"}
+
+
+@pytest.mark.parametrize("include", [
+    "/etc/ssh/*/*.conf",  # a wildcard folder: /etc/ssh/aaa/ was never collected
+    "/etc/ssh/sshd_config.d*/*.conf",  # sshd_config.d.old/ too
+    "sshd_config.d/L/../evil.conf",  # sshd resolves .. on disk, through a link
+    "sshd_config.d/nodir/../notes.txt",  # sshd reads nothing there: posture must not invent a finding
+    "/etc/ssh/*.conf",  # a wildcard outside the drop-in folder
+])  # fmt: skip
+def test_an_include_posture_cannot_know_in_full_is_a_gap_never_a_finding(include):
+    listed = _sshd([f"Include {include}"], ("/etc/ssh/sshd_config.d/00-real.conf", ["PermitRootLogin no"]),
+                   ("/etc/ssh/notes.txt", ["PermitRootLogin yes"]))  # fmt: skip
+    _, _, gaps = triage.sshd_settings(listed)
+    assert any("did not read" in g for g in gaps)
+    assert triage.sshd("h", listed) == []
+
+
+def test_a_quoted_include_with_a_trailing_comment_is_read_as_sshd_reads_it():
+    listed = _sshd(['Include "/etc/ssh/sshd_config.d/*.conf" # the drop-ins'],
+                   ("/etc/ssh/sshd_config.d/50-x.conf", ["PermitRootLogin yes"]))  # fmt: skip
+    values, _, gaps = triage.sshd_settings(listed)
+    assert values == {"permitrootlogin": "yes"} and gaps == []
+
+
+def test_a_long_line_included_thousands_of_times_is_parsed_once():
+    """One 230 KiB AcceptEnv line in a drop-in included about 6,600 times took 9.8 s a call."""
+    import time
+
+    long_line = "AcceptEnv " + " ".join(["a"] * 115_000)
+    listed = _sshd(
+        ["Include " + " ".join(["sshd_config.d/x.conf"] * 6_600)], ("/etc/ssh/sshd_config.d/x.conf", [long_line])
+    )
+    started = time.monotonic()
+    triage.sshd_settings(listed)
+    assert time.monotonic() - started < 3
+
+
+def test_rhel_s_crypto_policies_include_is_read_when_collected():
+    listed = _sshd(["Include /etc/ssh/sshd_config.d/*.conf"],
+                   ("/etc/ssh/sshd_config.d/50-redhat.conf", ["Include /etc/crypto-policies/back-ends/opensshserver.config"]),
+                   ("/etc/crypto-policies/back-ends/opensshserver.config", ["Ciphers aes256-gcm@openssh.com"]))  # fmt: skip
+    values, _, gaps = triage.sshd_settings(listed)
+    assert gaps == [] and values == {"ciphers": "aes256-gcm@openssh.com"}
+    assert [f["rule"]["id"] for f in triage.sshd("h", listed)] == ["triage.sshd_password_auth"]  # the default
+    collector = Path(layer.__file__).parent / "ansible" / "playbooks" / "collect_triage.yml"
+    assert "/etc/crypto-policies/back-ends/opensshserver.config" in collector.read_text()
+
+
+def test_a_collector_gap_also_keeps_defaults_out():
+    """sshd_config.d not listable: the family is partial, so the password-login default (which a
+    drop-in may well turn off) is no finding."""
+    sshd = {"rc": 1, "stdout": _files(("/etc/ssh/sshd_config", "Include /etc/ssh/sshd_config.d/*.conf\n")),
+            "stderr": "find: '/etc/ssh/sshd_config.d': Permission denied"}  # fmt: skip
+    _, found, gaps = _judge(_outputs(sshd=sshd))
+    assert gaps["sshd"] and not [f for f in found if f["rule"]["id"] == "triage.sshd_password_auth"]
