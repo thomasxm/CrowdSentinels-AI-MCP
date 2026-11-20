@@ -180,9 +180,22 @@ class ScopeFile(_Strict):
         return self
 
 
+def _own_home_only(value: str | None) -> str | None:
+    """Relative paths keep their meaning here, but ~name/... is refused: when that user does not
+    exist, the later expanduser() raises outside any check."""
+    if value is not None and value.startswith("~") and not (value == "~" or value.startswith("~/")):
+        raise ValueError("~name/... is not supported: write the path out, or use ~/...")
+    return value
+
+
 class InventoryConfig(_Strict):
     sources: tuple[str, ...] = ()
     timeout_seconds: int = Field(default=120, ge=5, le=3600)
+
+    @field_validator("sources")
+    @classmethod
+    def _sources(cls, values: tuple[str, ...]) -> tuple[str, ...]:
+        return tuple(_own_home_only(v) or v for v in values)
 
 
 class EeConfig(_Strict):
@@ -339,6 +352,11 @@ class OnboardingConfig(_Strict):
             raise ValueError("posture never takes over root: name accounts of its own")
         return value
 
+    @field_validator("scan_public_key_file", "patch_public_key_file", "ssh_user_ca_file")
+    @classmethod
+    def _key_files(cls, value: str | None) -> str | None:
+        return _own_home_only(value)
+
     @field_validator("patch_key_from")
     @classmethod
     def _cidrs(cls, values: tuple[str, ...]) -> tuple[str, ...]:
@@ -409,6 +427,11 @@ class ToolStoreConfig(_Strict):
     ca_bundle: str | None = None  # extra CA bundle for TLS-intercepting proxies or internal mirrors
     max_download_mb: int = Field(default=512, ge=1, le=4096)
     timeout_seconds: int = Field(default=300, ge=10, le=3600)
+
+    @field_validator("ca_bundle")
+    @classmethod
+    def _ca_bundle(cls, value: str | None) -> str | None:
+        return _own_home_only(value)
 
     @field_validator("mirror")
     @classmethod
@@ -544,6 +567,11 @@ class FeedsConfig(_Strict):
     # FreeBSD vulnerabilities (src/posture/enrich/vuxml.py): the VuXML document `pkg audit` uses.
     # "built" is its newest entry date; entries arrive most days, so a week is still current.
     vuxml: FeedConfig = _feed("https://vuxml.freebsd.org/freebsd/vuln.xml.xz", 24 * 7)
+
+    @field_validator("ca_bundle")
+    @classmethod
+    def _ca_bundle(cls, value: str | None) -> str | None:
+        return _own_home_only(value)
 
 
 class DataSourcesConfig(_Strict):

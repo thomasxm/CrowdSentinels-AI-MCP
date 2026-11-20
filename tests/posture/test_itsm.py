@@ -337,3 +337,27 @@ def test_every_path_setting_refuses_another_user_s_home(model, fields, path_fiel
 
     with pytest.raises(ValidationError, match="absolute path"):
         getattr(models, model)(**{**fields, path_field: "~nosuchuser42/file"})
+
+
+@pytest.mark.parametrize(
+    ("model", "kwargs"),
+    [
+        ("InventoryConfig", {"sources": ("~nosuchuser42/inventory.yml",)}),
+        ("OnboardingConfig", {"scan_public_key_file": "~nosuchuser42/k.pub"}),
+        ("OnboardingConfig", {"patch_public_key_file": "~nosuchuser42/k.pub"}),
+        ("OnboardingConfig", {"ssh_user_ca_file": "~nosuchuser42/ca.pub"}),
+        ("ToolStoreConfig", {"ca_bundle": "~nosuchuser42/bundle.pem"}),
+        ("FeedsConfig", {"ca_bundle": "~nosuchuser42/bundle.pem"}),
+    ],
+)
+def test_the_other_path_settings_refuse_another_user_s_home_and_keep_relative_paths(model, kwargs):
+    from pydantic import ValidationError
+
+    from src.posture.config import models
+
+    cls = getattr(models, model)
+    with pytest.raises(ValidationError, match="not supported"):
+        cls(**kwargs)
+    field, value = next(iter(kwargs.items()))
+    relative = ("inventory/hosts.yml",) if isinstance(value, tuple) else "relative/file"
+    assert getattr(cls(**{field: relative}), field) == relative
