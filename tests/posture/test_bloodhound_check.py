@@ -641,7 +641,7 @@ def test_a_trust_not_written_as_sharphound_writes_it_is_refused(trust):
     "props",
     [
         {"domain": "corp.example"},
-        {"domain": "\ufb01nance.example".upper()},
+        {"domain": "Corp.Example"},
         {"domain": "CORP.EXAMPLE", "domainsid": SID.lower()},
     ],
 )
@@ -664,10 +664,76 @@ def test_a_stated_domain_that_python_but_not_go_upper_cases_alike_is_refused():
 def test_a_gpo_target_not_written_as_sharphound_writes_it_is_refused():
     gpo_target = {"ObjectIdentifier": f"{SID}-1105".lower()}
     domain_extra = {"GPOChanges": {"AffectedComputers": [gpo_target]}}
-    with pytest.raises(CollectionRefused):
+    with pytest.raises(CollectionRefused, match="its domains file holds objects of another domain"):
         parse_collection(_with_users(None, domain_extra), "corp.example")
 
 
 def test_an_object_id_bloodhound_holds_in_another_case_never_matches():
     assert bloodhound_check._held_text("s-1-5-21-5-5-5") == "s-1-5-21-5-5-5" != FINANCE_SID
     assert bloodhound_check._held_text(None) == "" and bloodhound_check._held_text(FINANCE_SID) == FINANCE_SID
+
+
+# ── review of 8bcdc88: a child domain's collection is not refused for the root's Enterprise DCs ────
+def _child_with_root_enterprise_dcs(domain: str = "ROOT.EXAMPLE", identifier: str = "ROOT.EXAMPLE-S-1-5-9") -> bytes:
+    """SharpHound's GetEnterpriseDCGroups: in a child domain, the forest root's Enterprise Domain
+    Controllers group, under the root's name and domain, with the child's DCs as members."""
+    members = _members_of(_collection("corp.example"))
+    groups = json.loads(members["20261116120000_groups.json"])
+    groups["data"].append({"ObjectIdentifier": identifier, "Properties": {"domain": domain, "name": f"ENTERPRISE DOMAIN CONTROLLERS@{domain}"},
+                           "Members": [{"ObjectIdentifier": f"{SID}-1000", "ObjectType": "Computer"}]})  # fmt: skip
+    members["20261116120000_groups.json"] = json.dumps(groups).encode()
+    return _zip(members)
+
+
+def test_the_root_s_enterprise_dcs_group_in_a_child_domain_is_left_out_not_refused():
+    collection = parse_collection(_child_with_root_enterprise_dcs(), "corp.example")
+    assert collection.left_out == 1
+    assert all(g["ObjectIdentifier"] != "ROOT.EXAMPLE-S-1-5-9" for g in collection.documents["groups"]["data"])
+
+
+@pytest.mark.parametrize(("domain", "identifier"), [("OTHER.EXAMPLE", "ROOT.EXAMPLE-S-1-5-9"),
+                                                    ("ROOT.EXAMPLE", "ROOT.EXAMPLE-S-1-5-32-544"),
+                                                    ("root.example", "root.example-S-1-5-9")])  # fmt: skip
+def test_only_that_group_under_its_own_root_name_is_left_out(domain, identifier):
+    with pytest.raises(CollectionRefused, match="its groups file holds objects of another domain"):
+        parse_collection(_child_with_root_enterprise_dcs(domain, identifier), "corp.example")
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        (lambda d: d["data"][0].update(ObjectIdentifier=SID.lower()), "describes another domain"),
+        (lambda d: d["data"][0]["Properties"].update(name="corp.example"), "describes another domain"),
+    ],
+)
+def test_the_domain_object_not_written_as_sharphound_writes_it_is_refused(change, reason):
+    members = _members_of(_collection("corp.example"))
+    domains = json.loads(members["20261116120000_domains.json"])
+    change(domains)
+    members["20261116120000_domains.json"] = json.dumps(domains).encode()
+    with pytest.raises(CollectionRefused, match=reason):
+        parse_collection(_zip(members), "corp.example")
+
+
+@pytest.mark.parametrize("user", [{"ObjectIdentifier": f"{SID}-1105".lower(), "Properties": {"domain": "CORP.EXAMPLE"}},
+                                  {"ObjectIdentifier": f"{SID}-1105", "Properties": {"domain": "CORP.EXAMPLE"},
+                                   "DomainSID": SID.lower()}])  # fmt: skip
+def test_an_object_id_or_domain_sid_not_written_as_sharphound_writes_it_is_refused(user):
+    with pytest.raises(CollectionRefused, match="its users file holds objects of another domain"):
+        parse_collection(_with_users([user]), "corp.example")
+
+
+def test_a_trust_target_bloodhound_holds_under_another_case_is_refused():
+    class _Held:
+        def request(self, method, path, body=None, **_):
+            if FINANCE_SID in body["query"]:
+                return {
+                    "data": {
+                        "nodes": {"1": {"objectId": FINANCE_SID.lower(), "properties": {"name": "FINANCE.EXAMPLE"}}}
+                    }
+                }
+            return {"data": {"nodes": {}}}
+
+    trust = {"TargetDomainSid": FINANCE_SID, "TargetDomainName": "FINANCE.EXAMPLE"}
+    with pytest.raises(CollectionRefused, match="under another name or SID"):
+        check_against_graph(_Held(), parse_collection(_with_users(None, {"Trusts": [trust]}), "corp.example"))

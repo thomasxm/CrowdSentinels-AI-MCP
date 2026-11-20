@@ -307,6 +307,13 @@ two collected domains of that name; before the rebuilt domain is collected, asse
 domain's data, so clear it when you rebuild.
 
 Limits:
+- A child domain's collection leaves out the objects it writes for the forest root (the
+  configuration partition, and the root's Enterprise Domain Controllers group); the root's own
+  collection brings them.
+- Posture accepts SIDs, GUIDs and domain names only as SharpHound writes them (ASCII, upper case):
+  what it checks is what BloodHound stores. SharpHound upper-cases with the collector account's
+  culture, so a collector running with a Turkish or Azeri culture writes FİNANCE for finance and
+  its collection is refused; run it with another culture.
 - `DCOnly` reads the directory only. Sessions, local groups set outside GPOs, and the CA registry
   settings behind some ESC6, ESC9 and ESC10 edges are not collected, so those are not assessed.
 - SharpHound authenticates to LDAP as the scan identity's logon on the host. Over PowerShell

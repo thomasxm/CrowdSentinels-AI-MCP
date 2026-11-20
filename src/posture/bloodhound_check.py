@@ -184,11 +184,11 @@ def _gpo_changes(item: dict[str, Any], sid: str) -> bool:
         return True
     affected = changes.get("AffectedComputers", []) if isinstance(changes, dict) else None
     return isinstance(affected, list) and all(
-        isinstance(c, dict) and (_ascii(c.get("ObjectIdentifier")) or "").startswith(f"{sid}-") for c in affected
+        isinstance(c, dict) and (_as_written(c.get("ObjectIdentifier")) or "").startswith(f"{sid}-") for c in affected
     )
 
 
-def _ascii(value: Any) -> str | None:
+def _as_written(value: Any) -> str | None:
     """`value` when it is ASCII text already in upper case (as SharpHound writes SIDs, GUIDs and
     domain names), else None. What is checked is then exactly what is sent: BloodHound upper-cases
     only some fields (a lower-case domainsid or domain would be stored as sent, on another
@@ -205,16 +205,28 @@ def _judge(item: Any, kind: str, collection: Collection) -> str:
         return "refuse"  # SharpHound always writes Properties; DCOnly never writes the others
     if not _gpo_changes(item, collection.sid):
         return "refuse"
-    identifier, props = _ascii(item["ObjectIdentifier"]), item["Properties"]
+    identifier, props = _as_written(item["ObjectIdentifier"]), item["Properties"]
     if identifier is None:
         return "refuse"
     stated = [(props.get("domain"), collection.domain), (props.get("domainsid"), collection.sid),
               (item.get("DomainSID"), collection.sid)]  # fmt: skip
-    if any(value is not None and _ascii(value) != expected for value, expected in stated):
+    if any(value is not None and _as_written(value) != expected for value, expected in stated):
         forest_wide = kind in CONFIG_TYPES or bool(
             _CONFIGURATION.search(str(props.get("distinguishedname", "")).upper())
         )
-        return "leave_out" if forest_wide and _GUID.fullmatch(identifier) else "refuse"
+        if forest_wide and _GUID.fullmatch(identifier):
+            return "leave_out"
+        # the forest root's Enterprise Domain Controllers group, which a child domain's collection
+        # writes under the root's name and domain: the root's own collection brings it
+        root = identifier.removesuffix("-S-1-5-9")
+        if (
+            kind == "groups"
+            and root != identifier
+            and _DNS.fullmatch(root)
+            and _as_written(props.get("domain")) == root
+        ):
+            return "leave_out"
+        return "refuse"
     if kind == "domains":
         return "keep" if identifier == collection.sid else "refuse"
     if kind in SID_TYPES:
@@ -240,8 +252,8 @@ def parse_collection(data: bytes, domain: str) -> Collection:
     if len(domains) != 1 or not isinstance(domains[0], dict):
         raise CollectionRefused("its domains file does not hold exactly one domain")
     props = domains[0].get("Properties") if isinstance(domains[0].get("Properties"), dict) else {}
-    sid = _ascii(domains[0].get("ObjectIdentifier")) or ""
-    if _ascii(props.get("name")) != domain or not _DOMAIN_SID.fullmatch(sid):
+    sid = _as_written(domains[0].get("ObjectIdentifier")) or ""
+    if _as_written(props.get("name")) != domain or not _DOMAIN_SID.fullmatch(sid):
         raise CollectionRefused("it describes another domain")
     collection = Collection(domain, sid, documents)
     trusts = _trusts(domains[0], collection)
@@ -278,8 +290,8 @@ def _trusts(domain: dict[str, Any], collection: Collection) -> list[dict[str, An
     for trust in trusts:
         if not isinstance(trust, dict) or not _spelled(trust):
             raise CollectionRefused("its domain's trusts are not SharpHound's shape")
-        target_sid = _ascii(trust.get("TargetDomainSid")) or ""
-        target_name = _ascii(trust.get("TargetDomainName")) or ""
+        target_sid = _as_written(trust.get("TargetDomainSid")) or ""
+        target_name = _as_written(trust.get("TargetDomainName")) or ""
         plain_name = (_DNS.fullmatch(target_name) and len(target_name) <= 253) or _NETBIOS.fullmatch(target_name)
         if not _DOMAIN_SID.fullmatch(target_sid) or not plain_name:
             raise CollectionRefused("a trust in it names no plain domain")
@@ -325,9 +337,9 @@ def _node(node: Any) -> tuple[str, str]:
 
 
 def _held_text(value: Any) -> str:
-    """A value BloodHound holds, upper-cased only when ASCII: a name it holds as a non-ASCII
-    lookalike (ﬁNANCE.EXAMPLE) never compares equal to the plain one."""
-    return _ascii(value) or ("" if value in (None, "") else str(value))
+    """A value BloodHound holds, compared exactly as held (its SharpHound nodes are upper-case): a
+    lookalike (ﬁNANCE.EXAMPLE) or another case never compares equal to the plain name."""
+    return "" if value in (None, "") else str(value)
 
 
 def check_against_graph(api: Any, collection: Collection) -> None:
