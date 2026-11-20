@@ -547,11 +547,14 @@ def listening(host_id: str, tables: list[tuple[str, str, str, list[str] | None]]
     return found
 
 
+MAX_SSHD_LINES = 20_000  # every config line sshd reads, includes counted each time they are read
+
+
 def _directive(line: str) -> tuple[str, str] | None:
     """(keyword, first value) of an sshd_config line: `Key value`, `Key=value`, quotes removed."""
     if line.lstrip().startswith("#"):
         return None
-    match = re.match(r"^\s*([A-Za-z]+)\s*(?:=\s*|\s+)(.*)$", line)
+    match = re.match(r"^\s*([A-Za-z][A-Za-z0-9]*)\s*(?:=\s*|\s+)(.*)$", line)  # X11Forwarding too
     if not match:
         return None
     value = match[2].strip()
@@ -570,9 +573,15 @@ def sshd_settings(
     values: dict[str, str] = {}
     matched: dict[str, list[str]] = {}
     gaps: list[str] = []
+    budget = [MAX_SSHD_LINES]  # includes that include each other fan out: what is read is bounded
 
     def read(lines: list[str], depth: int, in_match: bool) -> None:
         for line in lines:
+            budget[0] -= 1
+            if budget[0] < 0:
+                if budget[0] == -1:
+                    gaps.append(f"sshd's includes hold more than {MAX_SSHD_LINES} lines: the rest was not read")
+                return
             parsed = _directive(line)
             if parsed is None:
                 continue

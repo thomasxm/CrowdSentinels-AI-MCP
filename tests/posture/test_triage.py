@@ -429,3 +429,42 @@ def test_a_drop_in_with_a_match_block_hides_no_global_setting_of_the_main_file()
     listed = [("/etc/ssh/sshd_config", "0", "644", main),
               ("/etc/ssh/sshd_config.d/20-x11.conf", "0", "644", ["Match User nobody", "  X11Forwarding no"])]  # fmt: skip
     assert [f["rule"]["id"] for f in triage.sshd("h", listed)] == ["triage.sshd_user_ca"]
+
+
+def test_each_file_a_glob_includes_starts_from_the_including_file_s_state():
+    """sshd saves and restores its Match state around each included file (servconf.c): a Match in
+    the first drop-in does not reach the second one's global settings."""
+    main = ["Include /etc/ssh/sshd_config.d/*.conf"]
+    listed = [("/etc/ssh/sshd_config", "0", "644", main),
+              ("/etc/ssh/sshd_config.d/10-a.conf", "0", "644", ["Match User backup", "PermitRootLogin yes"]),
+              ("/etc/ssh/sshd_config.d/20-b.conf", "0", "644", ["TrustedUserCAKeys /etc/ssh/ca.pub"])]  # fmt: skip
+    values, matched, _ = triage.sshd_settings(listed)
+    assert values == {"trustedusercakeys": "/etc/ssh/ca.pub"} and matched == {"permitrootlogin": ["yes"]}
+
+
+def test_nested_includes_return_to_each_file_s_state():
+    listed = [("/etc/ssh/sshd_config", "0", "644", ["Include /etc/ssh/a.conf", "PasswordAuthentication no"]),
+              ("/etc/ssh/a.conf", "0", "644", ["Include /etc/ssh/b.conf", "PermitRootLogin no"]),
+              ("/etc/ssh/b.conf", "0", "644", ["Match Address 192.0.2.0/24", "PermitRootLogin yes"])]  # fmt: skip
+    values, matched, _ = triage.sshd_settings(listed)
+    assert values == {"permitrootlogin": "no", "passwordauthentication": "no"} and matched == {
+        "permitrootlogin": ["yes"]
+    }
+
+
+def test_includes_that_include_each_other_are_read_within_a_bound():
+    """A planted config whose every drop-in includes them all would fan out for hours: what is read
+    is bounded and the rest is a gap (sshd itself refuses such a config)."""
+    import time
+
+    drop_ins = [(f"/etc/ssh/sshd_config.d/{n:02d}.conf", "0", "644", ["Include /etc/ssh/sshd_config.d/*.conf"])
+                for n in range(20)]  # fmt: skip
+    listed = [("/etc/ssh/sshd_config", "0", "644", ["Include /etc/ssh/sshd_config.d/*.conf"]), *drop_ins]
+    started = time.monotonic()
+    _, _, gaps = triage.sshd_settings(listed)
+    assert time.monotonic() - started < 5 and any("more than" in g for g in gaps)
+
+
+def test_a_keyword_with_digits_is_read():
+    values, _, _ = triage.sshd_settings([("/etc/ssh/sshd_config", "0", "644", ["X11Forwarding yes"])])
+    assert values == {"x11forwarding": "yes"}
