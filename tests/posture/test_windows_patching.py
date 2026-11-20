@@ -267,3 +267,19 @@ def test_the_host_check_refuses_an_unsound_chain_and_keeps_running_applies():
     )
     assert "'3B1EFD3A66EA28B16697394703A72CA340A05BD5', '8F43288AD272F3103B6FB1428485EA3014C0BCFE'" in text
     assert "CreationTimeUtc -lt [DateTime]::UtcNow.AddHours(-6)" in text, "only stale folders are removed"
+
+
+def test_the_update_is_installed_from_its_signed_packages_servicing_stack_first():
+    from pathlib import Path
+
+    import yaml as yaml_module
+
+    play = yaml_module.safe_load(
+        (Path(__file__).resolve().parents[2] / "src/posture/ansible/playbooks/remediate_windows_apply.yml").read_text()
+    )
+    block = next(t for t in play[0]["tasks"] if "block" in t)["block"]
+    script = next(t for t in block if t["name"] == "collect: install")["ansible.windows.win_powershell"]["script"]
+    assert "expand.exe" in script and "Add-WindowsPackage -Online -PackagePath $package.FullName" in script
+    assert "-notmatch '^WSUSSCAN'" in script and "if ($_.Name -match 'SSU') { 0 } else { 1 }" in script
+    assert script.index("Get-AuthenticodeSignature") < script.index("Add-WindowsPackage"), "every package checked first"
+    assert "$locks += [IO.File]::Open($package.FullName, 'Open', 'Read', 'Read')" in script
