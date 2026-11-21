@@ -486,10 +486,13 @@ unprivileged scan identity cannot read those, and the host is reported partial, 
 not read. A file that could not be read gives no findings: posture never assumes sshd's defaults
 for a configuration it did not see.
 
-Each host's collected files are judged in a process of their own, limited to 5 seconds of
-processor time and 512 MB (a real host takes about a tenth of a second), and stopped if it waits
-30 seconds without finishing. A host whose files need more, very large or crafted ones, is
-reported failed: nothing it collected retires a finding, and the scan goes on to the next host.
+Each host's collected files are judged in a process of their own, limited to 512 MB and to 5
+seconds of processor time plus 2 seconds for each MiB the host sent (a real host takes about a
+tenth of a second; realistic files cost at most about 0.7 seconds per MiB), and stopped if it
+waits 30 seconds, or three times its processor time, without finishing. A host whose files need
+more, crafted ones, is reported failed: nothing it collected retires a finding, and the scan goes
+on to the next host. A controller that cannot start a process (out of processes or open files)
+judges no more hosts in that run, and reports them failed.
 
 Each file arrives as a header carrying a marker posture chose for that run, then its content in
 base64, so no file's content can pass for a header. (Nothing read from a host proves anything: a

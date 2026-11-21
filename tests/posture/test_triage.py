@@ -194,24 +194,61 @@ class TestLayer:
 
         real = layer._judge
         monkeypatch.setattr(layer, "JUDGE_WALL_SECONDS", 1.0)
+        monkeypatch.setattr(layer, "JUDGE_CPU_SECONDS", 0.3)  # the wall is at least 3 x the processor time
         monkeypatch.setattr(layer, "_judge", lambda h, o, m: time.sleep(60) if h.name == "h1" else real(h, o, m))
         _, rows, _, _ = self._run(monkeypatch, {"h1": _outputs(), "h2": _outputs()})
         assert rows["h1"]["status"] == "failed" and "within 1 s" in rows["h1"]["detail"]
         assert rows["h2"]["status"] == "scanned"
 
-    def test_no_process_for_a_host_fails_that_host_and_never_the_run(self, configured_home, monkeypatch):
-        """Review of 9aafae8: a controller out of processes or descriptors (EAGAIN, EMFILE)."""
-        real = layer._start_child
+    def test_no_process_fails_the_rest_of_the_run_without_trying_again(self, configured_home, monkeypatch):
+        """Reviews of 9aafae8 and 95cb9e8: a controller out of processes or descriptors (EAGAIN,
+        EMFILE). Each failed start leaks the standard library's pipes, so the run stops trying:
+        the hosts left are failed, the run (and its ingest) goes on."""
+        tries = []
 
-        def refuse(host, outputs, marker):
-            if host.name == "h1":
-                raise BlockingIOError(11, "Resource temporarily unavailable")
-            return real(host, outputs, marker)
+        def refuse(host, outputs, marker, cpu):
+            tries.append(host.name)
+            raise BlockingIOError(11, "Resource temporarily unavailable")
 
         monkeypatch.setattr(layer, "_start_child", refuse)
+        _, rows, ingested, _ = self._run(monkeypatch, {"h1": _outputs(), "h2": _outputs(), "h3": _outputs()})
+        assert tries == ["h1"]
+        assert all(rows[h]["status"] == "failed" and "could not start a process" in rows[h]["detail"]
+                   for h in ("h1", "h2", "h3"))  # fmt: skip
+        assert ingested == {}, "no host judged: nothing to ingest, nothing retired"
+
+    def test_a_judgement_that_never_stops_working_stops_at_its_processor_time(self, configured_home, monkeypatch):
+        """The bound itself, whatever the reading costs (review of 95cb9e8)."""
+        import time
+
+        real = layer._judge
+
+        def spin(host, outputs, marker):
+            while host.name == "h1":
+                pass
+            return real(host, outputs, marker)
+
+        monkeypatch.setattr(layer, "JUDGE_CPU_SECONDS", 1.0)
+        monkeypatch.setattr(layer, "_judge", spin)
+        started = time.monotonic()
         _, rows, _, _ = self._run(monkeypatch, {"h1": _outputs(), "h2": _outputs()})
-        assert rows["h1"]["status"] == "failed" and "could not start a process" in rows["h1"]["detail"]
+        assert time.monotonic() - started < 15
+        assert rows["h1"]["status"] == "failed" and "processor time" in rows["h1"]["detail"]
         assert rows["h2"]["status"] == "scanned"
+
+    def test_the_processor_time_grows_with_what_the_host_sent(self, configured_home, monkeypatch):
+        """Review of 95cb9e8: a large real host (crontabs near the collection cap) needs more than
+        the base allowance. Scaled down here: the same host fails on a fixed bound, not on a scaled one."""
+        line = "*/15 * * * * /usr/local/bin/php -q /home/{u}/public_html/wp-cron.php >/dev/null 2>&1\n"
+        crontabs = [(f"/var/spool/cron/u{n:05d}", line.format(u=f"u{n:05d}") * 5) for n in range(3_500)]
+        host = {"h1": _outputs(cron={"rc": 0, "stdout": _files(*crontabs)})}
+        monkeypatch.setattr(layer, "JUDGE_CPU_SECONDS", 0.3)
+        monkeypatch.setattr(layer, "JUDGE_CPU_PER_MIB", 0.0)
+        _, fixed, _, _ = self._run(monkeypatch, host)
+        monkeypatch.setattr(layer, "JUDGE_CPU_PER_MIB", 2.0)
+        _, scaled, _, _ = self._run(monkeypatch, host, run=2)
+        assert fixed["h1"]["status"] == "failed" and "processor time" in fixed["h1"]["detail"]
+        assert scaled["h1"]["status"] != "failed", scaled["h1"]["detail"]
 
     def test_without_fork_the_judgement_runs_in_process_guarded(self, configured_home, monkeypatch):
         real = layer._judge
@@ -924,3 +961,56 @@ def test_a_drop_in_name_that_is_not_ascii_is_a_gap_and_never_a_crash(name):
                    ("/etc/ssh/sshd_config.d/a.conf", ["PermitRootLogin no"]))  # fmt: skip
     config = triage.read_sshd(listed)
     assert any("not ASCII" in g for g in config.gaps) and triage.sshd("h", listed, config=config) == []
+
+
+# ── review of 95cb9e8: the bound's parts ────────────────────────────────────────────────────────────
+def test_the_budget_is_the_base_plus_a_rate_per_mib_sent():
+    assert layer._budget({"passwd": {"stdout": "root:x:0:0::/root:/bin/sh\n"}, "sudo": None}) == pytest.approx(
+        layer.JUDGE_CPU_SECONDS, abs=0.01
+    )
+    four = {"cron": {"stdout": "x" * (3 << 20)}, "keys": {"stdout": "y" * (1 << 20)}}
+    assert layer._budget(four) == pytest.approx(layer.JUDGE_CPU_SECONDS + 4 * layer.JUDGE_CPU_PER_MIB)
+
+
+@pytest.mark.parametrize(
+    ("current", "want", "expected"),
+    [
+        ((-1, -1), (10, 10), (10, 10)),
+        ((3, -1), (10, 10), (3, 10)),
+        ((-1, 8), (10, 10), (8, 8)),
+        ((20, 30), (10, 10), (10, 10)),
+    ],
+)
+def test_cap_only_lowers_limits_and_keeps_an_operator_s_lower_one(monkeypatch, current, expected, want):
+    import resource
+
+    infinity = resource.RLIM_INFINITY
+    current = tuple(infinity if value == -1 else value for value in current)
+    set_to = []
+    monkeypatch.setattr(resource, "getrlimit", lambda kind: current)
+    monkeypatch.setattr(resource, "setrlimit", lambda kind, limits: set_to.append(limits))
+    layer._cap(resource.RLIMIT_CPU, *want)
+    assert set_to == [expected]
+
+
+def test_processor_time_is_read_only_for_our_own_children():
+    import os
+    import subprocess
+    import time
+
+    spinner = subprocess.Popen([sys.executable, "-c", "while True: pass"])
+    try:
+        time.sleep(0.6)
+        assert layer._cpu_seconds(spinner.pid) > 0.1
+    finally:
+        spinner.kill()
+        spinner.wait()
+    assert layer._cpu_seconds(os.getppid()) == 0.0, "not our child: never read as one"
+    assert layer._cpu_seconds(2**22 + 12345) == 0.0, "no such process"
+
+
+@pytest.mark.parametrize(("exitcode", "words"), [(-9, "SIGKILL: out of memory, or killed"),
+                                                  (-24, "SIGXCPU: a processor-time limit"),
+                                                  (-11, "(SIGSEGV)"), (3, "exit code 3")])  # fmt: skip
+def test_a_stopped_child_is_named_by_what_stopped_it(exitcode, words):
+    assert words in layer._stopped(exitcode)

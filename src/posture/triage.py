@@ -15,6 +15,7 @@ root's home or the sudoers files (the usual unprivileged one) makes the host par
 from __future__ import annotations
 
 import json
+import math
 import multiprocessing
 import os
 import re
@@ -35,8 +36,9 @@ _DENIED = re.compile(r"Permission denied")
 _FILE_SETS = ("keys", "sudo", "cron", "sshd", "sockets")
 # One host's judgement runs in its own process, within these bounds, so no host's files can stall
 # or exhaust the controller, whatever they hold. A real host takes about a tenth of a second.
-JUDGE_CPU_SECONDS = 5.0  # processor time, so a busy controller does not fail a large real host
-JUDGE_WALL_SECONDS = 30.0  # a child that waits without finishing (it never should)
+JUDGE_CPU_SECONDS = 5.0  # processor time (a busy controller does not fail a real host), for any host,
+JUDGE_CPU_PER_MIB = 2.0  # plus this per MiB the host sent: realistic files cost at most about 0.7 s
+JUDGE_WALL_SECONDS = 30.0  # at least, or three times the processor time: a child that waits (it never should)
 JUDGE_MEMORY = 512 * 1024 * 1024  # bytes the judgement may add to the process
 
 
@@ -181,12 +183,19 @@ def _limit_child(memory: int, cpu_seconds: int) -> None:
         pass  # no resource module or no /proc (not Linux): the parent's limits still hold
 
 
-def _judge_child(conn: Any, host: Host, outputs: dict[str, Any], marker: str) -> None:
+def _budget(outputs: dict[str, Any]) -> float:
+    """Processor seconds one host's judgement may use: JUDGE_CPU_SECONDS, and JUDGE_CPU_PER_MIB
+    for each MiB of output it sent (reading is linear for real files; crafted ones are not)."""
+    sent = sum(len(str((result or {}).get("stdout") or "")) for result in outputs.values())
+    return JUDGE_CPU_SECONDS + JUDGE_CPU_PER_MIB * sent / (1 << 20)
+
+
+def _judge_child(conn: Any, host: Host, outputs: dict[str, Any], marker: str, cpu: float) -> None:
     """In the forked child: no output of its own (a buffer copied from the parent is never
     flushed twice), its bounds, the judgement, then the result or the error's type sent back."""
     sys.stdout = sys.stderr = open(os.devnull, "w")  # noqa: SIM115 - the child exits with os._exit
     try:
-        _limit_child(JUDGE_MEMORY, int(JUDGE_CPU_SECONDS * 2))
+        _limit_child(JUDGE_MEMORY, math.ceil(cpu * 2))
         result: tuple[str, Any] = ("ok", _judge(host, outputs, marker))
     except BaseException as exc:  # noqa: BLE001 - MemoryError and the rest: the parent reports the type
         result = ("error", type(exc).__name__)
@@ -198,14 +207,14 @@ def _judge_child(conn: Any, host: Host, outputs: dict[str, Any], marker: str) ->
         conn.close()
 
 
-def _start_child(host: Host, outputs: dict[str, Any], marker: str) -> tuple[Any, Any]:
+def _start_child(host: Host, outputs: dict[str, Any], marker: str, cpu: float) -> tuple[Any, Any]:
     """(the forked child judging this host, the end of the pipe its result arrives on)."""
     context = multiprocessing.get_context("fork")
     receive, send = context.Pipe(duplex=False)
     try:
         with warnings.catch_warnings():  # fork with threads (scan jobs have none): the child only reads strings
             warnings.simplefilter("ignore", DeprecationWarning)
-            child = context.Process(target=_judge_child, args=(send, host, outputs, marker), daemon=True)
+            child = context.Process(target=_judge_child, args=(send, host, outputs, marker, cpu), daemon=True)
             child.start()
     except BaseException:
         receive.close()
@@ -216,25 +225,32 @@ def _start_child(host: Host, outputs: dict[str, Any], marker: str) -> tuple[Any,
 
 
 def _cpu_seconds(pid: int) -> float:
-    """Processor time a process has used (Linux /proc); 0.0 where it cannot be read."""
+    """Processor time one of this process's children has used (Linux /proc); 0.0 where it cannot
+    be read, or where the pid is not our child (a pid namespace without its own /proc)."""
     try:
         with open(f"/proc/{pid}/stat", encoding="ascii", errors="replace") as handle:
             fields = handle.read().rsplit(")", 1)[1].split()
+        if int(fields[1]) != os.getpid():
+            return 0.0
         return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
     except (OSError, IndexError, ValueError):
         return 0.0
 
 
-def _wait(child: Any, receive: Any) -> str | None:
+def _wait(child: Any, receive: Any, cpu: float) -> str | None:
     """None once the child's result is ready (or the child ended), else why it is stopped."""
-    deadline = time.monotonic() + JUDGE_WALL_SECONDS
+    wall = max(JUDGE_WALL_SECONDS, 3 * cpu)
+    deadline = time.monotonic() + wall
     while not receive.poll(0.05):
-        if _cpu_seconds(child.pid) > JUDGE_CPU_SECONDS:
-            return (f"reading its files needed more than {JUDGE_CPU_SECONDS:g} s of processor time "
+        if _cpu_seconds(child.pid) > cpu:
+            return (f"reading its files needed more than {cpu:.0f} s of processor time "
                     "(very large or crafted files)")  # fmt: skip
         if time.monotonic() > deadline:
-            return f"it did not finish within {JUDGE_WALL_SECONDS:g} s"
+            return f"it did not finish within {wall:.0f} s"
     return None
+
+
+_SIGNAL_HINTS = {"SIGKILL": "out of memory, or killed", "SIGXCPU": "a processor-time limit"}
 
 
 def _stopped(exitcode: int | None) -> str:
@@ -243,8 +259,14 @@ def _stopped(exitcode: int | None) -> str:
             name = signal.Signals(-exitcode).name
         except ValueError:
             name = f"signal {-exitcode}"
-        return f"judging it was stopped ({name}: out of memory?)"
+        hint = _SIGNAL_HINTS.get(name)
+        return f"judging it was stopped ({name}: {hint})" if hint else f"judging it was stopped ({name})"
     return f"judging it ended without a result (exit code {exitcode})"
+
+
+class _NoProcess(Exception):
+    """No process could be started to judge a host (the controller is out of processes or
+    descriptors). Each try leaks the standard library's pipes, so the run starts no more."""
 
 
 def _judge_guarded(
@@ -259,19 +281,20 @@ def _judge_guarded(
 def _judge_bounded(
     host: Host, outputs: dict[str, Any], marker: str
 ) -> tuple[dict[str, Any], dict[str, tuple[list, str | None]]]:
-    """_judge in a forked child, within JUDGE_CPU_SECONDS of processor time, JUDGE_MEMORY more
-    memory and JUDGE_WALL_SECONDS. A host past a bound, whose judgement fails, or for which no
-    process could be started, is failed (nothing it collected retires a finding) and the run goes
-    on. Where fork is missing, _judge runs here, guarded against errors only."""
+    """_judge in a forked child, within _budget of processor time, JUDGE_MEMORY more memory and
+    a wall limit. A host past a bound, or whose judgement fails, is failed (nothing it collected
+    retires a finding) and the run goes on; _NoProcess when no process could be started. Where
+    fork is missing, _judge runs here, guarded against errors only."""
     if "fork" not in multiprocessing.get_all_start_methods():
         return _judge_guarded(host, outputs, marker)
+    cpu = _budget(outputs)
     try:
-        child, receive = _start_child(host, outputs, marker)
+        child, receive = _start_child(host, outputs, marker, cpu)
     except OSError as exc:  # no process or descriptor left on the controller
-        return _unjudged(host, f"the controller could not start a process for it ({type(exc).__name__})")
+        raise _NoProcess(type(exc).__name__) from exc
     why, message = None, None
     try:
-        why = _wait(child, receive)
+        why = _wait(child, receive, cpu)
         message = None if why else receive.recv()
     except Exception:  # noqa: BLE001 - EOF (the child ended without a result) or a cut result
         message = None
@@ -316,8 +339,15 @@ def scan_triage(
     if outcome.status == "scope_violation" or outcome.unexpected_hosts:
         return outcome.summary(), "the run touched hosts outside the selection: nothing it collected is used", rows, {}
     batches: dict[str, tuple[list, list]] = {family: ([], []) for family in FAMILIES}
+    no_process = None  # once no process could be started, no more are tried this run
     for host in (h for h in hosts if h.name in {r.host for r in outcome.hosts if r.status == "ok"}):
-        row, families = _judge_bounded(host, outcome.outputs.get(host.name, {}), marker)
+        if no_process is None:
+            try:
+                row, families = _judge_bounded(host, outcome.outputs.get(host.name, {}), marker)
+            except _NoProcess as exc:
+                no_process = str(exc)
+        if no_process is not None:
+            row, families = _unjudged(host, f"the controller could not start a process to judge it ({no_process})")
         rows.append(row)
         for family, (items, gap) in families.items():
             batches[family][0].extend(items)
