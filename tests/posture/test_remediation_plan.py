@@ -258,7 +258,7 @@ def planning(configured_home, monkeypatch):
         "Sel", (), {"result": type("R", (), {"selector": type("S", (), {"raw": "all"})(), "in_scope": ()})()}
     )()
     monkeypatch.setattr(scanning, "_select", lambda c, s, a: selection)
-    monkeypatch.setattr(scanning, "scan_plan", lambda c, sel, a: (tuple(hosts), []))
+    monkeypatch.setattr(scanning, "scan_plan", lambda c, sel, a, windows=False: (tuple(hosts), []))
     monkeypatch.setattr(scanning, "_refused", lambda result: [])
     fixable = {"h1": {"packages": ["libc6", "perl-base"], "findings": ["aa" * 32],
                       "by_package": {"libc6": ["aa" * 32], "perl-base": []}},

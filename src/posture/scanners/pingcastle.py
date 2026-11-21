@@ -1,4 +1,4 @@
-"""PingCastle health-check reports, brought by the user (plan P6: PingCastle is BYO, its licence
+"""PingCastle health-check reports, brought by the user (PingCastle is BYO, its licence
 keeps it out of posture's bundle). The user runs `PingCastle.exe --healthcheck` on a domain-joined
 host and imports the `ad_hc_<domain>.xml` it wrote (`posture findings import --format pingcastle`);
 this turns it into a posture findings batch: one finding per PingCastle risk rule, under the

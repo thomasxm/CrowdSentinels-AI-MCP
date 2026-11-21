@@ -34,6 +34,9 @@ _DATE = {"type": "date"}
 _TEXT = {"type": "match_only_text"}  # text a scanned host chose: searchable, never aggregated
 
 
+DEFAULT_TENANT = "default"
+
+
 def _keywords(*names: str) -> dict[str, Any]:
     return dict.fromkeys(names, _KEYWORD)
 
@@ -63,6 +66,7 @@ _RISK: dict[str, Any] = {
                 "publicly_exposed": _BOOL,
                 "exposure_assumed": _BOOL,
                 "forensic_triage": _BOOL,
+                "critical": _BOOL,  # pci-dss-4: ranked critical (Req. 6.3.1)
                 "start": _DAY,
                 "due": _DAY,
             }
@@ -105,11 +109,30 @@ _FINDINGS_MAPPINGS: dict[str, Any] = {
                     }
                 },
                 "untrusted": {"properties": {"title": _TEXT, "description": _TEXT}},
+                **_keywords("exception_id", "vex_status"),  # an approved exception in force (src/posture/exceptions.py)
+                "exception_until": _DATE,
                 "risk": _RISK,  # src/posture/enrich/risk.py (EPSS as a percentile floor only)
             }
         },
     },
 }
+
+
+# the activity index (src/posture/store/activity.py): ECS fields IR matches events against
+_ACTIVITY_MAPPINGS: dict[str, Any] = {
+    "dynamic": False,
+    "properties": {
+        "@timestamp": _DATE,
+        "event": {"properties": {**_keywords("kind", "category", "type", "dataset", "action", "outcome"),
+                                 "start": _DATE, "end": _DATE}},
+        "observer": {"properties": {**_keywords("hostname", "product"), "ip": {"type": "ip"}}},
+        "user": {"properties": _keywords("name")},
+        "labels": {"properties": _keywords("tenant")},
+        "related": {"properties": {**_keywords("hosts"), "ip": {"type": "ip"}}},
+        "posture": {"properties": {"activity": {"properties": _keywords(
+            "id", "kind", "status", "playbook", "identity", "executor", "ledger_sha256")}}},
+    },
+}  # fmt: skip
 
 
 @dataclass(frozen=True)
@@ -162,12 +185,23 @@ def findings_pattern(config: ElasticsearchStoreConfig) -> str:
     return f"{config.index_prefix}-findings-*"
 
 
-def writer_role(config: ElasticsearchStoreConfig) -> dict[str, Any]:
-    """The role descriptor for the runtime API key (also printed for operators who create it)."""
-    return {
-        "cluster": list(WRITER_CLUSTER),
-        "indices": [{"names": [findings_pattern(config)], "privileges": list(WRITER_INDEX)}],
-    }
+def activity_stream(config: ElasticsearchStoreConfig, tenant: str) -> str:
+    return f"{config.index_prefix}-activity-{tenant}"
+
+
+def activity_pattern(config: ElasticsearchStoreConfig) -> str:
+    return f"{config.index_prefix}-activity-*"
+
+
+def writer_role(config: ElasticsearchStoreConfig, tenant: str) -> dict[str, Any]:
+    """The role descriptor for the runtime API key (also printed for operators who create it):
+    this tenant's findings and activity streams only, so one team's key cannot write another's."""
+    streams = [findings_stream(config, tenant), activity_stream(config, tenant)]
+    return {"cluster": list(WRITER_CLUSTER), "indices": [{"names": streams, "privileges": list(WRITER_INDEX)}]}
+
+
+def writer_role_name(config: ElasticsearchStoreConfig, tenant: str) -> str:
+    return f"{config.index_prefix}-writer" if tenant == DEFAULT_TENANT else f"{config.index_prefix}-writer-{tenant}"
 
 
 def field_paths(properties: dict[str, Any], prefix: str = "") -> set[str]:
@@ -201,6 +235,10 @@ def mapping_propagation(
     history), then their documents are re-indexed in place (update by query, no script) so fields
     already in `_source` become searchable. Documents that lack a field get it when they are next
     sent. Additive only: a changed field type is refused by Elasticsearch, never forced."""
+    if not write_indices:
+        # nothing to bring up to date: new indices take the template. Elasticsearch 8.17 also fails
+        # a write_index_only mapping update that matches no index (a null pointer), seen live.
+        return []
     pattern = findings_pattern(config)
     body = {"dynamic": _FINDINGS_MAPPINGS["dynamic"], "properties": _FINDINGS_MAPPINGS["properties"]}
     requests: list[tuple[str, str, dict[str, Any] | None]] = [
@@ -212,7 +250,7 @@ def mapping_propagation(
     return requests
 
 
-def desired_assets(config: ElasticsearchStoreConfig) -> tuple[Asset, ...]:
+def desired_assets(config: ElasticsearchStoreConfig, tenant: str) -> tuple[Asset, ...]:
     prefix = f"{config.index_prefix}-findings"
     mappings = _FINDINGS_MAPPINGS
     policy = {
@@ -232,14 +270,24 @@ def desired_assets(config: ElasticsearchStoreConfig) -> tuple[Asset, ...]:
     }
     reader = {
         "cluster": ["monitor"],
-        "indices": [{"names": [findings_pattern(config)], "privileges": list(READER_INDEX)}],
+        "indices": [{"names": [findings_pattern(config), activity_pattern(config)], "privileges": list(READER_INDEX)}],
     }
+    activity = f"{config.index_prefix}-activity"
+    activity_policy = {"policy": {"phases": {
+        "hot": {"actions": {"rollover": {"max_age": "30d", "max_primary_shard_size": "50gb"}}},
+        "delete": {"min_age": f"{config.retention.activity_days}d", "actions": {"delete": {}}}}}}  # fmt: skip
+    activity_component = {"template": {"mappings": _ACTIVITY_MAPPINGS, "settings": {"index.lifecycle.name": activity}}}
+    activity_template = {"index_patterns": [activity_pattern(config)], "data_stream": {},
+                         "composed_of": [f"{activity}@mappings"], "priority": 500}  # fmt: skip
     return (
         _versioned("ilm_policy", prefix, policy),
         _versioned("component_template", f"{prefix}@mappings", component),
         _versioned("index_template", prefix, template),
-        _versioned("role", f"{config.index_prefix}-writer", writer_role(config)),
+        _versioned("role", writer_role_name(config, tenant), writer_role(config, tenant)),
         _versioned("role", f"{config.index_prefix}-reader", reader),
+        _versioned("ilm_policy", activity, activity_policy),
+        _versioned("component_template", f"{activity}@mappings", activity_component),
+        _versioned("index_template", activity, activity_template),
     )
 
 

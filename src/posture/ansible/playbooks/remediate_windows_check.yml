@@ -1,0 +1,42 @@
+---
+# What a Windows update plan needs to know about the host (src/posture/remediation/windows_plan.py),
+# read as the host's Windows patch identity (winpatch_identity.yml: an administrator account over
+# PSRP). Read-only: who posture runs as and whether its token is elevated, the build and update
+# revision, the architecture, free space on the system drive, whether a reboot is already pending
+# (Component Based Servicing, Windows Update, pending file renames), whether the planned KB is
+# installed, and whether the Windows Modules Installer service may start.
+- name: Posture Windows update check (read-only)
+  hosts: all
+  gather_facts: false
+  pre_tasks:
+    - name: Posture scope pin
+      ansible.builtin.import_tasks: scope_pin.yml
+    - name: Posture Windows patch identity
+      ansible.builtin.import_tasks: winpatch_identity.yml
+  tasks:
+    - name: "collect: state"
+      ansible.windows.win_powershell:
+        parameters:
+          Kb: "{{ posture_remediate_windows[inventory_hostname].kb }}"
+        script: |
+          param([Parameter(Mandatory = $true)][string]$Kb)
+          $ErrorActionPreference = 'Stop'
+          $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+          $elevated = ([Security.Principal.WindowsPrincipal]$identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+          $cv = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
+          $drive = Get-PSDrive -Name ($env:SystemDrive.TrimEnd(':'))
+          $pending = @()
+          if (Test-Path -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') { $pending += 'component servicing' }
+          if (Test-Path -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired') { $pending += 'windows update' }
+          $renames = (Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager' -Name PendingFileRenameOperations -ErrorAction SilentlyContinue).PendingFileRenameOperations
+          if ($renames) { $pending += 'file renames' }
+          $installed = [bool](Get-HotFix -Id ('KB' + $Kb) -ErrorAction SilentlyContinue)
+          $installer = (Get-Service -Name TrustedInstaller -ErrorAction SilentlyContinue).StartType
+          [ordered]@{
+              user = $identity.Name; elevated = $elevated
+              product = [string]$cv.ProductName; build = [string]$cv.CurrentBuildNumber; ubr = [int]$cv.UBR
+              arch = $env:PROCESSOR_ARCHITECTURE; free_bytes = [int64]$drive.Free
+              pending_reboot = $pending; kb_installed = $installed; installer = [string]$installer
+          } | ConvertTo-Json -Compress
+      register: posture_state
+      changed_when: false

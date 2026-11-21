@@ -3,7 +3,8 @@
 # and returns their output to the controller through the run's events (`collect: <name>` tasks);
 # nothing is written on the host and nothing is installed. Analysis happens on the controller
 # (src/posture/scanners/integrity.py). Host data is untrusted: it reaches a command only as one
-# argv item after `--`, one path per command, never through a shell or as an option.
+# argv item after `--`, one path per lookup, never through a shell or as an option (the
+# ownership lookups run in one host-side loop that passes each path as "$p" after `--`).
 - name: Posture integrity and hardening collection (POSIX)
   hosts: all
   gather_facts: false
@@ -37,13 +38,24 @@
         found: "{{ (posture_suid.stdout_lines | select('match', '^/') | sort | list)[: posture_collect_max_paths | int] }}"
         # merged /usr: Debian's package database may record /bin/x for /usr/bin/x
         aliases: "{{ found | map('regex_replace', '^/usr/(bin|sbin|lib|lib32|lib64)/', '/\\1/') | list }}"
+        dpkg: "{{ posture_pm.results[0].stat.exists }}"
+        # one command on the host for every path (not one Ansible round trip each): each path is
+        # still looked up on its own and its exit code is the answer, printed as `rc<TAB>diversion<TAB>path`
+        script: |
+          pm=$1; shift
+          for p in "$@"; do
+            if [ "$pm" = dpkg ]; then out=$(dpkg-query -S -- "$p" 2>&1); rc=$?; else out=$(rpm -qf -- "$p" 2>&1); rc=$?; fi
+            case "$out" in *diversion*) d=1 ;; *) d=0 ;; esac
+            printf '%s\t%s\t%s\n' "$rc" "$d" "$p"
+          done
       ansible.builtin.command:
-        argv: "{{ ['dpkg-query', '-S', '--', item] if posture_pm.results[0].stat.exists else ['rpm', '-qf', '--', item] }}"
-      loop: "{{ (found + aliases) | unique if posture_pm.results[0].stat.exists else found }}"
+        argv: "{{ ['/bin/sh', '-c', script, 'posture-owners', ('dpkg' if dpkg else 'rpm')] + ((found + aliases) | unique if dpkg else found) }}"
+      environment:
+        LC_ALL: C
       when: posture_pm.results | selectattr('stat.exists') | list | length > 0
       changed_when: false
       failed_when: false
-      timeout: 30
+      timeout: "{{ posture_collect_timeout | int }}"
 
     - name: "collect: verify"
       ansible.builtin.command:

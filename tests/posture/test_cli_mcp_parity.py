@@ -29,6 +29,23 @@ PARITY = {
     "posture_bloodhound_assess": "bloodhound assess",
     "posture_bloodhound_query": "bloodhound query",
     "posture_bloodhound_lookup": "bloodhound lookup",
+    "posture_bundle_build": "bundle build",
+    "posture_bundle_verify": "bundle verify",
+    "posture_executor_sync": "executor sync",
+    "posture_executor_status": "executor status",
+    "posture_segments_status": "segments status",
+    "posture_export": "export",
+    "posture_scanners": "scanners",
+    "posture_host_summary": "host-summary",
+    "posture_exposure": "exposure",
+    "posture_vuln_lookup": "vuln",
+    "posture_kibana_objects": "kibana-objects",
+    "posture_handoff_import": "handoff import",
+    "posture_handoffs": "handoff list",
+    "posture_handoff_report": "handoff report",
+    "posture_webhooks_status": "webhooks status",
+    "posture_webhooks_deliver": "webhooks deliver",
+    "posture_webhook_test": "webhooks test",
     "posture_findings_sync": "findings sync",
     "posture_tools_list": "tools list",
     "posture_tools_install": "tools install",
@@ -49,6 +66,13 @@ PARITY = {
     "posture_scope_import": "approvals confirm",
     "posture_hold_ack": "approvals confirm",
     "posture_token_create": "approvals confirm",
+    "posture_exception_approve_request": "approvals request exception",
+    "posture_exception_approve": "approvals confirm",
+    "posture_exception_request": "exception request",
+    "posture_exceptions": "exception list",
+    "posture_exception_show": "exception show",
+    "posture_exception_revoke": "exception revoke",
+    "posture_vex_import": "vex import",
     "posture_setup_apply": "approvals confirm",
     "remediate_approve": "approvals confirm",
     "remediate_plan": "remediate plan",
@@ -57,11 +81,36 @@ PARITY = {
     "remediate_status": "remediate status",
     "posture_ad_guidance": "remediate guidance",
     "remediate_reject": "remediate reject",
+    "remediate_ticket": "remediate ticket",
+    "remediate_ticket_sync": "remediate ticket-sync",
     "remediate_apply": "remediate apply",
     "remediate_verify": "remediate verify",
     "remediate_rollback": "remediate rollback",
     "osv_get_vulnerability_details": "upstream vuln",
     "osv_scan_vulnerable_dependencies": "upstream scan",
+    "trivy_scan_filesystem": "upstream scan-fs",
+    "fleet_get_total_system_count": "upstream fleet",
+    "fleet_get_aggregate_platforms": "upstream fleet",
+    "fleet_get_fleets": "upstream fleet",
+    "fleet_get_labels": "upstream fleet",
+    "fleet_get_policies": "upstream fleet",
+    "fleet_get_endpoints": "upstream fleet",
+    "fleet_get_host": "upstream fleet",
+    "fleet_get_host_policies": "upstream fleet",
+    "fleet_get_software": "upstream fleet",
+    "fleet_get_policy_compliance": "upstream fleet",
+    "fleet_get_policy_hosts": "upstream fleet",
+    "fleet_get_vulnerability_impact": "upstream fleet",
+    "fleet_get_vulnerability_hosts": "upstream fleet",
+    "cac_list_products": "upstream content",
+    "cac_list_profiles": "upstream content",
+    "cac_get_profile_details": "upstream content",
+    "cac_search_rules": "upstream content",
+    "cac_get_rule_details": "upstream content",
+    "cac_get_rule_product_availability": "upstream content",
+    "cac_list_controls": "upstream content",
+    "cac_get_control_details": "upstream content",
+    "cac_search_control_requirements": "upstream content",
 }
 # CLI commands with no MCP tool of their own, and why
 CLI_ONLY = {
@@ -70,9 +119,14 @@ CLI_ONLY = {
     "tools verify": "posture_tools_list reports the same states",
     "upstream list": "posture_doctor's `upstreams` check reports the same status",
     "approvals sign": "the approver's own key signs: the person's step",
+    "bundle sign": "the organisation's key signs a bundle: the person's step, as approving is",
     "remediate approve": "a person at this terminal; MCP and scripts: approvals request remediate + confirm",
+    "exception approve": "a person at this terminal; MCP and scripts: approvals request exception + confirm",
     "scope import": "a person at this terminal; MCP and scripts: approvals request scope-import + confirm",
     "token create": "an administrator at this terminal; MCP and scripts: approvals request token + confirm",
+    "webhooks reset": "skipping undelivered events is the operator's decision, at this terminal",
+    "webhooks skip": "skipping an undelivered event is the operator's decision, at this terminal",
+    "tenants list": "an MCP server serves one team and never sees the others (the controller's administrator)",
 }
 
 
@@ -112,7 +166,12 @@ def test_every_mcp_tool_has_its_cli_command_and_every_cli_command_its_tool(confi
     document = yaml.safe_load(config_file.read_text())
     document["remediation"] = {"enabled": True, "max_fail_percentage": 0}  # every optional tool group on
     document["upstreams"] = [{"name": "osv", "preset": "osv",
-                              "allow": ["get_vulnerability_details", "scan_vulnerable_dependencies"]}]  # fmt: skip
+                              "allow": ["get_vulnerability_details", "scan_vulnerable_dependencies"]},
+                             {"name": "trivy", "preset": "trivy", "allow": ["scan_filesystem"]},
+                             {"name": "cac", "preset": "cac", "allow": list(upstreams_cac_lookups())},
+                             {"name": "fleet", "preset": "fleet", "allow": list(upstreams_fleet_tools()),
+                              "fleet_url": "https://fleet.example.com", "fleet_api_key_file": "/nonexistent/token",
+                              "binary_sha256": "0" * 64}]  # fmt: skip
     config_file.write_text(yaml.safe_dump(document))
     tools, commands = _mcp_tools(), _cli_commands()
     assert sorted(tools - set(PARITY)) == [], "MCP tools without a CLI command"
@@ -180,3 +239,15 @@ def test_the_cli_hold_grant_and_upstream_argument_policy(configured_home):
     assert vuln.returncode == 2 and "CVE, GHSA or OSV" in vuln.stderr
     none = run_cli(configured_home, "posture", "upstream", "list", "-o", "table")
     assert none.returncode == 0 and "No upstreams configured." in none.stdout
+
+
+def upstreams_cac_lookups():
+    from src.posture.upstreams import CAC_TOOLS
+
+    return CAC_TOOLS
+
+
+def upstreams_fleet_tools():
+    from src.posture.upstreams import FLEET_TOOLS
+
+    return FLEET_TOOLS

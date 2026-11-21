@@ -1,4 +1,4 @@
-"""Active Directory posture rules (plan P6), evaluated on the controller from what
+"""Active Directory posture rules, evaluated on the controller from what
 collect_windows_ad.yml read over LDAP as a domain user. Findings belong to the domain, not to the
 host that asked: host id `ad:<domain>`, layer `active_directory`, one finding per affected account
 (the account is the finding's package) or per domain setting. Rule texts are posture's own (no

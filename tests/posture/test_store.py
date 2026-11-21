@@ -293,7 +293,7 @@ class TestSetupStep:
         report = store_env.run()
         assert report["exit_code"] == EXIT_MANUAL, json.dumps(report, indent=1)
         actions = [c["action"] for c in _store_step(report)["changes"]]
-        assert actions.count("put") == 5 and "create_writer_key" in actions
+        assert actions.count("put") == 8 and "create_writer_key" in actions  # findings 5 + activity 3
         assert {path.split("/")[1] for path in es.assets} == {
             "_ilm",
             "_component_template",
@@ -613,9 +613,20 @@ class TestReviewFindings:
         from src.posture.store.assets import desired_assets, writer_role
 
         config = ElasticsearchStoreConfig(enabled=True, hosts=("https://es.corp.example",), api_key_file="/k")
-        assert writer_role(config)["indices"][0]["names"] == ["crowdsentinel-posture-findings-*"]
-        roles = [a for a in desired_assets(config) if a.kind == "role"]
-        assert {n for r in roles for i in r.body["indices"] for n in i["names"]} == {"crowdsentinel-posture-findings-*"}
+        # the writer: its own tenant's streams only (one team's key cannot write another's findings)
+        assert writer_role(config, "default")["indices"][0]["names"] == [
+            "crowdsentinel-posture-findings-default",
+            "crowdsentinel-posture-activity-default",
+        ]
+        assert writer_role(config, "blue1")["indices"][0]["names"] == [
+            "crowdsentinel-posture-findings-blue1",
+            "crowdsentinel-posture-activity-blue1",
+        ]
+        roles = {a.name: a for a in desired_assets(config, "blue1") if a.kind == "role"}
+        assert set(roles) == {"crowdsentinel-posture-writer-blue1", "crowdsentinel-posture-reader"}
+        names = {n for r in roles.values() for i in r.body["indices"] for n in i["names"]}
+        assert names == {"crowdsentinel-posture-findings-blue1", "crowdsentinel-posture-activity-blue1",
+                         "crowdsentinel-posture-findings-*", "crowdsentinel-posture-activity-*"}  # fmt: skip
         for prefix in ("logs", "metrics-posture", "winlogbeat", "security"):
             with pytest.raises(ValueError, match="overlap another product"):
                 ElasticsearchStoreConfig(index_prefix=prefix)
@@ -637,5 +648,31 @@ class TestReviewFindings:
         from src.posture.store.assets import desired_assets
 
         config = ElasticsearchStoreConfig()
-        component = next(a for a in desired_assets(config) if a.kind == "component_template")
+        component = next(a for a in desired_assets(config, "default") if a.kind == "component_template")
         assert component.body["template"]["mappings"]["dynamic"] == "false"
+
+
+# ── direct tests (CI policy: every public function named by a test) ──
+
+
+def test_activity_stream_and_pattern_are_under_the_index_prefix():
+    from fnmatch import fnmatchcase
+
+    from src.posture.store.assets import activity_pattern, activity_stream, findings_pattern
+
+    config = ElasticsearchStoreConfig(index_prefix="corp-posture")
+    assert activity_stream(config, "default") == "corp-posture-activity-default"
+    assert activity_stream(config, "blue1") == "corp-posture-activity-blue1"
+    assert activity_pattern(config) == "corp-posture-activity-*"
+    assert fnmatchcase(activity_stream(config, "blue1"), activity_pattern(config))
+    assert not fnmatchcase(activity_stream(config, "blue1"), findings_pattern(config)), "the families stay apart"
+
+
+def test_writer_role_name_is_the_documented_name_per_tenant():
+    """docs/POSTURE.md: the default home's writer is `<prefix>-writer`, team blue1's `<prefix>-writer-blue1`."""
+    from src.posture.store.assets import DEFAULT_TENANT, writer_role_name
+
+    config = ElasticsearchStoreConfig()
+    assert writer_role_name(config, DEFAULT_TENANT) == "crowdsentinel-posture-writer"
+    assert writer_role_name(config, "blue1") == "crowdsentinel-posture-writer-blue1"
+    assert writer_role_name(ElasticsearchStoreConfig(index_prefix="corp-posture"), "red") == "corp-posture-writer-red"

@@ -1,0 +1,55 @@
+---
+# Target onboarding apply for one batch of an approved `onboard` plan, as the
+# organisation's own admin account (posture_onboard_user, sudo -n). The script is the one in the
+# approved plan: posture writes it into the run's inputs and `copy: src:` transfers it verbatim
+# (never templated); its sha256 is checked on the host before it runs, as root, from a private
+# directory that is always removed.
+- name: Posture target onboarding apply
+  hosts: all
+  gather_facts: false
+  pre_tasks:
+    - name: Posture scope pin
+      ansible.builtin.import_tasks: scope_pin.yml
+    - name: Posture onboard identity
+      ansible.builtin.import_tasks: onboard_identity.yml
+  tasks:
+    - name: Private working directory
+      ansible.builtin.tempfile:
+        state: directory
+        prefix: posture-onboard-
+      register: posture_tmp
+
+    - name: Run the approved script
+      block:
+        - name: Copy the approved script (verbatim)
+          ansible.builtin.copy:
+            src: "{{ posture_run_dir }}/inputs/{{ inventory_hostname }}.sh"
+            dest: "{{ posture_tmp.path }}/onboard.sh"
+            mode: "0700"
+
+        - name: Script as approved
+          ansible.builtin.stat:
+            path: "{{ posture_tmp.path }}/onboard.sh"
+            checksum_algorithm: sha256
+          register: posture_script
+
+        - name: "collect: script_matches"
+          ansible.builtin.assert:
+            that:
+              - posture_script.stat.checksum == posture_onboarding_script_sha256[inventory_hostname]
+            fail_msg: "posture: the script on the host is not the approved one; it was not run"
+            quiet: true
+
+        - name: "collect: onboard"
+          ansible.builtin.command:
+            argv: [/bin/bash, "{{ posture_tmp.path }}/onboard.sh"]
+            chdir: "{{ posture_tmp.path }}"
+          environment:
+            LC_ALL: C
+          timeout: 300
+          changed_when: true  # the approved script changes the host (stated, as the command module assumes)
+      always:
+        - name: Remove the working directory
+          ansible.builtin.file:
+            path: "{{ posture_tmp.path }}"
+            state: absent

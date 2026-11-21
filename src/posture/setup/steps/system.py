@@ -17,7 +17,7 @@ from src.posture.setup.files import atomic_write, is_ledger_temp, is_setup_temp,
 from src.posture.setup.steps._common import PRIVATE_DIR, chmod_nofollow, owned_problem
 
 MIN_PYTHON = (3, 11)  # controller floor of the ansible-core range in the posture extra
-MIN_FREE_BYTES = 1024**3  # pinned tools plus run artefacts; vulnerability databases arrive with P2
+MIN_FREE_BYTES = 1024**3  # pinned tools, run artefacts and vulnerability databases
 SUPPORTED = {("linux", "x86_64"), ("linux", "aarch64"), ("darwin", "arm64"), ("darwin", "x86_64")}
 MODULES = {"ansible": "ansible-core", "ansible_runner": "ansible-runner", "yaml": "PyYAML"}
 BINARIES = {"ssh": "openssh-client (Debian/Ubuntu) or openssh-clients (EL)"}

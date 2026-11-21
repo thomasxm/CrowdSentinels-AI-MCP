@@ -87,9 +87,13 @@ def _validate(model: type[ModelT], data: dict[str, Any], origin: Path) -> ModelT
 def load_posture_config(home: PostureHome) -> LoadedPostureConfig:
     """posture.yaml if present, otherwise the built-in defaults (reported as such by doctor)."""
     path = home.posture_file
+    tenant = home.tenant
     if not path.exists():
-        return LoadedPostureConfig(config=PostureConfig(), source="defaults", path=path)
+        return LoadedPostureConfig(config=PostureConfig(tenant=tenant or "default"), source="defaults", path=path)
     config = _validate(PostureConfig, _mapping(read_limited(path), path), path)
+    if tenant is not None and config.tenant != tenant:
+        raise ConfigError(f"{path}: tenant is {config.tenant!r}, but this is tenant {tenant!r}'s home: "
+                          f"set `tenant: {tenant}` (each team's findings, indices and approvals are its own)")  # fmt: skip
     return LoadedPostureConfig(config=config, source="file", path=path)
 
 

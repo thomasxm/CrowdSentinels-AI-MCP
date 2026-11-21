@@ -31,6 +31,9 @@ class Host:
     mission_impact: str | None = None  # posture_mission_impact: low | medium | high (SSVC)
     patch_user: str | None = None  # posture_patch_user: the patch identity (remediation only)
     patch_key: bool = False  # whether posture_patch_private_key_file is set (the path is not kept)
+    patch_password: bool = False  # Windows: whether posture_patch_password_file is set (the path is not kept)
+    onboard_user: str | None = None  # posture_onboard_user: the organisation's admin account (onboarding only)
+    onboard_key: bool = False  # whether posture_onboard_private_key_file is set (the path is not kept)
     criticality: str | None = None  # posture_criticality: low | medium | high | critical
     health_checks: tuple[tuple[str, str], ...] = ()  # posture_health_checks: (type, target)
     health_problem: str | None = None  # why posture_health_checks could not be used (apply refuses the host)
@@ -38,12 +41,20 @@ class Host:
     platform: str | None = None  # posture_platform: freebsd (no Python: posture's raw-command collector)
     audit_user: str | None = None  # posture_audit_user: Windows administrator for read-only audit checks
     audit_password: bool = False  # whether posture_audit_password_file is set (the path is not kept)
+    # non-secret connection settings (CONNECT_VARS), scalars only: what an external executor's
+    # inventory needs besides the pinned target; never a password, key file or ssh argument
+    connect_vars: tuple[tuple[str, Any], ...] = ()
     ad_domain: str | None = None  # posture_ad_domain: the AD domain this host may speak for (the `ad` layer)
 
     @property
     def has_audit_identity(self) -> bool:
         """A Windows host posture may read administrator-only settings on (PSRP, its audit account)."""
         return bool(self.audit_user and self.audit_password and self.connection == "psrp")
+
+    @property
+    def has_windows_patch_identity(self) -> bool:
+        """A Windows host posture may install approved updates on (PSRP, its patch account)."""
+        return bool(self.patch_user and self.patch_password and self.connection == "psrp")
 
     @property
     def is_windows(self) -> bool:

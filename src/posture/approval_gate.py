@@ -47,7 +47,7 @@ from src.posture.home import PostureHome, ensure_private_dir
 from src.posture.ledger import append_entry
 from src.posture.remediation import approvals
 
-ACTIONS = ("remediate_approve", "scope_import", "hold_ack", "token_create", "setup_apply")
+ACTIONS = ("remediate_approve", "scope_import", "hold_ack", "token_create", "setup_apply", "exception_approve")
 REQUEST_TTL = timedelta(minutes=30)
 REQUEST_ID = re.compile(r"apr-[0-9a-f]{16}")
 MAX_MESSAGE = 64 << 10

@@ -802,10 +802,11 @@ def test_render_ansible_cfg_with_the_default_config(make_ctx):
         "nocolor = True",
         f"local_tmp = {ctx.home.root / 'ansible' / 'tmp'}",
         f"collections_path = {collections_path_value(ctx.home)}",
+        "forks = 10",
     ]
     parsed = configparser.ConfigParser(interpolation=None)
     parsed.read_string(text)
-    assert parsed["defaults"]["host_key_checking"] == "True" and "forks" not in parsed["defaults"]
+    assert parsed["defaults"]["host_key_checking"] == "True" and parsed["defaults"]["forks"] == "10", "measured default"
 
 
 def test_render_ansible_cfg_sets_forks_from_posture_yaml(make_ctx, write_yaml):

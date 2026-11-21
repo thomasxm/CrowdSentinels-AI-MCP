@@ -105,6 +105,35 @@
         fail_msg: "posture: the transaction today differs from the approved plan (other packages); nothing was installed"
         quiet: true
 
+    # an LVM snapshot of the configured mount, where policy asks for one (remediation.snapshots):
+    # taken after every check passed and before any package changes; if it fails, nothing is installed
+    - name: "collect: snapshot"
+      when: inventory_hostname in (posture_remediate_snapshot | default({}))
+      ansible.builtin.command:
+        argv:
+          - /bin/sh
+          - -c
+          - |
+            set -eu
+            src=$(findmnt -n -o SOURCE --target "$3") || { echo "posture: $3 is not mounted" >&2; exit 3; }
+            names=$(lvs --noheadings -o vg_name,lv_name -- "$src" 2>/dev/null) || {
+              echo "posture: $3 is not on an LVM logical volume: no snapshot, nothing patched" >&2; exit 3; }
+            vg=$(printf '%s\n' "$names" | awk 'NR == 1 {print $1}')
+            lv=$(printf '%s\n' "$names" | awk 'NR == 1 {print $2}')
+            case "$2" in
+              *%ORIGIN) lvcreate --snapshot --name "$1" --extents "$2" -- "$vg/$lv" >/dev/null ;;
+              *) lvcreate --snapshot --name "$1" --size "$2" -- "$vg/$lv" >/dev/null ;;
+            esac
+            echo "posture-snapshot $vg/$1 of $vg/$lv"
+          - posture-snapshot
+          - "{{ posture_remediate_snapshot[inventory_hostname].name }}"
+          - "{{ posture_remediate_snapshot[inventory_hostname].size }}"
+          - "{{ posture_remediate_snapshot[inventory_hostname].mount }}"
+      environment:
+        LC_ALL: C
+        PATH: /usr/sbin:/usr/bin:/sbin:/bin
+      changed_when: true
+
     - name: "collect: install_apt"
       when: posture_apt | bool
       ansible.builtin.apt:

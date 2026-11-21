@@ -113,6 +113,21 @@ TOOLS: dict[str, dict] = {
             "linux-aarch64": ("osv-scanner_linux_arm64", "binary", None),
         },
     },
+    # The Trivy MCP server (upstream preset `trivy`). The project publishes no checksums file; the
+    # digests are the ones GitHub records for each release asset, and every artifact is downloaded
+    # here and checked against them.
+    "trivy-mcp": {
+        "repo": "aquasecurity/trivy-mcp",
+        "version": "0.0.20",
+        "license": "Apache-2.0",
+        "binary": "trivy-mcp",
+        "checksums": None,
+        "signature_bundle": None,
+        "artifacts": {
+            "linux-x86_64": ("trivy-mcp-linux-amd64.tar.gz", "tar.gz", "trivy-mcp"),
+            "linux-aarch64": ("trivy-mcp-linux-arm64.tar.gz", "tar.gz", "trivy-mcp"),
+        },
+    },
 }
 
 
@@ -155,27 +170,59 @@ CONTENT: dict[str, dict] = {
         "tag": "v{v}",
         "asset": "SharpHound_v{v}_windows_x86.zip",
     },
+    # ComplianceAsCode content-mcp (upstream preset `cac`): no releases or packages; the source at
+    # one commit, installed into the upstream's own environment (src/posture/upstream_runtime.py)
+    "content-mcp": {
+        "repo": "ComplianceAsCode/content-mcp",
+        "version": "0.1.0+df329b76f70b",
+        "commit": "df329b76f70b1ca1e47bf872024d5a55d41a6ae0",
+        "license": "Apache-2.0",
+    },
+    # the ComplianceAsCode content source it reads (rules, profiles, controls; its `ssg` modules
+    # are imported by the server): the release's source tarball, checked against its .sha512
+    "ssg-source": {
+        "repo": "ComplianceAsCode/content",
+        "version": "0.1.82",
+        "license": "BSD-3-Clause",
+        "tag": "v{v}",
+        "asset": "scap-security-guide-{v}.tar.bz2",
+        "checksum_algorithm": "sha512",
+        "format": "tar.bz2",
+        "root": "scap-security-guide-{v}",
+    },
 }
 MAX_CONTENT_BYTES = 64 * 1024 * 1024
 
 
 def _asset_entry(spec: dict) -> dict:
-    """A release asset (a zip of loose files), pinned to the digest its own `.sha256` file lists."""
+    """A release asset (a zip of loose files, or a tarball), pinned to the digest its own `.sha256`
+    (or `.sha512`: checked, then pinned as SHA-256) file lists."""
     version = spec["version"]
     asset = spec["asset"].format(v=version)
     url = _release_url(spec["repo"], version, asset, spec["tag"])
-    digest = hashlib.sha256(_fetch(url, MAX_CONTENT_BYTES)).hexdigest()
-    checksums_url = f"{url}.sha256"
-    published = _checksums(checksums_url).get(asset)
-    if published != digest:
-        raise SystemExit(f"{url}: sha256 {digest} is not the one {checksums_url} lists ({published})")
-    return {"version": version, "license": spec["license"], "url": url, "sha256": digest, "format": "zip",
-            "root": None, "pinned": "upstream-checksums", "checksums_url": checksums_url}  # fmt: skip
+    content = _fetch(url, MAX_CONTENT_BYTES)
+    digest = hashlib.sha256(content).hexdigest()
+    algorithm = spec.get("checksum_algorithm", "sha256")
+    checksums_url = f"{url}.{algorithm}"
+    width = 128 if algorithm == "sha512" else 64
+    published = parse_checksums(_fetch(checksums_url, MAX_CHECKSUMS_BYTES).decode(), width).get(asset)
+    if published != hashlib.new(algorithm, content).hexdigest():
+        raise SystemExit(f"{url}: its {algorithm} is not the one {checksums_url} lists ({published})")
+    root = spec.get("root")
+    return {"version": version, "license": spec["license"], "url": url, "sha256": digest,
+            "format": spec.get("format", "zip"), "root": root.format(v=version) if root else None,
+            "pinned": "upstream-checksums", "checksums_url": checksums_url}  # fmt: skip
 
 
 def _content_entry(spec: dict) -> dict:
     if spec.get("asset"):
         return _asset_entry(spec)
+    if spec.get("commit"):  # a project without releases: its archive at one commit, pinned at lock time
+        url = f"https://github.com/{spec['repo']}/archive/{spec['commit']}.tar.gz"
+        digest = hashlib.sha256(_fetch(url, MAX_CONTENT_BYTES)).hexdigest()
+        return {"version": spec["version"], "license": spec["license"], "url": url, "sha256": digest,
+                "format": "tar.gz", "root": f"{spec['repo'].split('/')[1]}-{spec['commit']}", "pinned": "lock-time",
+                "checksums_url": None}  # fmt: skip
     version, tag = spec["version"], spec["tag"].format(v=spec["version"])
     url = f"https://github.com/{spec['repo']}/archive/refs/tags/{tag}.tar.gz"
     digest = hashlib.sha256(_fetch(url, MAX_CONTENT_BYTES)).hexdigest()
@@ -260,11 +307,33 @@ def _sha512_pinned(url: str, published: str) -> str:
     return hashlib.sha256(content).hexdigest()
 
 
+def _github_digests(repo: str, tag: str) -> tuple[str, dict[str, str]]:
+    """The SHA-256 digests GitHub records for a release's assets (projects without a checksums file)."""
+    url = f"https://api.github.com/repos/{repo}/releases/tags/{tag}"
+    release = json.loads(_fetch(url, MAX_METADATA_BYTES))
+    digests = {}
+    for asset in release.get("assets", []):
+        algorithm, _, value = str(asset.get("digest") or "").partition(":")
+        if algorithm == "sha256" and re.fullmatch(r"[0-9a-f]{64}", value):
+            digests[asset["name"]] = value
+    return url, digests
+
+
+def _verified(url: str, digest: str) -> str:
+    """Download the artifact and check it against the recorded digest."""
+    if hashlib.sha256(_fetch(url, MAX_CONTENT_BYTES)).hexdigest() != digest:
+        raise SystemExit(f"{url} does not match the sha256 its release records")
+    return digest
+
+
 def _tool_entry(spec: dict) -> dict:
     version, tag = spec["version"], spec.get("tag", "v{v}")
-    checksums_url = _release_url(spec["repo"], version, spec["checksums"].format(v=version), tag)
     sha512 = spec.get("checksum_algorithm") == "sha512"
-    digests = parse_checksums(_fetch(checksums_url, MAX_CHECKSUMS_BYTES).decode(), 128 if sha512 else 64)
+    if spec["checksums"] is None:
+        checksums_url, digests = _github_digests(spec["repo"], tag.format(v=version))
+    else:
+        checksums_url = _release_url(spec["repo"], version, spec["checksums"].format(v=version), tag)
+        digests = parse_checksums(_fetch(checksums_url, MAX_CHECKSUMS_BYTES).decode(), 128 if sha512 else 64)
     artifacts = {}
     for platform, (pattern, fmt, member) in spec["artifacts"].items():
         asset = pattern.format(v=version)
@@ -273,7 +342,9 @@ def _tool_entry(spec: dict) -> dict:
         url = _release_url(spec["repo"], version, asset, tag)
         artifacts[platform] = {
             "url": url,
-            "sha256": _sha512_pinned(url, digests[asset]) if sha512 else digests[asset],
+            "sha256": _sha512_pinned(url, digests[asset])
+            if sha512
+            else (_verified(url, digests[asset]) if spec["checksums"] is None else digests[asset]),
             "format": fmt,
             **({"member": member} if member else {}),
         }

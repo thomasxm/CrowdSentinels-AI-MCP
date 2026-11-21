@@ -34,9 +34,10 @@ from typing import IO, Any
 
 from src.posture.errors import ToolStoreError
 from src.posture.home import PostureHome, ensure_private_dir
+from src.posture.toolstore import sources
 from src.posture.toolstore.lockfile import ContentPack, Lockfile
 from src.posture.toolstore.store import _private_problem
-from src.shared.download import DownloadError, download
+from src.shared.download import DownloadError
 
 MAX_FILES = 100_000
 MAX_TOTAL_BYTES = 1 << 30
@@ -93,8 +94,8 @@ def extract(archive: Path | IO[bytes], root: str | None, destination: Path, fmt:
         if fmt == "zip":
             return _extract_zip(archive, root, destination)
         if root is None:
-            raise ToolStoreError("a tar.gz content pack names its top-level directory")
-        return _extract(archive, root, destination)
+            raise ToolStoreError("a tarball content pack names its top-level directory")
+        return _extract(archive, root, destination, "r:bz2" if fmt == "tar.bz2" else "r:gz")
     except ToolStoreError:
         raise
     except (
@@ -157,13 +158,13 @@ def _extract_zip(archive: Path | IO[bytes], root: str | None, destination: Path)
     return files, 0
 
 
-def _extract(archive: Path | IO[bytes], root: str, destination: Path) -> tuple[int, int]:
+def _extract(archive: Path | IO[bytes], root: str, destination: Path, mode: str = "r:gz") -> tuple[int, int]:
     """(files written, links skipped): regular files and directories under `root/` into
     `destination`. Links that stay inside the pack are skipped (the tree never holds a link; packs
     pushed to hosts go as the verified archive); links leaving it, devices and paths outside `root/`
     are refused."""
     files = total = skipped = 0
-    opened = tarfile.open(archive, "r:gz") if isinstance(archive, Path) else tarfile.open(fileobj=archive, mode="r:gz")
+    opened = tarfile.open(archive, mode) if isinstance(archive, Path) else tarfile.open(fileobj=archive, mode=mode)
     with opened as bundle:
         for member in bundle:
             relative = _member_path(member.name, root)
@@ -194,17 +195,16 @@ def _extract(archive: Path | IO[bytes], root: str, destination: Path) -> tuple[i
 class ContentStore:
     def __init__(
         self, home: PostureHome, lock: Lockfile, max_download_mb: int, timeout: int, ca_bundle: str | None,
-        mirror: str | None = None,
+        mirror: str | None = None, local_mirror: str | None = None,
     ) -> None:  # fmt: skip
-        self.home, self.lock, self.mirror = home, lock, mirror
+        self.home, self.lock, self.mirror, self.local_mirror = home, lock, mirror, local_mirror
         self.max_bytes, self.timeout, self.ca_bundle = max_download_mb << 20, timeout, ca_bundle
         self._root = home.root / "tool-store" / "content"
 
     def _source(self, content_id: str, pack: ContentPack) -> str:
         """Upstream, or `<mirror>/<id>/<version>/<file>` like the tool store (the hash decides either way)."""
-        if not self.mirror:
-            return pack.url
-        return f"{self.mirror.rstrip('/')}/{content_id}/{pack.version}/{pack.filename}"
+        relative = f"{content_id}/{pack.version}/{pack.filename}"
+        return sources.location(self.local_mirror, self.mirror, relative, pack.url)
 
     def _pack(self, content_id: str) -> ContentPack:
         pack = self.lock.content.get(content_id)
@@ -315,7 +315,7 @@ class ContentStore:
     def _stage(self, content_id: str, pack: ContentPack, staging: Path) -> None:
         stage = ensure_private_dir(staging / "slot")
         try:
-            fetched = download(self._source(content_id, pack), stage / ARCHIVE, max_bytes=self.max_bytes,
+            fetched = sources.fetch(self._source(content_id, pack), stage / ARCHIVE, max_bytes=self.max_bytes,
                                timeout=self.timeout, ca_bundle=self.ca_bundle)  # fmt: skip
         except DownloadError as exc:
             raise ToolStoreError(f"{content_id}: download failed ({exc})") from exc

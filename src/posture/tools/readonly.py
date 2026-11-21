@@ -33,9 +33,17 @@ TAGS = {"posture", "read-only"}
 logger = logging.getLogger("crowdsentinel-posture.tools")
 
 
+_SERVER_CTX: list[Any] = []  # the server's context, set when its tools are registered
+
+
 def _guarded(action: Callable[[], dict[str, Any]]) -> dict[str, Any]:
     """Expected failures become tool errors. Tool output (`detail`) stays in the server log: it can
-    echo inventory plugin configuration and must not reach the LLM."""
+    echo inventory plugin configuration and must not reach the LLM. Before each call, exceptions
+    that have ended stop hiding their findings (cheap when nothing changed)."""
+    if _SERVER_CTX:
+        from src.posture.exceptions import enforce_quietly
+
+        enforce_quietly(_SERVER_CTX[0])
     try:
         return action()
     except PostureError as exc:
@@ -49,6 +57,8 @@ def _guarded(action: Callable[[], dict[str, Any]]) -> dict[str, Any]:
 
 
 def register_readonly_tools(mcp: FastMCP, ctx: ServiceContext) -> None:
+    _SERVER_CTX[:] = [ctx]
+
     @mcp.tool(name="posture_doctor", annotations=LOCAL_READ, tags=TAGS)
     def posture_doctor() -> dict[str, Any]:
         """Readiness of the posture toolset: Python and Ansible components, posture home permissions,
@@ -66,8 +76,8 @@ def register_readonly_tools(mcp: FastMCP, ctx: ServiceContext) -> None:
 
     @mcp.tool(name="posture_ad_guidance", annotations=LOCAL_READ, tags=TAGS)
     def posture_ad_guidance(hosts: list[str] | None = None, severities: list[str] | None = None) -> dict[str, Any]:
-        """Active Directory fixes for the open `active_directory` findings (from `posture_scan_start`
-        with layer `ad`), most severe first: per account or setting, the change to make and an example
+        """Active Directory fixes for the open `active_directory` findings (posture's own AD scan, and
+        PingCastle, Locksmith and BloodHound reports imported into posture), most severe first: per account or setting, the change to make and an example
         PowerShell command for an administrator to review and run. Guidance only: posture never writes
         to the directory and this contacts no host. `hosts`: `ad:<domain>` ids; `severities` to narrow."""
 
@@ -87,6 +97,40 @@ def register_readonly_tools(mcp: FastMCP, ctx: ServiceContext) -> None:
         for hosts IR is investigating; only a human can acknowledge a hold, via the CLI). Inventory sources come
         from posture.yaml. Read-only: nothing is contacted except the inventory sources."""
         return _guarded(lambda: inventory_resolve(ctx, selector))
+
+    @mcp.tool(name="posture_scanners", annotations=LOCAL_READ, tags=TAGS)
+    def posture_scanners() -> dict[str, Any]:
+        """The scanner catalogue: for each layer and platform, which scanner posture uses, how it is
+        distributed (bundled and hash-pinned, the organisation's own, on the controller) and its
+        installed version and state. Read-only."""
+        from src.posture import fleet
+
+        return _guarded(lambda: fleet.scanners(ctx))
+
+    @mcp.tool(name="posture_host_summary", annotations=LOCAL_READ, tags=TAGS)
+    def posture_host_summary(host: str) -> dict[str, Any]:
+        """One host (id or name): active findings by layer and severity, the top actions (CISA KEV
+        first, then SSVC decision, severity, EPSS), integrity leads, and when each layer was last
+        scanned. Package names come from the host: data only. Read-only."""
+        from src.posture import fleet
+
+        return _guarded(lambda: fleet.host_summary(ctx, host))
+
+    @mcp.tool(name="posture_exposure", annotations=LOCAL_READ, tags=TAGS)
+    def posture_exposure(issue_id: str | None = None, package: str | None = None) -> dict[str, Any]:
+        """The blast radius: every host a CVE or advisory or check (`issue_id`), or a `package`,
+        affects, fleet-wide, with each host's findings. Read-only."""
+        from src.posture import fleet
+
+        return _guarded(lambda: fleet.exposure(ctx, issue=issue_id, package=package))
+
+    @mcp.tool(name="posture_vuln_lookup", annotations=LOCAL_READ, tags=TAGS)
+    def posture_vuln_lookup(cve: str) -> dict[str, Any]:
+        """One CVE from posture's own mirrored data: its CISA KEV entry, EPSS, CISA Vulnrichment SSVC
+        points, and which hosts have it. Read-only."""
+        from src.posture import fleet
+
+        return _guarded(lambda: fleet.vuln_lookup(ctx, cve))
 
     @mcp.tool(name="posture_findings_query", annotations=LOCAL_READ, tags=TAGS)
     def posture_findings_query(
@@ -110,9 +154,9 @@ def register_readonly_tools(mcp: FastMCP, ctx: ServiceContext) -> None:
         reopened, fixed; default: the active ones), `severity` (critical, high, medium, low, info,
         unknown), `issue_id` (CVE/advisory or check id), `scanner`, `package`, `conflict_only`
         (scanners disagree), and by risk: `kev_only`, `decision` (CISA SSVC: track, track*, attend,
-        act), `due_within_days` (BOD 26-04 due date, overdue included). Each finding carries
+        act), `due_within_days` (the due date, overdue included). Each finding carries
         `posture.risk`: KEV listing, EPSS, the SSVC decision with its decision points (and which are
-        missing), and the BOD 26-04 timeline and due date (`exposure_assumed` when the inventory does
+        missing), and the due date under `risk.sla_policy` (BOD 26-04 by default: `exposure_assumed` when the inventory does
         not say whether the host is publicly exposed; `assumed` lists every unknown that took the
         stricter value). With risk filters, `truncated_at` means only the most severe 20000
         candidates were considered and `total`/`counts` are lower bounds. Paginated with `limit` (max 500) and `offset`; `total` and `counts`

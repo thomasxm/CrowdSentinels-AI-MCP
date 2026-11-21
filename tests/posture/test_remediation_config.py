@@ -120,7 +120,7 @@ def configuring(configured_home, monkeypatch):
         "Sel", (), {"result": type("R", (), {"selector": type("S", (), {"raw": "all"})(), "in_scope": ()})()}
     )()
     monkeypatch.setattr(scanning, "_select", lambda c, s, a: selection)
-    monkeypatch.setattr(scanning, "scan_plan", lambda c, sel, a: ((host,), []))
+    monkeypatch.setattr(scanning, "scan_plan", lambda c, sel, a, windows=False: ((host,), []))
     monkeypatch.setattr(scanning, "_refused", lambda result: [])
     failed = {"rocky9": {"profile": "cis_server_l1", "rules": {
         "accounts_umask_etc_bashrc": ["aa" * 32], "use_pam_wheel_group_for_su": ["bb" * 32], "no_such_fix": ["cc" * 32]}}}  # fmt: skip
@@ -130,7 +130,7 @@ def configuring(configured_home, monkeypatch):
         monkeypatch.setattr(module, "read_limited", lambda path: b"scope")
     runs, state = [], {"generated": GENERATED, "fix_rc": 0}
 
-    def fake_run(context, sel, playbook, batch, actor, extravars, identity="scan", inputs=None):
+    def fake_run(context, sel, playbook, batch, actor, extravars, identity="scan", inputs=None, timeouts=None):
         run_id = f"20261114T16{len(runs):04d}Z-0000abcd"
         runs.append({"playbook": playbook, "extravars": extravars, "identity": identity, "inputs": dict(inputs or {})})
         if playbook == "remediate_config_check.yml":

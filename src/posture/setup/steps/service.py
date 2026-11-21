@@ -40,7 +40,13 @@ from src.posture.setup.steps.clients import server_command
 from src.posture.setup.steps.config import planned_config
 from src.version import __version__
 
-UNIT = "crowdsentinel-posture.service"
+UNIT = "crowdsentinel-posture.service"  # the default home's; a tenant's carries its name (unit_name)
+
+
+def unit_name(home: object) -> str:
+    return getattr(home, "named", lambda base: base)("crowdsentinel-posture") + ".service"
+
+
 _UNIT_SAFE = re.compile(r"[A-Za-z0-9/._+-]+")  # paths written into unit files: no spaces, %, quotes
 # NoNewPrivileges stays on: the HTTP server never runs playbooks. Spike S16 (2026-11-14, Ubuntu
 # 22.04, podman 3.4): a cold rootless podman start needs the setuid newuidmap, which
@@ -186,7 +192,8 @@ class Systemd:
 
     def state(self) -> tuple[bool, bool]:
         """(enabled, active)."""
-        return self.run("is-enabled", UNIT).returncode == 0, self.run("is-active", UNIT).returncode == 0
+        unit = unit_name(self.ctx.home)
+        return self.run("is-enabled", unit).returncode == 0, self.run("is-active", unit).returncode == 0
 
     def unit_dir(self) -> Path | None:
         """Where this user manager reads user units (from its own environment), or None."""
@@ -215,7 +222,7 @@ def unit_changes(systemd: Systemd, path: Path, content: str, owner: int | None =
         changes.append(Change("write_unit", str(path), "created" if current is None else "updated"))
     enabled, active = systemd.state()
     if not (enabled and active) or changes:
-        changes.append(Change("enable_now", UNIT, f"enabled: {enabled}, active: {active}"))
+        changes.append(Change("enable_now", unit_name(systemd.ctx.home), f"enabled: {enabled}, active: {active}"))
     return changes
 
 
@@ -225,8 +232,9 @@ def apply_unit(systemd: Systemd, changes: tuple[Change, ...], write) -> None:  #
         write()
         systemd.must("daemon-reload")
     if "enable_now" in actions:
-        systemd.must("enable", UNIT)
-        systemd.must("restart" if "write_unit" in actions else "start", UNIT)
+        unit = unit_name(systemd.ctx.home)
+        systemd.must("enable", unit)
+        systemd.must("restart" if "write_unit" in actions else "start", unit)
 
 
 def user_manager_problem(ctx: SetupContext, systemd: Systemd, directory: Path) -> str | None:
@@ -239,7 +247,7 @@ def user_manager_problem(ctx: SetupContext, systemd: Systemd, directory: Path) -
 
 
 def user_unit_file(ctx: SetupContext) -> Path:
-    return ctx.settings.user_home / ".config" / "systemd" / "user" / UNIT
+    return ctx.settings.user_home / ".config" / "systemd" / "user" / unit_name(ctx.home)
 
 
 class ServiceStep(Step):
@@ -272,7 +280,7 @@ class ServiceStep(Step):
         if not systemd.reachable() or problem:
             command = f"{ENV_HOME}={ctx.home.root} {server_command()} --transport streamable-http"
             reason = problem or "no systemd user manager"
-            return (*changes, Change("start_by_hand", UNIT, f"{reason}: run {command}", manual=True))
+            return (*changes, Change("start_by_hand", unit_name(ctx.home), f"{reason}: run {command}", manual=True))
         content = user_unit(ctx)
         return (*changes, *unit_changes(systemd, user_unit_file(ctx), content), *self._linger(ctx))
 
@@ -306,7 +314,7 @@ class RemoveUserUnitStep(Step):
         path = user_unit_file(ctx)
         reachable = systemd.reachable() and user_manager_problem(ctx, systemd, path.parent) is None
         if reachable:  # only the manager that reads this unit: never the session's own one
-            systemd.run("disable", "--now", UNIT)  # absent or stopped already: nothing to undo
+            systemd.run("disable", "--now", unit_name(ctx.home))  # absent or stopped already: nothing to undo
         for change in changes:
             Path(change.target).unlink(missing_ok=True)
         if reachable:

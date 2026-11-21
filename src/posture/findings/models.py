@@ -1,7 +1,7 @@
 """Findings batches, fingerprints and the stored finding.
 
 A *batch* is what one scanner reports for one run: the hosts × layers it covered (and whether
-that coverage was complete) plus one *observation* per issue it saw. Scanner parsers (P2+) emit
+that coverage was complete) plus one *observation* per issue it saw. Scanner parsers emit
 batches; `posture findings import` accepts the same format from elsewhere. The store turns
 batches into findings with a lifecycle (store.py).
 
@@ -33,11 +33,13 @@ LAYERS = (
     "integrity",  # modified package files, unknown repos/keys, unexpected accounts
     "active_directory",
     "network",
+    "triage",  # exercise triage: what is there now (keys, admin group members, listening sockets)
 )
 SEVERITIES = ("critical", "high", "medium", "low", "info", "unknown")
 SEVERITY_RANK = {name: rank for rank, name in enumerate(reversed(SEVERITIES))}
 ACTIVE_STATES = ("new", "open", "reopened")
-STATES = (*ACTIVE_STATES, "fixed")  # accepted / not_affected / false_positive arrive with exceptions and VEX
+EXCEPTED_STATES = ("accepted", "not_affected", "false_positive")  # while an approved exception is in force
+STATES = (*ACTIVE_STATES, "fixed", *EXCEPTED_STATES)
 Layer = Literal[
     "os_packages",
     "os_patches",
@@ -48,6 +50,7 @@ Layer = Literal[
     "integrity",
     "active_directory",
     "network",
+    "triage",
 ]
 Severity = Literal["critical", "high", "medium", "low", "info", "unknown"]
 

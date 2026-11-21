@@ -69,14 +69,14 @@ def rollout(configured_home, monkeypatch):
                      connection=None, connect_target="192.0.2.1", patch_user="patch", patch_key=True,
                      health_checks=(("tcp", "22"),)) for n in ("c1", "b1", "b2")}  # fmt: skip
     monkeypatch.setattr(scanning, "_select", lambda c, s, a: "selection")
-    monkeypatch.setattr(scanning, "scan_plan", lambda c, sel, a: (tuple(hosts.values()), []))
+    monkeypatch.setattr(scanning, "scan_plan", lambda c, sel, a, windows=False: (tuple(hosts.values()), []))
     monkeypatch.setattr(apply, "_sha256", lambda content: "cd" * 32)
     monkeypatch.setattr(apply, "read_limited", lambda path: b"scope")
     outputs = {n: dict(GOOD) for n in hosts}
     unhealthy: set[str] = set()
     runs = []
 
-    def fake_run(context, selection, playbook, batch, actor, extravars, identity="scan", inputs=None):
+    def fake_run(context, selection, playbook, batch, actor, extravars, identity="scan", inputs=None, timeouts=None):
         runs.append({"playbook": playbook, "hosts": [h.name for h in batch], "identity": identity})
         if playbook == "collect_health.yml":
             results = tuple(HostResult(h.name, "failed" if h.name in unhealthy else "ok") for h in batch)
@@ -215,7 +215,7 @@ class TestRollout:
         real_plan = scanning.scan_plan
         hosts_now = real_plan(None, None, None)[0]
         monkeypatch.setattr(
-            scanning, "scan_plan", lambda c, sel, a: (tuple(h for h in hosts_now if h.name != "c1"), [])
+            scanning, "scan_plan", lambda c, sel, a, windows=False: (tuple(h for h in hosts_now if h.name != "c1"), [])
         )
         with pytest.raises(apply.PostureError, match="retry later"):
             apply.apply_plan(ctx, plan_id, "carol")
@@ -250,7 +250,7 @@ class TestRollout:
         ctx, plan_id, runs, _, _, clock = rollout
         apply.apply_plan(ctx, plan_id, "carol")
         clock["now"] = NOW + timedelta(hours=25)
-        monkeypatch.setattr(scanning, "scan_plan", lambda c, sel, a: ((), []))  # every host now held or out of scope
+        monkeypatch.setattr(scanning, "scan_plan", lambda c, sel, a, windows=False: ((), []))  # every host now held or out of scope
         with pytest.raises(apply.PostureError, match="no longer in scope"):
             apply.apply_plan(ctx, plan_id, "carol")
         assert len(runs) == 1

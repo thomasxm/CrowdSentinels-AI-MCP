@@ -1,4 +1,4 @@
-"""Locksmith AD CS reports, brought by the user (plan P6: Locksmith is BYO, its licence (MIT with
+"""Locksmith AD CS reports, brought by the user (Locksmith is BYO, its licence (MIT with
 the Commons Clause) keeps it out of posture's bundle). The user runs `Invoke-Locksmith -Mode 2`
 (or `-Mode 3`) on a domain-joined host and imports the CSV it wrote (`posture findings import FILE
 --format locksmith --domain <forest>`); this turns it into a posture findings batch: one finding per

@@ -166,6 +166,24 @@ def _connect_target(name: str, hostvars: Mapping[str, Any]) -> tuple[str, str | 
     return (values.pop() if values else name), None
 
 
+CONNECT_VARS = ("ansible_user", "ansible_port", "ansible_python_interpreter", "ansible_become", "ansible_become_method",
+                "ansible_become_user", "ansible_shell_type", "ansible_shell_executable")  # fmt: skip
+
+
+def _connect_vars(hostvars: Mapping[str, Any]) -> tuple[tuple[str, Any], ...]:
+    """The allowlisted, non-secret connection settings (scalars only) an external executor needs."""
+    found = []
+    for name in CONNECT_VARS:
+        value = hostvars.get(name)
+        if isinstance(value, str) and name == "ansible_port" and value.strip().isdigit():
+            value = int(value)  # "22" and 22 are one port
+        if isinstance(value, bool) or (isinstance(value, int) and 0 < value < 65536):
+            found = [*found, (name, value)]
+        elif isinstance(value, str) and value.strip() and len(value) <= 256 and value.isprintable():
+            found = [*found, (name, value.strip())]
+    return tuple(found)
+
+
 def _host(name: str, hostvars: Mapping[str, Any], groups: tuple[str, ...]) -> Host:
     connect_target, target_problem = _connect_target(name, hostvars)
     connect_is_ip = canonical_ip(connect_target) is not None
@@ -184,12 +202,16 @@ def _host(name: str, hostvars: Mapping[str, Any], groups: tuple[str, ...]) -> Ho
         target_problem=target_problem,
         publicly_exposed=_flag(hostvars.get("posture_publicly_exposed")),
         mission_impact=_choice(hostvars.get("posture_mission_impact"), MISSION_IMPACTS),
-        patch_user=_patch_user(hostvars.get("posture_patch_user")),
+        patch_user=_windows_or_posix_user(hostvars),
         patch_key=bool(str(hostvars.get("posture_patch_private_key_file") or "").strip()),
+        patch_password=bool(str(hostvars.get("posture_patch_password_file") or "").strip()),
+        onboard_user=_patch_user(hostvars.get("posture_onboard_user")),
+        onboard_key=bool(str(hostvars.get("posture_onboard_private_key_file") or "").strip()),
         criticality=_choice(hostvars.get("posture_criticality"), CRITICALITIES),
         **_health_checks(hostvars.get("posture_health_checks")),
         ring=_ring(hostvars.get("posture_ring")),
         platform=_choice(hostvars.get("posture_platform"), PLATFORMS),
+        connect_vars=_connect_vars(hostvars),
         audit_user=_audit_user(hostvars.get("posture_audit_user")),
         audit_password=bool(str(hostvars.get("posture_audit_password_file") or "").strip()),
         ad_domain=_ad_domain(hostvars.get("posture_ad_domain")),
@@ -255,6 +277,15 @@ def _ad_domain(value: Any) -> str | None:
     """A DNS domain name (lower-cased); anything else names no domain."""
     text = str(value).strip().lower() if isinstance(value, str) else ""
     return text if len(text) <= 253 and _AD_DOMAIN.fullmatch(text) else None
+
+
+def _windows_or_posix_user(hostvars: dict[str, Any]) -> str | None:
+    """posture_patch_user: a Windows account name on a Windows host (PSRP/WinRM), else a POSIX one."""
+    windows = _connection(hostvars.get("ansible_connection")) in {"psrp", "winrm"} or str(
+        hostvars.get("ansible_shell_type") or ""
+    ) in {"powershell", "cmd"}
+    value = hostvars.get("posture_patch_user")
+    return _audit_user(value) if windows else _patch_user(value)
 
 
 def _audit_user(value: Any) -> str | None:

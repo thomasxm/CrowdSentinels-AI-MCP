@@ -69,11 +69,21 @@ def _suid_paths(outputs: dict[str, Any]) -> list[str]:
 def owned_paths(outputs: dict[str, Any], suid: list[str]) -> set[str]:
     """SUID paths a package owns: a lookup of the path (or, on dpkg, its merged-/usr alias)
     exited 0 and was not answered by a diversion."""
-    owned_by = {}
-    for item in (outputs.get("owners") or {}).get("results", []):
+    owned_by = {path: rc == "0" and diverted == "0" for rc, diverted, path in _owner_lines(outputs)}
+    for item in (outputs.get("owners") or {}).get("results", []):  # an older collector: one result per path
         stdout = str(item.get("stdout") or "")
         owned_by[item.get("item")] = item.get("rc") == 0 and "diversion" not in stdout
     return {p for p in suid if not _GLOB.search(p) and (owned_by.get(p) or owned_by.get(_alias(p)))}
+
+
+def _owner_lines(outputs: dict[str, Any]) -> list[tuple[str, str, str]]:
+    """The host-side loop's `rc<TAB>diversion<TAB>path` lines (a path may hold tabs: it is last)."""
+    found = []
+    for line in str((outputs.get("owners") or {}).get("stdout") or "").splitlines():
+        parts = line.split("\t", 2)
+        if len(parts) == 3 and parts[0].isdigit() and parts[1] in ("0", "1") and parts[2].startswith("/"):
+            found.append((parts[0], parts[1], parts[2]))
+    return found
 
 
 def unowned_suid(host_id: str, outputs: dict[str, Any]) -> list[dict[str, Any]]:
@@ -305,6 +315,15 @@ def _owners_complete(outputs: dict[str, Any]) -> str | None:
     results = owners.get("results", [])
     if any(r.get("rc") not in {0, 1} or r.get("failed") and r.get("rc") is None for r in results):
         return "a lookup did not finish"
+    if not results:  # the host-side loop: it ran to its end, and every path has its own answer
+        if owners.get("rc") != 0 or owners.get("truncated") or _timed_out(owners):
+            return "the lookups did not finish"
+        lines = _owner_lines(outputs)
+        if any(rc not in ("0", "1") for rc, _d, _p in lines):
+            return "a lookup did not finish"
+        answered = {path for _rc, _d, path in lines}
+        if any(p not in answered and _alias(p) not in answered for p in _suid_paths(outputs) if not _GLOB.search(p)):
+            return "a path was not looked up"
     if len(_lines(outputs.get("suid"))) > MAX_PATHS:
         return f"more than {MAX_PATHS} SUID/SGID files: only the first {MAX_PATHS} were looked up"
     return None

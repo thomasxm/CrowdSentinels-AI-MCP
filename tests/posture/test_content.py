@@ -91,7 +91,7 @@ def store(posture_home, tmp_path, monkeypatch):
         destination.write_bytes(data)
         return type("D", (), {"path": destination, "sha256": hashlib.sha256(data).hexdigest(), "size": len(data)})()
 
-    monkeypatch.setattr(content, "download", fake_download)
+    monkeypatch.setattr(content.sources, "download", fake_download)
     home = ServiceContext.from_env().home
     return content.ContentStore(home, lock, 64, 60, None), fetched, tmp_path
 
@@ -357,7 +357,7 @@ class TestZip:
             destination.write_bytes(data)
             return type("D", (), {"path": destination, "sha256": hashlib.sha256(data).hexdigest(), "size": len(data)})()
 
-        monkeypatch.setattr(content, "download", fake_download)
+        monkeypatch.setattr(content.sources, "download", fake_download)
         cs = content.ContentStore(ServiceContext.from_env().home, Lockfile(lock_version=1, tools={}, content={"sh": pack}),
                                   64, 60, None)  # fmt: skip
         outcome, record = cs.install("sh")

@@ -18,6 +18,7 @@ import shutil
 import subprocess
 from typing import Any
 
+from src.posture import segments
 from src.posture.config.loader import load_posture_config
 from src.posture.findings.store import ACTIVE_STATES, Filters, FindingsStore
 from src.posture.ledger import append_entry
@@ -94,6 +95,11 @@ def discover(ctx: ServiceContext, actor: str) -> dict[str, Any]:
     if not config.network.discovery_cidrs:
         raise PostureError("no network.discovery_cidrs in posture.yaml: nothing to sweep")
     nets = _networks(scope, config.network.discovery_cidrs)
+    for name, behind in segments.jump_networks(config.segments):
+        hit = next((n for n in nets if n.version == behind.version and n.overlaps(behind)), None)  # type: ignore[arg-type]
+        if hit is not None:
+            raise PostureError(f"discovery network {hit} overlaps segment {name} ({behind}), reached only through a "
+                               "jump host: a sweep from here cannot see it, and would retire its gaps wrongly")  # fmt: skip
     run_id = _new_run_id(ctx)
     detail = {
         "networks": [str(n) for n in nets],

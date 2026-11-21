@@ -24,6 +24,7 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import re
 from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Any
@@ -32,17 +33,19 @@ from src.posture import scanning
 from src.posture.config.loader import load_posture_config
 from src.posture.inventory.models import Host
 from src.posture.ledger import append_entry
-from src.posture.remediation import plans
+from src.posture.remediation import plans, windows_apply
 from src.posture.remediation.planner import require_policy
 from src.posture.remediation.policy import frozen, in_window
 from src.posture.service import PostureError, ServiceContext, _recorded_run, _sha256, read_limited
 
 PLAYBOOK = "remediate_apply.yml"
 CONFIG_PLAYBOOK = "remediate_config_apply.yml"
+WINDOWS_PLAYBOOK = "remediate_windows_apply.yml"  # a `windows` plan (src/posture/remediation/windows_plan.py)
+ONBOARD_PLAYBOOK = "onboard_apply.yml"  # an `onboard` plan (src/posture/onboarding.py), as the onboard identity
 APPLY_TIMEOUT = 540  # per task (an install), under the run's idle timeout
 STRICT_CRITICALITY = ("high", "critical")  # these need health checks
 PRE_CHECKS = ("same_pkg_mgr", "health_pre_tcp", "health_pre_systemd", "health_pre_http", "refresh", "preflight",
-              "script_matches",
+              "script_matches", "snapshot",
               "preflight_dnf", "preflight_matches")  # fmt: skip
 STARTED, OUTCOME, RUNNING_LOCK = "apply-started.json", "apply.json", "apply.lock"
 
@@ -83,6 +86,11 @@ def _reasons(ctx: ServiceContext, plan_id: str, plan: dict[str, Any], policy: An
     reasons = []
     if state["state"] != "approved":
         reasons.append(f"plan is {state['state']}" + (f" ({state['problem']})" if state["problem"] else ""))
+    elif getattr(policy, "approval_backend", "local") == "itsm_webhook":  # does the ticket still say so?
+        from src.posture.remediation import itsm
+
+        if problem := itsm.recheck(ctx, plan_id, "posture"):
+            reasons.append(problem)
     if not in_window(ctx.now(), policy.windows):
         reasons.append("outside every remediation.windows maintenance window")
     if reason := frozen(ctx.now(), policy.freeze_periods):
@@ -104,15 +112,29 @@ def _gate(ctx: ServiceContext, plan_id: str, config: Any) -> tuple[dict[str, Any
     return plan, digest
 
 
-def _host_problem(entry: dict[str, Any], host: Host | None) -> str | None:
+def _host_problem(
+    entry: dict[str, Any], host: Host | None, kind: str = "packages", snapshots: Any = None
+) -> str | None:
     if host is None:
         return "no longer in scope or not runnable (scope, IR hold, identity): re-plan"
     if host.host_id != entry["host_id"] or host.connect_target != entry["connect_target"]:
         return "is not the host the plan was made for (host id or address changed): re-plan"
-    if not (host.patch_user and host.patch_key):
+    if kind == "onboard":  # the organisation's admin account prepares the host; no service is changed
+        return None if host.onboard_user and host.onboard_key else "has no onboard identity any more"
+    if kind == "windows":
+        if not host.has_windows_patch_identity:
+            return "has no Windows patch identity any more"
+    elif not (host.patch_user and host.patch_key):
         return "has no patch identity any more"
     if host.health_problem:
         return host.health_problem
+    if (
+        snapshots is not None
+        and kind not in ("config", "rollback", "windows")  # LVM snapshots are Linux; a rollback takes none
+        and host.criticality in snapshots.for_criticality
+        and not snapshots.lvm
+    ):
+        return f"criticality {host.criticality} needs a snapshot before patching (remediation.snapshots.lvm)"
     if host.criticality in STRICT_CRITICALITY and not host.health_checks:
         return f"criticality {host.criticality} needs posture_health_checks"
     return None
@@ -121,10 +143,12 @@ def _host_problem(entry: dict[str, Any], host: Host | None) -> str | None:
 def _current(ctx: ServiceContext, plan: dict[str, Any], names: list[str]) -> tuple[Any, dict[str, Host], list[str]]:
     """(selection, {name: host as the inventory has it now}, problems) for these plan hosts."""
     selection = scanning._select(ctx, plan["selector"], frozenset())
-    runnable, _ = scanning.scan_plan(ctx, selection, frozenset())
-    by_name = {h.name: h for h in runnable}
+    windows = plan.get("kind") == "windows"
+    runnable, _ = scanning.scan_plan(ctx, selection, frozenset(), windows=windows)
+    by_name = {h.name: h for h in runnable if h.is_windows == windows}  # a plan's own kind of host only
     entries = {e["name"]: e for e in plan["hosts"]}
-    problems = [f"{n} {p}" for n in names if (p := _host_problem(entries[n], by_name.get(n)))]
+    snapshots = load_posture_config(ctx.home).config.remediation.snapshots
+    problems = [f"{n} {p}" for n in names if (p := _host_problem(entries[n], by_name.get(n), plan["kind"], snapshots))]
     return selection, by_name, problems
 
 
@@ -163,6 +187,9 @@ def _not_installed(base: dict[str, Any], outputs: dict[str, Any], run_status: st
     stopped = [name for name in PRE_CHECKS if (outputs.get(name) or {}).get("failed")]
     if stopped:
         why = f"stopped before the install by: {', '.join(stopped)} (package metadata may have been refreshed)"
+        if "snapshot" in stopped:
+            text = str(outputs["snapshot"].get("stderr") or outputs["snapshot"].get("msg") or "")
+            why += ": " + " ".join("".join(c for c in text if c.isprintable() or c.isspace()).split())[:200]
         return {**base, "status": "untouched", "reasons": [why]}
     why = f"the run ended ({run_status}) before posture saw the install result: the host may have changed"
     return {**base, "status": "unknown", "reasons": [why]}
@@ -184,9 +211,32 @@ def _host_result(entry: dict[str, Any], outputs: dict[str, Any], run_status: str
     )
     why += [f"host reports not at the planned version: {', '.join(missing[:8])}"] if missing else []
     why += [f"run: {run_status}"] if run_status != "ok" and not why else []
+    snapshot = _snapshot_taken(outputs)
     if why:
-        return {**base, "status": "failed", "reasons": why}
-    return {**base, "status": "applied", "reasons": [], "installed": len(expected)}
+        return {**base, "status": "failed", "reasons": why, **snapshot}
+    return {**base, "status": "applied", "reasons": [], "installed": len(expected), **snapshot}
+
+
+def _snapshot_taken(outputs: dict[str, Any]) -> dict[str, str]:
+    """`snapshot`: the LVM snapshot taken before the install (vg/lv), to restore or remove."""
+    line = next((x for x in str((outputs.get("snapshot") or {}).get("stdout") or "").splitlines()
+                 if x.startswith("posture-snapshot ")), "")  # fmt: skip
+    match = re.fullmatch(
+        r"posture-snapshot (?P<lv>[A-Za-z0-9+_.-]{1,128}/[A-Za-z0-9+_.-]{1,128}) of (?P<of>\S{1,260})", line
+    )
+    return {"snapshot": match["lv"], "snapshot_of": match["of"]} if match else {}
+
+
+def _onboard_result(entry: dict[str, Any], outputs: dict[str, Any], run_status: str) -> dict[str, Any]:
+    """An onboard plan's host: applied when the approved script ran to its end (exit 0)."""
+    base = {"host": entry["name"], "reboot": "no"}
+    ran = outputs.get("onboard")
+    if ran is None:
+        return _not_installed(base, outputs, run_status)
+    if ran.get("rc") != 0 or ran.get("failed") or "posture: onboarded" not in str(ran.get("stdout") or ""):
+        why = " ".join(str(ran.get("stderr") or ran.get("msg") or "").split())[:300]
+        return {**base, "status": "failed", "reasons": [f"the script exited {ran.get('rc')}: {why}"]}
+    return {**base, "status": "applied", "reasons": [], "changes": entry.get("changes", [])}
 
 
 def _config_result(entry: dict[str, Any], outputs: dict[str, Any], run_status: str) -> dict[str, Any]:
@@ -208,10 +258,25 @@ def _config_result(entry: dict[str, Any], outputs: dict[str, Any], run_status: s
     return {**base, "status": "applied", "reasons": [], "installed": len(entry.get("rules", []))}
 
 
-def _batch_run(entries: list[dict[str, Any]], hosts: dict[str, Host], kind: str) -> tuple[str, dict, dict]:
+def _batch_run(
+    entries: list[dict[str, Any]],
+    hosts: dict[str, Host],
+    kind: str,
+    plan_id: str = "",
+    snapshots: Any = None,
+    ctx: Any = None,
+    plan: dict[str, Any] | None = None,
+) -> tuple[str, dict, dict]:
     """(playbook, extravars, input files) for one batch of a plan of this kind."""
+    if kind == "windows":
+        from src.posture.remediation import windows_apply
+
+        return windows_apply.batch(ctx, plan or {}, entries)
+    if kind == "onboard":
+        extravars = {"posture_onboarding_script_sha256": {e["name"]: e["script_sha256"] for e in entries}}
+        return ONBOARD_PLAYBOOK, extravars, {f"{e['name']}.sh": e["script"].encode() for e in entries}
     if kind != "config":
-        return PLAYBOOK, _batch_extravars(entries, hosts, kind == "rollback"), {}
+        return PLAYBOOK, _batch_extravars(entries, hosts, kind == "rollback", plan_id, snapshots), {}
     extravars = {
         "posture_remediate_script_sha256": {e["name"]: e["script_sha256"] for e in entries},
         "posture_remediate_health": {e["name"]: [list(c) for c in hosts[e["name"]].health_checks] for e in entries},
@@ -220,8 +285,21 @@ def _batch_run(entries: list[dict[str, Any]], hosts: dict[str, Host], kind: str)
     return CONFIG_PLAYBOOK, extravars, {f"{e['name']}.sh": e["script"].encode() for e in entries}
 
 
-def _batch_extravars(entries: list[dict[str, Any]], hosts: dict[str, Host], downgrade: bool = False) -> dict[str, Any]:
+def _snapshots(
+    entries: list[dict[str, Any]], hosts: dict[str, Host], plan_id: str, policy: Any
+) -> dict[str, dict[str, str]]:
+    """The hosts that get an LVM snapshot before any package changes, and its name and size."""
+    if policy is None or not policy.lvm:
+        return {}
+    name = "posture-" + re.sub(r"[^0-9a-z]", "", plan_id.lower().removeprefix("plan-"))[:40]  # the plan's run id
+    return {e["name"]: {"name": name, "size": policy.size, "mount": policy.mount}
+            for e in entries if hosts[e["name"]].criticality in policy.for_criticality}  # fmt: skip
+
+
+def _batch_extravars(entries: list[dict[str, Any]], hosts: dict[str, Host], downgrade: bool = False,
+                     plan_id: str = "", snapshots: Any = None) -> dict[str, Any]:  # fmt: skip
     return {
+        "posture_remediate_snapshot": _snapshots(entries, hosts, plan_id, snapshots) if not downgrade else {},
         "posture_remediate_downgrade": downgrade,  # only a rollback plan (its kind is in the approved hash)
         "posture_remediate_apply": {e["name"]: e["apply"] for e in entries},
         "posture_remediate_names": {e["name"]: sorted({k.split(":")[0] for k in _expected(e)}) for e in entries},
@@ -256,11 +334,16 @@ def _batches(ctx: ServiceContext, plan: dict[str, Any], hosts: tuple[Host, ...],
         else:
             selection, current = state["selection"], state["hosts"]
         batch = tuple(current[n] for n in batch_names)
-        playbook, extravars, inputs = _batch_run([entries[n] for n in batch_names], current, plan["kind"])
+        playbook, extravars, inputs = _batch_run([entries[n] for n in batch_names], current, plan["kind"], plan["plan_id"],
+                                                 policy.snapshots, ctx, plan)  # fmt: skip
+        identity = {"onboard": "onboard", "windows": "winpatch"}.get(plan["kind"], "patch")
+        timeouts = windows_apply.RUN_TIMEOUTS if plan["kind"] == "windows" else None
         outcome, warning = _recorded_run(
-            ctx, selection, playbook, batch, actor, extravars, identity="patch", inputs=inputs
+            ctx, selection, playbook, batch, actor, extravars, identity=identity, inputs=inputs, timeouts=timeouts
         )
-        judge = _config_result if plan["kind"] == "config" else _host_result
+        judge = {"config": _config_result, "onboard": _onboard_result, "windows": windows_apply.result}.get(
+            plan["kind"], _host_result
+        )
         state["runs"].append({"run_id": outcome.run_id, "hosts": batch_names, "warning": warning})
         statuses = {r.host: r.status for r in outcome.hosts}
         for name in batch_names:
@@ -274,8 +357,8 @@ def _batches(ctx: ServiceContext, plan: dict[str, Any], hosts: tuple[Host, ...],
 def apply_plan(ctx: ServiceContext, plan_id: str, actor: str) -> dict[str, Any]:
     config = load_posture_config(ctx.home).config
     require_policy(config)
-    plans.load(ctx.home, plan_id)  # validates the id before any path under it is used
-    if config.remediation.rings:
+    document, _ = plans.load(ctx.home, plan_id)  # validates the id before any path under it is used
+    if config.remediation.rings and document.get("kind") != "onboard":  # onboarding changes no service: no rings
         from src.posture.remediation.rings import apply_next_ring
 
         return apply_next_ring(ctx, plan_id, actor, config)

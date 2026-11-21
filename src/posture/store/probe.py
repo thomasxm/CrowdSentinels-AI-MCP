@@ -18,6 +18,7 @@ from src.posture.store.assets import (
     desired_fields,
     field_paths,
     findings_pattern,
+    findings_stream,
     installed_version,
 )
 from src.posture.store.client import EsClient, path
@@ -56,9 +57,11 @@ def check_cluster(client: EsClient) -> str:
     return f"{number} ({uuid})"
 
 
-def asset_states(config: ElasticsearchStoreConfig, client: EsClient, *, roles: bool) -> tuple[AssetState, ...]:
+def asset_states(
+    config: ElasticsearchStoreConfig, client: EsClient, *, roles: bool, tenant: str
+) -> tuple[AssetState, ...]:
     states = []
-    for asset in desired_assets(config):
+    for asset in desired_assets(config, tenant):
         if asset.kind == "role" and not roles:
             continue
         reply = client.request("GET", path(*asset.api_path))
@@ -71,13 +74,14 @@ def asset_states(config: ElasticsearchStoreConfig, client: EsClient, *, roles: b
     return tuple(states)
 
 
-def writer_privileges(config: ElasticsearchStoreConfig, client: EsClient) -> list[str]:
-    """Index privileges the key lacks on `<prefix>-*` (empty: it can write findings)."""
-    body = {"index": [{"names": [findings_pattern(config)], "privileges": list(WRITER_INDEX)}]}
+def writer_privileges(config: ElasticsearchStoreConfig, client: EsClient, tenant: str) -> list[str]:
+    """Index privileges the key lacks on this tenant's findings stream (empty: it can write them)."""
+    stream = findings_stream(config, tenant)
+    body = {"index": [{"names": [stream], "privileges": list(WRITER_INDEX)}]}
     reply = client.request("POST", "/_security/user/_has_privileges", body)
     if not reply.ok:
         raise StoreError(f"cannot check the writer key's privileges: {reply.reason()}")
-    granted = reply.body.get("index", {}).get(findings_pattern(config), {}) if isinstance(reply.body, dict) else {}
+    granted = reply.body.get("index", {}).get(stream, {}) if isinstance(reply.body, dict) else {}
     return [privilege for privilege in WRITER_INDEX if granted.get(privilege) is not True]
 
 

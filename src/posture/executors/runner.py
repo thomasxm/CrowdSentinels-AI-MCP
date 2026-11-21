@@ -26,12 +26,15 @@ from typing import Any
 from src.posture.ee import COLLECTIONS_IN_IMAGE, SSH_IN_IMAGE, inventory_mounts, mount_path, run_mounts
 from src.posture.executors.settings import enforced_extravars, run_envvars
 from src.posture.home import PostureHome, ensure_private_dir
+from src.posture.segments import COMMON_ARGS_TEMPLATE, JUMP_ARGS_VAR
 from src.posture.tooling import ansible_tool
 from src.posture.toolstore.galaxy import ansible_env
 
 PLAYBOOK_DIR = Path(__file__).resolve().parent.parent / "ansible" / "playbooks"
 PIN_TASKS = "scope_pin.yml"
-TASK_FILES = frozenset({PIN_TASKS, "patch_identity.yml", "audit_identity.yml"})  # imported by plays, never run alone
+TASK_FILES = frozenset(
+    {PIN_TASKS, "patch_identity.yml", "audit_identity.yml", "onboard_identity.yml", "winpatch_identity.yml"}
+)  # imported by plays, never run alone
 BUILTIN_PLAYBOOKS = frozenset(p.name for p in PLAYBOOK_DIR.glob("*.yml")) - TASK_FILES
 RUN_ID = re.compile(r"[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}")
 MAX_DETAIL_CHARS = 300  # enough to explain a failure; full output stays in the run artefacts
@@ -52,7 +55,9 @@ class RunRequest:
     identity: str = "scan"  # "patch" only for remediate_*, "audit" only for audit_* playbooks: _identity_extravars
     # files a play copies verbatim (`copy: src: {{ posture_run_dir }}/inputs/<name>`): content that must
     # never pass through extra vars, where Ansible would template it on the controller
-    inputs: Mapping[str, bytes] = field(default_factory=dict)
+    inputs: Mapping[str, bytes | Path] = field(default_factory=dict)  # a Path: a large file, copied
+    # host -> ssh common args reaching it through its segment's jump host (src/posture/segments.py)
+    jumps: Mapping[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -156,7 +161,10 @@ def _collected_outputs(runner: Any, hosts: tuple[str, ...]) -> dict[str, dict[st
         data = event.get("event_data") or {}
         task, host = str(data.get("task") or ""), str(data.get("host") or "")
         if task.startswith(OUTPUT_PREFIX) and host in hosts and isinstance(data.get("res"), dict):
-            outputs.setdefault(host, {})[task[len(OUTPUT_PREFIX) :]] = _output(data["res"])
+            found = _output(data["res"])
+            if event.get("event") == "runner_on_failed":  # ansible-core 2.19 leaves `failed` out of the result
+                found = {**found, "failed": True}
+            outputs.setdefault(host, {})[task[len(OUTPUT_PREFIX) :]] = found
     return outputs
 
 
@@ -208,19 +216,30 @@ def _validate(request: RunRequest) -> None:
         raise ValueError("every host needs exactly one scope pin")
     if request.identity not in IDENTITIES:
         raise ValueError(f"unknown identity {request.identity!r}")
+    if not set(request.jumps) <= set(request.hosts):
+        raise ValueError("a jump route names a host the run does not include")
+    if any(not str(args).startswith("-o 'ProxyCommand=") for args in request.jumps.values()):
+        raise ValueError("a jump route may only set ProxyCommand")
     if any(not INPUT_NAME.fullmatch(name) for name in request.inputs):
         raise ValueError("input file names: letters, digits, `._-`, no path")
-    if (request.identity == "patch") != request.playbook.startswith(PATCH_PLAYBOOK_PREFIX):
+    windows_patch = request.playbook.startswith(WINPATCH_PLAYBOOK_PREFIX)
+    if (request.identity == "winpatch") != windows_patch:
+        raise ValueError("the Windows patch identity runs remediate_windows_* playbooks only, and only it runs them")
+    if (request.identity == "patch") != (request.playbook.startswith(PATCH_PLAYBOOK_PREFIX) and not windows_patch):
         raise ValueError("the patch identity runs remediate_* playbooks only, and only it runs them")
     if (request.identity == "audit") != request.playbook.startswith(AUDIT_PLAYBOOK_PREFIX):
         raise ValueError("the audit identity runs audit_* playbooks only, and only it runs them")
+    if (request.identity == "onboard") != request.playbook.startswith(ONBOARD_PLAYBOOK_PREFIX):
+        raise ValueError("the onboard identity runs onboard_* playbooks only, and only it runs them")
 
 
-IDENTITIES = ("scan", "patch", "audit")
+IDENTITIES = ("scan", "patch", "audit", "onboard", "winpatch")
+WINPATCH_PLAYBOOK_PREFIX = "remediate_windows_"
 AUDIT_PLAYBOOK_PREFIX = "audit_"
+ONBOARD_PLAYBOOK_PREFIX = "onboard_"
 INPUT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 PATCH_PLAYBOOK_PREFIX = "remediate_"
-INPUT_PREFIXES = ("posture_collect", "posture_remediate")  # playbook inputs a request may pass
+INPUT_PREFIXES = ("posture_collect", "posture_remediate", "posture_onboarding")  # playbook inputs a request may pass
 
 
 def _identity_extravars(identity: str) -> dict[str, Any]:
@@ -239,6 +258,27 @@ def _identity_extravars(identity: str) -> dict[str, Any]:
             "ansible_psrp_negotiate_delegate": False,
             "ansible_psrp_configuration_name": "Microsoft.PowerShell",
             "ansible_psrp_cert_validation": "validate",
+        }
+    if identity == "winpatch":  # Windows over PSRP as the host's posture_patch_user (winpatch_identity.yml checks it)
+        return {
+            "ansible_user": "{{ posture_patch_user }}",
+            "ansible_password": "{{ lookup('ansible.builtin.file', posture_patch_password_file) }}",
+            "ansible_become": False,
+            # as the audit identity: the credential stays with posture (no delegation), the default
+            # endpoint, the certificate checked
+            "ansible_psrp_negotiate_delegate": False,
+            "ansible_psrp_configuration_name": "Microsoft.PowerShell",
+            "ansible_psrp_cert_validation": "validate",
+        }
+    if identity == "onboard":  # the organisation's own admin account, used only to prepare a host (onboarding)
+        return {
+            "ansible_user": "{{ posture_onboard_user }}",
+            "ansible_ssh_private_key_file": "{{ posture_onboard_private_key_file }}",
+            "ansible_become": True,
+            "ansible_become_method": "sudo",
+            "ansible_become_user": "root",
+            "ansible_become_password": "",
+            "ansible_become_flags": "-n",
         }
     return {
         "ansible_user": "{{ posture_patch_user }}",
@@ -313,7 +353,11 @@ def run_playbook(request: RunRequest, home: PostureHome, ee: EeRun | None = None
         for name, content in request.inputs.items():
             fd = os.open(inputs / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
             with os.fdopen(fd, "wb") as handle:
-                handle.write(content)
+                if isinstance(content, Path):  # copied, never linked (removed after the run): what the play sends
+                    with open(os.open(content, os.O_RDONLY | os.O_NOFOLLOW), "rb") as source:  # noqa: PTH123
+                        shutil.copyfileobj(source, handle, 1 << 20)
+                else:
+                    handle.write(content)
     managed_cfg = home.ansible_config if home.ansible_config.is_file() else None
     optional: dict[str, Any] = {"forks": request.forks} if request.forks else {}
     budget = collect_budget(request)
@@ -330,6 +374,9 @@ def run_playbook(request: RunRequest, home: PostureHome, ee: EeRun | None = None
             runner = _invoke(ansible_runner, request, home, data_dir, managed_cfg, optional, ee)
     finally:
         _scrub_artifacts(data_dir)
+        for name, content in request.inputs.items():  # a large file's copy is not kept with the run
+            if isinstance(content, Path):
+                (data_dir / "inputs" / name).unlink(missing_ok=True)
     if not isinstance(runner, ansible_runner.Runner):  # streaming modes (Transmitter/Worker/...) are never used
         raise RuntimeError(f"unexpected ansible-runner result type {type(runner).__name__}")
     stats = runner.stats or {}
@@ -403,6 +450,8 @@ def _invoke(
         "posture_pins": {k: dict(v) for k, v in request.pins.items()},
         "posture_run_dir": "/runner" if ee is not None else str(data_dir),  # where a play may fetch to
     }
+    if request.jumps:  # per host: Ansible templates connection variables in each host's context
+        extravars |= {JUMP_ARGS_VAR: dict(request.jumps), "ansible_ssh_common_args": COMMON_ARGS_TEMPLATE}
     location = {"project_dir": str(PLAYBOOK_DIR)}
     if ee is not None:
         envvars = {k: v for k, v in envvars.items() if k not in {"PATH", "ANSIBLE_COLLECTIONS_PATHS"}}

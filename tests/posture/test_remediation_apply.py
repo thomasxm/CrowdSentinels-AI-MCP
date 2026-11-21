@@ -122,14 +122,14 @@ def approved(configured_home, monkeypatch):
     plans.approve(ctx.home, plan["plan_id"], digest, "bob", NOW, load_posture_config(ctx.home).config.remediation)
     hosts = {"h1": _host("h1"), "h2": _host("h2")}
     monkeypatch.setattr(scanning, "_select", lambda c, s, a: "selection")
-    monkeypatch.setattr(scanning, "scan_plan", lambda c, sel, a: (tuple(hosts.values()), []))
+    monkeypatch.setattr(scanning, "scan_plan", lambda c, sel, a, windows=False: (tuple(hosts.values()), []))
     monkeypatch.setattr(applying, "_sha256", lambda content: "cd" * 32)
     monkeypatch.setattr(applying, "read_limited", lambda path: b"scope")
     good = {"h1": GOOD_APT, "h2": {"install_dnf": _out(), "health_pre_tcp": _out(), "health_post_tcp": _out(),
             "installed": _out("openssl:x86_64 1:3.5.8-2.el9_8\nkernel-core:x86_64 0:5.14.0-570.el9\n")}}  # fmt: skip
     outputs, runs = dict(good), []
 
-    def fake_run(context, selection, playbook, batch, actor, extravars, identity, inputs=None):
+    def fake_run(context, selection, playbook, batch, actor, extravars, identity, inputs=None, timeouts=None):
         runs.append(
             {"playbook": playbook, "hosts": [h.name for h in batch], "extravars": extravars, "identity": identity}
         )

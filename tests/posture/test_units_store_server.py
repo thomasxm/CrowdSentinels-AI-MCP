@@ -63,7 +63,8 @@ class TestAssets:
     def test_api_path_per_kind_ends_with_the_asset_name(self):
         from src.posture.store.assets import Asset, desired_assets
 
-        paths = {(a.kind, a.name): a.api_path for a in desired_assets(ElasticsearchStoreConfig())}
+        paths = {(a.kind, a.name): a.api_path for a in desired_assets(ElasticsearchStoreConfig(), "default")
+                 if "activity" not in a.name}  # fmt: skip
         assert paths == {
             ("ilm_policy", f"{PREFIX}-findings"): ("_ilm", "policy", f"{PREFIX}-findings"),
             ("component_template", f"{PREFIX}-findings@mappings"): (
@@ -77,11 +78,17 @@ class TestAssets:
         with pytest.raises(KeyError):
             _ = Asset("pipeline", "p", {}).api_path  # an unknown kind has no endpoint
 
-    def test_mapping_propagation_without_write_indices_only_puts_the_mapping(self):
+    def test_mapping_propagation_with_no_write_index_sends_nothing(self):
+        from src.posture.store.assets import mapping_propagation
+
+        # new indices take the template; Elasticsearch 8.17 fails a write_index_only update that matches nothing
+        assert mapping_propagation(ElasticsearchStoreConfig(), []) == []
+
+    def test_mapping_propagation_puts_the_mapping_then_reindexes(self):
         from src.posture.store.assets import desired_fields, field_paths, mapping_propagation
 
-        requests = mapping_propagation(ElasticsearchStoreConfig(), [])
-        assert len(requests) == 1
+        requests = mapping_propagation(ElasticsearchStoreConfig(), [".ds-x-000001"])
+        assert len(requests) == 2 and requests[1][0] == "POST" and "_update_by_query" in requests[1][1]
         method, path, body = requests[0]
         assert method == "PUT"
         assert path == f"/{PREFIX}-findings-*/_mapping?write_index_only=true&allow_no_indices=true"
@@ -110,7 +117,7 @@ class TestAssets:
     def test_installed_version_reads_each_kinds_get_reply(self):
         from src.posture.store.assets import desired_assets, installed_version
 
-        for asset in desired_assets(ElasticsearchStoreConfig()):
+        for asset in desired_assets(ElasticsearchStoreConfig(), "default"):
             assert installed_version(asset.kind, asset.name, _as_installed(asset)) == asset.version
             assert asset.version.startswith("1."), "ASSETS_VERSION.<digest>"
 
@@ -321,12 +328,15 @@ class TestAssetStates:
         from src.posture.store.probe import asset_states
 
         client = StubClient()
-        states = asset_states(ElasticsearchStoreConfig(), client, roles=False)
-        assert [s.asset.kind for s in states] == ["ilm_policy", "component_template", "index_template"]
+        states = asset_states(ElasticsearchStoreConfig(), client, roles=False, tenant="default")
+        assert [s.asset.kind for s in states] == ["ilm_policy", "component_template", "index_template"] * 2
         assert client.calls == [
             ("GET", f"/_ilm/policy/{PREFIX}-findings"),
             ("GET", f"/_component_template/{PREFIX}-findings%40mappings"),
             ("GET", f"/_index_template/{PREFIX}-findings"),
+            ("GET", f"/_ilm/policy/{PREFIX}-activity"),
+            ("GET", f"/_component_template/{PREFIX}-activity%40mappings"),
+            ("GET", f"/_index_template/{PREFIX}-activity"),
         ]
         assert all(s.installed is None and not s.current for s in states), "404: absent"
 
@@ -336,7 +346,7 @@ class TestAssetStates:
         from src.posture.store.probe import asset_states
 
         config = ElasticsearchStoreConfig()
-        policy, component, template, writer, reader = desired_assets(config)
+        policy, component, template, writer, reader = desired_assets(config, "default")[:5]
         stale_role = {writer.name: {**writer.body, "metadata": {"version": "0.old"}}}
         client = StubClient(
             {
@@ -345,8 +355,9 @@ class TestAssetStates:
                 ("GET", path(*writer.api_path)): stale_role,
             }
         )
-        states = asset_states(config, client, roles=True)
-        assert len(states) == 5 and len(client.calls) == 5, "both roles read with roles=True"
+        every = asset_states(config, client, roles=True, tenant="default")
+        assert len(every) == 8 and len(client.calls) == 8, "both roles read with roles=True"
+        states = [s for s in every if "activity" not in s.asset.name]  # the findings family's
         found = {(s.asset.kind, s.asset.name): (s.installed, s.current) for s in states}
         assert found == {
             ("ilm_policy", policy.name): (policy.version, True),
@@ -362,7 +373,7 @@ class TestAssetStates:
         error = _response(403, {"error": {"type": "security_exception", "reason": "action [cluster:monitor] is unauthorized"}})  # fmt: skip
         client = StubClient({("GET", f"/_ilm/policy/{PREFIX}-findings"): error})
         with pytest.raises(StoreError, match=rf"cannot read ilm_policy {PREFIX}-findings: security_exception"):
-            asset_states(ElasticsearchStoreConfig(), client, roles=False)
+            asset_states(ElasticsearchStoreConfig(), client, roles=False, tenant="default")
 
 
 def _streams(*indices: str) -> dict[str, Any]:
@@ -373,7 +384,7 @@ class TestMappingGaps:
     def _full_properties(self) -> dict[str, Any]:
         from src.posture.store.assets import mapping_propagation
 
-        return mapping_propagation(ElasticsearchStoreConfig(), [])[0][2]["properties"]
+        return mapping_propagation(ElasticsearchStoreConfig(), [".ds-x-000001"])[0][2]["properties"]
 
     def test_no_findings_streams_means_no_gaps(self):
         from src.posture.store.probe import mapping_gaps
@@ -471,7 +482,8 @@ class TestPublicFromPrivate:
         assert derived.startswith(b"-----BEGIN PUBLIC KEY-----") and b"PRIVATE" not in derived
 
     @pytest.mark.parametrize(
-        "junk", [b"", b"not a key", b"-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n"]  # gitleaks:allow
+        "junk",
+        [b"", b"not a key", b"-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n"],  # gitleaks:allow
     )
     def test_anything_else_is_refused(self, junk):
         from src.posture.auth import public_from_private
@@ -738,6 +750,10 @@ class TestRegisterTools:
             "posture_ad_guidance",
             "posture_inventory_resolve",
             "posture_findings_query",
+            "posture_scanners",
+            "posture_host_summary",
+            "posture_exposure",
+            "posture_vuln_lookup",
         }
         assert all(t.annotations.readOnlyHint and not t.annotations.destructiveHint for t in tools.values())
         assert tools["posture_inventory_resolve"].annotations.openWorldHint is True, "inventory sources may be remote"
@@ -760,8 +776,14 @@ class TestRegisterTools:
             "posture_run_cancel",
             "posture_runs",
             "posture_leads_export",
+            "posture_export",
+            "posture_handoff_import",
+            "posture_handoffs",
+            "posture_handoff_report",
+            "posture_kibana_objects",
         }
-        assert {n for n, t in tools.items() if t.annotations.readOnlyHint} == {"posture_run_status", "posture_runs"}
+        assert {n for n, t in tools.items() if t.annotations.readOnlyHint} == {
+            "posture_run_status", "posture_runs", "posture_handoffs"}  # fmt: skip
         assert not any(t.annotations.destructiveHint for t in tools.values()), "scans never change a host"
         async with Client(mcp) as client:
             with pytest.raises(ToolError, match="confirm_all"):
@@ -786,6 +808,14 @@ class TestRegisterTools:
             "posture_sbom_rematch",
             "posture_network_discover",
             "posture_findings_sync",
+            "posture_bundle_build",
+            "posture_bundle_verify",
+            "posture_executor_sync",
+            "posture_executor_status",
+            "posture_segments_status",
+            "posture_webhooks_status",
+            "posture_webhooks_deliver",
+            "posture_webhook_test",
             "posture_setup_check",
             "posture_approval_cancel",
             "posture_approval_requests",
@@ -882,6 +912,8 @@ class TestRegisterTools:
             "remediate_approval_request",
             "remediate_approve",
             "remediate_reject",
+            "remediate_ticket",
+            "remediate_ticket_sync",
         }
         assert {n for n, t in tools.items() if t.annotations.destructiveHint} == {"remediate_apply"}
         async with Client(mcp) as client:
@@ -932,7 +964,7 @@ class TestRegisterTools:
         _allow(ctx, ["get_vulnerability_details", "scan_vulnerable_dependencies"])
         calls: list[tuple[str, dict[str, Any]]] = []
 
-        async def fake_call(command, args, cwd, tool, arguments):
+        async def fake_call(command, args, cwd, tool, arguments, extra):
             calls.append((tool, arguments))
             return f"record for {arguments.get('vuln_id')}"
 
@@ -1013,8 +1045,8 @@ class TestAcall:
             seen.update(tool_id=tool_id, scratch=destination)
             return "/bin/true"
 
-        async def fake_call(command, args, cwd, tool, arguments):
-            seen.update(command=command, args=args, cwd=cwd, tool=tool, arguments=arguments)
+        async def fake_call(command, args, cwd, tool, arguments, extra):
+            seen.update(command=command, args=args, cwd=cwd, tool=tool, arguments=arguments, extra=extra)
             seen["scratch_existed"] = seen["scratch"].is_dir()
             return "osv record"
 
@@ -1025,6 +1057,7 @@ class TestAcall:
         assert result == {"upstream": "osv", "tool": "get_vulnerability_details", "untrusted": "osv record", "truncated": False}  # fmt: skip
         workdir = upstreams.upstream_dir(ctx, "osv")
         assert seen["tool_id"] == "osv-scanner" and seen["args"] == ("experimental-mcp",) and seen["cwd"] == workdir
+        assert seen["extra"] == {}, "the osv preset adds nothing to the minimal environment"
         assert seen["scratch"].parent == workdir and seen["scratch"].name.startswith("bin-")
         assert seen["scratch_existed"] and not seen["scratch"].exists(), "the binary copy is removed after the call"
         entry = _ledger(ctx)[-1]

@@ -90,6 +90,13 @@ def quoted(text: str) -> str:
     return "'" + text + "'"
 
 
+def _own_item(finding: dict[str, Any]) -> dict[str, Any] | None:
+    """Only findings of posture's own AD scanner: their object names come from posture's LDAP read."""
+    if not any(s.get("scanner") == "posture-ad" for s in finding["posture"].get("sources") or []):
+        return None
+    return _item(finding)
+
+
 def _item(finding: dict[str, Any]) -> dict[str, Any] | None:
     rule = (finding.get("rule") or {}).get("id")
     if rule not in GUIDANCE:
@@ -101,6 +108,7 @@ def _item(finding: dict[str, Any]) -> dict[str, Any] | None:
     return {
         "fingerprint": finding["posture"]["fingerprint"],
         "domain": domain,
+        "source": "posture",
         "rule": rule,
         "severity": finding["rule"].get("severity", "unknown"),
         "object": subject or domain,
@@ -111,8 +119,12 @@ def _item(finding: dict[str, Any]) -> dict[str, Any] | None:
 
 
 def guidance(ctx: ServiceContext, hosts: tuple[str, ...] = (), severities: tuple[str, ...] = ()) -> dict[str, Any]:
-    """Guidance for the open AD findings (of these `ad:<domain>` hosts and severities), most severe first."""
+    """Guidance for the open AD findings (of these `ad:<domain>` hosts and severities), most severe
+    first: posture's own AD checks, and reports imported from PingCastle, Locksmith and BloodHound
+    (src/posture/remediation/ad_guidance_imported.py)."""
+    from src.posture.remediation.ad_guidance_imported import item as imported
+
     result = findings_query(ctx, make_filters(hosts=hosts, layers=("active_directory",), severities=severities,
-                                              scanner="posture-ad", limit=MAX_ITEMS))  # fmt: skip
-    items = [item for item in map(_item, result["findings"]) if item]
+                                              limit=MAX_ITEMS))  # fmt: skip
+    items = [found for found in (_own_item(f) or imported(f) for f in result["findings"]) if found]
     return {"total": result["total"], "returned": len(items), "items": items, "note": NOTE}

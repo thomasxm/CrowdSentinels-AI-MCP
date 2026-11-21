@@ -17,7 +17,7 @@ service's sandbox, through `<libexec>/posture-jobs`, which runs exactly these tw
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from src.posture.generations import pins_honoured
@@ -50,7 +50,13 @@ WORKER = Job("worker", "crowdsentinel-posture-worker", ("jobs", "run-queue"), 0,
 JOB_COMMANDS = (*(" ".join(job.command) for job in JOBS), " ".join(WORKER.command))  # what posture-jobs may run
 
 
-def path_unit(queue: Path, wanted_by: str = "paths.target") -> str:
+def named_jobs(home: object) -> tuple[tuple[Job, ...], Job]:
+    """JOBS and WORKER as this home names them: a tenant's units carry its name (home.named)."""
+    rename = getattr(home, "named", lambda base: base)
+    return tuple(replace(job, name=rename(job.name)) for job in JOBS), replace(WORKER, name=rename(WORKER.name))
+
+
+def path_unit(queue: Path, wanted_by: str = "paths.target", worker: str = WORKER.name) -> str:
     return "\n".join(
         [
             f"# {MANAGED_HEADER}.",
@@ -59,7 +65,7 @@ def path_unit(queue: Path, wanted_by: str = "paths.target") -> str:
             "",
             "[Path]",
             f"DirectoryNotEmpty={unit_path(queue)}",
-            f"Unit={WORKER.name}.service",
+            f"Unit={worker}.service",
             "",
             "[Install]",
             f"WantedBy={wanted_by}",
@@ -136,7 +142,7 @@ def system_service_unit(job: Job, layout: SystemLayout) -> str:
             f"Group={layout.account}",
             f"ExecStart={unit_path(layout.jobs_entry)} {' '.join(job.command)} -o summary",
             f"ReadWritePaths={unit_path(layout.home)}",
-            *(WORKER_SANDBOX if job is WORKER else SANDBOX),
+            *(WORKER_SANDBOX if job.key == WORKER.key else SANDBOX),
             "Nice=10",
             "IOSchedulingClass=idle",
             "",
@@ -148,19 +154,20 @@ Files = dict[Path, str]
 
 
 def _wanted(
-    schedule: object, directory: Path, render: Callable[[Job], str], queue: Path | None = None
+    schedule: object, directory: Path, render: Callable[[Job], str], queue: Path | None = None, home: object = None
 ) -> tuple[Files, list[Job], list[Job]]:
     """(unit files to have, enabled jobs, disabled jobs). `queue`: the worker is wanted (HTTP
-    service) and watches this directory."""
+    service) and watches this directory. Unit names are `home`'s (a tenant's carry its name)."""
     files: Files = {}
     enabled, disabled = [], []
+    jobs, worker = named_jobs(home)
     if queue is not None:
-        enabled.append(WORKER)
-        files[directory / f"{WORKER.name}.service"] = render(WORKER)
-        files[directory / f"{WORKER.name}.path"] = path_unit(queue)
+        enabled.append(worker)
+        files[directory / f"{worker.name}.service"] = render(worker)
+        files[directory / f"{worker.name}.path"] = path_unit(queue, worker=worker.name)
     else:
-        disabled.append(WORKER)
-    for job in JOBS:
+        disabled.append(worker)
+    for job in jobs:
         value = getattr(schedule, job.key)
         if value == "off":
             disabled.append(job)
@@ -214,7 +221,7 @@ def _plan(
     for job in disabled:
         stale = [directory / f"{job.name}.{kind}" for kind in ("service", job.trigger)]
         if any(path.exists() and _ours(path, owner) for path in stale):
-            reason = "schedule is off" if job is not WORKER else "not the HTTP service"
+            reason = "schedule is off" if job.key != WORKER.key else "not the HTTP service"
             changes.append(Change("remove_job", f"{job.name}.{job.trigger}", f"{reason}: stop, disable and delete"))
     return changes
 
@@ -238,8 +245,9 @@ def _apply(systemd: Systemd, changes: tuple[Change, ...], files: Files, director
             systemd.must("restart", change.target)  # an active timer keeps its old next run until restarted
 
 
-def _remove_all(systemd: Systemd, directory: Path, owner: int | None) -> list[Change]:
-    found = [directory / f"{job.name}.{kind}" for job in (*JOBS, WORKER) for kind in ("service", job.trigger)]
+def _remove_all(systemd: Systemd, directory: Path, owner: int | None, home: object = None) -> list[Change]:
+    jobs, worker = named_jobs(home)
+    found = [directory / f"{job.name}.{kind}" for job in (*jobs, worker) for kind in ("service", job.trigger)]
     return [
         Change("remove_unit", str(path), "stop, disable and delete")
         for path in found
@@ -281,7 +289,8 @@ class TimersStep(Step):
     def _wanted(self, ctx: SetupContext) -> tuple[Files, list[Job], list[Job]]:
         config = planned_config(ctx)
         queue = ctx.home.state_dir / "jobs" / "queued" if config.service.transport == "streamable-http" else None
-        return _wanted(config.schedule, user_unit_dir(ctx), lambda job: user_service_unit(job, ctx.home.root), queue)
+        return _wanted(config.schedule, user_unit_dir(ctx), lambda job: user_service_unit(job, ctx.home.root), queue,
+                       ctx.home)  # fmt: skip
 
     def plan(self, ctx: SetupContext) -> tuple[Change, ...]:
         check_calendars(ctx, planned_config(ctx).schedule)
@@ -300,7 +309,7 @@ class RemoveTimersStep(Step):
     id = "remove_timers"
 
     def plan(self, ctx: SetupContext) -> tuple[Change, ...]:
-        return tuple(_remove_all(Systemd(ctx, user=True), user_unit_dir(ctx), None))
+        return tuple(_remove_all(Systemd(ctx, user=True), user_unit_dir(ctx), None, ctx.home))
 
     def apply(self, ctx: SetupContext, changes: tuple[Change, ...]) -> None:
         systemd = Systemd(ctx, user=True)
@@ -319,7 +328,7 @@ class SystemTimersStep(Step):
         layout = ctx.settings.layout
         queue = layout.home / "state" / "jobs" / "queued" if system_transport(ctx) == "streamable-http" else None
         render = lambda job: system_service_unit(job, layout)  # noqa: E731
-        return _wanted(system_schedule(ctx), layout.systemd_dir, render, queue)
+        return _wanted(system_schedule(ctx), layout.systemd_dir, render, queue, ctx.home)
 
     def skip_reason(self, ctx: SetupContext) -> str | None:
         return None if Systemd(ctx, user=False).reachable() else "systemd is not running here: no timers"
@@ -349,7 +358,7 @@ class RemoveSystemTimersStep(Step):
 
     def plan(self, ctx: SetupContext) -> tuple[Change, ...]:
         layout = ctx.settings.layout
-        return tuple(_remove_all(Systemd(ctx, user=False), layout.systemd_dir, layout.root_uid))
+        return tuple(_remove_all(Systemd(ctx, user=False), layout.systemd_dir, layout.root_uid, ctx.home))
 
     def apply(self, ctx: SetupContext, changes: tuple[Change, ...]) -> None:
         _apply_removal(Systemd(ctx, user=False), changes)

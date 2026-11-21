@@ -18,6 +18,7 @@ Every query uses bound parameters; column names are fixed in code.
 from __future__ import annotations
 
 import errno
+import heapq
 import json
 import os
 import sqlite3
@@ -30,8 +31,11 @@ from pathlib import Path
 from typing import Any
 
 from src.posture.errors import FindingsError
+from src.posture.findings.exceptions_store import MIGRATION_2, MIGRATION_3, materialise, replace_rules
+from src.posture.findings.exceptions_store import counts as exception_counts
 from src.posture.findings.models import (
     ACTIVE_STATES,
+    EXCEPTED_STATES,
     SEVERITY_RANK,
     Batch,
     Observation,
@@ -39,7 +43,7 @@ from src.posture.findings.models import (
 )
 from src.posture.home import ensure_private_dir
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 3  # 2: exceptions; 3: their rules name a package type and version (exceptions_store.py)
 BUSY_TIMEOUT_SECONDS = 30
 MAX_CLOCK_SKEW = timedelta(minutes=5)  # a batch "observed" later than now + this is refused
 MAX_PAGE = 500
@@ -151,6 +155,9 @@ class Filters:
         return " AND ".join(clauses), params
 
 
+MAX_CHANGED = 100  # fingerprints per transition a batch reports (webhooks, the ledger); counts stay exact
+
+
 @dataclass
 class _Counts:
     observed: int = 0
@@ -159,6 +166,21 @@ class _Counts:
     fixed: int = 0
     conflicts: int = 0
     touched: set[str] = field(default_factory=set)
+    _changed: dict[str, list[tuple[int, str]]] = field(default_factory=lambda: {"new": [], "reopened": [], "fixed": []})
+
+    def change(self, state: str, fp: str, rank: int) -> None:
+        """Note `fp` (severity `rank`) as changed to `state`; the MAX_CHANGED most severe of each
+        are kept (the counts are exact)."""
+        kept = self._changed[state]
+        if len(kept) < MAX_CHANGED:
+            heapq.heappush(kept, (rank, fp))
+        elif (rank, fp) > kept[0]:
+            heapq.heapreplace(kept, (rank, fp))
+
+    @property
+    def changed(self) -> dict[str, list[str]]:
+        """Most severe first."""
+        return {state: [fp for _, fp in sorted(kept, reverse=True)] for state, kept in self._changed.items()}
 
     def to_dict(self) -> dict[str, int]:
         return {
@@ -197,15 +219,23 @@ def _create_private(path: Path) -> None:
 
 
 def _initialise(db: sqlite3.Connection) -> None:
-    """Create the schema once, under a write lock (executescript would commit early)."""
+    """Create the schema, or bring an older one up to date, once, under a write lock
+    (executescript would commit early)."""
     db.execute("PRAGMA journal_mode = WAL")
     db.execute("BEGIN IMMEDIATE")
     try:
-        if db.execute("PRAGMA user_version").fetchone()[0] == 0:
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+        if version == 0:
             for statement in filter(str.strip, _SCHEMA.split(";")):
                 db.execute(statement)
-            # an int constant: PRAGMA takes no parameter
-            db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")  # nosemgrep
+        if version < 2:
+            for statement in MIGRATION_2:
+                db.execute(statement)
+        if version < 3:
+            for statement in MIGRATION_3:
+                db.execute(statement)
+        # an int constant: PRAGMA takes no parameter
+        db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")  # nosemgrep
     except BaseException:
         db.execute("ROLLBACK")
         raise
@@ -274,7 +304,7 @@ class FindingsStore:
         if version == 0 and read_only:
             db.close()
             raise FindingsError(f"{self.path}: not initialised")
-        if version == 0:
+        if version < SCHEMA_VERSION and not read_only:
             _initialise(db)
         return db
 
@@ -325,6 +355,7 @@ class FindingsStore:
             counts.observed = len(unique)
             self._retire_absent(db, tenant, batch, observed, set(unique), counts)
             self._settle(db, observed, counts)
+            excepted = materialise(db, tenant, ts(now), counts.touched)  # rules in force cover new findings too
             for c in batch.coverage:
                 db.execute(
                     "INSERT INTO coverage VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (tenant, host_id, layer, scanner) "
@@ -337,7 +368,8 @@ class FindingsStore:
                 "INSERT INTO batches VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (tenant, batch.run_id, batch.scanner.name, batch_sha256, observed, ts(now), json.dumps(summary)),
             )
-        return {"status": "ingested", "counts": summary}
+        return {"status": "ingested", "counts": summary, "changed": counts.changed,
+                "excepted": excepted["excepted"]}  # fmt: skip
 
     @staticmethod
     def _refuse_stale(db: sqlite3.Connection, tenant: str, batch: Batch, observed: str) -> None:
@@ -396,6 +428,7 @@ class FindingsStore:
                 ),
             )
             counts.new += 1
+            counts.change("new", fp, SEVERITY_RANK[observation.severity])
         elif row["state"] == "fixed" and observed < (row["fixed_at"] or ""):
             present = 0  # seen before a later complete rescan found it gone: history, not a reopen
             db.execute("UPDATE findings SET first_seen = min(first_seen, ?) WHERE fingerprint = ?", (observed, fp))
@@ -404,6 +437,7 @@ class FindingsStore:
             if state == "fixed":
                 state = "reopened"
                 counts.reopened += 1
+                counts.change("reopened", fp, SEVERITY_RANK[observation.severity])
             elif state == "new" and observed > row["last_seen"]:
                 state = "open"
             if observed >= row["last_seen"] and _outranked(db, fp, row["observation"], batch.scanner.name, observed):
@@ -479,17 +513,18 @@ class FindingsStore:
         """Derive fixed and conflict from the sources of every finding this batch touched."""
         for fp in counts.touched:
             row = db.execute(
-                "SELECT f.state, sum(s.present) AS present, count(*) - sum(s.present) AS absent "
+                "SELECT f.state, f.severity_rank, sum(s.present) AS present, count(*) - sum(s.present) AS absent "
                 "FROM findings f JOIN sources s ON s.fingerprint = f.fingerprint WHERE f.fingerprint = ?",
                 (fp,),
             ).fetchone()
             conflict = int(bool(row["present"]) and bool(row["absent"]))
-            if not row["present"] and row["state"] in ACTIVE_STATES:
+            if not row["present"] and row["state"] in (*ACTIVE_STATES, *EXCEPTED_STATES):
                 db.execute(
                     "UPDATE findings SET state = 'fixed', fixed_at = ?, conflict = 0 WHERE fingerprint = ?",
                     (observed, fp),
                 )
                 counts.fixed += 1
+                counts.change("fixed", fp, int(row["severity_rank"]))
                 continue
             db.execute("UPDATE findings SET conflict = ? WHERE fingerprint = ?", (conflict, fp))
             counts.conflicts += conflict
@@ -548,6 +583,37 @@ class FindingsStore:
                 raise FindingsError(f"fingerprint prefix {prefix} is ambiguous; give more characters")
             return to_ecs(rows[0], self._sources(db, rows[0]["fingerprint"]))
 
+    def coverage(self, tenant: str, host: str) -> list[dict[str, Any]]:
+        """When each layer of `host` (id or name) was last scanned, by which scanner, and whether
+        that scan could claim complete coverage."""
+        with self._reader() as db:
+            rows = db.execute(
+                "SELECT layer, scanner, observed_at, complete FROM coverage WHERE tenant = ? AND (host_id = ? OR "
+                "host_id IN (SELECT DISTINCT host_id FROM findings WHERE tenant = ? AND host_name = ? COLLATE NOCASE)) "
+                "ORDER BY layer, scanner",
+                (tenant, host.lower(), tenant, host),
+            ).fetchall()
+            return [{"layer": r["layer"], "scanner": r["scanner"], "observed_at": r["observed_at"],
+                     "complete": bool(r["complete"])} for r in rows]  # fmt: skip
+
+    def count_matching(self, tenant: str, filters: Filters) -> int:
+        where, params = filters.where(tenant)
+        with self._reader() as db:  # Filters.where: fixed clauses and columns, every value a parameter
+            return int(db.execute(f"SELECT count(*) FROM findings f WHERE {where}", params).fetchone()[0])  # noqa: S608 # nosemgrep
+
+    def iter_matching(self, tenant: str, filters: Filters, cap: int, batch: int = 500) -> Iterator[dict[str, Any]]:
+        """Every finding `filters` select (no paging), most severe first, at most `cap`, read a
+        batch at a time: an export of many findings never holds them all."""
+        where, params = filters.where(tenant)
+        with self._reader() as db:
+            cursor = db.execute(  # nosemgrep - Filters.where: fixed clauses, every value a parameter
+                f"SELECT f.* FROM findings f WHERE {where} "  # noqa: S608
+                "ORDER BY f.severity_rank DESC, f.last_seen DESC, f.fingerprint LIMIT ?",
+                [*params, cap],
+            )
+            while rows := cursor.fetchmany(batch):
+                yield from (to_ecs(row, self._sources(db, row["fingerprint"])) for row in rows)
+
     def documents(self, tenant: str) -> list[dict[str, Any]]:
         """Every finding of `tenant` as its ECS document, in fingerprint order (the store export)."""
         with self._reader() as db:
@@ -570,6 +636,33 @@ class FindingsStore:
             for r in rows
         ]
 
+    def apply_exceptions(self, tenant: str, rules: list[dict[str, Any]], now: datetime) -> dict[str, Any]:
+        """Replace the tenant's exception rules and set every finding's state from them."""
+        with self._transaction() as db:
+            replace_rules(db, tenant, rules)
+            result = materialise(db, tenant, ts(now))
+            return {**result, "rules": len(rules), "by_exception": exception_counts(db, tenant)}
+
+    def exception_rules(self, tenant: str) -> list[tuple]:
+        """The tenant's exception rules as stored, sorted (src/posture/exceptions.py compares them)."""
+        with self._reader() as db:
+            if db.execute("PRAGMA user_version").fetchone()[0] < SCHEMA_VERSION:
+                return [("not upgraded",)]  # never equal to real rules: the writer upgrades and applies
+            rows = db.execute(
+                "SELECT exception_id, kind, until, fingerprint, issue_id, host, package_name, package_type, "
+                "package_version FROM exception_rules WHERE tenant = ?",
+                (tenant,),
+            ).fetchall()
+            from src.posture.exceptions import none_safe
+
+            return sorted((tuple(row) for row in rows), key=none_safe)
+
+    def exception_counts(self, tenant: str) -> dict[str, int]:
+        with self._reader() as db:
+            if db.execute("PRAGMA user_version").fetchone()[0] < 2:
+                return {}
+            return exception_counts(db, tenant)
+
     def stats(self) -> dict[str, Any]:
         with self._reader() as db:
             check = db.execute("PRAGMA quick_check").fetchone()[0]
@@ -580,6 +673,14 @@ class FindingsStore:
             ).fetchone()[0]
             batches = db.execute("SELECT count(*) FROM batches").fetchone()[0]
         return {"integrity": check, "findings": total, "active": active, "batches": batches}
+
+
+def _exception(row: sqlite3.Row) -> dict[str, Any]:
+    """posture.exception_id / exception_until / vex_status for an excepted finding (schema 2)."""
+    if "exception_id" not in row.keys() or row["state"] not in EXCEPTED_STATES or not row["exception_id"]:
+        return {}
+    found = {"exception_id": row["exception_id"], "exception_until": row["exception_until"]}
+    return found | ({"vex_status": "not_affected"} if row["state"] == "not_affected" else {})
 
 
 def to_ecs(row: sqlite3.Row, sources: list[dict[str, Any]]) -> dict[str, Any]:
@@ -603,6 +704,7 @@ def to_ecs(row: sqlite3.Row, sources: list[dict[str, Any]]) -> dict[str, Any]:
         "fixed_at": row["fixed_at"],
         "reopen_count": row["reopen_count"],
         "conflict": bool(row["conflict"]),
+        **_exception(row),
         "control_refs": observation.get("control_refs", []),
         "sources": sources,
         **({"check_id": rule["id"]} if rule else {}),

@@ -10,6 +10,7 @@ import ipaddress
 import os
 import re
 from datetime import date
+from pathlib import Path
 from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit, urlunsplit
 
@@ -180,9 +181,23 @@ class ScopeFile(_Strict):
         return self
 
 
+def _own_home_only(value: str | None) -> str | None:
+    """Relative paths keep their meaning here, but ~name/... is refused: when that user does not
+    exist, the later expanduser() raises outside any check."""
+    first = Path(value).parts[:1] if value is not None else ()
+    if first and first[0].startswith("~") and first[0] != "~":  # ./~name/x too: pathlib drops the ./
+        raise ValueError("~name/... is not supported: write the path out, or use ~/...")
+    return value
+
+
 class InventoryConfig(_Strict):
     sources: tuple[str, ...] = ()
     timeout_seconds: int = Field(default=120, ge=5, le=3600)
+
+    @field_validator("sources")
+    @classmethod
+    def _sources(cls, values: tuple[str, ...]) -> tuple[str, ...]:
+        return tuple(_own_home_only(v) or v for v in values)
 
 
 class EeConfig(_Strict):
@@ -196,15 +211,55 @@ class EeConfig(_Strict):
 
 
 class AnsibleRunnerConfig(_Strict):
-    forks: int | None = Field(default=None, ge=1)  # None = Ansible's own default
+    # hosts worked on at once. 10 from the scale measurements (2026-11-18, 40 hosts, 6-core
+    # controller): about 20% faster than Ansible's 5, while 20 added ~10% more at twice the load
+    forks: int | None = Field(default=10, ge=1)
     ee: EeConfig = Field(default_factory=EeConfig)
     job_timeout_seconds: int = Field(default=3600, ge=30, le=86400)  # whole run
     idle_timeout_seconds: int = Field(default=600, ge=30, le=86400)  # no output for this long = hung
 
 
+class SemaphoreConfig(_Strict):
+    """A Semaphore UI the organisation runs. Posture still selects, scope-checks, pins
+    and ledgers every run; Semaphore only runs the playbooks posture can hand it whole (no files to
+    or from the controller), in a project posture's `executor sync` prepares. The API token, from a
+    Semaphore user who can run tasks and manage inventories in that project, sits in a 0600 file."""
+
+    url: str | None = None  # https, or http to a loopback address only
+    ca_cert: str | None = None  # PEM bundle for the server's CA; null = the system trust store
+    token_file: str | None = None
+    project_id: int | None = Field(default=None, ge=1)
+    ssh_key: str = Field(default="posture-scan", pattern=r"^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}$")  # in Semaphore's store
+    become_key: str | None = Field(default=None, pattern=r"^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}$")
+    repository_path: str = "/posture/ansible"  # where Semaphore sees posture's ansible/ directory
+    timeout_seconds: int = Field(default=60, ge=1, le=600)  # one API call
+    poll_seconds: int = Field(default=2, ge=1, le=60)
+
+    @field_validator("url")
+    @classmethod
+    def _url(cls, value: str | None) -> str | None:
+        return None if value is None else _store_url(value)
+
+    @field_validator("ca_cert", "token_file", "repository_path")
+    @classmethod
+    def _absolute(cls, value: str | None) -> str | None:
+        return _absolute_path(value)
+
+
 class ExecutorConfig(_Strict):
-    default: Literal["ansible_runner"] = "ansible_runner"  # owner decision D1: the only v1 executor
+    # ansible_runner first; Semaphore runs what it can and the rest runs here
+    default: Literal["ansible_runner", "semaphore"] = "ansible_runner"
     ansible_runner: AnsibleRunnerConfig = Field(default_factory=AnsibleRunnerConfig)
+    semaphore: SemaphoreConfig = Field(default_factory=SemaphoreConfig)
+
+    @model_validator(mode="after")
+    def _usable(self) -> ExecutorConfig:
+        settings = self.semaphore
+        if self.default == "semaphore" and (
+            settings.url is None or settings.token_file is None or settings.project_id is None
+        ):
+            raise ValueError("executor.default semaphore needs executor.semaphore.url, token_file and project_id")
+        return self
 
 
 Weekday = Literal["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
@@ -252,18 +307,98 @@ class RingPolicy(_Strict):
     soak_hours: int = Field(default=0, ge=0, le=24 * 30)
 
 
+def _absolute_path(value: str | None) -> str | None:
+    """A secret or CA file is named by an absolute path (or ~/...): a relative one would be read
+    from wherever posture happens to be started; ~name/... fails later if that user does not exist."""
+    if value is not None and not (value.startswith("/") or value == "~" or value.startswith("~/")):
+        raise ValueError("must be an absolute path (or start with ~/)")
+    return value
+
+
+class ItsmConfig(_Strict):
+    """The organisation's ITSM tool, which approves remediation plans through change tickets
+    (src/posture/remediation/itsm.py): its base URL, a bearer token in a private file, and the
+    shared secret it signs every reply with (required: an approval changes hosts as root)."""
+
+    url: Annotated[str, AfterValidator(_store_url)]
+    token_file: str
+    secret_file: str
+    ca_cert: str | None = None
+    timeout_seconds: int = Field(default=20, ge=1, le=120)
+
+    @field_validator("token_file", "secret_file", "ca_cert")
+    @classmethod
+    def _absolute(cls, value: str | None) -> str | None:
+        return _absolute_path(value)
+
+
+_POSIX_USER = r"^[a-z_][a-z0-9_.-]{0,31}$"
+
+
+class OnboardingConfig(_Strict):
+    """Preparing targets (src/posture/onboarding.py): the scan and patch accounts posture creates,
+    their public keys (files on the controller, one key each), an optional `from=` list for the
+    patch key (the controller's addresses), and the organisation's SSH user CA (optional)."""
+
+    scan_user: str = Field(default="posture-scan", pattern=_POSIX_USER)
+    scan_public_key_file: str | None = None
+    patch_user: str = Field(default="posture-patch", pattern=_POSIX_USER)
+    patch_public_key_file: str | None = None
+    patch_key_from: tuple[str, ...] = ()  # CIDRs the patch key may log in from; empty: anywhere
+    ssh_user_ca_file: str | None = None  # TrustedUserCAKeys, where the host's sshd includes sshd_config.d
+
+    @field_validator("scan_user", "patch_user")
+    @classmethod
+    def _not_root(cls, value: str) -> str:
+        if value == "root":
+            raise ValueError("posture never takes over root: name accounts of its own")
+        return value
+
+    @field_validator("scan_public_key_file", "patch_public_key_file", "ssh_user_ca_file")
+    @classmethod
+    def _key_files(cls, value: str | None) -> str | None:
+        return _own_home_only(value)
+
+    @field_validator("patch_key_from")
+    @classmethod
+    def _cidrs(cls, values: tuple[str, ...]) -> tuple[str, ...]:
+        import ipaddress
+
+        return tuple(str(ipaddress.ip_network(v, strict=False)) for v in values)
+
+
+class SnapshotPolicy(_Strict):
+    """Snapshots before patching: hosts whose posture_criticality is listed get an
+    LVM snapshot of `mount`'s logical volume before any package changes; if it cannot be taken the
+    host is not patched. A listed host without a snapshot method is refused. Restore is a person's
+    step (`lvconvert --merge`, then a reboot); the result names each snapshot."""
+
+    lvm: bool = False
+    size: str = Field(default="10%ORIGIN", pattern=r"^(?:[1-9][0-9]?%ORIGIN|100%ORIGIN|[1-9][0-9]{0,5}[MG])$")
+    mount: str = Field(default="/", pattern=r"^/[A-Za-z0-9/_.-]{0,200}$")
+    for_criticality: tuple[Literal["low", "medium", "high", "critical"], ...] = ()  # opt in, e.g. [high, critical]
+
+
 class RemediationConfig(_Strict):
     """Plan -> human approval -> apply. Remediation stays off until the org sets
     `enabled` and `max_fail_percentage`."""
 
     enabled: bool = False
-    approval_backend: Literal["local"] = "local"
+    approval_backend: Literal["local", "itsm_webhook"] = "local"
+    itsm: ItsmConfig | None = None  # with approval_backend: itsm_webhook
     plan_ttl_hours: int = Field(default=72, ge=1, le=720)  # a plan is re-made after this, not applied
     approval_ttl_hours: int = Field(default=24, ge=1, le=720)  # an approval lapses after this
     max_fail_percentage: int | None = Field(default=None, ge=0, le=100)  # must be set to plan or apply
     batch_size: int = Field(default=1, ge=1, le=1000)  # hosts changed together before the halt check
     # ordered rollout rings; hosts without a listed ring go in the last one; empty: one rollout
     rings: tuple[RingPolicy, ...] = ()
+    snapshots: SnapshotPolicy = Field(default_factory=SnapshotPolicy)
+
+    @model_validator(mode="after")
+    def _itsm_named(self) -> RemediationConfig:
+        if self.approval_backend == "itsm_webhook" and self.itsm is None:
+            raise ValueError("approval_backend itsm_webhook needs remediation.itsm (url, token_file, secret_file)")
+        return self
 
     @field_validator("rings")
     @classmethod
@@ -276,6 +411,9 @@ class RemediationConfig(_Strict):
     windows: tuple[MaintenanceWindow, ...] = ()  # empty: any time
     freeze_periods: tuple[FreezePeriod, ...] = ()
     reboot: Literal["never"] = "never"  # v1 reports reboot-required, never reboots
+    # Windows update plans (src/posture/remediation/windows_plan.py): whether an approved plan may
+    # restart a host the update asks to restart (off: installed, pending a restart you schedule)
+    windows_reboot: bool = False
     refresh_metadata: bool = True  # planning refreshes the package metadata (the only host change it makes)
     # who may approve (src/posture/remediation/approvals.py); empty: an interactive terminal is required
     approver_keys: tuple[ApproverKey, ...] = ()
@@ -286,9 +424,16 @@ class ToolStoreConfig(_Strict):
     checked against the SHA-256 in the packaged lockfile, whichever server delivered it."""
 
     mirror: str | None = None  # base URL laid out as <mirror>/<tool>/<version>/<file>; null = upstream
+    # a directory laid out the same way (a verified offline bundle's mirror/, a file share); before `mirror`
+    local_mirror: str | None = None
     ca_bundle: str | None = None  # extra CA bundle for TLS-intercepting proxies or internal mirrors
     max_download_mb: int = Field(default=512, ge=1, le=4096)
     timeout_seconds: int = Field(default=300, ge=10, le=3600)
+
+    @field_validator("ca_bundle")
+    @classmethod
+    def _ca_bundle(cls, value: str | None) -> str | None:
+        return _own_home_only(value)
 
     @field_validator("mirror")
     @classmethod
@@ -304,6 +449,15 @@ class ToolStoreConfig(_Strict):
             raise ValueError("mirror URL must be a plain base URL (no query or fragment)")
         return value.rstrip("/")
 
+    @field_validator("local_mirror")
+    @classmethod
+    def _local_mirror(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if not value.startswith("/") or "\x00" in value or "/../" in f"{value}/":
+            raise ValueError("local_mirror must be an absolute directory path")
+        return value.rstrip("/") or "/"
+
 
 class IrBridgeConfig(_Strict):
     """Where IR records host holds. Posture only reads that file."""
@@ -315,9 +469,10 @@ class IrBridgeConfig(_Strict):
     @field_validator("holds_file")
     @classmethod
     def _absolute(cls, value: str | None) -> str | None:
-        if value is not None and not (value.startswith("/") or value.startswith("~")):
-            raise ValueError("holds_file must be an absolute path (or start with ~)")
-        return value
+        try:
+            return _absolute_path(value)
+        except ValueError:
+            raise ValueError("holds_file must be an absolute path (or start with ~/)") from None
 
     @model_validator(mode="after")
     def _required_needs_file(self) -> IrBridgeConfig:
@@ -415,6 +570,11 @@ class FeedsConfig(_Strict):
     # "built" is its newest entry date; entries arrive most days, so a week is still current.
     vuxml: FeedConfig = _feed("https://vuxml.freebsd.org/freebsd/vuln.xml.xz", 24 * 7)
 
+    @field_validator("ca_bundle")
+    @classmethod
+    def _ca_bundle(cls, value: str | None) -> str | None:
+        return _own_home_only(value)
+
 
 class DataSourcesConfig(_Strict):
     """Vulnerability data posture matches against. Scans refuse stale data."""
@@ -478,13 +638,131 @@ class NetworkConfig(_Strict):
         return values
 
 
+_CAC_LOOKUPS = (
+    "list_products",
+    "list_profiles",
+    "get_profile_details",
+    "search_rules",
+    "get_rule_details",
+    "get_rule_product_availability",
+    "list_controls",
+    "get_control_details",
+    "search_control_requirements",
+)
+_FLEET_TOOLS = (
+    "get_total_system_count",
+    "get_aggregate_platforms",
+    "get_fleets",
+    "get_labels",
+    "get_policies",
+    "get_endpoints",
+    "get_host",
+    "get_host_policies",
+    "get_software",
+    "get_policy_compliance",
+    "get_policy_hosts",
+    "get_vulnerability_impact",
+    "get_vulnerability_hosts",
+)
+_UPSTREAM_TOOLS = {"osv": ("get_vulnerability_details", "scan_vulnerable_dependencies"), "trivy": ("scan_filesystem",),
+                   "cac": _CAC_LOOKUPS, "fleet": _FLEET_TOOLS}  # fmt: skip
+UpstreamTool = Literal[
+    "get_vulnerability_details",
+    "scan_vulnerable_dependencies",
+    "scan_filesystem",
+    "list_products",
+    "list_profiles",
+    "get_profile_details",
+    "search_rules",
+    "get_rule_details",
+    "get_rule_product_availability",
+    "list_controls",
+    "get_control_details",
+    "search_control_requirements",
+    "get_total_system_count",
+    "get_aggregate_platforms",
+    "get_fleets",
+    "get_labels",
+    "get_policies",
+    "get_endpoints",
+    "get_host",
+    "get_host_policies",
+    "get_software",
+    "get_policy_compliance",
+    "get_policy_hosts",
+    "get_vulnerability_impact",
+    "get_vulnerability_hosts",
+]
+
+
+def _sane_url(url: str) -> bool:
+    from urllib.parse import urlsplit
+
+    parts = urlsplit(url)
+    try:
+        port = parts.port
+    except ValueError:
+        return False
+    host = parts.hostname or ""
+    label = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
+    try:
+        ipaddress.ip_address(host)
+        named = True
+    except ValueError:
+        named = bool(host) and all(label.fullmatch(part) for part in host.split("."))
+    return named and (port is None or 0 < port <= 65535)
+
+
+def _loopback_url(url: str) -> bool:
+    from urllib.parse import urlsplit
+
+    host = urlsplit(url).hostname or ""
+    try:
+        return host == "localhost" or ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 class UpstreamConfig(_Strict):
     """An upstream MCP server behind posture's gateway (src/posture/upstreams.py): a preset only,
     and only the tools listed in `allow` are offered (default: none)."""
 
     name: Annotated[str, Field(pattern=r"^[a-z][a-z0-9]{0,15}$")]
-    preset: Literal["osv"]
-    allow: tuple[Literal["get_vulnerability_details", "scan_vulnerable_dependencies"], ...] = ()
+    preset: Literal["osv", "trivy", "cac", "fleet"]
+    allow: tuple[UpstreamTool, ...] = ()
+    # `cac` only: the Python package index its environment is installed from (default PyPI);
+    # every package is still checked against posture's hash-pinned lock
+    python_index: Annotated[str, Field(pattern=r"^https://[^\s]+$")] | None = None
+    # `fleet` only: the organisation's Fleet (https; http only to a loopback address), a file
+    # holding an API-only observer token (0600, posture's user), optionally its CA, and the
+    # operator-built fleet-mcp (Fleet publishes no binary): where setup copies it from, and the
+    # SHA-256 every copy must have
+    fleet_url: (
+        Annotated[str, Field(pattern=r"^https?://([A-Za-z0-9.-]+|\[[0-9A-Fa-f:]+\])(:[0-9]{1,5})?/?$")] | None
+    ) = None
+    fleet_api_key_file: Annotated[str, Field(pattern=r"^/[^\x00]{1,1023}$")] | None = None
+    fleet_ca_file: Annotated[str, Field(pattern=r"^/[^\x00]{1,1023}$")] | None = None
+    binary: Annotated[str, Field(pattern=r"^/[^\x00]{1,1023}$")] | None = None
+    binary_sha256: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")] | None = None
+
+    @model_validator(mode="after")
+    def _offered(self) -> UpstreamConfig:
+        offered = _UPSTREAM_TOOLS[self.preset]
+        if extra := [tool for tool in self.allow if tool not in offered]:
+            raise ValueError(f"preset {self.preset} does not offer {', '.join(extra)} (it offers {', '.join(offered)})")
+        fleet_fields = ("fleet_url", "fleet_api_key_file", "fleet_ca_file", "binary", "binary_sha256")
+        if self.preset == "fleet":
+            if missing := [f for f in ("fleet_url", "fleet_api_key_file", "binary_sha256") if getattr(self, f) is None]:
+                raise ValueError(f"preset fleet needs {', '.join(missing)}")
+            if self.fleet_url and not _sane_url(self.fleet_url):
+                raise ValueError("fleet_url: a host name of dot-separated labels (or an IP), a port up to 65535")
+            if self.fleet_url and self.fleet_url.startswith("http://") and not _loopback_url(self.fleet_url):
+                raise ValueError("fleet_url: https, or http only to a loopback address (a lab Fleet)")
+        elif extra := [f for f in fleet_fields if getattr(self, f) is not None]:
+            raise ValueError(f"{', '.join(extra)}: only for preset fleet")
+        if self.python_index is not None and self.preset != "cac":
+            raise ValueError("python_index: only for preset cac")
+        return self
 
 
 class BenchmarkConfig(_Strict):
@@ -503,6 +781,27 @@ class BenchmarkConfig(_Strict):
 
 
 MissionImpact = Literal["low", "medium", "high"]
+SlaSeverity = Literal["critical", "high", "medium", "low", "info", "unknown"]
+SlaDays = Annotated[int, Field(ge=0, le=3650)]
+
+
+class PciSla(_Strict):
+    """PCI DSS v4.0.1 Req. 6.3.3 (src/posture/enrich/sla_packs.py): what the organisation's risk
+    ranking (Req. 6.3.1) calls critical is due one month after the start; the rest after
+    `other_days`, or without a due date when the organisation has not set its time frame."""
+
+    critical_severities: tuple[SlaSeverity, ...] = ("critical",)
+    critical_kev: bool = True  # a CISA KEV listing ranks critical
+    other_days: SlaDays | None = None
+
+
+class CustomSla(_Strict):
+    """The organisation's days by SSVC decision and by severity; the sooner applies, and a KEV
+    catalogue due date when sooner still."""
+
+    by_decision: dict[Literal["act", "attend", "track*", "track"], SlaDays] = Field(default_factory=dict)
+    by_severity: dict[SlaSeverity, SlaDays] = Field(default_factory=dict)
+    kev_due_date: bool = True
 
 
 class RiskConfig(_Strict):
@@ -514,11 +813,21 @@ class RiskConfig(_Strict):
 
     mission_impact_default: MissionImpact = "medium"
     mission_impact_by_asset_class: dict[str, MissionImpact] = Field(default_factory=dict)
-    sla_policy: Literal["bod-26-04", "none"] = "bod-26-04"
+    sla_policy: Literal["bod-26-04", "pci-dss-4", "custom", "none"] = "bod-26-04"
+    sla_pci: PciSla = Field(default_factory=PciSla)
+    sla_custom: CustomSla | None = None
+
+    @model_validator(mode="after")
+    def _custom_named(self) -> RiskConfig:
+        if self.sla_policy == "custom" and (self.sla_custom is None or not (self.sla_custom.by_decision or
+                                                                            self.sla_custom.by_severity)):  # fmt: skip
+            raise ValueError("sla_policy custom needs risk.sla_custom with by_decision and/or by_severity (days)")
+        return self
 
 
 class StoreRetention(_Strict):
     findings_days: int = Field(default=365, ge=1, le=3650)
+    activity_days: int = Field(default=400, ge=1, le=3650)  # IR looks back over posture's own activity
 
 
 class ElasticsearchStoreConfig(_Strict):
@@ -552,9 +861,7 @@ class ElasticsearchStoreConfig(_Strict):
     @field_validator("ca_cert", "api_key_file")
     @classmethod
     def _absolute(cls, value: str | None) -> str | None:
-        if value is not None and not (value.startswith("/") or value.startswith("~")):
-            raise ValueError("must be an absolute path (or start with ~)")
-        return value
+        return _absolute_path(value)
 
     @model_validator(mode="after")
     def _reachable(self) -> ElasticsearchStoreConfig:
@@ -591,9 +898,7 @@ class BloodHoundConfig(_Strict):
     @field_validator("ca_cert", "read_token_file", "upload_token_file")
     @classmethod
     def _absolute(cls, value: str | None) -> str | None:
-        if value is not None and not (value.startswith("/") or value.startswith("~")):
-            raise ValueError("must be an absolute path (or start with ~)")
-        return value
+        return _absolute_path(value)
 
     @model_validator(mode="after")
     def _usable(self) -> BloodHoundConfig:
@@ -634,9 +939,7 @@ class ServiceAuthConfig(_Strict):
     @field_validator("public_key_file")
     @classmethod
     def _absolute_key(cls, value: str | None) -> str | None:
-        if value is not None and not (value.startswith("/") or value.startswith("~")):
-            raise ValueError("must be an absolute path (or start with ~)")
-        return value
+        return _absolute_path(value)
 
     @model_validator(mode="after")
     def _one_source(self) -> ServiceAuthConfig:
@@ -691,9 +994,7 @@ class ServiceConfig(_Strict):
     @field_validator("tls_cert_file", "tls_key_file")
     @classmethod
     def _absolute_tls(cls, value: str | None) -> str | None:
-        if value is not None and not (value.startswith("/") or value.startswith("~")):
-            raise ValueError("must be an absolute path (or start with ~)")
-        return value
+        return _absolute_path(value)
 
     @model_validator(mode="after")
     def _tls_off_loopback(self) -> ServiceConfig:
@@ -714,6 +1015,124 @@ class ServiceConfig(_Strict):
         return [name for name in wanted if name and os.path.expanduser(name).startswith(hidden)]
 
 
+def _proxy_url(value: str) -> str:
+    parts = urlsplit(value)
+    if parts.scheme not in {"http", "https"} or not parts.hostname or parts.query or parts.fragment:
+        raise ValueError(f"{value!r} is not an http(s) proxy URL")
+    if parts.username or parts.password:
+        raise ValueError("a proxy URL must not carry credentials (posture.yaml is not a secret store)")
+    return value
+
+
+WEBHOOK_EVENTS = ("findings", "approvals", "rollouts", "runs", "scope", "holds", "test")
+
+
+class WebhookConfig(_Strict):
+    """A system posture tells about what happens (src/posture/webhooks.py): each ledger event of
+    the groups in `events` is POSTed to `url` as JSON, in ledger order, signed with HMAC-SHA256
+    when `secret_file` is set. `min_severity` limits the findings listed in a findings event."""
+
+    name: str = Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,62}$")
+    url: Annotated[str, AfterValidator(_store_url)]
+    events: tuple[Literal["findings", "approvals", "rollouts", "runs", "scope", "holds", "test"], ...] = Field(
+        min_length=1
+    )
+    secret_file: str | None = None
+    ca_cert: str | None = None
+    min_severity: Literal["critical", "high", "medium", "low", "info", "unknown"] = "high"
+    timeout_seconds: int = Field(default=10, ge=1, le=60)
+    # an explicit egress proxy (http or https URL); the environment's http(s)_proxy is never used
+    proxy: Annotated[str, AfterValidator(_proxy_url)] | None = None
+
+    @field_validator("secret_file", "ca_cert")
+    @classmethod
+    def _absolute(cls, value: str | None) -> str | None:
+        return _absolute_path(value)
+
+
+def _unique_webhooks(value: tuple[WebhookConfig, ...]) -> tuple[WebhookConfig, ...]:
+    if len({w.name for w in value}) != len(value):
+        raise ValueError("webhook names must be unique")
+    return value
+
+
+_DNS_NAME = r"^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"
+
+
+class JumpHost(_Strict):
+    """The SSH jump host posture goes through to reach a segment's hosts (src/posture/segments.py).
+    Its host key must be in posture's known_hosts like any target's; `identity` is a key file in
+    posture's ssh directory (<home>/ssh/), which a containerized run also sees."""
+
+    host: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9.:-]{0,252}$")  # an address or a DNS name
+    port: int = Field(default=22, ge=1, le=65_535)
+    user: str = Field(pattern=r"^[a-z_][a-z0-9_.-]{0,31}$")
+    identity: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+class Segment(_Strict):
+    """A network zone: the hosts whose connection target lies in `networks` or under
+    `fqdn_suffixes`. With `jump`, posture reaches them only through that jump host; network
+    scans (nmap, Nuclei, discovery) do not go through jump hosts. `max_parallel` caps how many of
+    a run's hosts are worked on at once while the run includes any host of this segment."""
+
+    name: str = Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,62}$")
+    networks: tuple[str, ...] = ()
+    fqdn_suffixes: tuple[str, ...] = ()
+    jump: JumpHost | None = None
+    max_parallel: int | None = Field(default=None, ge=1, le=1000)
+
+    @field_validator("networks")
+    @classmethod
+    def _networks(cls, values: tuple[str, ...]) -> tuple[str, ...]:
+        return tuple(str(ipaddress.ip_network(value, strict=False)) for value in values)
+
+    @field_validator("fqdn_suffixes")
+    @classmethod
+    def _suffixes(cls, values: tuple[str, ...]) -> tuple[str, ...]:
+        cleaned = tuple(value.strip().lower().strip(".") for value in values)
+        bad = [value for value in cleaned if not re.fullmatch(_DNS_NAME, value)]
+        if bad:
+            raise ValueError(f"not a DNS suffix: {bad[0][:80]!r}")
+        return cleaned
+
+    @model_validator(mode="after")
+    def _has_members(self) -> Segment:
+        if not self.networks and not self.fqdn_suffixes:
+            raise ValueError(f"segment {self.name!r} names no networks or fqdn_suffixes: it would hold no host")
+        return self
+
+
+def _segments_coherent(segments: tuple[Segment, ...]) -> tuple[Segment, ...]:
+    """Each target belongs to one segment at most, and a jump host is reached directly."""
+    if len({s.name for s in segments}) != len(segments):
+        raise ValueError("segment names must be unique")
+    nets = [(s.name, ipaddress.ip_network(n)) for s in segments for n in s.networks]
+    for i, (first, a) in enumerate(nets):
+        for second, b in nets[i + 1 :]:
+            if a.version == b.version and a.overlaps(b):  # type: ignore[arg-type]
+                raise ValueError(f"segments {first!r} and {second!r} overlap ({a}, {b}): a host must have one route")
+    suffixes = [(s.name, x) for s in segments for x in s.fqdn_suffixes]
+    if len({x for _, x in suffixes}) != len(suffixes):
+        raise ValueError("an fqdn suffix is named by two segments: a host must have one route")
+    for segment in segments:
+        jump = segment.jump.host if segment.jump else None
+        address = canonical_ip(jump) if jump else None
+        for other in segments:  # its own zone is fine: the controller may reach only the jump host there
+            behind = (
+                other is not segment
+                and other.jump is not None
+                and (
+                    (address and any(ipaddress.ip_address(address) in ipaddress.ip_network(n) for n in other.networks))
+                    or (jump and any(jump.lower() == x or jump.lower().endswith("." + x) for x in other.fqdn_suffixes))
+                )
+            )
+            if behind:
+                raise ValueError(f"segment {segment.name!r}: its jump host {jump} is itself in segment "
+                                 f"{other.name!r}, behind a jump host: chained jump hosts are not supported")  # fmt: skip
+    return segments
+
+
 class PostureConfig(_Strict):
     """`posture.yaml`. Later phases extend this model; unknown sections are rejected until then."""
 
@@ -722,6 +1141,7 @@ class PostureConfig(_Strict):
     inventory: InventoryConfig = Field(default_factory=InventoryConfig)
     executor: ExecutorConfig = Field(default_factory=ExecutorConfig)
     remediation: RemediationConfig = Field(default_factory=RemediationConfig)
+    onboarding: OnboardingConfig = Field(default_factory=OnboardingConfig)
     tool_store: ToolStoreConfig = Field(default_factory=ToolStoreConfig)
     ir_bridge: IrBridgeConfig = Field(default_factory=IrBridgeConfig)
     stores: StoresConfig = Field(default_factory=StoresConfig)
@@ -733,6 +1153,8 @@ class PostureConfig(_Strict):
     network: NetworkConfig = Field(default_factory=NetworkConfig)
     upstreams: tuple[UpstreamConfig, ...] = ()
     bloodhound: BloodHoundConfig = Field(default_factory=BloodHoundConfig)
+    segments: Annotated[tuple[Segment, ...], AfterValidator(_segments_coherent)] = ()
+    webhooks: Annotated[tuple[WebhookConfig, ...], AfterValidator(_unique_webhooks)] = ()
 
     @field_validator("upstreams")
     @classmethod

@@ -71,7 +71,7 @@ def remediating(configured_home, monkeypatch):
                 connection=None, connect_target="192.0.2.1", patch_user="patch", patch_key=True,
                 health_checks=(("tcp", "22"),))  # fmt: skip
     monkeypatch.setattr(scanning, "_select", lambda c, s, a: "selection")
-    monkeypatch.setattr(scanning, "scan_plan", lambda c, sel, a: ((host,), []))
+    monkeypatch.setattr(scanning, "scan_plan", lambda c, sel, a, windows=False: ((host,), []))
     for module in (rollback, apply):
         monkeypatch.setattr(module, "_sha256", lambda content: "cd" * 32)
         monkeypatch.setattr(module, "read_limited", lambda path: b"scope")
@@ -83,7 +83,7 @@ def remediating(configured_home, monkeypatch):
     applied = {"install_dnf": _out(), "health_pre_tcp": _out(), "health_post_tcp": _out(),
                "installed": _out("openssl:x86_64 1:3.5.5-6.el9_8\n"), "needs_restarting": _out(rc=0)}  # fmt: skip
 
-    def fake_run(context, selection, playbook, batch, actor, extravars, identity, inputs=None):
+    def fake_run(context, selection, playbook, batch, actor, extravars, identity, inputs=None, timeouts=None):
         runs.append({"playbook": playbook, "extravars": extravars, "identity": identity})
         outputs = {"rocky9": check if playbook == "remediate_check.yml" else applied}
         run_id = f"20261114T15000{len(runs)}Z-0000abcd"
@@ -248,7 +248,8 @@ async def test_mcp_remediation_tools_exist_only_when_enabled_and_approve_only_si
         remediation = sorted(n for n in tools if n.startswith("remediate_"))
         assert remediation == ["remediate_apply", "remediate_approval_request", "remediate_approve", "remediate_list",
                                "remediate_plan", "remediate_plan_show", "remediate_reject", "remediate_rollback",
-                               "remediate_status", "remediate_verify"]  # fmt: skip
+                               "remediate_status", "remediate_ticket", "remediate_ticket_sync",
+                               "remediate_verify"]  # fmt: skip
         with pytest.raises(ToolError, match="needs remediation.approver_keys"):  # no keys: a person approves at a terminal
             await client.call_tool("remediate_approval_request", {"plan_id": "plan-20261114T140000Z-0000abcd",
                                                                   "sha256": "ab" * 32})  # fmt: skip

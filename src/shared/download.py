@@ -56,9 +56,9 @@ class _SafeRedirects(urllib.request.HTTPRedirectHandler):
 
 
 def _opener(ca_bundle: str | None) -> urllib.request.OpenerDirector:
-    try:
-        context = ssl.create_default_context(cafile=ca_bundle)
-    except (OSError, ssl.SSLError) as exc:
+    try:  # ~/ is the operator's home, as in every other path setting
+        context = ssl.create_default_context(cafile=str(Path(ca_bundle).expanduser()) if ca_bundle else None)
+    except (OSError, ssl.SSLError, RuntimeError) as exc:  # RuntimeError: ~name/ for a user that does not exist
         raise DownloadError(f"cannot load CA bundle {ca_bundle}: {exc}") from exc
     return urllib.request.build_opener(urllib.request.HTTPSHandler(context=context), _SafeRedirects())
 

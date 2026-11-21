@@ -12,10 +12,13 @@ from pathlib import Path
 from typing import Any
 
 from fastmcp import FastMCP
+from mcp.types import ToolAnnotations
 
 from src.posture import jobs
 from src.posture.service import ServiceContext
 from src.posture.tools.readonly import LOCAL_READ, _guarded
+
+EXTERNAL_READ = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=True)
 from src.posture.tools.scan import LOCAL_STATE, mcp_actor
 
 TAGS = {"posture", "operations"}
@@ -72,6 +75,76 @@ def register_operation_tools(mcp: FastMCP, ctx: ServiceContext) -> None:  # noqa
         """The pinned scanners and content packs (Trivy, Grype, OSV-Scanner, Nuclei, checksec,
         HardeningKitty lists, Lynis, ...): version, licence, and installed, missing or tampered."""
         return _guarded(lambda: service.tools_status(ctx))
+
+    @mcp.tool(name="posture_bundle_build", annotations=LOCAL_STATE, tags=TAGS)
+    def posture_bundle_build(
+        name: str, platform: str = "linux-x86_64", python: str = "3.13", data: bool = True,
+        feeds: list[str] | None = None, ee: bool = True,
+    ) -> dict[str, Any]:  # fmt: skip
+        """Queue building an unsigned offline bundle under `<posture home>/bundles/<name>`: every
+        locked wheel (for `python` on `platform`), posture's own wheel, the pinned scanners,
+        content packs and collections, each checked against the lockfile, and a manifest of
+        every file's SHA-256. A person signs it (`crowdsentinel posture bundle sign`); then it can
+        be carried to a controller with no internet. `data`: also fresh vulnerability databases and
+        feeds (about 1 GB); `feeds`: the opt-in feeds too (msrc for Windows, vuxml for FreeBSD); `ee`:
+        the execution-environment image, built on this host with podman or docker."""
+        return _guarded(lambda: _queue(ctx, "bundle_build", name=name, platform=platform, python=python, data=data,
+                                       feeds=feeds or [], ee=ee))  # fmt: skip
+
+    @mcp.tool(name="posture_bundle_verify", annotations=LOCAL_READ, tags=TAGS)
+    def posture_bundle_verify(name: str) -> dict[str, Any]:
+        """Check the bundle `<posture home>/bundles/<name>`: signed by one of posture.yaml's approver
+        keys, every file as its manifest says, nothing missing, unlisted or linked."""
+        from src.posture import bundle
+
+        return _guarded(lambda: bundle.verify_with_approvers(ctx, bundle.home_bundle(ctx, name)))
+
+    @mcp.tool(name="posture_executor_sync", annotations=LOCAL_STATE, tags=TAGS)
+    def posture_executor_sync() -> dict[str, Any]:
+        """Queue bringing the Semaphore project posture runs on (posture.yaml executor.semaphore)
+        to what posture needs: its repository, environment, placeholder inventory and one template
+        per playbook Semaphore runs. The SSH key there is the organisation's, never created."""
+        return _guarded(lambda: _queue(ctx, "executor_sync"))
+
+    @mcp.tool(name="posture_webhooks_status", annotations=LOCAL_READ, tags=TAGS)
+    def posture_webhooks_status() -> dict[str, Any]:
+        """Read-only: each webhook in posture.yaml (the organisation's systems posture tells
+        about findings, approvals, rollouts, runs, scope and IR-hold events), how many events it
+        received, how many wait, and its last error or next retry."""
+        from src.posture import webhooks
+
+        return _guarded(lambda: webhooks.status(ctx))
+
+    @mcp.tool(name="posture_webhooks_deliver", annotations=LOCAL_STATE, tags=TAGS)
+    def posture_webhooks_deliver(name: str | None = None, now: bool = False) -> dict[str, Any]:
+        """Queue sending each webhook (or `name`) the ledger events it has not received yet;
+        `now`: without waiting after a failure. Posture also does this after every command and job."""
+        return _guarded(lambda: _queue(ctx, "webhooks_deliver", name=name, now=now))
+
+    @mcp.tool(name="posture_webhook_test", annotations=LOCAL_STATE, tags=TAGS)
+    def posture_webhook_test(name: str) -> dict[str, Any]:
+        """Queue a test event to webhook `name` (it must subscribe to `test`), recorded in the
+        ledger, to check its URL, TLS and signature."""
+        return _guarded(lambda: _queue(ctx, "webhook_test", name=name))
+
+    @mcp.tool(name="posture_executor_status", annotations=EXTERNAL_READ, tags=TAGS)
+    def posture_executor_status() -> dict[str, Any]:
+        """Read-only: is the Semaphore project ready for posture's runs (the key there, posture's
+        objects as a sync leaves them, run inventories left behind)?"""
+        from src.posture.config.loader import load_posture_config
+        from src.posture.executors import semaphore_sync
+
+        return _guarded(lambda: semaphore_sync.status(load_posture_config(ctx.home).config.executor.semaphore))
+
+    @mcp.tool(name="posture_segments_status", annotations=LOCAL_READ, tags=TAGS)
+    def posture_segments_status() -> dict[str, Any]:
+        """Read-only, no connection: the network zones posture reaches through a jump host
+        (posture.yaml segments), each with its jump host and what would stop a run through it
+        (the jump host's key not in posture's known_hosts, its key file missing or readable by
+        others). `posture_inventory_resolve` shows each admitted host's route."""
+        from src.posture import segments
+
+        return _guarded(lambda: segments.status(ctx))
 
     @mcp.tool(name="posture_tools_install", annotations=LOCAL_STATE, tags=TAGS)
     def posture_tools_install(tools: list[str]) -> dict[str, Any]:

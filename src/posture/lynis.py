@@ -12,11 +12,11 @@ from __future__ import annotations
 import json
 import os
 import shutil
-import stat
 from pathlib import Path
 from typing import Any
 
 from src.posture.inventory.models import Host
+from src.posture.regular import SAFE_READ, fdopen_regular
 from src.posture.scanners import lynis
 from src.posture.service import PostureError, ServiceContext, _recorded_run, content_store, ingest_batch
 
@@ -34,12 +34,13 @@ def _report(collected: Path, host: Host, outputs: dict[str, Any]) -> bytes | Non
     if not fetch or fetch.get("failed") or fetch.get("skipped"):
         return None
     try:
-        fd = os.open(collected / host.name / "report.dat", os.O_RDONLY | os.O_NOFOLLOW)
+        fd = os.open(collected / host.name / "report.dat", SAFE_READ)
     except OSError:
         return None
-    with os.fdopen(fd, "rb") as handle:
-        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
-            return None
+    opened = fdopen_regular(fd)
+    if opened is None:
+        return None
+    with opened[0] as handle:
         return handle.read(lynis.MAX_REPORT_BYTES + 1)
 
 

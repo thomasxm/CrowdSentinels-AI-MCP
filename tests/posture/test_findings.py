@@ -7,14 +7,16 @@ import os
 import sqlite3
 import stat
 import sys
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
 
 from src.posture.errors import FindingsError
+from src.posture.findings.exceptions_store import materialise, replace_rules
 from src.posture.findings.models import Observation, fingerprint, parse_batch
-from src.posture.findings.store import Filters, FindingsStore
+from src.posture.findings.store import Filters, FindingsStore, ts
 
 pytestmark = pytest.mark.skipif(
     sys.version_info < (3, 11), reason="posture extra needs Python >= 3.11 (ansible-core controller floor)"
@@ -543,3 +545,104 @@ class TestReviewFixes:
         store.path.mkdir(parents=True)
         with pytest.raises(FindingsError, match="regular file"):
             store.query("default", Filters())
+
+
+# ── direct tests (CI policy: every public function named by a test) ──
+
+
+def _three(store: FindingsStore) -> dict[tuple[str, str], str]:
+    """web01 and db01 with the sshd CVE, web01 also with xz; {(host, CVE): fingerprint}."""
+    found = [vuln(SSH_CVE), vuln(SSH_CVE, host="db01"), vuln(XZ_CVE, package="xz-utils")]
+    ingest(store, batch("r1", found, hosts=("web01", "db01")))
+    page = store.query("default", Filters(states=(), limit=500))
+    return {(f["host"]["id"], f["vulnerability"]["id"]): f["posture"]["fingerprint"] for f in page["findings"]}
+
+
+def _rule(exception_id: str, until: str, kind: str = "accepted", **match) -> dict:
+    return {"exception_id": exception_id, "kind": kind, "until": until, **match}
+
+
+def test_count_matching_counts_every_finding_the_filters_select_not_one_page(store):
+    _three(store)
+    assert store.count_matching("default", Filters(limit=1)) == 3, "the whole match, not the page size"
+    assert store.count_matching("default", Filters(hosts=("DB01",))) == 1
+    assert store.count_matching("default", Filters(severities=("critical",))) == 1
+    assert store.count_matching("default", Filters(issue="cve-2024-6387")) == 2
+    assert store.count_matching("default", Filters(states=("fixed",))) == 0
+    assert store.count_matching("other", Filters()) == 0, "another tenant's findings are not counted"
+    rescan = batch(
+        "r2", [vuln(SSH_CVE), vuln(SSH_CVE, host="db01")], hosts=("web01", "db01"), at=T0 + timedelta(hours=1)
+    )
+    ingest(store, rescan)
+    assert store.count_matching("default", Filters(states=("fixed",))) == 1
+    assert store.count_matching("default", Filters()) == 2, "the active states by default"
+
+
+def test_apply_exceptions_replaces_the_rules_and_settles_every_finding_from_them(store):
+    fp = _three(store)
+    until = ts(NOW + timedelta(days=7))
+    xz = fp[("web01", XZ_CVE["id"])]
+    applied = store.apply_exceptions("default", [_rule("exc-a", until, fingerprint=xz)], NOW)
+    assert (applied["rules"], applied["excepted"], applied["reopened"]) == (1, 1, 0)
+    assert applied["excepted_fingerprints"] == [xz] and applied["by_exception"] == {"exc-a": 1}
+    assert store.exception_rules("default") == [("exc-a", "accepted", until, xz, None, None, None, None, None)]
+    assert store.count_matching("default", Filters(states=("accepted",))) == 1
+    ended = store.apply_exceptions("default", [_rule("exc-a", ts(NOW), fingerprint=xz)], NOW)
+    assert (ended["excepted"], ended["reopened"], ended["reopened_fingerprints"]) == (0, 1, [xz]), "ended at now"
+    cleared = store.apply_exceptions("default", [], NOW)
+    assert (cleared["rules"], cleared["reopened"], cleared["by_exception"]) == (0, 0, {})
+    assert store.exception_rules("default") == [] and states(store)[XZ_CVE["id"]] == "reopened"
+
+
+def test_exception_counts_reports_each_exception_and_nothing_for_an_older_store(store):
+    fp = _three(store)
+    until = ts(NOW + timedelta(days=7))
+    rules = [_rule("exc-a", until, "not_affected", issue_id=SSH_CVE["id"]),
+             _rule("exc-b", until, fingerprint=fp[("web01", XZ_CVE["id"])])]  # fmt: skip
+    store.apply_exceptions("default", rules, NOW)
+    assert store.exception_counts("default") == {"exc-a": 2, "exc-b": 1}
+    assert store.exception_counts("other") == {}
+    with closing(sqlite3.connect(store.path)) as db:
+        db.execute("PRAGMA user_version = 1")  # a store from before exceptions existed
+        db.commit()
+    assert store.exception_counts("default") == {}
+
+
+def test_replace_rules_makes_the_tenant_rules_exactly_those_given(store):
+    _three(store)  # the schema exists
+    until = ts(NOW + timedelta(days=1))
+    with closing(sqlite3.connect(store.path)) as db:
+        first = [_rule("exc-a", until, issue_id="CVE-1", host="WEB01.Corp.Example"),
+                 _rule("exc-a", until, fingerprint="f" * 64, host="")]  # fmt: skip
+        assert replace_rules(db, "default", first) == 2
+        hosts = sorted(str(h) for (h,) in db.execute("SELECT host FROM exception_rules WHERE tenant = 'default'"))
+        assert hosts == ["None", "web01.corp.example"], "hosts are kept lower case; an empty host is every host"
+        assert replace_rules(db, "other", [_rule("exc-o", until, issue_id="CVE-9")]) == 1
+        vex_rule = _rule("exc-b", until, "not_affected", issue_id="CVE-2", package_name="xz-utils", package_type="deb",
+                         package_version="5.6.0-0.2")  # fmt: skip
+        assert replace_rules(db, "default", [vex_rule]) == 1
+        rows = db.execute("SELECT exception_id, tenant, kind, issue_id, host, package_name, package_type, "
+                          "package_version FROM exception_rules ORDER BY tenant").fetchall()  # fmt: skip
+    assert rows == [("exc-b", "default", "not_affected", "CVE-2", None, "xz-utils", "deb", "5.6.0-0.2"),
+                    ("exc-o", "other", "accepted", "CVE-9", None, None, None, None)], "the other tenant's rule stays"  # fmt: skip
+
+
+def test_materialise_sets_states_from_the_rules_in_force_at_now(store):
+    fp = _three(store)
+    until = ts(NOW + timedelta(days=1))
+    web, db01 = fp[("web01", SSH_CVE["id"])], fp[("db01", SSH_CVE["id"])]
+    with closing(sqlite3.connect(store.path)) as db:
+        db.row_factory = sqlite3.Row
+        replace_rules(db, "default", [_rule("exc-a", until, "false_positive", issue_id="cve-2024-6387", host="db01")])
+        result = materialise(db, "default", ts(NOW))
+        assert (result["excepted"], result["excepted_fingerprints"], result["reopened"]) == (1, [db01], 0)
+        row = db.execute("SELECT state, exception_id, exception_until FROM findings WHERE fingerprint = ?", (db01,))
+        assert tuple(row.fetchone()) == ("false_positive", "exc-a", until), "only the host the rule names"
+        assert materialise(db, "default", ts(NOW))["excepted"] == 0, "already settled: nothing changes"
+        ended = materialise(db, "default", until)  # a rule is in force only while its end is later than now
+        assert (ended["reopened"], ended["reopened_fingerprints"]) == (1, [db01])
+        replace_rules(db, "default", [_rule("exc-b", until, issue_id=SSH_CVE["id"])])  # every host
+        narrowed = materialise(db, "default", ts(NOW), fingerprints=[web])
+        assert narrowed["excepted_fingerprints"] == [web], "with fingerprints: only those findings"
+        settled = {r["fingerprint"]: r["state"] for r in db.execute("SELECT fingerprint, state FROM findings")}
+    assert (settled[web], settled[db01]) == ("accepted", "reopened")

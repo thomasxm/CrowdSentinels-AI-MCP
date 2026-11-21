@@ -21,11 +21,20 @@ def _host_rows(plan: dict[str, Any]) -> list[tuple]:
     rows = []
     for host in plan.get("hosts", []):
         changes = host.get("transaction") or {}
-        upgrades = len(changes.get("upgrades", [])) + len(changes.get("installs", [])) + len(host.get("rules", []))
-        why = "; ".join(host.get("reasons", []) + host.get("notes", []))
+        upgrades = (len(changes.get("upgrades", [])) + len(changes.get("installs", [])) + len(host.get("rules", []))
+                    + len(host.get("changes", [])) + (1 if host.get("kb") else 0))  # fmt: skip
+        why = "; ".join(host.get("reasons", []) + host.get("notes", []) + host.get("warnings", []))
         reboot = "pending" if host.get("reboot_pending") else ("likely" if host.get("reboot_likely") else "-")
         rows.append(
-            (host["status"].upper(), host["name"], host.get("os", "-"), upgrades, len(host["findings"]), reboot, why)
+            (
+                host["status"].upper(),
+                host["name"],
+                host.get("os", "-"),
+                upgrades,
+                len(host.get("findings", [])),
+                reboot,
+                why,
+            )
         )
     return rows
 
@@ -98,11 +107,25 @@ def _show_table(data: dict[str, Any]) -> str:
     apply = [f"  {h['name']}: {' '.join(h.get('apply', []))}" for h in data["plan"]["hosts"] if h.get("apply")]
     apply += [f"  {h['name']}: bash script {h['script_sha256'][:12]} fixing {', '.join(h['rules'])} (full text: -o json)"
               for h in data["plan"]["hosts"] if h.get("script")]  # fmt: skip
+    if data["plan"].get("kind") == "windows":
+        return "\n".join([head, hosts, "Windows update to install:", *_windows_lines(data["plan"])])
     return "\n".join([head, hosts, "exact packages to install:", *apply] if apply else [head, hosts])
+
+
+def _windows_lines(plan: dict[str, Any]) -> list[str]:
+    restart = (
+        "may restart the host" if (plan.get("policy") or {}).get("reboot") else "never restarts (restart it yourself)"
+    )
+    return [f"  {h['name']}: KB{h['kb']} to build {h.get('target_build')} (now {h.get('ubr_before', '?')}), "
+            f"{h.get('file', 'no file yet')} sha256 {str(h.get('sha256', ''))[:16]}, {len(h.get('findings', []))} findings; "
+            f"{restart}" for h in plan.get("hosts", []) if h.get("kb")]  # fmt: skip
 
 
 def _show_summary(data: dict[str, Any]) -> str:
     ready = ", ".join(data["ready_hosts"]) or "none"
+    if data["plan"].get("kind") == "windows":
+        lines = _windows_lines(data["plan"])
+        return "\n".join([f"{data['plan_id']}: {data['state']}; ready hosts {ready}; sha256 {data['sha256']}", *lines])
     return f"{data['plan_id']}: {data['state']}; ready hosts {ready}; {data['packages']} package versions; sha256 {data['sha256']}"
 
 
@@ -189,17 +212,24 @@ def _guidance_table(data: dict[str, Any]) -> str:
     if not data["items"]:
         return "No open Active Directory findings."
     table, _ = _helpers()
-    rows = [(i["severity"].upper(), i["domain"], i["rule"].removeprefix("ad."), i["object"], i["example_command"] or "-")
-            for i in data["items"]]  # fmt: skip
+    rows = [(i["severity"].upper(), i["domain"], i.get("source", "posture"), i["rule"].removeprefix("ad."), i["object"],
+             i["example_command"] or "-") for i in data["items"]]  # fmt: skip
     return (
-        table(("SEVERITY", "DOMAIN", "RULE", "OBJECT", "EXAMPLE COMMAND (review, run yourself)"), rows)
+        table(("SEVERITY", "DOMAIN", "FROM", "RULE", "OBJECT", "EXAMPLE COMMAND (review, run yourself)"), rows)
         + f"\n{data['note']}"
     )
 
 
 def _guidance_summary(data: dict[str, Any]) -> str:
     lines = [f"{data['returned']} Active Directory fixes to review ({data['note']})"]
-    lines += [f"  [{i['severity']}] {i['domain']} {i['object']}: {i['change']}" for i in data["items"]]
+    for i in data["items"]:
+        lines.append(
+            f"  [{i['severity']}] {i['domain']} {i['object']} ({i.get('source', 'posture')} {i['rule']}): {i['change']}"
+        )
+        if i.get("tool_says"):
+            lines.append(f"      the report says (untrusted text): {i['tool_says']}")
+        if i.get("reference"):
+            lines.append(f"      more: {i['reference']}")
     return "\n".join(lines)
 
 
@@ -234,6 +264,10 @@ def _cancelled(data: dict[str, Any]) -> str:
     )
 
 
+def _kv(data: dict[str, Any]) -> str:
+    return "\n".join(f"{k}: {v}" for k, v in data.items())
+
+
 RENDERERS = {
     "remediate_apply": {"table": _apply_table, "summary": _apply_summary},
     "remediate_verify": {"table": _verify_table, "summary": _verify_summary},
@@ -241,6 +275,22 @@ RENDERERS = {
     "remediate_list": {"table": _list_table, "summary": _list_summary},
     "remediate_show": {"table": _show_table, "summary": _show_summary},
     "remediate_decision": {"table": _decision, "summary": _decision},
+    "remediate_ticket": {
+        "table": lambda d: _kv(d),
+        "summary": lambda d: (
+            f"Plan {d['ticket']['plan_id']}: change ticket {d['ticket']['ticket']} ({d['ticket']['status']}); approve or reject it in the ITSM, then `posture remediate ticket-sync`"
+        ),
+    },
+    "remediate_ticket_sync": {
+        "table": lambda d: _kv(d),
+        "summary": lambda d: (
+            "\n".join(
+                f"- {p.get('plan_id')}: " + (p.get("error") or f"ticket {p.get('ticket')} -> {p.get('state')}")
+                for p in d["plans"]
+            )
+            or "No plans with change tickets."
+        ),
+    },
     "approvals": {"table": _requests_table, "summary": _requests_summary},
     "approval_signed": {"table": _signed, "summary": _signed},
     "approval_cancelled": {"table": _cancelled, "summary": _cancelled},

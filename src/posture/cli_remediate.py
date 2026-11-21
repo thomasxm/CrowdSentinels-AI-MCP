@@ -30,12 +30,13 @@ def register(commands: Any, output_parent: argparse.ArgumentParser) -> None:
     plan = sub.add_parser(
         "plan", parents=[output_parent], help="Plan package fixes for findings (check mode: nothing is installed)"
     )
-    plan.add_argument("selector", help="all | group:<name> | host:<name>")
+    plan.add_argument("selector", help="all | group:<name> | host:<name> | handoff:<id> (an IR handoff's hosts)")
     plan.add_argument(
         "--layer",
-        choices=["os_packages", "config"],
+        choices=["os_packages", "os_patches", "config", "onboard"],
         default="os_packages",
-        help="os_packages (package updates, default) or config (fix failed OpenSCAP rules with the host's bash fixes)",
+        help="os_packages (package updates, default), config (fix failed OpenSCAP rules with the host's bash fixes) "
+        "or onboard (prepare targets: scan and patch accounts, keys, sudo rules; as posture_onboard_user)",
     )
     plan.add_argument("--kev", action="store_true", help="only findings in CISA KEV")
     plan.add_argument("--decision", action="append", default=[], metavar="SSVC", help="act | attend | track* | track")
@@ -56,6 +57,15 @@ def register(commands: Any, output_parent: argparse.ArgumentParser) -> None:
     approve.add_argument("--sha256", required=True, help="the plan's SHA-256, as `remediate show` prints it")
     approve.add_argument("--key", help="your approver key (private key, or its .pub with ssh-agent / a FIDO key)")
     approve.set_defaults(func=_cmd_approve)
+    ticket = sub.add_parser("ticket", parents=[output_parent],
+                            help="Open the change ticket for exactly this plan (approval_backend: itsm_webhook)")  # fmt: skip
+    ticket.add_argument("plan_id")
+    ticket.add_argument("--sha256", required=True, help="the plan's SHA-256, as `remediate show` prints it")
+    ticket.set_defaults(func=_cmd_ticket)
+    ticket_sync = sub.add_parser("ticket-sync", parents=[output_parent],
+                                 help="Read change tickets' decisions (one plan, or every pending one)")  # fmt: skip
+    ticket_sync.add_argument("plan_id", nargs="?")
+    ticket_sync.set_defaults(func=_cmd_ticket_sync)
     reject = sub.add_parser("reject", parents=[output_parent], help="Reject a plan (it can never be applied)")
     reject.add_argument("plan_id")
     reject.add_argument("--reason", required=True)
@@ -205,8 +215,10 @@ def _cmd_approve(args: argparse.Namespace) -> int:
         from src.posture.remediation import plans
 
         commands = _commands()
+        if commands._policy(ctx).approval_backend == "itsm_webhook":  # before asking anyone to confirm
+            raise plans.PlanError(plans.ITSM_ONLY)
         document, _ = plans.load(ctx.home, args.plan_id)
-        if document.get("kind") == "config":  # the approver sees exactly what will run as root
+        if document.get("kind") in ("config", "onboard"):  # the approver sees exactly what will run as root
             print(_scripts(document), file=sys.stderr)
         if not commands.needs_key(ctx):
             _confirm_at_terminal(args.plan_id, args.sha256)
@@ -236,6 +248,22 @@ def _cmd_guidance(args: argparse.Namespace) -> int:
 
     action = lambda _svc, ctx: guidance(ctx, tuple(args.host), tuple(args.severity))  # noqa: E731
     return _run(args, "remediate_guidance", action, lambda _data: True)
+
+
+def _cmd_ticket(args: argparse.Namespace) -> int:
+    from src.posture.cli import _actor, _run
+
+    actor = _actor()
+    return _run(args, "remediate_ticket", lambda _svc, ctx: _commands().ticket(ctx, args.plan_id, args.sha256, actor),
+                lambda _d: True)  # fmt: skip
+
+
+def _cmd_ticket_sync(args: argparse.Namespace) -> int:
+    from src.posture.cli import _actor, _run
+
+    actor = _actor()
+    return _run(args, "remediate_ticket_sync", lambda _svc, ctx: _commands().ticket_sync(ctx, args.plan_id, actor),
+                lambda d: not any("error" in p for p in d["plans"]))  # fmt: skip
 
 
 def _cmd_reject(args: argparse.Namespace) -> int:

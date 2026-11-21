@@ -82,6 +82,239 @@ dependencies build from source and need `libkrb5-dev` and a compiler.
 Posture keeps its state in `~/.crowdsentinel/posture` (or `$CROWDSENTINEL_POSTURE_HOME`) in user
 mode, and under `/var/lib/crowdsentinel/posture` in system mode.
 
+## Offline controllers: a signed bundle
+
+A controller with no internet installs from a bundle built on a connected host and signed with
+the organisation's SSH key:
+
+```bash
+# On a connected host, from a checkout:
+crowdsentinel posture bundle build --dir posture-bundle      # wheels, tools, collections, data, EE image
+crowdsentinel posture bundle sign posture-bundle --key ~/.ssh/org_ed25519
+crowdsentinel posture bundle verify posture-bundle --pubkey ~/.ssh/org_ed25519.pub
+
+# On the offline controller, check the bundle (and so setup.sh) with OpenSSH and coreutils only:
+printf 'org namespaces="crowdsentinel-posture-bundle" %s\n' "$(cat org.pub)" > allowed_signers
+ssh-keygen -Y verify -f allowed_signers -I org -n crowdsentinel-posture-bundle \
+  -s posture-bundle/SHA256SUMS.sig < posture-bundle/SHA256SUMS
+(cd posture-bundle && sha256sum --strict -c SHA256SUMS)
+sh posture-bundle/setup.sh --bundle-pubkey org.pub          # then any `posture setup` options
+```
+
+- `build` takes `--platform` (`linux-x86_64`, the default, or `linux-aarch64`) and `--python` (the
+  offline controller's Python, default 3.13). Every scanner, content pack and collection is checked
+  against the lockfile as it is fetched, from `tool_store.mirror` or `local_mirror` when set.
+  Posture's own wheel is built from the checkout.
+- The bundle also carries fresh vulnerability data: the Trivy and Grype databases and the KEV,
+  EPSS, Vulnrichment and endoflife feeds, about 1 GB compressed. This host's own scanners fetch
+  it, as `posture data refresh` does. `--feed msrc` and `--feed vuxml` add the opt-in feeds;
+  `--no-data` leaves the data out. On the offline controller, setup's data step imports whatever
+  is newer than what is installed, with the refresh's own refusals: nothing dated in the future,
+  older than the installed data, or a feed much smaller than before. A later bundle brings newer
+  data: run its `setup.sh`, or `posture setup --bundle DIR --bundle-pubkey FILE --steps data`.
+- The bundle carries the execution-environment image too, as `ee/image.tar`. It is built fresh on
+  this host with podman or docker, from the collection tarballs the bundle carries; `--no-ee`
+  leaves it out. On an offline controller with podman, setup's image step loads it instead of
+  building it. The archive must hold exactly one image tagged only with this release's name.
+  Setup loads a private copy rebuilt from just that image's config and layers, so nothing else in
+  the archive (an OCI index, other names) reaches the container engine. It keeps the image only
+  when its label carries the digest this posture release computes from its own lockfile and its id
+  is the archive's; otherwise it removes it and fails. It then records the image in the ledger as
+  it records a build. Building the bundle leaves the build host's own image under that name as it
+  was.
+- `SHA256SUMS` lists every file in the bundle, `manifest.json` and `setup.sh` included, and is
+  the file that is signed, so the offline host can check the bundle before posture is installed.
+- `setup.sh` repeats those checks itself before it installs anything, on private copies of
+  `SHA256SUMS` and the lockfile, and also refuses unlisted files, links and special files, and an
+  interpreter that is not the bundle's Python. Only then does it create a virtual environment
+  (`POSTURE_VENV`, default `~/.local/share/crowdsentinel-posture/venv`; `POSTURE_PYTHON` names the
+  interpreter) and install wheels only, each by its hash and with no package index, posture's own
+  included. An existing environment must be a directory only you can write to, and is emptied
+  first. Python and pip run isolated from the current directory and from `PYTHON*`/`PIP_*`
+  variables. Last, it runs `posture setup --bundle DIR --bundle-pubkey FILE`.
+- `setup --bundle` verifies the bundle again before any step runs, and refuses a bundle built for
+  another posture release, platform or Python. It installs the Python environment by the hashes in
+  posture's own installed lockfile. It sets `tool_store.local_mirror` to the bundle's `mirror/`, so
+  scanners, content packs and collections come from the bundle, including later
+  `posture tools install` runs. Keep the bundle where it is, or point `local_mirror` at a copy.
+- An older signed bundle of the same posture release is still accepted: there is no rollback
+  protection. Retire old bundles, or sign with a new key and stop trusting the old one.
+- Without podman on the controller, playbooks run in posture's own process and the image is not
+  loaded. Data goes stale like any other copy (`posture data status`). Scans need fresh databases,
+  so bring a new bundle at least as often as the databases' age limit.
+- From an MCP client: `posture_bundle_build` queues a build under `<posture home>/bundles/<name>`,
+  and `posture_bundle_verify` checks one against `remediation.approver_keys`. Signing is a person's
+  step, as approving is: there is no signing tool.
+
+## Air-gapped sites: internal mirrors only
+
+A controller with no internet access can install tools, refresh vulnerability data and scan,
+using only the site's own mirrors. Point every source at them in `posture.yaml`:
+
+```yaml
+tool_store:
+  mirror: https://mirror.example.internal/tools        # laid out <tool>/<version>/<file>, as a bundle's mirror/
+  ca_bundle: /etc/ssl/certs/ca-certificates.crt         # the site CA, for posture's own downloads
+data_sources:
+  trivy_db: {repository: "registry.example.internal/trivy-db"}       # an OCI copy of ghcr.io/aquasecurity/trivy-db:2
+  grype_db: {url: "https://mirror.example.internal/grype/latest.json"} # Anchore's latest.json and the archive it names
+  feeds:
+    ca_bundle: /etc/ssl/certs/ca-certificates.crt
+    kev: {url: "https://mirror.example.internal/feeds/kev.json"}
+    epss: {url: "https://mirror.example.internal/feeds/epss.csv.gz"}
+    vulnrichment: {url: "https://mirror.example.internal/feeds/vulnrichment.tar.gz"}
+    endoflife: {url: "https://mirror.example.internal/feeds/endoflife/"}  # <product>.json per OS
+```
+
+What each mirror holds:
+- **Tools:** the `mirror/` directory of a bundle (`posture bundle build`). Every tool is still
+  checked against the lockfile's SHA-256, so a mirror cannot substitute one.
+- **The Trivy database:** an OCI copy of `ghcr.io/aquasecurity/trivy-db:2` in the site
+  registry.
+- **The Grype database:** Anchore's `latest.json` and the archive it names, side by side.
+- **The feeds:**
+  - the CISA KEV JSON;
+  - the EPSS CSV;
+  - the Vulnrichment tarball;
+  - one endoflife.date `<product>.json` per OS.
+- **Windows or FreeBSD hosts:** add `msrc` and `vuxml` mirrors too.
+
+Trivy and Grype read the system trust store, so install the site CA there as well
+(`update-ca-certificates`).
+
+Tested on an isolated Docker network with no route out. The controller installed Trivy and Grype
+from the mirror, refreshed both databases and every feed from the mirror and the registry, and
+scanned a Debian 12 host: 539 findings, 3 in CISA's KEV catalogue, every critical and high one
+with its due date.
+
+## Running on Semaphore
+
+Posture can hand playbook runs to the organisation's Semaphore UI (v2.20). Posture still selects
+the hosts, checks the scope, pins each host to the address the scope admitted and records every
+run in its ledger. Semaphore only runs the playbook, so the runs show in Semaphore's own history.
+
+```yaml
+# posture.yaml
+executor:
+  default: semaphore
+  semaphore:
+    url: https://semaphore.example.org    # http only to a loopback address
+    token_file: ~/.crowdsentinel/posture/secrets/semaphore.token   # a Semaphore user's API token, chmod 600
+    project_id: 3
+    ssh_key: posture-scan                 # the key in that project's key store: the scan identity's
+    repository_path: /posture/ansible     # where Semaphore sees posture's ansible/ directory
+```
+
+```bash
+crowdsentinel posture executor sync          # repository, environment, placeholder inventory, templates
+crowdsentinel posture executor status        # ready? (read-only; MCP: posture_executor_status)
+```
+
+- Put the scan identity's private key in the project's key store yourself, under the name in
+  `ssh_key`. Posture never creates or reads it. Semaphore must see posture's `ansible/` directory
+  at `repository_path`, for example as a read-only mount, and must have the `ansible.posix`
+  collection.
+- `sync` creates or brings back, by name: a key of type none, a local-path repository, an
+  environment that selects `ansible.posix.jsonl`, a placeholder inventory, and one template per
+  playbook Semaphore runs. Each template allows a task to override only its inventory and limit.
+  The MCP tool `posture_executor_sync` queues the same operation.
+- Before every run, posture checks that these objects are still as `sync` left them. That covers
+  the template's overrides, surveys, vaults and environments, the environment's extra vars, the
+  repository, and the keys. If anything differs, the run is refused; review the change in
+  Semaphore, then sync again. A project administrator can still change things between that check
+  and the task, and environment secrets cannot be read back through Semaphore's API, so a secret
+  added to posture's environment goes unseen. Trust the project's administrators as you trust the
+  controller's.
+- Each run gets its own inventory, deleted afterwards. It holds exactly the admitted hosts, each
+  pinned to its address, with only non-secret connection settings (user, port, interpreter,
+  become, shell). Posture's own settings sit at group level, where nothing in that inventory can
+  override them: the scope pins, the playbook inputs, and strict host-key checking. Host keys come
+  only from posture's `known_hosts`: the run's lines reach SSH through `KnownHostsCommand`, with
+  `UserKnownHostsFile` and `GlobalKnownHostsFile` set to `/dev/null`. A target with no key there
+  is refused before the run starts. SSH runs with `-F /dev/null`, so the Semaphore host's
+  `ssh_config` does not apply. A task that fails to report, or runs past its time, is stopped
+  before its inventory goes. `status` reports any run inventory left behind (a failed delete);
+  remove it in Semaphore.
+- Results come back as one JSON event per output line, so what a host prints cannot pose as a
+  result.
+- Semaphore runs the playbooks that need no file to or from the controller: the POSIX and FreeBSD
+  access checks, and the systemd, integrity, health, triage and FreeBSD OS collectors. Everything else
+  (Windows, package lists, OpenSCAP, the kernel config, Lynis, BloodHound, remediation) runs in
+  posture's own process. The ledger's `run_started` entry names the executor of every run.
+
+## Network zones behind a jump host
+
+Some hosts sit in a network zone the controller cannot reach directly, only through a jump host
+(a bastion) in that zone. List each zone in `posture.yaml`:
+
+```yaml
+segments:
+  - name: dmz
+    networks: [10.20.0.0/16]          # hosts whose connection address is in here
+    fqdn_suffixes: [dmz.example.org]   # or whose host name ends in this
+    jump:
+      host: 192.0.2.10                 # how the controller reaches the jump host
+      port: 22
+      user: posture-jump
+      identity: jump_dmz               # a key file in <posture home>/ssh/, mode 600
+    max_parallel: 5                    # at most this many hosts at once in a run with dmz hosts
+  - name: datacentre                   # no jump: reached directly, only the cap applies
+    networks: [10.30.0.0/16]
+    max_parallel: 20
+```
+
+For a host in a zone with a jump host, posture's SSH connection goes through the jump host. Only a
+plain TCP forward (`ssh -W`) is used; nothing runs on the jump host. The jump connection follows
+the same rules as a direct one:
+- the jump host's key must be in posture's `known_hosts` (or `/etc/ssh/ssh_known_hosts`), and an
+  unknown or changed key stops the connection;
+- no agent or X11 forwarding, and no shared connections;
+- no `ssh_config` and no agent: only the named key.
+
+The inventory cannot change this route, and every run's ledger entry records it
+(`jump_routes`).
+
+What does not go through a jump host:
+- **WinRM and PSRP hosts** in such a zone are refused, with the reason
+  `segment_no_route`. Windows hosts reached over OpenSSH work.
+- **Network scans** (nmap, Nuclei) skip these hosts, and `network discover` refuses a sweep that
+  overlaps the zone. The controller cannot see the zone, so a sweep would wrongly mark its hosts
+  as gone.
+- **Semaphore**: runs with these hosts happen on the controller, not on Semaphore.
+
+Zones must not overlap. A jump host may sit inside its own zone, but not behind another zone's
+jump host: chained jump hosts are not supported.
+
+A host named by DNS belongs to the zone whose `fqdn_suffixes` it falls under; the longest suffix
+wins. Only a name under no suffix is placed by the controller's DNS answers, and answers in two
+zones are refused as two routes. IPv4, IPv6 and named targets all work through a jump host.
+
+Check the setup without connecting anywhere:
+- `crowdsentinel posture segments status` (MCP: `posture_segments_status`) lists each zone, its
+  jump host, and anything that would stop a run: a jump host key not in known_hosts, a key file
+  that is missing or readable by others.
+- `posture doctor` shows the same.
+- `posture inventory resolve` shows each admitted host's route.
+
+On a jump host, give posture's key forwarding rights only, for example
+`restrict,port-forwarding ssh-ed25519 AAAA...` in its `authorized_keys`.
+
+## Sizing the controller
+
+Posture works on 10 hosts at once by default (`executor.ansible_runner.forks`). That default
+comes from measurements on a 6-core controller scanning 40 hosts. Ten was about 20% faster than
+Ansible's usual 5; 20 added about 10% more at twice the load, because above 10 the controller
+itself was the limit. Raise it on a controller with more cores.
+
+| Layer | Per host, 10 at once |
+|---|---|
+| `check-access` | 0.6 s |
+| `--layer triage` | 3.5 s |
+| `--layer integrity` | 6 s (package ownership of setuid files is looked up in one command per host) |
+
+Posture's own process stayed near 100 MB. Package scans (`os_packages`) depend mostly on the
+size of the vulnerability databases and the number of packages.
+
 ## A first run
 
 ```bash
@@ -102,7 +335,7 @@ crowdsentinel posture data refresh
 crowdsentinel posture check-access group:linux
 crowdsentinel posture scan group:linux --layer os_packages --layer config
 
-# 5. Findings, with KEV, EPSS and SSVC prioritisation and BOD 26-04 due dates
+# 5. Findings, with KEV, EPSS and SSVC prioritisation and due dates (BOD 26-04, PCI DSS or your own)
 crowdsentinel posture findings list -o table
 
 # 6. Remediation: plan (check mode), approve, apply, verify; roll back if needed
@@ -128,6 +361,261 @@ Every command takes `-o json|table|summary`.
 - `lynis`: posture's pinned Lynis, run unprivileged from a temporary directory.
 - `ad`: Active Directory (see below).
 - `bloodhound`: a SharpHound collection uploaded to your BloodHound CE (see below).
+
+## Exporting findings
+
+`crowdsentinel posture export -f FORMAT` hands findings to other tools and people. MCP:
+`posture_export`.
+
+| Format | What you get | For |
+|---|---|---|
+| `ecs` | one ECS JSON document per line, as Elasticsearch receives them | anything that reads ECS |
+| `csv` | one row per finding: host, issue, package, fixed-in version, KEV, EPSS, SSVC, due date, scanners | spreadsheets |
+| `ocsf` | one OCSF 1.9.0 event per line: Vulnerability Finding for CVEs and advisories, Compliance Finding for failed checks | security data lakes |
+| `html` | a self-contained report: counts by severity, state and layer, then the findings table | people |
+| `defectdojo` | DefectDojo's Generic Findings Import JSON: import as scan type "Generic Findings Import". The fingerprint is `unique_id_from_tool`, so a re-import updates findings instead of duplicating them. KEV and SSVC go in as tags. | DefectDojo |
+
+- **Selection:** the same filters as `findings list` choose the findings, for example
+  `--severity critical --kev --host web01 --due-within 30`. By default the active findings are
+  exported.
+- **Risk:** every finding carries its risk: CISA KEV, EPSS, the SSVC decision and its due date
+  under `risk.sla_policy`.
+- **Size:** one export holds at most 100,000 findings, and says so when more matched.
+- **Where it goes:** without `--file` the export goes to standard output, for pipes, with its
+  summary on standard error. With `--file` it is written there with mode 600. The MCP tool
+  always writes under `<posture home>/exports/` and returns the path, size and SHA-256, never
+  the content.
+- **Ledger:** each export is recorded with its format, count, filters and SHA-256.
+
+Package names, titles and paths come from scanned hosts, so they are treated as untrusted:
+- in the CSV, a cell a spreadsheet would run as a formula (one starting `=`, `+`, `-` or `@`)
+  gets a leading apostrophe;
+- the HTML report escapes everything, runs no script, and loads nothing.
+
+```sh
+crowdsentinel posture export -f csv --kev > kev-findings.csv
+crowdsentinel posture export -f html --severity critical --severity high --file weekly.html
+crowdsentinel posture export -f ocsf --all-states | your-lake-loader
+```
+
+## Webhooks
+
+Posture can tell the organisation's own systems (chat, ticketing, SOAR) what happens:
+
+```yaml
+webhooks:
+  - name: soc
+    url: https://hooks.example.org/posture      # http only to a loopback address
+    events: [findings, approvals, rollouts, runs, scope, holds, test]
+    secret_file: ~/.crowdsentinel/posture/secrets/soc-hook   # mode 600, at least 16 bytes
+    min_severity: high                           # which changed findings a findings event lists
+```
+
+Event groups:
+
+| Group | Sent when |
+|---|---|
+| `findings` | a scan's findings are stored: the counts, plus the new, reopened and fixed findings at or above `min_severity` (fingerprint, host, issue, severity, package; no free text from hosts) |
+| `approvals` | a plan is created, approved or rejected; an approval is requested, signed or cancelled |
+| `rollouts` | a rollout or ring starts or finishes, or is stopped |
+| `runs` | a run finishes, a network scan finishes, a queued job fails, a scan is refused |
+| `scope` | a scope is imported |
+| `holds` | an IR hold is acknowledged |
+| `test` | `posture webhooks test NAME` |
+
+How delivery works:
+- The events are the activity ledger's own entries, sent in order, one POST each, so nothing
+  posture records can be missed.
+- A new webhook starts at the end of the ledger; it never receives history.
+- A failed delivery is retried with a growing wait (30 s doubling, up to an hour). Later events
+  wait behind it.
+- The `X-Posture-Delivery` header (the entry's SHA-256) stays the same across retries, so a
+  receiver can drop duplicates.
+- With `secret_file`, each POST carries
+  `X-Posture-Signature: sha256=HMAC-SHA256(secret, X-Posture-Timestamp + "." + body)`.
+- Redirects are not followed.
+
+Posture delivers after every command and every queued job. `posture webhooks deliver` sends what
+is waiting, and `posture webhooks status` shows what each webhook received, what waits, and its
+last error.
+
+Delivery has limits and controls:
+- After a command or job, delivery takes at most about 8 seconds, and skips a webhook another
+  delivery is already sending.
+- `posture webhooks deliver --now` retries without waiting.
+- An event a receiver always refuses (for example, too large) can be passed over with
+  `posture webhooks skip NAME`; the ledger records the skip.
+- A findings event lists each kind of change's 100 most severe findings, and says
+  `findings_complete: false` when there were more.
+- Only known detail fields are sent: error text and other host output stay in the ledger.
+- Delivery never uses the environment's `http_proxy` or `https_proxy`. Set `proxy:` on the
+  webhook for an egress proxy (no credentials in the URL).
+
+If the ledger is ever rewritten under a webhook, that webhook stops. `posture webhooks reset NAME`
+moves it to the end of the ledger, and the ledger records what was skipped.
+
+MCP: `posture_webhooks_status`, `posture_webhooks_deliver` and `posture_webhook_test`.
+
+## Exercise triage
+
+In a cyber exercise, assume the hosts are already compromised and look first at what an attacker
+changes first. The `triage` layer reads it in seconds per host, read-only, as the scan identity:
+
+```sh
+crowdsentinel posture scan all --layer triage --layer integrity   # first
+crowdsentinel posture scan all --layer os_packages --layer config  # then the full layers
+```
+
+| What | Finding | Layer |
+|---|---|---|
+| An account other than root with user id 0 | `triage.uid0_account` (critical) | integrity (IR lead) |
+| A key that may log in to a user id 0 account (one finding per key) | `triage.root_ssh_key` | integrity |
+| A sudo rule giving everything without a password to anyone but root | `triage.sudo_nopasswd_all` | integrity |
+| A cron line that downloads and runs code, or runs from /tmp, /var/tmp, /dev/shm | `triage.cron_fetch_and_run`, `triage.cron_temp_path` | integrity |
+| A file capability with root powers (setuid, sys_admin, dac_override, ...) | `triage.risky_capability` | integrity |
+| Every other authorized key, member of sudo/wheel/admin/docker/lxd/disk, listening socket | `triage.ssh_key`, `triage.admin_group_member`, `triage.listening` | triage |
+| sshd allowing root logins, password logins or empty passwords | `triage.sshd_*` | hardening |
+
+Because everything that is there now is a finding, anything new shows as `new` on the next scan,
+and a webhook reports it.
+
+Each check is its own scanner (`posture-triage-accounts`, `-keys`, `-sudo`, `-cron`, `-caps`,
+`-sockets`, `-sshd`). One the scan identity cannot read leaves the others complete: a removed cron
+job is marked fixed even when root's home and the sudoers files are not readable. The usual
+unprivileged scan identity cannot read those, and the host is reported partial, naming what was
+not read. A file that could not be read gives no findings: posture never assumes sshd's defaults
+for a configuration it did not see.
+
+Each host's collected files are judged in a process of their own, limited to 5 seconds of
+processor time and 512 MB (a real host takes about a tenth of a second), and stopped if it waits
+30 seconds without finishing. A host whose files need more, very large or crafted ones, is
+reported failed: nothing it collected retires a finding, and the scan goes on to the next host.
+
+Each file arrives as a header carrying a marker posture chose for that run, then its content in
+base64, so no file's content can pass for a header. (Nothing read from a host proves anything: a
+host whose `find` or `base64` has been replaced can still lie. Triage finds what an attacker left
+in the usual places, quickly.) Links are followed, as sshd, sudo and cron
+follow them. Keys are read under `/root`, `/home` and the home of every account with user id 0.
+When sshd reads keys from elsewhere (`AuthorizedKeysFile`, `AuthorizedKeysCommand`), or its
+configuration includes files posture did not read, that family is partial. Any read error makes
+a family partial, not only "permission denied". Listening sockets are read from the kernel's
+`/proc/net` tables, so no extra tool is needed. File capabilities need `getcap`, and its absence
+is reported.
+
+Sudo rules are read as sudo reads them: continuations, trailing comments, tags (`NOPASSWD:` before
+a list) and command aliases set to `ALL`. `Defaults !authenticate` and includes outside
+`/etc/sudoers.d` are leads too. Cron lines (crontabs, `/etc/cron.d`, anacrontab and
+the `cron.hourly`/`daily`/`weekly`/`monthly` scripts) count when the program, or the script an
+interpreter or `source` runs, is under a temporary directory: through launchers (`sudo -u`,
+`env`, `nohup`, `xargs`, ...), subshells, `sh -c '...'` scripts and `cd /tmp && ./x`, with `//`,
+`/./` and `..` resolved. They also count when they pipe a download into a shell or interpreter. A
+job that only cleans `/tmp` does not count. An SSH user CA (`TrustedUserCAKeys`) shows as an
+observation. sshd settings are read
+in every spelling (`Key value`, `Key=value`, quoted), with Includes in place; a `Match` block
+that allows root, password or empty-password logins is reported as such. What posture cannot read
+exactly as sshd does makes the sshd family partial instead of guessing: an Include outside the
+drop-in folders, a `Match` criterion it does not model, a main file that is a link to `/dev/null`
+or a folder, a drop-in name that is not ASCII. On SUSE, `/usr/etc/ssh/sshd_config` is read only
+when the collector found no `/etc/ssh/sshd_config`.
+
+## Several teams on one controller
+
+For exercises and shared controllers, each team (tenant) works in its own posture home, under
+the controller's: `<posture home>/tenants/<name>`.
+
+```sh
+crowdsentinel posture --tenant blue1 setup --answers blue1.answers.yaml
+crowdsentinel posture --tenant blue1 scope import blue1-scope.yaml
+crowdsentinel posture --tenant blue1 scan all
+crowdsentinel posture tenants list            # every team's home, and what is wrong with any
+```
+
+`CROWDSENTINEL_POSTURE_TENANT=blue1` does the same as `--tenant blue1`.
+
+What each team has of its own:
+- its scope and inventory, so it reaches only its hosts;
+- its SSH keys and known_hosts;
+- its approvals: approver keys and signed requests;
+- its ledger, findings, exports and webhooks;
+- its systemd units and MCP client entry, named `...-blue1`. Its MCP server
+  (`crowdsentinel-posture-mcp-server --tenant blue1`, which setup registers) sees that team
+  only.
+- its Elasticsearch stream (`<prefix>-findings-blue1`). The writer role setup creates for it,
+  `<prefix>-writer-blue1`, can write that stream only. Recreate older writer keys to narrow
+  them.
+
+A team's `posture.yaml` must say `tenant: blue1`; setup writes it, and posture refuses a file
+that names another team. `tenants list` flags two homes that claim the same team.
+
+Each home downloads its own tools and vulnerability data. To fetch tools once, point each team's
+`tool_store.local_mirror` at a shared mirror. The `tenants list` command is CLI only: an MCP
+server never sees the other teams.
+
+Limits:
+- Teams are separated by posture, not by the operating system. All homes belong to one Unix
+  user, so anyone with a shell as that user can read every team's files. Give teams their own
+  Unix users (each with its own default home) when they must not be able to see each other.
+- System mode serves one home and refuses `--tenant`. Install each team in user mode.
+- Each team's writer role can write only that team's stream. The reader role covers every
+  team's findings, for a SOC that watches them all.
+- Uninstalling or purging works on the selected team's home only. Purging the controller's own
+  home is refused while it still holds team homes.
+
+## Working with incident response
+
+Posture and CrowdSentinel's incident-response (IR) tools stay separate programs. They work together
+in four ways.
+
+**1. IR asks posture about hosts (handoffs).** During an investigation, IR writes a handoff: the
+organisation's hosts it wants examined, with why, and hints (CVE ids, ATT&CK techniques,
+package names). Raw IoCs are never part of it.
+
+```sh
+crowdsentinel handoff export --host ws-042="beaconing" --cve CVE-2024-3094 --package xz-utils   # IR side
+crowdsentinel posture handoff import ~/.crowdsentinel/handoffs/INV-...json                     # posture
+crowdsentinel posture scan handoff:INV-2026-0042            # those hosts only; scope and IR holds still apply
+crowdsentinel posture handoff report INV-2026-0042 --file report.json
+crowdsentinel handoff import-report report.json                                                # IR side
+```
+
+- **The report:** for each host IR named, whether posture knows it and the scope admits it, its
+  active findings, each hinted CVE found on it, the installed version of each hinted package,
+  and its integrity leads.
+- **Back in the investigation:** it arrives as analyst notes labelled "posture context, not
+  evidence".
+- **MCP:** on the posture server, `posture_handoff_import`, `posture_handoffs` and
+  `posture_handoff_report`. On the IR server, `export_posture_handoff`,
+  `posture_handoff_candidates` (the investigation's hostname IoCs, to choose from) and
+  `import_posture_report`.
+
+**2. Posture tells IR what it did (the activity index).** With the Elasticsearch store on,
+posture writes one document per finished run or network scan to
+`<prefix>-activity-<tenant>`. Each document records:
+- when it started and ended;
+- the hosts it worked on, or the addresses a network scan probed;
+- the controller's name and addresses;
+- the playbook, identity and outcome.
+
+It is sent with every findings sync.
+
+**3. IR hunts know posture's own activity.** With `CROWDSENTINEL_POSTURE_BRIDGE=1` on the IR
+server:
+- every hunt marks the hits that fall inside a posture run on their host (`_posture_activity`,
+  plus a summary), so hunts do not chase posture's own scanners;
+- `posture_activity_check` answers "was posture on this host at this time?";
+- `posture_context` gives what posture's findings say about a host, labelled as context, not
+  evidence.
+
+The same two questions from the command line (JSON out, the IR CLI's Elasticsearch settings):
+`crowdsentinel handoff activity --host <name> --start <ISO 8601> [--end <ISO 8601>]` and
+`crowdsentinel handoff context --host <name>`. They need no `CROWDSENTINEL_POSTURE_BRIDGE` flag (running
+the command is the choice). A time that cannot be read, an end before the start or an empty host is
+an error, checked before Elasticsearch is asked, not an empty answer.
+
+IR reads posture's indices with the reader role and never imports posture's code.
+
+**4. Posture tells IR what looks wrong (leads).** `posture leads export` writes integrity
+anomalies for IR to import. See the leads section.
 
 ## Approver keys and the approval gate
 
@@ -172,12 +660,483 @@ What setup's signature covers:
 
 Setup over the gate is user mode only.
 
+## Due dates: SLA policy packs
+
+`risk.sla_policy` chooses how due dates are set. Fixed findings, and findings under an exception,
+have none. Choose one of:
+- `bod-26-04` (the default): CISA BOD 26-04 timelines, from KEV, public exposure and SSVC points.
+- `pci-dss-4`: PCI DSS v4.0.1, Requirement 6.3.3.
+  - Critical vulnerabilities are due one calendar month after the start. What counts as critical
+    follows your risk ranking (Requirement 6.3.1): `sla_pci.critical_severities` (default
+    `[critical]`), and a CISA KEV listing (`critical_kev`, on by default).
+  - Everything else is due after `sla_pci.other_days`: the time frame the standard leaves to you.
+    Until you set it, those findings have no due date; posture does not invent one.
+- `custom`: your own days by SSVC decision and by severity. The sooner applies, and a KEV
+  catalogue due date when that is sooner still.
+- `none`: no due dates.
+
+```yaml
+risk:
+  sla_policy: pci-dss-4
+  sla_pci: {critical_severities: [critical], critical_kev: true, other_days: 90}
+# or
+risk:
+  sla_policy: custom
+  sla_custom:
+    by_decision: {act: 2, attend: 14, "track*": 45, track: 120}
+    by_severity: {critical: 7, high: 30}
+```
+
+Posture does not know when a patch was released. The clock starts at the finding's first
+sighting, or at its KEV listing when that came first. Scan at least as often as your shortest
+window, so the two stay close.
+
+Under `pci-dss-4` and `custom`, vulnerabilities that are not CVEs (GitHub, OSV or distro advisories)
+get a due date from their severity too; BOD 26-04 is CVE-only.
+
+`findings list --due-within DAYS`, exports and the MCP findings query all use the chosen policy.
+
+## Exceptions: risk acceptance, VEX and false positives
+
+An exception says that certain findings are accepted, or do not apply, until a date. Each one
+records:
+- why (`--justification`);
+- who owns the risk (`--owner`);
+- what compensates for it (`--compensating`);
+- when it ends (`--until`, mandatory, at most 365 days ahead).
+
+```sh
+# exact findings
+crowdsentinel posture exception request --finding FINGERPRINT --justification "..." --owner "platform team" --until 2027-03-31
+# an issue on some hosts, in one package
+crowdsentinel posture exception request --issue CVE-2024-3094 --selector group:web --package xz-utils \
+    --justification "..." --owner "platform team" --compensating "egress filtered" --until 2027-03-31
+crowdsentinel posture exception show ID              # the record, its SHA-256 and the findings it matches now
+crowdsentinel posture exception approve ID --sha256 HASH   # a person at the terminal (or --key with approver keys)
+crowdsentinel posture exception list
+crowdsentinel posture exception revoke ID --reason "..."   # the findings reopen at once
+```
+
+Kinds: `accepted` (risk acceptance, the default), `not_affected`, `false_positive`.
+
+A request changes nothing. The approver is shown what it covers: its issues, its hosts ("every
+host" when no selector was given), its packages ("every package" when none was named), and how
+many findings it matches now. Once a person approves it, the findings it names take its kind as
+their state, until it ends:
+- they leave active views, remediation plans, SLA counts and webhooks' active counts;
+- a new finding the rule covers (a new host in the selector, say) is excepted when it arrives;
+- an excepted finding that a complete rescan no longer sees becomes `fixed`, as any other;
+- when the exception expires or is revoked, its findings are `reopened`, and the ledger records
+  it. Expiry is checked before and after every command, before every MCP tool call, after every
+  job, and by the store at every import.
+
+Exports mark them too:
+- ECS documents carry `posture.exception_id`, `posture.exception_until` and, for `not_affected`,
+  `posture.vex_status`;
+- OCSF marks them suppressed;
+- DefectDojo imports them as inactive, tagged with the exception.
+
+### VEX
+
+```sh
+crowdsentinel posture vex import vendor.openvex.json --owner "security architecture" --until 2027-02-28 [--selector ...]
+```
+
+Posture reads OpenVEX, CycloneDX VEX and CSAF VEX (JSON):
+- each `not_affected` statement whose product is a package URL (purl) becomes a rule: that CVE,
+  in that package of that ecosystem (`deb:openssl`), at that version when the purl names one, on
+  every host or on the selector's hosts;
+- a statement without a CVE id, or whose product is not a purl with an ecosystem and a name, is
+  skipped and counted. It never widens to "every package";
+- statements of any other status change nothing, and are counted in the output;
+- the result is a `not_affected` exception request, approved like any other;
+- the document is kept verbatim with the request, as its evidence.
+
+### Over MCP
+
+An AI client can use:
+- `posture_exception_request`, `posture_vex_import`, `posture_exceptions`,
+  `posture_exception_show`;
+- `posture_exception_revoke`: revoking hides nothing, so it needs no approval.
+
+Approval goes through the approval gate:
+- the client calls `posture_exception_approve_request`;
+- a person signs with their approver key (`remediation.approver_keys`);
+- the client calls `posture_exception_approve`.
+
+Without approver keys, an exception cannot be approved over MCP.
+
+## Asking about the fleet
+
+Read-only views over what posture knows (CLI, and MCP for an AI client):
+
+| Question | CLI | MCP |
+|---|---|---|
+| Which scanner covers which layer and platform, and which version is installed? | `posture scanners` | `posture_scanners` |
+| What matters most on this host? Its findings by layer, top actions (KEV first, then SSVC, severity, EPSS), integrity leads, last scans | `posture host-summary HOST` | `posture_host_summary` |
+| Which hosts does this CVE, check or package affect (the blast radius)? | `posture exposure --issue ID` or `--package NAME` | `posture_exposure` |
+| What does posture's data say about this CVE (KEV, EPSS, SSVC points), and where is it? | `posture vuln CVE` | `posture_vuln_lookup` |
+
+## Kibana dashboards
+
+`posture kibana-objects` (MCP `posture_kibana_objects`) writes Kibana saved objects for
+posture's indices. Import them under Stack Management > Saved Objects. They contain:
+- data views over the findings and activity streams;
+- saved searches for active critical and high findings, findings in CISA KEV, findings past
+  their due date, and posture's own runs;
+- a "CrowdSentinel posture" dashboard with the four searches.
+
+They use saved searches only, so they import into any Kibana 8.x. Tested by importing into Kibana
+8.17.2 and opening the dashboard on the lab's findings.
+
+## Preparing targets (onboarding)
+
+Setup prepares the controller only. Making Linux hosts scannable and patchable changes them, so
+it is a plan like any remediation: planned, approved by a person, then applied.
+
+```yaml
+onboarding:
+  scan_user: posture-scan                # created if missing
+  scan_public_key_file: ~/.crowdsentinel/posture/ssh/scan.pub
+  patch_user: posture-patch
+  patch_public_key_file: ~/.crowdsentinel/posture/ssh/patch.pub
+  patch_key_from: ["192.0.2.10/32"]      # the controller's addresses (optional; recommended)
+  ssh_user_ca_file: ~/corp-user-ca.pub   # optional: the organisation's SSH user CA
+```
+
+The inventory names, per host or group, the organisation's own admin account posture uses to
+prepare the host: `posture_onboard_user` and `posture_onboard_private_key_file`. It must be able
+to run `sudo -n`.
+
+```sh
+crowdsentinel posture remediate plan group:linux --layer onboard   # a read-only check, as the admin account
+crowdsentinel posture remediate show PLAN                          # every host's exact script
+crowdsentinel posture remediate approve PLAN --sha256 HASH         # (or a change ticket, or the approval gate)
+crowdsentinel posture remediate apply PLAN
+crowdsentinel posture check-access group:linux                     # as the new scan account
+```
+
+What the script does, as root, on each host that needs it:
+- **Accounts:** creates the scan and patch accounts if missing, with no password (`*`), so only
+  key logins work. Each gets exactly one authorized key, with `restrict`; the patch key may also
+  be limited to `patch_key_from`.
+- **Scan account's sudo rule:** `/etc/sudoers.d/crowdsentinel-scan` lets it run exactly the
+  OpenSCAP evaluation posture runs, `oscap xccdf eval --progress --profile <profile>
+  <datastream>`, for the configured profiles and the host's own SCAP Security Guide content, and
+  nothing else.
+- **Patch account's sudo rule:** `/etc/sudoers.d/crowdsentinel-patch` lets it run anything as
+  root without a password. Ansible's privilege escalation needs that, so the patch key is the
+  guard. Keep it on the controller only, and limit it with `patch_key_from`.
+- **SSH user CA:** with `ssh_user_ca_file`, and where the host's sshd reads `sshd_config.d`, it
+  sets `TrustedUserCAKeys`. sshd must accept the result (`sshd -t`), or the change is removed.
+
+The script stops before changing anything if the host's existing sudoers does not validate
+(`visudo -c`). Each sudoers file is checked with `visudo -cf` before it is installed. The plan
+says what each host will change, and warns when a host has no SCAP content, no Python 3.8 or
+later, or no `sshd_config.d`. A host that already matches needs nothing.
+
+Over MCP: `remediate_plan` with `layer: onboard`, then the usual approval and `remediate_apply`.
+
+## Snapshots before patching
+
+Hosts whose patching must be reversible can get an LVM snapshot first:
+
+```yaml
+remediation:
+  snapshots:
+    lvm: true
+    mount: /                         # the logical volume behind this mount is snapshotted
+    size: 10%ORIGIN                  # or an absolute size: 2G, 500M
+    for_criticality: [high, critical]
+```
+
+For each host whose `posture_criticality` is listed:
+- the apply takes the snapshot after every check has passed and before any package changes. If
+  it cannot be taken (the mount is not on LVM, the volume group has no space), the host is left
+  untouched;
+- a listed host is refused when `lvm` is off: it needs a snapshot method;
+- the apply result names the snapshot (`snapshot: vg/posture-...`, `snapshot_of`).
+
+The host's kernel needs device-mapper snapshots (`dm_snapshot`, part of every LVM setup);
+without it the snapshot fails and the host is left untouched, with that reason.
+
+Restoring is a person's step: `lvconvert --merge vg/posture-...`, then a reboot (for a volume
+that is not in use, unmount it, merge, and mount it again). Once you are
+satisfied with the change, remove the snapshot with `lvremove vg/posture-...`, because a full
+snapshot becomes invalid. Configuration plans are not snapshotted.
+
+## Windows updates
+
+`posture remediate plan --layer os_patches` (MCP `remediate_plan` with `layer: os_patches`) plans
+Windows updates from the Windows vulnerability findings (`posture scan --layer os_packages` on a
+Windows host, from Microsoft's MSRC data). The plan goes through the same approval, maintenance
+window, rings and verification as a Linux plan.
+
+- **One update per host.** Windows updates are cumulative: a host needs only the newest KB its
+  findings name (the one with the highest fixed update revision on its build line), and that
+  update fixes every older finding too.
+- **Microsoft's own file, never downloaded by posture.** Download the KB from the Microsoft Update
+  Catalog (the plan names it and gives the search link) into `<home>/updates/windows/`. Microsoft
+  names each file with its SHA-1 (`windows10.0-kb5070884-x64_<sha1>.msu`). Posture uses a file only
+  when its content matches that SHA-1 and the KB is the one planned. The plan pins its SHA-256.
+  This also works on hosts with no route to Windows Update or WSUS.
+- **A Windows patch identity.** On each host, `posture_patch_user` is an administrator account
+  (a domain account, so Windows does not filter its token over the network) and
+  `posture_patch_password_file` holds its password, over PSRP with the certificate checked. It runs
+  only the `remediate_windows_*` playbooks, and nothing else runs them.
+- **Check (read-only).** The check confirms an elevated token, the architecture, free space (at
+  least 4 GB or three times the file), no restart already pending, the KB not yet installed, and
+  the Windows Modules Installer service not disabled.
+- **Apply.** Posture checks the file again against the plan, copies it to a private folder on the
+  host, and checks it there again: the SHA-256, and a valid Authenticode signature whose signer's
+  organisation is exactly Microsoft Corporation and whose chain ends at one of Microsoft's code-signing
+  roots (Microsoft Root Certificate Authority 2010 or 2011), not merely at any root the host trusts.
+  It hashes the file once more while holding it open against changes, expands it into its `.cab`
+  packages (DISM does not service a `.msu` online on Server 2022), checks each package's Microsoft
+  signature, adds them with DISM (`Add-WindowsPackage -NoRestart`, the servicing stack's first), and
+  removes the folder. The host must report the configured patch
+  account, and the build line its findings name, or nothing is installed.
+  The host restarts only when the approved plan allowed it and
+  `remediation.windows_reboot: true` still allows it; posture then waits for the host and reads
+  its update revision. A host counts as patched only at the planned revision or later. Without a
+  restart it is reported as installed, restart required.
+- **No rollback.** Cumulative updates carry the servicing stack, which cannot be removed: restore
+  from a backup or snapshot instead.
+
+```yaml
+remediation:
+  enabled: true
+  windows_reboot: true        # an approved plan may restart the hosts it patches
+```
+
+```
+crowdsentinel posture remediate plan host:dc01 --layer os_patches -o summary
+```
+
+## Change-ticket approvals (ITSM)
+
+When the organisation approves changes in its ITSM tool, remediation plans can be approved there
+instead of at posture's terminal:
+
+```yaml
+remediation:
+  approval_backend: itsm_webhook
+  itsm:
+    url: https://itsm.example.org/api/posture   # https (http only to loopback)
+    token_file: ~/.crowdsentinel/posture/secrets/itsm.token     # bearer token, mode 600
+    secret_file: ~/.crowdsentinel/posture/secrets/itsm.secret   # required: replies must be HMAC-signed with it
+```
+
+```sh
+crowdsentinel posture remediate ticket PLAN --sha256 HASH   # opens the change ticket for exactly this plan
+crowdsentinel posture remediate ticket-sync [PLAN]          # reads the decision (apply reads it too)
+crowdsentinel posture remediate apply PLAN
+```
+
+Posture speaks a small generic contract, which an adapter for any ITSM product can implement:
+
+    POST {url}/changes           {"source", "plan_id", "plan_sha256", "summary", "hosts", "expires_at", "requested_by"}
+                                 -> 201 {"ticket": "CHG0012345"}
+    GET  {url}/changes/{ticket}  -> {"ticket", "state": "pending"|"approved"|"rejected",
+                                     "plan_sha256", "decided_by", "decided_at", "comment"}
+
+Every request carries `Authorization: Bearer <token>`. Every reply must carry
+`X-Change-Signature: sha256=HMAC(secret, body)`. Posture only asks the ITSM; it never accepts an
+inbound call.
+
+A plan is approved only when:
+- the ticket is the one posture opened for it;
+- the ticket names the plan's exact SHA-256;
+- the decision is "approved", has a decider, and was made after the ticket opened and not in the
+  future.
+
+The approval then lasts `approval_ttl_hours`. A rejection rejects the plan.
+
+With this backend the ticket is the only authority:
+- `remediate approve`, and approval over MCP with an approver key, are refused (approver keys
+  still guard the other gated actions);
+- a stored approval that no ticket backs reads as tampered;
+- the apply, and each later ring of a rollout, ask the ITSM again. If the ticket no longer says
+  approved, or the ITSM cannot be reached, nothing is changed. A ticket withdrawn after approval
+  (state `rejected`) rejects the plan, with the ITSM's comment as the reason.
+- the ticket is asked again between batches too, so an ITSM outage in the middle of an apply
+  stops it there (the safe direction); the hosts already changed are listed, and the rest
+  need a new plan;
+- a rollback plan is approved in its own ticket, like any plan.
+
+MCP: `remediate_ticket` and `remediate_ticket_sync`.
+
 ## The MCP server
 
 `crowdsentinel-posture-mcp-server` is a separate server from CrowdSentinel's IR server. It uses
 stdio by default, or streamable HTTP with bearer tokens (`crowdsentinel posture token create`, an
 administrator action). Over HTTP, the scopes and the caller come from the token. Setup can register
 it with Claude Code for you (`mcp_clients` in the answers).
+
+## Upstream MCP servers
+
+Posture can offer selected tools of other MCP servers behind its own policy gateway:
+- each upstream runs from a preset, never a command line from configuration;
+- only the tools listed under `allow` are offered (none by default), as `<upstream>_<tool>`;
+- arguments are checked before they reach the upstream (identifiers; paths only inside its
+  `artefacts/` folder);
+- output is capped and returned as untrusted data;
+- every call is recorded in the ledger.
+
+```yaml
+upstreams:
+  - name: osv
+    preset: osv                      # OSV-Scanner's MCP server
+    allow: [get_vulnerability_details, scan_vulnerable_dependencies]
+  - name: trivy
+    preset: trivy                    # Aqua's Trivy MCP server
+    allow: [scan_filesystem]
+```
+
+Presets:
+
+| Preset | Tools posture can offer | What they do |
+|---|---|---|
+| `osv` | `get_vulnerability_details`, `scan_vulnerable_dependencies` | asks osv.dev about one identifier; vulnerable dependencies in lockfiles under `artefacts/` |
+| `trivy` | `scan_filesystem` | Trivy findings (vulnerabilities, misconfigurations, secrets, licences) for a folder or file under `artefacts/` |
+| `fleet` | `get_total_system_count`, `get_aggregate_platforms`, `get_fleets`, `get_labels`, `get_policies`, `get_endpoints`, `get_host`, `get_host_policies`, `get_software`, `get_policy_compliance`, `get_policy_hosts`, `get_vulnerability_impact`, `get_vulnerability_hosts` | hosts, software inventory, policy pass/fail and CVE exposure from the organisation's Fleet |
+| `cac` | `list_products`, `list_profiles`, `get_profile_details`, `search_rules`, `get_rule_details`, `get_rule_product_availability`, `list_controls`, `get_control_details`, `search_control_requirements` | lookups in the pinned ComplianceAsCode content: what a failed OpenSCAP rule checks and how it is fixed, which profiles and products carry it, which rules a control framework maps to |
+
+A preset offers only its own tools: `allow` naming another preset's tool is a configuration error.
+
+The `trivy` preset runs offline:
+- it runs posture's own pinned Trivy (the `trivy` tool) through the Trivy MCP server (`trivy-mcp`,
+  pinned to the digests GitHub records for the release). Both binaries come from posture's tool
+  store, and both are hash-checked;
+- it reads a private copy of posture's verified vulnerability database at
+  `<home>/upstreams/<name>/cache`, and never updates anything (no database, check or version
+  downloads; it works with no network). Trivy would fetch Terraform remote modules even when
+  offline, so the upstream runs with no programs on its PATH (no `git` or `ssh`) and every proxy
+  variable pointing at a closed local port: a staged file cannot make the controller fetch anything.
+  Findings inside remote modules are therefore not reported, only the staged files' own. Each call
+  has its own Trivy cache, so scans can run at the same time. The copy is refreshed when posture's database changes
+  (`posture data refresh`), or when its size or time changed since it was copied (drift
+  detection: a same-user writer could restore both). It needs as much disk space as posture's own
+  database, about 1.7 GB;
+- the scan and its findings are read in one session, because the server keeps findings in memory.
+  Only the batch, the counts and the findings are returned. The server's notes for language models
+  are dropped. A reply too large for one call says `complete: false`: narrow the scanners or
+  severities;
+- `scan_image` and `scan_repository` are never offered: they pull from registries and from arbitrary
+  git URLs. Nor is the Aqua Platform mode.
+
+```
+crowdsentinel posture upstream scan-fs app --scanners vuln,misconfig,secret --severity CRITICAL,HIGH -o table
+```
+
+MCP: `trivy_scan_filesystem(target, scanners, severities, fixed_only)`. Secrets are reported by
+rule and file, never with the secret's value. The Trivy MCP server ignores its own "fixed only"
+setting, so posture drops vulnerabilities without a fixed version itself.
+
+The `cac` preset (ComplianceAsCode content-mcp) runs in a Python environment of its own:
+- the project has no releases or packages. Posture pins its source at one commit
+  (`content-mcp` in the lock) and the content it reads, the ComplianceAsCode 0.1.82 source release
+  (`ssg-source`, checked against the release's SHA-512). The server imports the content's own
+  `ssg` Python modules, so that content is always the pinned release, never a live clone;
+- its packages are hash-pinned (`setup/requirements-content-mcp.lock.txt`), resolved as of the
+  pinned commit's date. The server sets no upper bounds, and the current `mcp` 2.x breaks it. The
+  `upstreams` setup step builds the environment in `<home>/upstreams/<name>/runtime/` with
+  `pip --require-hashes --only-binary=:all:`. It uses PyPI, or the index named by the upstream's
+  `python_index` (an https URL; the hashes still decide). The setup step records every file in a
+  manifest. A rerun changes nothing while the environment is as built;
+- before every start posture checks every file, directory and link against that manifest (content
+  and mode). It checks the manifest against its SHA-256, which is kept outside the tree
+  (`runtime.manifest.sha256`) and in the install's ledger entry, and checks it against the lock and
+  the base Python's version and binary. A changed or extra file, a new link or directory, or a
+  rewritten manifest refuses the call until `posture setup` rebuilds it. A long-running MCP server
+  re-hashes only after a file's metadata changes. It runs as `python -I -B`: no user site, no
+  `PYTHON*` variables, no bytecode written. This detects drift and accidents. The base Python
+  itself is trusted as posture's own is, and code running as the posture user is out of scope;
+- it runs offline, with no AI features and no API key. It has no programs on its PATH and every
+  proxy variable points at a closed local port;
+- never offered: rule, template and control-file generation, policy-document parsing (it reads
+  arbitrary files and URLs), validation of paths, requirement updates (repository writes), and
+  the build-artefact tools (no build is shipped). About 260 MB on disk.
+
+```yaml
+upstreams:
+  - name: cac
+    preset: cac
+    allow: [search_rules, get_rule_details, get_rule_product_availability, list_controls, get_control_details]
+```
+
+```
+crowdsentinel posture upstream content get_rule_details --rule-id sshd_set_idle_timeout -o summary
+crowdsentinel posture upstream content search_control_requirements --query password --control-id cis_debian12
+```
+
+MCP: `cac_<lookup>`, with the same arguments (`rule_id`, `product`, `profile_id`, `control_id`,
+`query`, `severity`, `limit`), each checked: identifiers are lower-case letters, digits and
+underscores, and text is at most 200 printable characters.
+
+The `fleet` preset runs Fleet's MCP server (`fleet-mcp`) against the organisation's Fleet:
+- Fleet publishes no `fleet-mcp` binary, and its Go module is too large for the Go module proxy,
+  so the operator builds it from a Fleet release and pins it by SHA-256:
+
+  ```
+  curl -sSLo fleet.tar.gz https://codeload.github.com/fleetdm/fleet/tar.gz/refs/tags/fleet-v4.95.0
+  tar -xzf fleet.tar.gz && cd fleet-fleet-v4.95.0/cmd/fleet-mcp
+  CGO_ENABLED=0 GOFLAGS=-mod=readonly go build -trimpath -buildvcs=false -o fleet-mcp .   # Go 1.27.3 (go.mod)
+  sha256sum fleet-mcp
+  ```
+
+  The `upstreams` setup step copies it from `binary` into `<home>/upstreams/<name>/bin/`, hashing
+  the same bytes it writes, and refuses any other digest. Every start copies it again while
+  hashing. A changed copy refuses the call until `posture setup` copies it in again;
+- the token is an API-only Fleet user's with the observer role. That is the least that covers
+  these tools, and `fleet-mcp` refuses a UI user's token. Create the user with
+  `fleetctl user create --api-only --global-role observer`, or through the API as an admin, then
+  sign in once and change its password: Fleet requires that before the token works. The token
+  is kept in a file owned by posture's user, mode 0600, in a folder no one else can write. It is
+read at each call through one descriptor, never through a link. It is never written
+  to the ledger or to a message;
+- it reaches only the configured Fleet: `NO_PROXY` names the Fleet host and every other HTTP
+  request goes to a closed local port. That includes a redirect from Fleet to another host.
+  Fleet's HTTP client honours the proxy variables; traced, a request for another host became one
+  connection to the closed port, with no DNS lookup. This is a client setting, not a firewall. It
+  has no programs on PATH, and its schema refresh (which fetches from GitHub) is off. Plain
+  `http://` is accepted only for a loopback Fleet (a lab). The URL is a scheme, host and port
+  only;
+- never offered: `run_live_query` and `prepare_live_query` (osquery on devices: incident
+  response's domain), `get_queries`, `get_vetted_queries`, the osquery schema tools, and
+  `get_host_users`. Arguments are checked first: platforms `macos`, `windows`, `linux`,
+  `chromeos`; statuses; `passing`/`failing`; CVE ids; numbers; text of at most 200 printable
+  characters. When Fleet answers with an error, posture passes the message on (cleaned, capped).
+
+```yaml
+upstreams:
+  - name: fleet
+    preset: fleet
+    allow: [get_software, get_vulnerability_hosts, get_policy_hosts, get_host_policies, get_endpoints]
+    fleet_url: https://fleet.example.com
+    fleet_api_key_file: /home/posture/.config/fleet-observer.token
+    fleet_ca_file: /etc/pki/fleet-ca.pem          # optional
+    binary: /opt/build/fleet-mcp
+    binary_sha256: da3faefabcd8ffd3779dc5a7190f2212266fee179487e041a9c4c62b4be6bba3
+```
+
+```
+crowdsentinel posture upstream fleet get_policy_hosts --policy-id 1 --response failing -o summary
+crowdsentinel posture upstream fleet get_vulnerability_hosts --cve-id CVE-2024-3094
+```
+
+MCP: `fleet_<tool>`, with the same arguments.
+
+`trivy-mcp` publishes no checksums file. The lock pins the SHA-256 digests GitHub records for the
+release assets, and the lock generator checks each download against them. That is trust in
+GitHub's record at lock time, with no signature from the project.
+
+Setup configures them from the answers file (`posture.upstreams`, the same list). Its
+`upstreams` step creates each upstream's private folder (`<home>/upstreams/<name>/artefacts`) and
+refuses an upstream whose tools were left out of `tools.bundled` (for `trivy`: `trivy-mcp` and
+`trivy`). Nothing is started until a caller
+uses an allowed tool. `posture upstream list` (over MCP, `posture_doctor`'s upstreams check) shows
+each upstream, its readiness and what it offers.
 
 ## Windows and Active Directory
 
@@ -220,8 +1179,22 @@ it with Claude Code for you (`mcp_clients` in the answers).
   which only a person (or a shell) can write to. For a Locksmith report it supplies the forest, the
   time and `complete` like the CLI does, so ask the person who ran it; an empty report names no
   forest of its own.
-- AD remediation is guidance only (`crowdsentinel posture remediate guidance`). Posture never
-  writes to the directory.
+- AD remediation is guidance only (`crowdsentinel posture remediate guidance`, MCP
+  `posture_ad_guidance`). Posture never writes to the directory. The guidance covers posture's own
+  AD findings and those imported from PingCastle, Locksmith and BloodHound:
+  - where the tool reports an issue posture's own checks know (Locksmith's ESC1-4, ESC9 and ESC15,
+    BloodHound's unconstrained delegation and Kerberoastable Tier Zero accounts, PingCastle's
+    krbtgt, machine account quota, LAPS, Kerberoasting, delegation, schema admins and custom-subject
+    template rules), it gives the same change;
+  - Locksmith's other techniques (ESC5-8, ESC11, ESC13, ESC16, auditing) and BloodHound's DCSync,
+    AD CS escalation and "everyone controls" paths have their own change and, where safe, a command
+    to review;
+  - anything else shows the tool's own text (marked untrusted and cleaned, never a command) and where
+    to read the tool's advice.
+  Object names in commands are PowerShell single-quoted strings, kept in a variable or a parameter.
+  Only findings filed by posture's own importer for that tool get its guidance. A generic batch
+  (`findings import` without `--format`) may not claim posture's own scanner names (`posture-*`,
+  `pingcastle`, `locksmith`, `bloodhound`).
 
 ## BloodHound CE
 

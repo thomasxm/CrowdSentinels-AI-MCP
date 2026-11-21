@@ -109,7 +109,8 @@ class TestPackagedLockfile:
         for tool in lock.tools.values():
             assert set(tool.artifacts) == set(PLATFORMS)
             assert tool.distribution == "bundled"
-            assert tool.provenance.checksums_url.startswith("https://github.com/")
+            # a checksums file on the release, or (trivy-mcp, none published) the release's GitHub record
+            assert tool.provenance.checksums_url.startswith(("https://github.com/", "https://api.github.com/repos/"))
             for artifact in tool.artifacts.values():
                 assert artifact.url.startswith("https://github.com/") and len(artifact.sha256) == 64
 
@@ -333,6 +334,7 @@ def test_tools_list_cli_with_the_packaged_lockfile(posture_home, fmt):
         assert states == dict.fromkeys(
             [
                 "checksec",
+                "content-mcp",
                 "grype",
                 "hardeningkitty",
                 "kernel-hardening-checker",
@@ -341,7 +343,9 @@ def test_tools_list_cli_with_the_packaged_lockfile(posture_home, fmt):
                 "nuclei-templates",
                 "osv-scanner",
                 "sharphound",
+                "ssg-source",
                 "trivy",
+                "trivy-mcp",
             ],
             "missing",
         ), "every pinned tool and content pack is listed"
@@ -484,6 +488,24 @@ class TestDownloadHardening:
         )
         with pytest.raises(DownloadError, match="refusing redirect"):
             download(f"http://127.0.0.1:{port}/x", tmp_path / "x.part", max_bytes=1000, timeout=10)
+
+    def test_a_ca_bundle_under_the_operator_s_home_is_found(self, tmp_path, monkeypatch):
+        """`~/bundle.pem` is the operator's home, as the config's path rule says (review of 6104254)."""
+        import ssl
+
+        from src.shared import download as dl
+
+        seen, real = [], ssl.create_default_context
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.setattr(dl.ssl, "create_default_context", lambda cafile=None: seen.append(cafile) or real())
+        dl._opener("~/bundle.pem")
+        assert seen == [str(tmp_path / "bundle.pem")]
+
+    def test_a_ca_bundle_under_a_user_that_does_not_exist_is_a_clean_error(self):
+        from src.shared.download import DownloadError, _opener
+
+        with pytest.raises(DownloadError, match="CA bundle"):
+            _opener("~nosuchuser42/bundle.pem")
 
     def test_missing_ca_bundle_is_a_clean_error(self, tmp_path):
         from src.shared.download import DownloadError, download
@@ -634,3 +656,37 @@ def test_an_install_leaves_no_staging_behind(tmp_path, mirror):
     store = _store(tmp_path, _lock("scanner-a", "scanner-a.tar.gz", sha), mirror)
     store.install("scanner-a", PLATFORM)
     assert not (tmp_path / "home" / "tool-store" / ".staging").exists()
+
+
+class TestLocalMirror:
+    """tool_store.local_mirror: a directory in the mirror layout (an offline bundle's mirror/)."""
+
+    def test_installs_from_a_local_mirror_with_no_request(self, tmp_path, mirror):
+        sha = _publish(mirror, "scanner", "1.2.3", "scanner.tar.gz", _tarball({"scanner": BINARY}))
+        store = ToolStore(PostureHome(tmp_path / "home"), _lock("scanner", "scanner.tar.gz", sha),
+                          ToolStoreConfig(mirror=mirror.url, local_mirror=str(mirror.root)))  # fmt: skip
+        outcome, installed = store.install("scanner", PLATFORM)
+        assert outcome == "installed" and installed.path.read_bytes() == BINARY
+        assert mirror.requests == []  # the local mirror comes before the HTTP one
+        manifest = json.loads((installed.path.parent / "manifest.json").read_text())
+        assert manifest["source_url"] == str(mirror.root / "scanner" / "1.2.3" / "scanner.tar.gz")
+
+    def test_a_local_artefact_that_is_not_the_lockfile_s_installs_nothing(self, tmp_path, mirror):
+        _publish(mirror, "scanner", "1.2.3", "scanner.tar.gz", _tarball({"scanner": BINARY}))
+        store = ToolStore(PostureHome(tmp_path / "home"), _lock("scanner", "scanner.tar.gz", "0" * 64),
+                          ToolStoreConfig(local_mirror=str(mirror.root)))  # fmt: skip
+        with pytest.raises(ToolStoreError, match="sha256 mismatch"):
+            store.install("scanner", PLATFORM)
+        assert store.status()[0].state != "installed"
+
+    def test_a_missing_local_artefact_says_so(self, tmp_path):
+        (tmp_path / "empty").mkdir()
+        store = ToolStore(PostureHome(tmp_path / "home"), _lock("scanner", "scanner.tar.gz", "0" * 64),
+                          ToolStoreConfig(local_mirror=str(tmp_path / "empty")))  # fmt: skip
+        with pytest.raises(ToolStoreError, match="not in the local mirror"):
+            store.install("scanner", PLATFORM)
+
+    @pytest.mark.parametrize("value", ["relative/dir", "/a/../b", "/a\x00b"])
+    def test_local_mirror_is_an_absolute_path(self, value):
+        with pytest.raises(ValueError, match="absolute directory path"):
+            ToolStoreConfig(local_mirror=value)

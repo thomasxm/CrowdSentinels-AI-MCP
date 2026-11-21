@@ -26,6 +26,7 @@ from src.posture.store.assets import (
     findings_pattern,
     mapping_propagation,
     writer_role,
+    writer_role_name,
 )
 from src.posture.store.client import EsClient, path, read_api_key
 from src.posture.store.probe import (
@@ -45,8 +46,9 @@ def _manual_path(ctx: SetupContext) -> Path:
 
 
 def _manual_body(
-    config: ElasticsearchStoreConfig, assets: list[Asset], propagate: bool = False, indices: list[str] | None = None
-) -> bytes:
+    config: ElasticsearchStoreConfig, assets: list[Asset], tenant: str, propagate: bool = False,
+    indices: list[str] | None = None,
+) -> bytes:  # fmt: skip
     requests = [{"method": "PUT", "path": path(*a.api_path), "body": a.body} for a in assets]
     if propagate or any(a.kind == "component_template" for a in assets):
         requests += [{"method": m, "path": p, "body": b} for m, p, b in mapping_propagation(config, indices or [])]
@@ -62,7 +64,10 @@ def _manual_body(
             "response's `encoded` value, alone, in the writer key file (chmod 600).",
             "method": "POST",
             "path": "/_security/api_key",
-            "body": {"name": f"{config.index_prefix}-writer", "role_descriptors": {"writer": writer_role(config)}},
+            "body": {
+                "name": writer_role_name(config, tenant),
+                "role_descriptors": {"writer": writer_role(config, tenant)},
+            },
         },
     }
     return json.dumps(content, indent=2).encode() + b"\n"
@@ -93,17 +98,19 @@ class StoreStep(Step):
         return writer, admin
 
     def _states(
-        self, config: ElasticsearchStoreConfig, writer: str | None, admin: str | None
+        self, config: ElasticsearchStoreConfig, writer: str | None, admin: str | None, tenant: str
     ) -> tuple[list[AssetState], list[str] | None, dict[str, int], list[str]]:
         """Stale assets (roles only with the admin key), what the writer key lacks (None without a
         writer key), and the findings indices missing fields of the current mapping."""
         probe = EsClient.from_config(config, writer or admin or "")
         check_cluster(probe)
-        states = list(asset_states(config, probe, roles=False))
+        states = list(asset_states(config, probe, roles=False, tenant=tenant))
         if admin is not None:
             admin_client = EsClient.from_config(config, admin)
-            states += [s for s in asset_states(config, admin_client, roles=True) if s.asset.kind == "role"]
-        missing = writer_privileges(config, probe) if writer is not None else None
+            states += [
+                s for s in asset_states(config, admin_client, roles=True, tenant=tenant) if s.asset.kind == "role"
+            ]
+        missing = writer_privileges(config, probe, tenant) if writer is not None else None
         indices = write_indices(config, probe)
         return [s for s in states if not s.current], missing, mapping_gaps(config, probe), indices
 
@@ -111,9 +118,11 @@ class StoreStep(Step):
         config = self._config(ctx)
         writer, admin = self._keys(ctx, config)
         if writer is None and admin is None:
-            return self._manual(ctx, config, list(desired_assets(config)), writer_missing=True)
+            return self._manual(
+                ctx, config, list(desired_assets(config, planned_config(ctx).tenant)), writer_missing=True
+            )
         try:
-            stale, missing, gaps, indices = self._states(config, writer, admin)
+            stale, missing, gaps, indices = self._states(config, writer, admin, planned_config(ctx).tenant)
         except StoreError as exc:
             raise StepError(str(exc)) from exc
         changes: list[Change] = []
@@ -145,7 +154,7 @@ class StoreStep(Step):
     ) -> tuple[Change, ...]:
         """The requests only an admin can run, written out (setup-owned), as manual actions."""
         target = _manual_path(ctx)
-        content = _manual_body(config, assets, propagate, indices)
+        content = _manual_body(config, assets, planned_config(ctx).tenant, propagate, indices)
         changes = []
         if read_regular(target) != content:
             changes.append(Change("write_manual", str(target), "requests for an admin", payload=content))
@@ -163,7 +172,7 @@ class StoreStep(Step):
 
     def apply(self, ctx: SetupContext, changes: tuple[Change, ...]) -> None:
         config = self._config(ctx)
-        wanted = {f"{a.kind} {a.name}": a for a in desired_assets(config)}
+        wanted = {f"{a.kind} {a.name}": a for a in desired_assets(config, planned_config(ctx).tenant)}
         puts = [wanted[c.target] for c in changes if c.action == "put"]
         propagate = any(a.kind == "component_template" for a in puts) or any(
             c.action == "propagate_mapping" for c in changes

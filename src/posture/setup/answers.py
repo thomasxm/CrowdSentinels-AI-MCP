@@ -24,7 +24,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 
 from src.posture.config.loader import read_limited
 from src.posture.errors import ConfigError, validation_problems
-from src.posture.home import ENV_HOME, PostureHome
+from src.posture.home import DEFAULT_TENANT, ENV_HOME, ENV_TENANT, PostureHome
 from src.posture.setup.layout import SystemLayout
 
 MCP_CLIENTS = ("claude-code", "claude-desktop", "none")
@@ -137,6 +137,8 @@ class PostureAnswers(_Strict):
     ee: EeAnswers = Field(default_factory=EeAnswers)
     schedule: ScheduleAnswers = Field(default_factory=ScheduleAnswers)
     mcp_clients: tuple[Literal["claude-code", "claude-desktop", "none"], ...] | None = None
+    # upstream MCP servers behind posture's gateway: [{name, preset, allow: [tools]}] (posture.yaml `upstreams`)
+    upstreams: tuple[dict[str, Any], ...] | None = None
 
 
 class NetworkAnswers(_Strict):
@@ -193,6 +195,7 @@ class Settings:
     store_admin_key_file: Path | None = None  # Elasticsearch admin key: setup reads it, nothing stores it
     # files setup imports, as a person signed them (src/posture/gated.py): read instead of the path
     pinned: tuple[tuple[Path, bytes], ...] = ()
+    bundle: Path | None = None  # setup --bundle: a verified offline bundle (its wheels and mirror/)
 
 
 def read_source(settings: Settings, path: Path) -> bytes:
@@ -207,8 +210,19 @@ def read_source(settings: Settings, path: Path) -> bytes:
 def _path(raw: str | None, base: Path) -> Path | None:
     if raw is None:
         return None
-    path = Path(raw).expanduser()
+    if _other_home(raw):  # as posture.yaml's path settings
+        raise ConfigError(f"{raw}: ~name/ is not supported: write the path out, or use ~/")
+    try:
+        path = Path(raw).expanduser()
+    except RuntimeError:  # ~/ with no home directory (HOME unset, the uid not in passwd)
+        raise ConfigError(f"{raw}: no home directory to expand ~ in: write the path out") from None
     return path if path.is_absolute() else base / path
+
+
+def _other_home(raw: str) -> bool:
+    """`~name/...` in any spelling pathlib reads it as (`./~name/x` too: it drops the leading `./`)."""
+    first = Path(raw).parts[:1]
+    return bool(first) and first[0].startswith("~") and first[0] != "~"
 
 
 def _overrides(answers: Answers, base: Path) -> tuple[tuple[tuple[str, ...], Any], ...]:
@@ -217,6 +231,8 @@ def _overrides(answers: Answers, base: Path) -> tuple[tuple[tuple[str, ...], Any
         wanted.append((("inventory", "sources"), tuple(str(_path(s, base)) for s in posture.inventory_sources)))
     if posture.remediation_enabled is not None:
         wanted.append((("remediation", "enabled"), posture.remediation_enabled))
+    if posture.upstreams is not None:
+        wanted.append((("upstreams",), [dict(u) for u in posture.upstreams]))  # checked as posture.yaml is
     if posture.tools.mirror is not None:
         wanted.append((("tool_store", "mirror"), posture.tools.mirror))
     if answers.network.ca_bundle is not None:
@@ -267,11 +283,13 @@ def _store_overrides(store: StoreAnswers, base: Path) -> tuple[tuple[tuple[str, 
 
 
 def _home(answers: Answers, base: Path, env: Mapping[str, str], user_home: Path) -> PostureHome:
-    from_env = env.get(ENV_HOME, "").strip()
-    if from_env:
-        return PostureHome(Path(from_env).expanduser().absolute())
+    """The home setup works on: as every other command resolves it (resolve_home), so `posture
+    --tenant NAME setup` sets up, uninstalls or purges that team's home and never the controller's."""
+    from src.posture.home import resolve_home
+
     from_answers = _path(answers.posture.home, base)
-    return PostureHome((from_answers or user_home / ".crowdsentinel" / "posture").absolute())
+    root = env.get(ENV_HOME, "").strip() or str(from_answers or user_home / ".crowdsentinel" / "posture")
+    return resolve_home({**env, ENV_HOME: str(Path(root).expanduser())})
 
 
 def resolve_settings(
@@ -293,6 +311,10 @@ def resolve_settings(
     if mode == "system":
         if source.get(ENV_HOME) or answers.posture.home:
             raise ConfigError(f"system mode keeps posture data in {layout.home}; do not set the posture home")
+        if home.tenant or source.get(ENV_TENANT, "").strip() not in ("", DEFAULT_TENANT):
+            raise ConfigError(
+                "system mode serves one home: install each team in user mode (posture --tenant NAME setup)"
+            )
         home = PostureHome(layout.home)
     known = answers.posture.ssh.known_hosts
     known_path = known.host_ca_pubkey_file if known.source == "host_ca" else known.file

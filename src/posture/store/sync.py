@@ -44,7 +44,7 @@ _SCHEMA = (
     "CREATE TABLE IF NOT EXISTS sent (target TEXT NOT NULL, fingerprint TEXT NOT NULL, "
     "doc_id TEXT NOT NULL, PRIMARY KEY (target, fingerprint))"
 )
-_ADDED_COLUMNS = (("stable", "TEXT"), ("last_seen", "TEXT"))  # slice P2.2; NULL in older records
+_ADDED_COLUMNS = (("stable", "TEXT"), ("last_seen", "TEXT"))  # NULL in older records
 
 
 def _digest(document: dict[str, Any]) -> str:

@@ -284,7 +284,7 @@ class TestAnsibleConfig:
         run_setup(env.ctx(), STEPS, only=_only("config", "ansible_config"))
         cfg = (env.home / "ansible" / "ansible.cfg").read_text()
         assert "host_key_checking = True" in cfg and "retry_files_enabled = False" in cfg
-        assert f"local_tmp = {env.home / 'ansible' / 'tmp'}" in cfg and "forks" not in cfg
+        assert f"local_tmp = {env.home / 'ansible' / 'tmp'}" in cfg and "forks = 10" in cfg  # the measured default
 
     def test_known_hosts_block_is_managed_and_operator_lines_are_kept(self, env, tmp_path):
         source = tmp_path / "org_known_hosts"
@@ -572,3 +572,52 @@ def test_a_dangling_symlink_is_not_a_private_dir(tmp_path):
     (tmp_path / "gone").symlink_to(tmp_path / "missing-target")
     with pytest.raises(NotADirectoryError):
         ensure_private_dir(tmp_path / "gone")
+
+
+def test_setup_writes_the_team_into_a_tenant_home(env):
+    """A team's home (<home>/tenants/<name>) gets a posture.yaml that names the team."""
+    env.home = env.home / "tenants" / "blue1"
+    report = run_setup(env.ctx(), STEPS, only=frozenset({"dirs", "config"}))
+    assert report["exit_code"] in (0, 10), report
+    assert "tenant: blue1" in (env.home / "config" / "posture.yaml").read_text()
+
+
+class TestUpstreams:
+    UP = [{"name": "osv", "preset": "osv", "allow": ["get_vulnerability_details"]}]
+
+    def test_answers_configure_an_upstream_and_its_private_folders(self, env):
+        steps = _only("config", "tool_store", "upstreams")
+        report = run_setup(env.ctx(upstreams=self.UP), STEPS, only=steps)
+        assert _step(report, "upstreams")["status"] == "changed", json.dumps(report, indent=1)
+        config = yaml.safe_load((env.home / "config" / "posture.yaml").read_text())
+        assert config["upstreams"] == self.UP
+        assert (
+            _mode(env.home / "upstreams" / "osv") == 0o700 and (env.home / "upstreams" / "osv" / "artefacts").is_dir()
+        )
+        again = run_setup(env.ctx(upstreams=self.UP), STEPS, only=steps)
+        assert (
+            _step(again, "upstreams")["status"] == "ok" and "tool not installed" in _step(again, "upstreams")["detail"]
+        )
+
+    def test_an_upstream_whose_tool_is_left_out_is_refused_with_the_fix(self, env, mirror):  # noqa: F811
+        report = run_setup(env.ctx(upstreams=self.UP, tools={"mirror": mirror.url, "bundled": ["scanner-a"]}), STEPS,
+                           only=_only("config", "tool_store", "upstreams"))  # fmt: skip
+        assert "add it to tools.bundled" in _step(report, "upstreams")["detail"] and report["exit_code"] == EXIT_FAILED
+
+    def test_trivy_needs_both_of_its_binaries_bundled(self, env, mirror, monkeypatch):  # noqa: F811
+        from dataclasses import replace
+
+        from src.posture import upstreams
+
+        # the test mirror serves scanner-a: it stands in for trivy-mcp, and the helper is left out
+        monkeypatch.setitem(upstreams.PRESETS, "trivy", replace(upstreams.PRESETS["trivy"], tool_id="scanner-a"))
+        up = [{"name": "trivy", "preset": "trivy", "allow": ["scan_filesystem"]}]
+        report = run_setup(env.ctx(upstreams=up, tools={"mirror": mirror.url, "bundled": ["scanner-a"]}), STEPS,
+                           only=_only("config", "tool_store", "upstreams"))  # fmt: skip
+        assert "runs trivy: add it to tools.bundled" in _step(report, "upstreams")["detail"]
+
+    def test_without_upstreams_the_step_is_skipped_and_bad_ones_never_reach_posture_yaml(self, env):
+        report = run_setup(env.ctx(), STEPS, only=_only("config", "tool_store", "upstreams"))
+        assert _step(report, "upstreams")["status"] == "skipped"
+        bad = run_setup(env.ctx(upstreams=[{"name": "x", "preset": "nope"}]), STEPS, only=_only("config"))
+        assert _step(bad, "config")["status"] == "failed" and "invalid posture.yaml" in _step(bad, "config")["detail"]

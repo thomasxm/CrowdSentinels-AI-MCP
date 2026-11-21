@@ -478,8 +478,9 @@ def _cli() -> list[str]:
 def kick(ctx: ServiceContext) -> str:
     """Make sure something runs the queue: the worker unit (HTTP service), else a detached
     process (its output to logs/, never to the MCP stdio stream)."""
-    if load_posture_config(ctx.home).config.service.transport == "streamable-http" and _worker_active():
-        return f"worker unit ({WORKER_UNIT})"
+    unit = ctx.home.named("crowdsentinel-posture-worker") + ".path"  # this home's (a team's carries its name)
+    if load_posture_config(ctx.home).config.service.transport == "streamable-http" and _worker_active(unit):
+        return f"worker unit ({unit})"
     log = ensure_private_dir(ctx.home.root / "logs") / "jobs.log"
     with open(log, "ab") as out:  # noqa: PTH123 - an fd for the child
         subprocess.Popen(  # noqa: S603 - fixed argv
@@ -493,14 +494,14 @@ def kick(ctx: ServiceContext) -> str:
     return "detached runner"
 
 
-def _worker_active() -> bool:
+def _worker_active(unit: str = WORKER_UNIT) -> bool:
     """Whether the worker's path unit is active (system manager in system mode, else the user's)."""
     from src.posture.generations import pins_honoured
 
     scope = ["--user"] if pins_honoured() else []
     try:
         result = subprocess.run(  # noqa: S603 - fixed argv
-            ["systemctl", *scope, "is-active", WORKER_UNIT], capture_output=True, text=True, timeout=10, check=False
+            ["systemctl", *scope, "is-active", unit], capture_output=True, text=True, timeout=10, check=False
         )
     except (OSError, subprocess.TimeoutExpired):
         return False
@@ -538,11 +539,17 @@ def _queued(ctx: ServiceContext) -> list[str]:
 
 def _run_guarded(ctx: ServiceContext, job_id: str) -> dict[str, Any]:
     """One job; a marker without a readable job is failed and removed, never blocks the queue."""
+    from src.posture.exceptions import enforce_quietly
+    from src.posture.webhooks import deliver_quietly
+
     try:
         return _run_child(ctx, job_id)
     except (JobError, ValueError, KeyError, OSError) as exc:
         (_dir(ctx, "queued") / job_id).unlink(missing_ok=True)
         return {"job_id": job_id, "exit": None, "error": f"not run: {exc}"}
+    finally:
+        enforce_quietly(ctx)  # expired exceptions reopen their findings (every timer job is a chance)
+        deliver_quietly(ctx)  # the job's ledger events, sent while they are fresh
 
 
 def _run_child(ctx: ServiceContext, job_id: str) -> dict[str, Any]:

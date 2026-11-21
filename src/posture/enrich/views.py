@@ -48,7 +48,8 @@ def risk_filters(
     return RiskFilters(kev_only, tuple(d.lower() for d in decisions), due_within_days)
 
 
-def _keep(finding: dict[str, Any], wanted: RiskFilters, now: datetime) -> bool:
+def keep(finding: dict[str, Any], wanted: RiskFilters, now: datetime) -> bool:
+    """Whether `finding` (with posture.risk) passes the risk filters."""
     risk = finding["posture"].get("risk")
     if wanted.kev_only and not ((risk or {}).get("kev") or {}).get("listed"):
         return False
@@ -76,7 +77,7 @@ def query(
             if offset >= MAX_CANDIDATES:
                 truncated = True
                 break
-        kept = [f for f in (enricher.enrich(c) for c in candidates) if _keep(f, wanted, now)]
+        kept = [f for f in (enricher.enrich(c) for c in candidates) if keep(f, wanted, now)]
     page = kept[filters.offset : filters.offset + max(1, min(filters.limit, MAX_PAGE))]
     by_state: dict[str, int] = {}
     by_severity: dict[str, int] = {}

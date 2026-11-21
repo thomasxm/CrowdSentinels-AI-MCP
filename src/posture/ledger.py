@@ -1,4 +1,4 @@
-"""Append-only, hash-chained activity ledger. A local file in P1; the ES index comes later.
+"""Append-only, hash-chained activity ledger, kept as a local file.
 
 Each line is canonical JSON carrying `prev_sha256` and its own `sha256`, so edits and reordering
 break the chain. A head anchor (`<ledger>.head`: entry count + last hash) is rewritten on every

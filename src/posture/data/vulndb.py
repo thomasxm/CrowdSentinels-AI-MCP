@@ -107,21 +107,39 @@ Runner = Callable[..., Any]
 class VulnDb:
     """Status and refresh of both databases for one posture home."""
 
-    def __init__(self, home: PostureHome, sources: DataSourcesConfig, lock: Lockfile, store_settings: ToolStoreConfig):
+    def __init__(
+        self, home: PostureHome, sources: DataSourcesConfig, lock: Lockfile, store_settings: ToolStoreConfig,
+        store: ToolStore | None = None,
+    ) -> None:  # fmt: skip
+        """`store`: whose installed scanners run (another home's, to fetch into a scratch home)."""
         self.home, self.sources = home, sources
-        self.store = ToolStore(home, lock, store_settings)
+        self.store = store or ToolStore(home, lock, store_settings)
 
     def _materialized(self, tool: str, scratch: Path) -> Path:
         return self.store.materialize(tool, scratch)
 
     def status(self, run: Runner) -> list[DbStatus]:
-        trivy_meta = cache_dir(self.home, "trivy") / "db" / "metadata.json"
-        try:
-            built = _parse_time(json.loads(trivy_meta.read_text()).get("UpdatedAt"))
-            trivy = DbStatus("trivy", built, timedelta(hours=self.sources.trivy_db.max_age_hours))
-        except (OSError, ValueError):
-            trivy = DbStatus("trivy", None, timedelta(hours=self.sources.trivy_db.max_age_hours), "not downloaded")
+        limit = timedelta(hours=self.sources.trivy_db.max_age_hours)
+        built = self.built_in("trivy", cache_dir(self.home, "trivy"), run)
+        trivy = DbStatus("trivy", built, limit) if built else DbStatus("trivy", None, limit, "not downloaded")
         return [trivy, self._grype_status(run)]
+
+    def built_in(self, tool: str, cache: Path, run: Runner) -> datetime | None:
+        """When the database in `cache` (a scanner's cache directory, or a staging copy) was built."""
+        if tool == "trivy":
+            try:
+                return _parse_time(json.loads((cache / "db" / "metadata.json").read_text()).get("UpdatedAt"))
+            except (OSError, ValueError, AttributeError):
+                return None
+        with tempfile.TemporaryDirectory(prefix="posture-grype-") as scratch:
+            binary = self._materialized("grype", Path(scratch))
+            env = {**os.environ, **tool_env(self.home, "grype"), "GRYPE_DB_CACHE_DIR": str(cache)}
+            result = run([str(binary), "db", "status", "-o", "json"], env=env)
+        try:
+            data = json.loads(result.stdout or "{}")
+        except ValueError:
+            return None
+        return _parse_time(data.get("built")) if isinstance(data, dict) and data.get("valid") else None
 
     def _grype_status(self, run: Runner) -> DbStatus:
         limit = timedelta(hours=self.sources.grype_db.max_age_hours)

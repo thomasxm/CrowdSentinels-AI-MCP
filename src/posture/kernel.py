@@ -22,7 +22,6 @@ import io
 import json
 import os
 import shutil
-import stat
 import tempfile
 import zlib
 from pathlib import Path
@@ -30,6 +29,7 @@ from typing import Any
 
 from src.posture.home import ensure_private_dir
 from src.posture.inventory.models import Host
+from src.posture.regular import SAFE_READ, fdopen_regular
 from src.posture.scanners import kernel
 from src.posture.service import PostureError, ServiceContext, _recorded_run, content_store, ingest_batch
 
@@ -56,12 +56,13 @@ def _slurped(outputs: dict[str, Any], name: str) -> bytes:
 def _read_capped(path: Path, limit: int) -> bytes | None:
     """A regular file's bytes, not following links, or None when absent, special or over `limit`."""
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        fd = os.open(path, SAFE_READ)
     except OSError:
         return None
-    with os.fdopen(fd, "rb") as handle:
-        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
-            return None
+    opened = fdopen_regular(fd)
+    if opened is None:
+        return None
+    with opened[0] as handle:
         data = handle.read(limit + 1)
     return data if len(data) <= limit else None
 

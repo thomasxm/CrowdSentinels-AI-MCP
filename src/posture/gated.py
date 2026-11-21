@@ -366,6 +366,31 @@ def setup_apply_confirm(ctx: ServiceContext, request_id: str, signature: str | N
 
 
 # ── one entry point for any signed request (the CLI's `approvals confirm`) ─────────────────────
+# ── exception approval ──────────────────────────────────────────────────────────────────────
+def exception_approve_request(ctx: ServiceContext, exception_id: str, sha256: str, actor: str) -> dict[str, Any]:
+    """Ask a person to approve exactly this exception request (it hides findings until it ends)."""
+    from src.posture import exceptions
+
+    core = exceptions.approval_core(ctx, exception_id, sha256, actor, "signature")  # refused now, not after signing
+    record = exceptions.status(ctx, exception_id)["record"]
+    shown = {"exception_id": exception_id, "sha256": core["sha256"], "kind": record["kind"], "until": record["until"],
+             "owner": record["owner"], "justification": record["justification"][:500],
+             "compensating": record["compensating"][:500], "scope": exceptions.scope(record["rules"]),
+             "rules": len(record["rules"]), "requested_by": record["requested_by"],
+             "matches_now": exceptions.show(ctx, exception_id)["matches_now"]["findings"]}  # fmt: skip
+    return _ask(ctx, "exception_approve", exception_id, shown, actor)
+
+
+def exception_approve_confirm(ctx: ServiceContext, request_id: str, signature: str | None, actor: str) -> dict:
+    from src.posture import exceptions
+
+    record, signer = _confirm(ctx, "exception_approve", request_id, signature, actor)
+    core = exceptions.approval_core(ctx, record["exception_id"], record["sha256"], actor, "signature")
+    return exceptions.store_approval(
+        ctx, {**core, "approver": signer, "signer": signer, "request_id": request_id}, actor
+    )
+
+
 def confirm(ctx: ServiceContext, request_id: str, signature: str | None, actor: str) -> tuple[str, dict[str, Any]]:
     """(action, result): carry out whatever the signed request asks for."""
     action = gate._load(ctx.home, request_id, ctx.now())["action"]
@@ -374,7 +399,8 @@ def confirm(ctx: ServiceContext, request_id: str, signature: str | None, actor: 
 
         return action, commands.approve_requested(ctx, request_id, signature, actor)
     handlers = {"scope_import": scope_import_confirm, "hold_ack": hold_ack_confirm,
-                "token_create": token_create_confirm, "setup_apply": setup_apply_confirm}  # fmt: skip
+                "token_create": token_create_confirm, "setup_apply": setup_apply_confirm,
+                "exception_approve": exception_approve_confirm}  # fmt: skip
     if action not in handlers:
         raise gate.GateError(f"request {request_id} asks for {str(action)[:40]!r}, which posture does not carry out")
     return action, handlers[action](ctx, request_id, signature, actor)

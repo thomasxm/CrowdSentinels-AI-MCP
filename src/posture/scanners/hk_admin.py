@@ -1,4 +1,4 @@
-"""HardeningKitty's administrator-only checks (plan P4), evaluated on the controller from what the
+"""HardeningKitty's administrator-only checks, evaluated on the controller from what the
 Windows audit identity collected (collect: admin in audit_windows_config.yml): audit policy
 (`auditpol /backup`), security options and user rights (`secedit /export`), account policy
 (`net accounts`), the built-in Administrator and Guest accounts, Defender ASR rules and service

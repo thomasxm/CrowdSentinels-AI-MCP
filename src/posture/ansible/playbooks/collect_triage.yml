@@ -1,0 +1,84 @@
+---
+# Exercise triage: what an attacker changes first, read-only, as the scan identity.
+# Accounts and groups, authorized SSH keys, sudo rules, cron, sshd's settings, file capabilities
+# and the kernel's socket tables. Each file is printed as a header line carrying the marker
+# posture chose for this run (posture_collect_marker), then its content in base64 on one line:
+# no file content can look like a header. Links are followed (-L), as sshd, sudo and cron follow
+# them. What the scan identity may not read (root's home, sudoers) is reported, and the family is
+# partial.
+- name: Posture exercise triage (read-only)
+  hosts: all
+  gather_facts: false
+  pre_tasks:
+    - name: Posture scope pin
+      ansible.builtin.import_tasks: scope_pin.yml
+  vars:
+    posture_header: "==> {{ posture_collect_marker }} %p\\t%U\\t%m\\n"
+    posture_framed: [-printf, "{{ posture_header }}", -exec, base64, -w0, --, "{}", ";", -printf, "\\n"]
+  tasks:
+    - name: "collect: passwd"
+      ansible.builtin.command:
+        argv: [getent, passwd]
+      environment: {PATH: /usr/bin:/bin:/usr/sbin:/sbin}
+      register: posture_passwd
+      changed_when: false
+      failed_when: false
+
+    - name: "collect: group"
+      ansible.builtin.command:
+        argv: [getent, group]
+      environment: {PATH: /usr/bin:/bin:/usr/sbin:/sbin}
+      changed_when: false
+      failed_when: false
+
+    # /root and /home, and the home of every account with user id 0 wherever it is
+    - name: "collect: keys"
+      vars:
+        posture_uid0_homes: >-
+          {{ posture_passwd.stdout_lines | default([]) | map('split', ':')
+             | selectattr('2', 'defined') | selectattr('2', 'equalto', '0')
+             | map(attribute='5') | select('match', '^/[^\\s]*$') | reject('in', ['/', '/root']) | unique | list }}
+      ansible.builtin.command:
+        argv: "{{ ['find', '-L', '/root', '/home'] + posture_uid0_homes + ['-maxdepth', '3', '-type', 'f', '-path', '*/.ssh/authorized_keys*'] + posture_framed }}"
+      environment: {PATH: /usr/bin:/bin:/usr/sbin:/sbin, LC_ALL: C}
+      changed_when: false
+      failed_when: false
+
+    - name: "collect: sudo"
+      ansible.builtin.command:
+        argv: "{{ ['find', '-L', '/etc/sudoers', '/etc/sudoers.d', '-maxdepth', '1', '-type', 'f'] + posture_framed }}"
+      environment: {PATH: /usr/bin:/bin:/usr/sbin:/sbin, LC_ALL: C}
+      changed_when: false
+      failed_when: false
+
+    - name: "collect: cron"
+      ansible.builtin.command:
+        argv: "{{ ['find', '-L', '/etc/crontab', '/etc/anacrontab', '/etc/cron.d', '/etc/cron.hourly', '/etc/cron.daily',
+                   '/etc/cron.weekly', '/etc/cron.monthly', '/var/spool/cron', '-maxdepth', '2', '-type', 'f'] + posture_framed }}"
+      environment: {PATH: /usr/bin:/bin:/usr/sbin:/sbin, LC_ALL: C}
+      changed_when: false
+      failed_when: false
+
+    - name: "collect: sshd"
+      ansible.builtin.command:
+        # SUSE's vendor files (/usr/etc/ssh: what sshd reads when /etc/ssh/sshd_config is absent) and the
+        # crypto-policies file RHEL, Fedora and Alma include from sshd_config.d/50-redhat.conf
+        argv: "{{ ['find', '-L', '/etc/ssh/sshd_config', '/etc/ssh/sshd_config.d', '/usr/etc/ssh/sshd_config', '/usr/etc/ssh/sshd_config.d', '/etc/crypto-policies/back-ends/opensshserver.config', '-maxdepth', '1', '-type', 'f'] + posture_framed }}"
+      environment: {PATH: /usr/bin:/bin:/usr/sbin:/sbin, LC_ALL: C}
+      changed_when: false
+      failed_when: false
+
+    - name: "collect: caps"
+      ansible.builtin.command:
+        argv: [getcap, -r, /usr, /opt, /srv, /tmp, /var/tmp, /dev/shm]
+      environment: {PATH: /usr/bin:/bin:/usr/sbin:/sbin, LC_ALL: C}
+      changed_when: false
+      failed_when: false
+
+    # the kernel's own socket tables: no tool needed, readable by anyone
+    - name: "collect: sockets"
+      ansible.builtin.command:
+        argv: "{{ ['find', '/proc/net/tcp', '/proc/net/tcp6', '/proc/net/udp', '/proc/net/udp6', '-maxdepth', '0'] + posture_framed }}"
+      environment: {PATH: /usr/bin:/bin:/usr/sbin:/sbin, LC_ALL: C}
+      changed_when: false
+      failed_when: false

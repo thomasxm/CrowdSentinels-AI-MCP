@@ -15,7 +15,9 @@ from typing import Any
 from src.posture.errors import PostureError
 from src.posture.service import ServiceContext
 
-KINDS = ("check_access", "tools_install", "data_refresh", "sbom_rematch", "network_discover", "findings_sync")
+KINDS = ("check_access", "tools_install", "data_refresh", "sbom_rematch", "network_discover", "findings_sync",
+         "bundle_build", "executor_sync", "webhooks_deliver", "webhook_test")  # fmt: skip
+PLATFORMS = ("linux-x86_64", "linux-aarch64")
 PARTS = ("databases", "feeds")
 SCANNERS = ("trivy", "grype")
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._@-]{0,127}")
@@ -45,7 +47,7 @@ def validate(kind: str, request: dict[str, Any]) -> dict[str, Any]:
     if kind == "check_access":
         selector = str(request.get("selector") or "")
         if not selector or len(selector) > 256:
-            raise OperationError("selector: all | group:<name> | host:<name>")
+            raise OperationError("selector: all | group:<name> | host:<name> | handoff:<id>")
         held = _names(request.get("acknowledged"), "acknowledged", 50, _INVESTIGATION)
         until = request.get("acknowledged_until")
         if until is not None and not isinstance(until, str):
@@ -68,6 +70,27 @@ def validate(kind: str, request: dict[str, Any]) -> dict[str, Any]:
         return {"hosts": _names(request.get("hosts"), "hosts"), "scanners": scanners}
     if kind == "findings_sync":
         return {"full": bool(request.get("full"))}
+    if kind == "bundle_build":
+        name, platform, python = (str(request.get(k) or "") for k in ("name", "platform", "python"))
+        from src.posture.bundle import BUNDLE_NAME
+
+        if not BUNDLE_NAME.fullmatch(name) or name in (".", ".."):
+            raise OperationError("name: letters, digits, . _ - (the bundle's name under <posture home>/bundles/)")
+        if platform not in PLATFORMS or not re.fullmatch(r"3\.1[0-9]", python):
+            raise OperationError("platform: linux-x86_64 or linux-aarch64; python: e.g. 3.13")
+        feeds = request.get("feeds") or []
+        if not isinstance(feeds, list) or not set(feeds) <= {"msrc", "vuxml"}:
+            raise OperationError("feeds: msrc and/or vuxml (the opt-in feeds)")
+        return {"name": name, "platform": platform, "python": python, "data": request.get("data") is not False,
+                "feeds": sorted(set(feeds)), "ee": request.get("ee") is not False}  # fmt: skip
+    if kind in ("webhooks_deliver", "webhook_test"):
+        name = request.get("name")
+        now = bool(request.get("now")) if kind == "webhooks_deliver" else False
+        if name is None and kind == "webhooks_deliver":
+            return {"name": None, "now": now}
+        if not isinstance(name, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,62}", name):
+            raise OperationError("name: a webhook name from posture.yaml")
+        return {"name": name, "now": now}
     return {}
 
 
@@ -97,4 +120,23 @@ def run(ctx: ServiceContext, kind: str, request: dict[str, Any], actor: str) -> 
         from src.posture.discovery import discover
 
         return discover(ctx, actor)
+    if kind == "executor_sync":
+        from src.posture.config.loader import load_posture_config
+        from src.posture.executors import semaphore_sync
+
+        return semaphore_sync.sync(load_posture_config(ctx.home).config.executor.semaphore)
+    if kind == "webhooks_deliver":
+        from src.posture import webhooks
+
+        return webhooks.deliver(ctx, only=checked["name"], force=checked.get("now", False))
+    if kind == "webhook_test":
+        from src.posture import webhooks
+
+        return webhooks.test(ctx, checked["name"], actor)
+    if kind == "bundle_build":
+        from src.posture import bundle
+
+        target = bundle.home_bundle(ctx, checked["name"])
+        return bundle.build(ctx, target, checked["platform"], checked["python"], data=checked.get("data", True),
+                            feeds=tuple(checked.get("feeds", ())), ee=checked.get("ee", True))  # fmt: skip
     return service.findings_sync(ctx, actor, full=checked["full"])

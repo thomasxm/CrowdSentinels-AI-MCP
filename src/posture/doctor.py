@@ -207,6 +207,20 @@ def _upstreams(ctx: ServiceContext) -> Check:
     return Check("upstreams", OK if all(r["ready"] for r in rows) else WARN, "; ".join(parts))
 
 
+def _segments(ctx: ServiceContext) -> Check:
+    from src.posture import segments
+
+    try:
+        rows = segments.status(ctx)["segments"]
+    except (ConfigError, OSError):
+        return Check("segments", WARN, "unknown: posture.yaml invalid")
+    if not rows:
+        return Check("segments", OK, "none configured (every host is reached directly)")
+    parts = [f"{r['name']} ({'via ' + r['jump'] if r['jump'] else 'direct'}"
+             f"{': ' + '; '.join(r['problems']) if r['problems'] else ''})" for r in rows]  # fmt: skip
+    return Check("segments", WARN if any(r["problems"] for r in rows) else OK, "; ".join(parts))
+
+
 def _remediation(ctx: ServiceContext) -> Check:
     try:
         policy = load_posture_config(ctx.home).config.remediation
@@ -348,7 +362,8 @@ def _tool_store(ctx: ServiceContext) -> Check:
 
 def _elasticsearch(ctx: ServiceContext) -> Check:
     try:
-        store = load_posture_config(ctx.home).config.stores.elasticsearch
+        loaded = load_posture_config(ctx.home).config
+        store, tenant = loaded.stores.elasticsearch, loaded.tenant
     except ConfigError as exc:
         return Check("elasticsearch", FAIL, str(exc))
     if not store.enabled:
@@ -356,8 +371,8 @@ def _elasticsearch(ctx: ServiceContext) -> Check:
     try:
         client = EsClient.from_config(store, read_api_key(store.api_key_file or ""))
         cluster = check_cluster(client)
-        stale = [s.asset.name for s in asset_states(store, client, roles=False) if not s.current]
-        missing = writer_privileges(store, client)
+        stale = [s.asset.name for s in asset_states(store, client, roles=False, tenant=tenant) if not s.current]
+        missing = writer_privileges(store, client, tenant)
     except StoreError as exc:
         return Check("elasticsearch", FAIL, str(exc))
     if stale:
@@ -502,6 +517,7 @@ CHECKS: tuple[Callable[[ServiceContext], Check], ...] = (
     _ir_holds,
     _inventory_sources,
     _known_hosts,
+    _segments,
     _tool_store,
     _vulnerability_data,
     _prioritisation_feeds,

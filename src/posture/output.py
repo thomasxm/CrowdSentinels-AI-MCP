@@ -360,7 +360,10 @@ def _rematch_summary(data: dict[str, Any]) -> str:
 
 
 def _jobs_table(data: dict[str, Any]) -> str:
-    rows = [(j["job_id"], j["status"], j["selector"], j["actor"], j.get("finished_at") or "") for j in data["jobs"]]
+    rows = [
+        (j["job_id"], j["status"], j.get("selector") or "-", j["actor"], j.get("finished_at") or "")
+        for j in data["jobs"]
+    ]
     return _table(("JOB", "STATUS", "SELECTOR", "ACTOR", "FINISHED"), rows) if rows else "No jobs."
 
 
@@ -374,8 +377,9 @@ def _jobs_summary(data: dict[str, Any]) -> str:
 def _job_lines(data: dict[str, Any]) -> list[tuple[str, object]]:
     rows: list[tuple[str, object]] = [
         ("job", data["job_id"]),
+        ("kind", data.get("kind") or "scan"),
         ("status", data["status"]),
-        ("selector", data["selector"]),
+        ("selector", data.get("selector") or "-"),
         ("hosts", ", ".join(data.get("hosts") or [])),
         ("actor", data["actor"]),
         ("queued_at", data.get("queued_at") or ""),
@@ -384,8 +388,15 @@ def _job_lines(data: dict[str, Any]) -> list[tuple[str, object]]:
     if data.get("error"):
         rows.append(("error", data["error"]))
     result = data.get("result") or {}
-    for row in result.get("results", []):
-        rows.append((f"host {row['host']}", f"{row['status']} {_scan_counts(row)} {row.get('detail') or ''}".strip()))
+    for row in result.get("results", []) if isinstance(result, dict) else []:
+        if isinstance(row, dict) and "host" in row and "status" in row:  # a scan's row
+            rows.append(
+                (f"host {row['host']}", f"{row['status']} {_scan_counts(row)} {row.get('detail') or ''}".strip())
+            )
+        elif isinstance(row, dict) and "tool" in row:  # a tool install's row
+            rows.append((f"tool {row['tool']}", f"{row.get('version', '')} {row.get('result', '')}".strip()))
+    if data.get("kind") == "bundle_build" and isinstance(result, dict) and "bundle" in result:
+        rows += [("bundle", result["bundle"]), ("files", result["files"]), ("signed", result["signed"])]
     return rows
 
 
@@ -395,8 +406,11 @@ def _job_table(data: dict[str, Any]) -> str:
 
 def _job_summary(data: dict[str, Any]) -> str:
     result = data.get("result") or {}
-    scanned = sum(1 for r in result.get("results", []) if r["status"] == "scanned")
-    tail = f"; {scanned} of {len(data.get('hosts') or [])} host(s) scanned" if result else ""
+    rows = [r for r in result.get("results", []) if isinstance(r, dict)] if isinstance(result, dict) else []
+    scanned = sum(1 for r in rows if r.get("status") == "scanned")  # a scan's rows; other jobs' rows differ
+    tail = f"; {scanned} of {len(data['hosts'])} host(s) scanned" if result and data.get("hosts") else ""
+    if data.get("kind") == "bundle_build" and "bundle" in result:
+        tail = f"; {_bundle_summary('build', result)}"
     return f"job {data['job_id']}: {data['status']}{tail}" + (f" ({data['error']})" if data.get("error") else "")
 
 
@@ -425,7 +439,13 @@ def _data_table(data: dict[str, Any]) -> str:
 
 
 def _data_summary(data: dict[str, Any]) -> str:
-    state = "fresh" if data["fresh"] else "STALE: scans refuse until `crowdsentinel posture data refresh`"
+    refresh = "`crowdsentinel posture data refresh`, or a newer offline bundle"
+    if data["fresh"]:
+        state = "fresh"
+    elif data.get("scan_ready"):  # only feeds are stale or missing: scans run, findings are less enriched
+        state = f"databases fresh, some feeds stale or missing: scans run; {refresh} enriches findings again"
+    else:
+        state = f"STALE: scans refuse until {refresh}"
     parts = [
         f"{d['db']} {d['age_hours']}h old" if d["age_hours"] is not None else f"{d['db']} missing"
         for d in data["databases"]
@@ -494,7 +514,7 @@ def _findings_table(data: dict[str, Any]) -> str:
 
 
 def _risk_cell(finding: dict[str, Any]) -> str:
-    """Compact: `KEV act due 2026-11-17` / `attend 60d` / `-` (SSVC decision, BOD 26-04 due)."""
+    """Compact: `KEV act due 2026-11-17` / `attend 60d` / `-` (SSVC decision, the SLA due date)."""
     risk = finding["posture"].get("risk") or {}
     parts = ["KEV"] if (risk.get("kev") or {}).get("listed") else []
     decision = (risk.get("ssvc") or {}).get("decision")
@@ -532,7 +552,7 @@ def _risk_lines(risk: dict[str, Any] | None) -> list[tuple[str, object]]:
             + (f"; missing {', '.join(ssvc_view['missing'])}" if ssvc_view.get("missing") else ""),
         ),
     ]
-    if sla:
+    if sla and "publicly_exposed" in sla:  # BOD 26-04: the exposure decides the timeline
         exposure = (
             "exposed (assumed: not stated)"
             if sla.get("exposure_assumed")
@@ -542,6 +562,8 @@ def _risk_lines(risk: dict[str, Any] | None) -> list[tuple[str, object]]:
         lines.append(
             ("due (bod-26-04)", f"{sla.get('due') or sla.get('timeline')} ({sla.get('timeline')}); {exposure}{assumed}")
         )
+    elif sla:  # pci-dss-4 or custom
+        lines.append((f"due ({sla['policy']})", f"{sla.get('due') or '-'} ({sla.get('timeline')})"))
     return lines
 
 
@@ -657,6 +679,142 @@ def setup_diffs(data: dict[str, Any]) -> str:
     return "\n".join(diffs) if diffs else "(no file diffs)"
 
 
+def _executor_summary(data: dict[str, Any]) -> str:
+    where = f"Semaphore {data['url']} project {data['project_id']}"
+    if data["in_sync"]:
+        state = "ready" if data["check"] else "in sync (nothing to change)"
+    else:
+        state = ("would change: " if data["check"] else "changed: ") + "; ".join(data["changes"])
+    left = data["leftover_run_inventories"]
+    return f"{where}: {state}" + (f"; run inventories left behind: {', '.join(left)}" if left else "")
+
+
+def _handoff_report_summary(data: dict[str, Any]) -> str:
+    lines = [f"Handoff {data['investigation_id']} ({data['label'].split(':')[0]}): {len(data['hosts'])} host(s) named"]
+    for row in data["hosts"]:
+        named = (
+            row["as_named"].get("name") or row["as_named"].get("fqdn") or ",".join(row["as_named"].get("addresses", []))
+        )
+        if not row["matched"]:
+            lines.append(f"- {named}: not in posture's inventory")
+        for m in row["matched"]:
+            cves = [c for c, found in m["hinted_cves"].items() if found]
+            pkgs = {n: v for n, v in (m.get("packages") or {}).items() if v}
+            lines.append(f"- {named} -> {m['host']}: {'in scope' if m['in_scope'] else 'NOT admitted ' + ','.join(m['refused'])}; "
+                         f"{m['active']} active findings; hinted CVEs present: {', '.join(cves) or 'none'}; "
+                         f"hinted packages installed: {', '.join(f'{n} {v[0]}' for n, v in pkgs.items()) or 'none'}; "
+                         f"integrity leads: {m['integrity_leads']}")  # fmt: skip
+    return "\n".join(lines)
+
+
+def _scanners_table(data: dict[str, Any]) -> str:
+    rows = [(r["layer"], r["scanner"], r["platforms"], r["distribution"], r["version"] or "-", r["state"] or "-")
+            for r in data["scanners"]]  # fmt: skip
+    return _table(("LAYER", "SCANNER", "PLATFORMS", "DISTRIBUTION", "VERSION", "STATE"), rows)
+
+
+def _host_summary(data: dict[str, Any]) -> str:
+    layers = "; ".join(f"{layer}: {_counts(c)}" for layer, c in sorted(data["by_layer"].items())) or "none"
+    lines = [f"{data['host']}: {data['active_findings']} active findings ({layers}); {data['kev']} in CISA KEV; "
+             f"{data['integrity_leads']} integrity leads"]  # fmt: skip
+    lines += [f"  {a['issue']} {a['severity']}{' KEV' if a['kev'] else ''} {a['package'] or ''} {a['version'] or ''}"
+              f"{' -> ' + a['fixed_in'] if a['fixed_in'] else ''} (SSVC {a['ssvc'] or '-'}, due {a['due'] or '-'})"
+              for a in data["top_actions"]]  # fmt: skip
+    lines += [f"  last scanned: {c['layer']} by {c['scanner']} at {c['observed_at']}" for c in data["last_scanned"]]
+    return "\n".join(lines)
+
+
+def _exposure_summary(data: dict[str, Any]) -> str:
+    what = data["issue"] or data["package"]
+    lines = [f"{what}: {data['hosts']} host(s), {data['active_findings']} active finding(s)"]
+    lines += [f"  {h['host']}: " + ", ".join(sorted({f"{f['package'] or f['issue']} {f['version'] or ''}".strip() for f in h["findings"]}))
+              for h in data["affected"]]  # fmt: skip
+    return "\n".join(lines)
+
+
+def _vuln_summary(data: dict[str, Any]) -> str:
+    kev = data["kev"]
+    epss = data["epss"] or {}
+    return (f"{data['cve']}: KEV {'listed ' + str(kev.get('date_added')) if kev else 'not listed'}; "
+            f"EPSS {epss.get('score', '-')} (percentile {epss.get('percentile', '-')}); "
+            f"Vulnrichment {'present' if data['vulnrichment'] else 'none'}; "
+            f"fleet: {data['fleet']['active_findings']} active finding(s) on {', '.join(data['fleet']['hosts']) or 'no host'}")  # fmt: skip
+
+
+def _tenants_summary(data: dict[str, Any]) -> str:
+    lines = [f"{len(data['tenants'])} home(s) under {data['base']}: " + ("ok" if data["ok"] else "PROBLEMS")]
+    for r in data["tenants"]:
+        state = "scope installed" if r["scope"] else "no scope"
+        lines.append(f"- {r['tenant']}: {r['home']} ({state}{', findings' if r['findings_store'] else ''})"
+                     + ("".join(f" - {p}" for p in r["problems"])))  # fmt: skip
+    return "\n".join(lines)
+
+
+def _webhooks_summary(data: dict[str, Any]) -> str:
+    rows = data["webhooks"]
+    if not rows:
+        return "No webhooks configured (posture.yaml webhooks)."
+    lines = [f"{len(rows)} webhook(s): " + ("ok" if data["ok"] else "PROBLEMS")]
+    for r in rows:
+        state = f"{r['delivered']} delivered, {r['pending']} waiting" if r["pending"] is not None else "stopped"
+        problem = (
+            f" - {r['last_error']}" + (f" (retry {r['retry_at']})" if r.get("retry_at") else "")
+            if r["last_error"]
+            else ""
+        )
+        lines.append(
+            f"- {r['name']} -> {r['url']} [{', '.join(r['events'])}]{' signed' if r['signed'] else ''}: {state}{problem}"
+        )
+    return "\n".join(lines)
+
+
+def _deliver_summary(data: dict[str, Any]) -> str:
+    parts = [
+        f"{r['name']}: {r['sent']} sent" + (f", error: {r['error']}" if r["error"] else "") for r in data["webhooks"]
+    ]
+    return f"Webhooks: {data['sent']} event(s) sent" + (" (" + "; ".join(parts) + ")" if parts else ", none configured")
+
+
+def _export_summary(data: dict[str, Any]) -> str:
+    more = "; more matched than one export holds: narrow the filters" if data["truncated"] else ""
+    more += "; an existing file was replaced" if data.get("replaced") else ""
+    return (f"Exported {data['findings']} finding(s) as {data['format']} to {data['destination']} "
+            f"({data['bytes']} bytes, sha256 {data['sha256'][:16]}...; filters: {data['filters']}){more}")  # fmt: skip
+
+
+def _segments_table(data: dict[str, Any]) -> str:
+    rows = [(r["name"], ", ".join(r["networks"] + r["fqdn_suffixes"]), r["jump"] or "direct",
+             str(r["max_parallel"] or "-"), "; ".join(r["problems"]) or "ok") for r in data["segments"]]  # fmt: skip
+    return (
+        _table(("segment", "members", "jump host", "max parallel", "status"), rows)
+        if rows
+        else "No segments configured."
+    )
+
+
+def _segments_summary(data: dict[str, Any]) -> str:
+    rows = data["segments"]
+    if not rows:
+        return "No segments configured: every host is reached directly."
+    behind = [r for r in rows if r["jump"]]
+    lines = [
+        f"{len(rows)} segment(s), {len(behind)} behind a jump host: " + ("ready" if data["ready"] else "NOT READY")
+    ]
+    lines += [f"- {r['name']}: {r['jump'] or 'direct'}{' - ' + '; '.join(r['problems']) if r['problems'] else ''}"
+              for r in rows]  # fmt: skip
+    return "\n".join(lines)
+
+
+def _bundle_summary(step: str, data: dict[str, Any]) -> str:
+    if step == "build":
+        return (f"Bundle built: {data['bundle']} ({data['files']} files, {data['bytes'] / 1e6:.0f} MB, "
+                f"{data['platform']}, Python {data['python']}), unsigned: sign it with `crowdsentinel posture bundle sign`")  # fmt: skip
+    if step == "sign":
+        return f"Bundle signed: {data['bundle']} ({data['signature']})"
+    return (f"Bundle verified: {data['bundle']}, signed by {data['signed_by']}, {data['files']} files as listed, "
+            f"posture {data['posture_version']} for {data['platform']}, Python {data['python']} (built {data['created']})")  # fmt: skip
+
+
 _RENDERERS: dict[str, dict[str, Renderer]] = {
     "doctor": {"table": _doctor_table, "summary": _doctor_summary},
     "scope": {"table": _scope_table, "summary": _scope_summary},
@@ -681,6 +839,57 @@ _RENDERERS: dict[str, dict[str, Renderer]] = {
     "tools": {"table": _tools_table, "summary": _tools_summary},
     "tools_install": {"table": _install_table, "summary": _install_summary},
     "setup": {"table": _setup_table, "summary": _setup_summary},
+    "bundle_build": {
+        "table": lambda d: _key_values(tuple(d.items())),
+        "summary": lambda d: _bundle_summary("build", d),
+    },
+    "bundle_sign": {"table": lambda d: _key_values(tuple(d.items())), "summary": lambda d: _bundle_summary("sign", d)},
+    "executor_sync": {"table": lambda d: _key_values(tuple(d.items())), "summary": lambda d: _executor_summary(d)},
+    "handoff_import": {
+        "table": lambda d: _key_values(tuple(d.items())),
+        "summary": lambda d: (
+            f"Handoff {d['investigation_id']}: {d['status']}, {d['hosts']} host(s); select them with {d['selector']}"
+        ),
+    },
+    "handoff_list": {
+        "table": lambda d: _key_values(tuple(d.items())),
+        "summary": lambda d: (
+            "\n".join(
+                f"- {r['investigation_id']}: {r.get('hosts', '?')} host(s) {r.get('selector', r.get('problem', ''))}"
+                for r in d["handoffs"]
+            )
+            or "No handoffs imported."
+        ),
+    },
+    "handoff_report": {"table": lambda d: _key_values(tuple(d.items())), "summary": _handoff_report_summary},
+    "scanners": {"table": _scanners_table, "summary": _scanners_table},
+    "host_summary": {"table": lambda d: _key_values(tuple(d.items())), "summary": _host_summary},
+    "exposure": {"table": lambda d: _key_values(tuple(d.items())), "summary": _exposure_summary},
+    "vuln": {"table": lambda d: _key_values(tuple(d.items())), "summary": _vuln_summary},
+    "kibana_objects": {
+        "table": lambda d: _key_values(tuple(d.items())),
+        "summary": lambda d: (
+            f"{d['objects']} Kibana saved objects for {d['index_prefix']}-*: {d['file']} ({d['import']})"
+        ),
+    },
+    "tenants": {"table": lambda d: _key_values(tuple(d.items())), "summary": _tenants_summary},
+    "webhooks": {"table": lambda d: _key_values(tuple(d.items())), "summary": _webhooks_summary},
+    "webhooks_deliver": {"table": lambda d: _key_values(tuple(d.items())), "summary": _deliver_summary},
+    "webhook_skip": {
+        "table": lambda d: _key_values(tuple(d.items())),
+        "summary": lambda d: f"Webhook {d['name']}: skipped one {d['skipped']} event ({d['delivery'][:16]}...)",
+    },
+    "webhook_reset": {
+        "table": lambda d: _key_values(tuple(d.items())),
+        "summary": lambda d: f"Webhook {d['name']}: skipped {d['skipped_entries']} ledger entries",
+    },
+    "export": {"table": lambda d: _key_values(tuple(d.items())), "summary": _export_summary},
+    "segments_status": {"table": _segments_table, "summary": _segments_summary},
+    "executor_status": {"table": lambda d: _key_values(tuple(d.items())), "summary": lambda d: _executor_summary(d)},
+    "bundle_verify": {
+        "table": lambda d: _key_values(tuple(d.items())),
+        "summary": lambda d: _bundle_summary("verify", d),
+    },
 }
 
 
@@ -697,12 +906,17 @@ def render(kind: str, data: dict[str, Any], fmt: str) -> str:
                 for u in data["upstreams"]]  # fmt: skip
         return _table(("UPSTREAM", "PRESET", "READY", "ALLOWED"), rows) if rows else "No upstreams configured."
     if kind == "upstream_call":
-        note = " (truncated)" if data["truncated"] else ""
-        return f"{data['upstream']}.{data['tool']}{note}, upstream data (untrusted):\n{data['untrusted']}"
+        from src.posture.output_upstreams import render_call
+
+        return render_call(data, fmt, _table)
     if kind.startswith("bloodhound_"):
         from src.posture.output_bloodhound import RENDERERS as BLOODHOUND
 
         return BLOODHOUND[kind][fmt](data)
+    if kind.startswith("exception"):
+        from src.posture.output_exceptions import RENDERERS as EXCEPTIONS
+
+        return EXCEPTIONS[kind][fmt](data)
     if kind.startswith(("remediate_", "approval")):
         from src.posture.output_remediation import RENDERERS
 

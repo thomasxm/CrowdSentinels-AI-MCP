@@ -34,17 +34,43 @@ READ_ONLY_TOOLS = {
     "posture_bloodhound_check",  # the organisation's BloodHound: its version and the tokens' roles
     "posture_bloodhound_query",  # read-only Cypher through posture's policy (Read-Only token)
     "posture_bloodhound_lookup",
+    "posture_bundle_verify",  # checks a bundle under <home>/bundles against the approver keys
+    "posture_executor_status",  # reads the Semaphore project, changes nothing
+    "posture_segments_status",  # reads posture.yaml and posture's known_hosts, connects nowhere
+    "posture_webhooks_status",  # reads posture.yaml, the ledger and the cursors, connects nowhere
+    "posture_handoffs",  # lists the imported handoffs
+    "posture_scanners",
+    "posture_host_summary",
+    "posture_exposure",
+    "posture_vuln_lookup",
+    "posture_exceptions",  # reads the exception records and the store
+    "posture_exception_show",
 }
 # posture-local state only (a token, a queued job, the ledger); the scans they start read hosts
-SCAN_TOOLS = {"posture_scan_prepare", "posture_scan_start", "posture_run_cancel", "posture_leads_export"}
+SCAN_TOOLS = {
+    "posture_scan_prepare",
+    "posture_scan_start",
+    "posture_run_cancel",
+    "posture_leads_export",
+    "posture_export",
+    "posture_handoff_import",
+    "posture_handoff_report",
+    "posture_kibana_objects",
+    "posture_exception_request",  # a request changes nothing until a person approves it
+    "posture_exception_revoke",  # reopens findings: hides nothing
+    "posture_vex_import",  # a not_affected request, approved like any other
+}  # write under the posture home
 # operations the CLI has, queued as jobs (src/posture/operations.py); none changes a host
 OPERATION_TOOLS = {"posture_check_access", "posture_tools_install", "posture_data_refresh", "posture_sbom_rematch",
-                   "posture_network_discover", "posture_findings_sync", "posture_findings_import"}  # fmt: skip
+                   "posture_network_discover", "posture_findings_sync", "posture_findings_import",
+                   "posture_bundle_build", "posture_executor_sync", "posture_webhooks_deliver",
+                   "posture_webhook_test"}  # fmt: skip
 # what changes what the AI may do: each needs a person's signature (request, then confirm), but revoke
 # and cancel (which withdraws the caller's own request)
 GATED_TOOLS = {"posture_scope_import_request", "posture_scope_import", "posture_hold_ack_request", "posture_hold_ack",
                "posture_token_create_request", "posture_token_create", "posture_token_revoke",
-               "posture_setup_apply_request", "posture_setup_apply", "posture_approval_cancel"}  # fmt: skip
+               "posture_setup_apply_request", "posture_setup_apply", "posture_approval_cancel",
+               "posture_exception_approve_request", "posture_exception_approve"}  # fmt: skip
 # reads the organisation's BloodHound (Read-Only token) and files findings in posture's store; no host
 BLOODHOUND_TOOLS = {"posture_bloodhound_assess"}
 EXPECTED_TOOLS = READ_ONLY_TOOLS | SCAN_TOOLS | OPERATION_TOOLS | GATED_TOOLS | BLOODHOUND_TOOLS

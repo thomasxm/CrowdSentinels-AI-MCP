@@ -325,12 +325,12 @@ def ring_rollout(configured_home, monkeypatch):
                      health_checks=(("tcp", "22"),)) for n in ("c1", "b1")}  # fmt: skip
     runnable = {"hosts": tuple(hosts.values())}
     monkeypatch.setattr(scanning, "_select", lambda c, s, a: "selection")
-    monkeypatch.setattr(scanning, "scan_plan", lambda c, sel, a: (runnable["hosts"], []))
+    monkeypatch.setattr(scanning, "scan_plan", lambda c, sel, a, windows=False: (runnable["hosts"], []))
     monkeypatch.setattr(apply, "_sha256", lambda content: "cd" * 32)
     monkeypatch.setattr(apply, "read_limited", lambda path: b"scope")
     runs: list[tuple[str, list[str], str]] = []
 
-    def fake_run(context, selection, playbook, batch, actor, extravars, identity="scan", inputs=None):
+    def fake_run(context, selection, playbook, batch, actor, extravars, identity="scan", inputs=None, timeouts=None):
         runs.append((playbook, [h.name for h in batch], identity))
         outputs = {} if playbook == rings.HEALTH_PLAYBOOK else {h.name: dict(INSTALLED) for h in batch}
         results, run_id = tuple(HostResult(h.name, "ok") for h in batch), f"20261114T16{len(runs):04d}Z-0000beef"

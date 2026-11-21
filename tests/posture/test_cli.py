@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import stat
@@ -121,3 +122,68 @@ def test_ir_cli_still_lists_its_commands(posture_home):
     result = run_cli(posture_home, "--help")
     assert result.returncode == 0
     assert "hunt" in result.stdout and "posture" in result.stdout
+
+
+# ── direct tests (CI policy: every public function named by a test) ──
+
+
+def _filter_parser() -> argparse.ArgumentParser:
+    from src.posture.cli import add_finding_filters
+
+    parser = argparse.ArgumentParser(prog="findings list")
+    add_finding_filters(parser)
+    return parser
+
+
+def test_add_finding_filters_adds_the_selection_flags_repeatable_where_documented():
+    assert vars(_filter_parser().parse_args([])) == {
+        "host": [], "layer": [], "state": None, "all_states": False, "severity": [], "issue": None, "scanner": None,
+        "package": None, "conflict": False, "kev": False, "decision": [], "due_within": None}  # fmt: skip
+    args = _filter_parser().parse_args(["--host", "web01", "--host", "db01", "--state", "new", "--state", "fixed",
+                                        "--decision", "act", "--decision", "attend", "--due-within", "7", "--kev"])  # fmt: skip
+    assert (args.host, args.state, args.decision, args.due_within, args.kev) == (
+        ["web01", "db01"], ["new", "fixed"], ["act", "attend"], 7, True)  # fmt: skip
+
+
+@pytest.mark.parametrize("argv, message", [
+    (["--state", "new", "--all-states"], "--all-states: not allowed with argument --state"),
+    (["--due-within", "soon"], "--due-within: invalid int value"),
+])  # fmt: skip
+def test_add_finding_filters_refuses_state_with_all_states_and_a_non_numeric_due_within(argv, message, capsys):
+    with pytest.raises(SystemExit) as stopped:
+        _filter_parser().parse_args(argv)
+    assert stopped.value.code == 2 and message in capsys.readouterr().err
+
+
+def test_finding_filters_turns_the_flags_into_validated_filters_and_risk_filters():
+    from src.posture import service
+    from src.posture.cli import finding_filters
+    from src.posture.enrich.views import RiskFilters
+    from src.posture.findings.store import Filters
+
+    parser = _filter_parser()
+    assert finding_filters(service, parser.parse_args([])) == (Filters(), RiskFilters()), "active states, no risk"
+    args = parser.parse_args(["--host", " web01 ", "--layer", "config", "--state", "fixed", "--severity", "high",
+                              "--issue", "CVE-2024-6387", "--scanner", "trivy", "--package", "openssh-server",
+                              "--conflict", "--kev", "--decision", "ACT", "--due-within", "14"])  # fmt: skip
+    filters, wanted = finding_filters(service, args, limit=10, offset=20)
+    assert filters == Filters(hosts=("web01",), layers=("config",), states=("fixed",), severities=("high",),
+                              issue="CVE-2024-6387", scanner="trivy", package="openssh-server", conflict_only=True,
+                              limit=10, offset=20)  # fmt: skip
+    assert wanted == RiskFilters(kev_only=True, decisions=("act",), due_within_days=14)
+    assert finding_filters(service, parser.parse_args(["--all-states"]))[0].states == service.ALL_STATES
+
+
+@pytest.mark.parametrize("argv, message", [
+    (["--state", "gone"], "unknown state"),
+    (["--layer", "kernel-ish"], "unknown layer"),
+    (["--decision", "maybe"], "SSVC decision"),
+    (["--due-within", "4000"], "due-within"),
+])  # fmt: skip
+def test_finding_filters_refuses_unknown_values_before_anything_is_read(argv, message):
+    from src.posture import service
+    from src.posture.cli import finding_filters
+    from src.posture.errors import FindingsError
+
+    with pytest.raises(FindingsError, match=message):
+        finding_filters(service, _filter_parser().parse_args(argv))

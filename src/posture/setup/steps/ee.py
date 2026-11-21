@@ -12,10 +12,13 @@ from __future__ import annotations
 
 import os
 import shutil
+import tempfile
 from pathlib import Path
 
-from src.posture import ee
+from src.posture import bundle_ee, ee
 from src.posture.config.loader import load_posture_config
+from src.posture.errors import PostureError
+from src.posture.home import ensure_private_dir
 from src.posture.ledger import append_entry, read_entries
 from src.posture.setup.engine import Change, SetupContext, Step, StepError
 from src.posture.setup.files import atomic_write, read_regular
@@ -59,8 +62,36 @@ class EeImageStep(Step):
         if changes or check.state != "ok":
             reason = "not built" if check.state == "missing" else "not the image setup recorded"
             reference = ee.expected(ctx.active_lock).reference
-            changes.append(Change("build_image", reference, f"{reason}; with {Path(runtime).name}"))
+            if bundle_ee.archive_in(ctx.settings.bundle):
+                changes.append(Change("load_image", reference, f"{reason}; from the bundle, with {Path(runtime).name}"))
+            else:
+                changes.append(Change("build_image", reference, f"{reason}; with {Path(runtime).name}"))
         return tuple(changes)
+
+    def _load(self, ctx: SetupContext, runtime: str, env: dict[str, str], archive: Path) -> ee.BuildContext:
+        """The bundle's image: an archive of one image tagged only with this release's name (so a
+        load can retag nothing else), kept only if its label carries this release's digest and its
+        id is the archive's."""
+        target = ee.expected(ctx.active_lock)
+        with tempfile.TemporaryDirectory(prefix="ee-load-", dir=ensure_private_dir(ctx.home.root / "cache")) as scratch:
+            clean = Path(scratch) / "image.tar"  # only the one image, tagged only with this release's name
+            try:
+                image = bundle_ee.normalise(archive, target.reference, clean)
+            except PostureError as exc:
+                raise StepError(str(exc)) from exc
+            loaded = ctx.run([runtime, "load", "--input", str(clean)], timeout=BUILD_TIMEOUT, env=env)
+        if loaded.returncode != 0:
+            raise StepError(f"{Path(runtime).name} load failed: {(loaded.stderr or loaded.stdout).strip()[-400:]}")
+        label = ee.image_label(ctx.run, runtime, target.reference, self._env(ctx, runtime))
+        current = ee.image_id(ctx.run, runtime, target.reference, self._env(ctx, runtime))
+        if label != target.digest or current != image:
+            removed = ctx.run([runtime, "rmi", "--force", target.reference], env=env)  # never left under posture's name
+            outcome = (
+                "removed" if removed.returncode == 0 else f"and NOT removed ({(removed.stderr or '').strip()[-200:]})"
+            )
+            raise StepError(f"the bundle's image is not this release's ({target.reference} labelled {label}, id "
+                            f"{current}; this release wants {target.digest}, the archive {image}): {outcome}")  # fmt: skip
+        return target
 
     def _tarballs(self, ctx: SetupContext) -> dict[str, bytes]:
         settings = load_posture_config(ctx.home).config.tool_store
@@ -90,7 +121,8 @@ class EeImageStep(Step):
         if self._check(ctx, runtime).state == "ok":
             return
         env = {**os.environ, **self._env(ctx, runtime)}
-        context = self._build(ctx, runtime, env)
+        archive = bundle_ee.archive_in(ctx.settings.bundle)
+        context = self._load(ctx, runtime, env, archive) if archive else self._build(ctx, runtime, env)
         image = ee.image_id(ctx.run, runtime, context.reference, self._env(ctx, runtime))
         cat = [runtime, "run", "--rm", "--pull=never", "--entrypoint", "cat", context.reference, ee.PACKAGES_FILE]
         packages = ctx.run(cat, env=env)
@@ -103,6 +135,7 @@ class EeImageStep(Step):
                 "digest": context.digest,
                 "image_id": image,
                 "runtime": Path(runtime).name,
+                "source": "bundle" if archive else "build",
                 "apt_packages": [line for line in packages.stdout.splitlines() if line][:20]
                 if packages.returncode == 0
                 else [],

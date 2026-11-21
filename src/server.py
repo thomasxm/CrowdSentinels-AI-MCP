@@ -159,6 +159,9 @@ class SearchMCPServer:
         with_exception_handling(status_tools, self.mcp)
 
         # Define all tool classes to register
+        from src.storage import posture_activity
+
+        posture_activity.configure(self.search_client)  # only with CROWDSENTINEL_POSTURE_BRIDGE=1
         tool_classes = [
             IndexTools,
             DocumentTools,
@@ -174,6 +177,10 @@ class SearchMCPServer:
             # Smart Search Tools (token-efficient)
             SmartSearchTools,
         ]
+        if posture_activity.enabled():  # posture's activity and findings indices
+            from src.tools.posture_context_tools import PostureContextTools
+
+            tool_classes.append(PostureContextTools)
         # Register all tools
         register.register_all_tools(tool_classes)
 
@@ -211,6 +218,13 @@ class SearchMCPServer:
         investigation_state_tools.logger = self.logger
 
         with_exception_handling(investigation_state_tools, self.mcp)
+
+        # IR <-> posture bridge: handoffs to posture, posture's reports back as context
+        from src.tools.posture_bridge_tools import PostureBridgeTools
+
+        posture_bridge_tools = PostureBridgeTools()
+        posture_bridge_tools.logger = self.logger
+        with_exception_handling(posture_bridge_tools, self.mcp)
 
         # Register Wireshark network analysis tools
         self.logger.info("Registering Wireshark network analysis tools")

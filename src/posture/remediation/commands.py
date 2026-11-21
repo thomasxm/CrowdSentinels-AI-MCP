@@ -23,6 +23,14 @@ def plan(
         from src.posture.remediation.config_plan import make_config_plan
 
         return make_config_plan(ctx, selector, actor, criteria, acknowledged)
+    if layer == "os_patches":  # Windows cumulative updates (src/posture/remediation/windows_plan.py)
+        from src.posture.remediation.windows_plan import make_windows_plan
+
+        return make_windows_plan(ctx, selector, actor, criteria, acknowledged)
+    if layer == "onboard":  # prepare targets: accounts, keys, sudo rules (src/posture/onboarding.py)
+        from src.posture.onboarding import make_plan as make_onboard_plan
+
+        return make_onboard_plan(ctx, selector, actor)
     return make_plan(ctx, selector, actor, criteria, acknowledged)
 
 
@@ -76,6 +84,8 @@ def approval_request(ctx: ServiceContext, plan_id: str, sha256: str, actor: str)
     from src.posture import approval_gate
 
     policy = _policy(ctx)
+    if policy.approval_backend == "itsm_webhook":
+        raise plans.PlanError(plans.ITSM_ONLY)
     if not policy.approver_keys:
         raise plans.PlanError(
             "approval over MCP needs remediation.approver_keys (a person's signing key): without one, a "
@@ -112,9 +122,27 @@ def reject(ctx: ServiceContext, plan_id: str, reason: str, actor: str) -> dict[s
 
 
 def apply(ctx: ServiceContext, plan_id: str, actor: str) -> dict[str, Any]:
+    from src.posture.remediation import itsm
     from src.posture.remediation.apply import apply_plan
 
+    policy = _policy(ctx)
+    if policy.approval_backend == "itsm_webhook" and itsm.ticket_record(ctx.home, plan_id) is not None:
+        itsm.sync(ctx, plan_id, actor)  # the change ticket's decision, read now; the apply re-checks it
     return apply_plan(ctx, plan_id, actor)
+
+
+def ticket(ctx: ServiceContext, plan_id: str, sha256: str, actor: str) -> dict[str, Any]:
+    from src.posture.remediation import itsm
+
+    return {**_row(ctx, plan_id), "ticket": itsm.open_ticket(ctx, plan_id, sha256, actor)}
+
+
+def ticket_sync(ctx: ServiceContext, plan_id: str | None, actor: str) -> dict[str, Any]:
+    from src.posture.remediation import itsm
+
+    if plan_id:
+        return {"plans": [itsm.sync(ctx, plan_id, actor)]}
+    return itsm.sync_all(ctx, actor)
 
 
 def verify(ctx: ServiceContext, plan_id: str, actor: str) -> dict[str, Any]:

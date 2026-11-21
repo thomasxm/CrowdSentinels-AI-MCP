@@ -20,6 +20,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from src.posture import segments
 from src.posture.config.loader import load_posture_config
 from src.posture.home import ensure_private_dir
 from src.posture.inventory.models import Host
@@ -73,15 +74,20 @@ def scan_network(
         return summary, None, [_row(h, "not_run", "nmap is not installed on the controller") for h in hosts], {}
     by_address: dict[str, list[Host]] = {}
     rows = []
+    settings = load_posture_config(ctx.home).config
     for host in hosts:
         address = _address(host)
-        if address is None:
+        behind = segments.jump_segment(host, settings.segments)
+        if behind is not None:
+            rows.append(_row(host, "not_run", f"in segment {behind.name}, reached only through its jump host: "
+                                              "network scans do not go through jump hosts"))  # fmt: skip
+        elif address is None:
             rows.append(_row(host, "not_run", "no admitted IP address"))
         else:
             by_address.setdefault(address, []).append(host)
     if not by_address:
         return summary, None, rows, {}
-    settings = load_posture_config(ctx.home).config.network
+    settings = settings.network
     detail = {"targets": sorted(by_address), "max_rate": settings.max_rate, "top_ports": settings.top_ports}
     append_entry(ctx.home.ledger_file, actor=actor, action="network_scan_started", subject=run_id, detail=detail)
     try:

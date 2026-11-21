@@ -1,0 +1,60 @@
+---
+# Target onboarding, read-only check, as the organisation's own admin account
+# (posture_onboard_user, sudo -n): what the host has now, so the plan shows what will change.
+# The script below is fixed; the account names are passed as arguments, never pasted into it.
+- name: Posture onboarding check (read-only)
+  hosts: all
+  gather_facts: false
+  pre_tasks:
+    - name: Posture scope pin
+      ansible.builtin.import_tasks: scope_pin.yml
+    - name: Posture onboard identity
+      ansible.builtin.import_tasks: onboard_identity.yml
+  tasks:
+    - name: "collect: state"
+      ansible.builtin.command:
+        argv:
+          - /bin/sh
+          - -c
+          - |
+            for u in "$1" "$2"; do
+              if line=$(getent passwd "$u"); then
+                home=$(printf '%s' "$line" | cut -d: -f6)
+                echo "user $u present $(getent shadow "$u" | cut -d: -f2 | cut -c1-1)"
+                echo "uid $u $(printf '%s' "$line" | cut -d: -f3)"
+                if [ -f "$home/.ssh/authorized_keys" ]; then
+                  echo "keys $u $(sha256sum < "$home/.ssh/authorized_keys" | cut -c1-64)"
+                else
+                  echo "keys $u none"
+                fi
+              else
+                echo "user $u absent"
+              fi
+            done
+            for f in /etc/sudoers.d/crowdsentinel-scan /etc/sudoers.d/crowdsentinel-patch \
+                     /etc/ssh/sshd_config.d/50-crowdsentinel-ca.conf /etc/ssh/crowdsentinel_user_ca.pub; do
+              if [ -f "$f" ]; then echo "file $f $(sha256sum < "$f" | cut -c1-64)"; else echo "file $f none"; fi
+            done
+            if grep -Eqi '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/' /etc/ssh/sshd_config; then
+              echo "sshd_include yes"
+            else
+              echo "sshd_include no"
+            fi
+            command -v visudo >/dev/null 2>&1 && echo "visudo yes" || echo "visudo no"
+            if effective=$(sshd -T 2>/dev/null) && [ -n "$effective" ]; then
+              echo "sshd_t yes"
+              printf '%s\n' "$effective" | grep -i '^trustedusercakeys ' | head -1
+            else
+              echo "sshd_t no"
+            fi
+            for p in /usr/bin/python3 /usr/libexec/platform-python; do
+              [ -x "$p" ] && echo "python $p $("$p" -c 'import sys; print("%d.%d" % sys.version_info[:2])')"
+            done
+            for d in /usr/share/xml/scap/ssg/content/ssg-*-ds.xml; do [ -f "$d" ] && echo "datastream $d"; done
+            exit 0
+          - posture-onboarding-check
+          - "{{ posture_onboarding_scan_user }}"
+          - "{{ posture_onboarding_patch_user }}"
+      environment: {PATH: /usr/bin:/bin:/usr/sbin:/sbin, LC_ALL: C}
+      changed_when: false
+      failed_when: false

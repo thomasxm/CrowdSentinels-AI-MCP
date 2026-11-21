@@ -10,14 +10,16 @@ import secrets
 import shutil
 import tempfile
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from src.posture import segments
 from src.posture.config.loader import load_posture_config, parse_scope, read_limited
 from src.posture.config.models import AnsibleRunnerConfig, PostureConfig, ScopeFile
 from src.posture.doctor import run_doctor
+from src.posture.ee import SSH_IN_IMAGE
 from src.posture.errors import ConfigError, ExecutorError, FindingsError, HoldsError, LedgerError, PostureError
 from src.posture.executors import collections as executor_collections
 from src.posture.executors import eligibility
@@ -232,8 +234,15 @@ def _select(ctx: ServiceContext, selector_text: str, acknowledged: frozenset[str
         workdir=PLAYBOOK_DIR,
         ansible_config=_managed_cfg(ctx),
     )
-    result = resolve(
-        selector, hosts, guard, resolver=ctx.resolver, holds=holds.active(ctx.now()), acknowledged=acknowledged
+    if selector.kind == "handoff":  # the hosts an IR handoff names; scope and holds still decide
+        from src.posture.handoff import members
+
+        selector = replace(selector, members=members(ctx.home, selector.value or "", hosts))
+    result = segments.screen(
+        resolve(
+            selector, hosts, guard, resolver=ctx.resolver, holds=holds.active(ctx.now()), acknowledged=acknowledged
+        ),
+        config.segments,
     )
     unknown = sorted(acknowledged - result.held_investigations)
     if unknown:
@@ -266,7 +275,14 @@ def inventory_resolve(ctx: ServiceContext, selector_text: str) -> dict[str, Any]
         "scope_status": selection.guard.status().value,
         "ir_holds": _holds_source(ctx, selection),
         "matched": result.matched,
-        "in_scope": [{**a.host.to_dict(), "matched_rules": list(a.matched)} for a in result.admitted],
+        "in_scope": [
+            {
+                **a.host.to_dict(),
+                "matched_rules": list(a.matched),
+                "route": segments.routes((a.host,), selection.config.segments).get(a.host.name),
+            }
+            for a in result.admitted
+        ],  # fmt: skip
         "refused": _refused(result),
     }
 
@@ -337,6 +353,16 @@ def _ee_run(ctx: ServiceContext, settings: AnsibleRunnerConfig) -> EeRun | None:
     return EeRun(choice.runtime, check.image_id, settings.ee.network, env)
 
 
+def _remote_executor(executor: Any, playbook: str, inputs: dict[str, bytes] | None, routed: bool) -> str | None:
+    """`semaphore <url> project <id>` when this run goes to Semaphore, else None: only a playbook
+    that needs no file to or from the controller does, on hosts reached directly; the rest run here."""
+    from src.posture.executors.semaphore import SUPPORTED
+
+    if executor.default != "semaphore" or playbook not in SUPPORTED or inputs or routed:
+        return None
+    return f"semaphore {executor.semaphore.url} project {executor.semaphore.project_id}"
+
+
 def _recorded_run(
     ctx: ServiceContext,
     selection: Selection,
@@ -345,7 +371,8 @@ def _recorded_run(
     actor: str,
     extravars: dict[str, Any] | None = None,
     identity: str = "scan",
-    inputs: dict[str, bytes] | None = None,
+    inputs: dict[str, Any] | None = None,
+    timeouts: tuple[int, int] | None = None,  # (whole run, silence) for runs known to go quiet for long
 ) -> tuple[RunOutcome, str | None]:
     """One playbook run, bracketed by ledger entries; returns (outcome, warning).
 
@@ -355,20 +382,26 @@ def _recorded_run(
     """
     run_id, settings = _new_run_id(ctx), selection.config.executor.ansible_runner
     names = tuple(h.name for h in hosts)
-    ee = _ee_run(ctx, settings)
+    zones = selection.config.segments
+    routes = segments.routes(hosts, zones)
+    remote = _remote_executor(selection.config.executor, playbook, inputs, bool(routes))
+    ee = None if remote else _ee_run(ctx, settings)
+    ssh = SSH_IN_IMAGE if ee else (shutil.which("ssh") or "/usr/bin/ssh")
+    jumps = segments.jump_args(hosts, zones, ctx.home, ssh) if routes else {}  # a missing key stops the run here
     append_entry(
         ctx.home.ledger_file,
         actor=actor,
         action="run_started",
         subject=run_id,
         detail={
-            "executor": f"ee {ee.image} ({Path(ee.runtime).name})" if ee else "process",
+            "executor": remote or (f"ee {ee.image} ({Path(ee.runtime).name})" if ee else "process"),
             "playbook": playbook,
             "identity": identity,
             "selector": selection.result.selector.raw,
             "hosts": list(names),
             "scope_sha256": _sha256(read_limited(ctx.home.scope_file)),
             "acknowledged_holds": _acknowledged(selection, hosts),
+            **({"jump_routes": routes} if routes else {}),
         },
     )
     request = RunRequest(
@@ -376,16 +409,23 @@ def _recorded_run(
         playbook=playbook,
         hosts=names,
         sources=_absolute_sources(selection.config),
-        job_timeout=settings.job_timeout_seconds,
-        idle_timeout=settings.idle_timeout_seconds,
-        forks=settings.forks,
+        job_timeout=max(settings.job_timeout_seconds, timeouts[0]) if timeouts else settings.job_timeout_seconds,
+        idle_timeout=max(settings.idle_timeout_seconds, timeouts[1]) if timeouts else settings.idle_timeout_seconds,
+        forks=segments.forks(settings.forks, hosts, zones),
         pins=_pins(hosts),
         extravars=extravars or {},
         identity=identity,
         inputs=inputs or {},
+        jumps=jumps,
     )
     try:
-        outcome = run_playbook(request, ctx.home, ee)
+        if remote:
+            from src.posture.executors import semaphore
+
+            outcome = semaphore.run_playbook(request, ctx.home, selection.config.executor.semaphore,
+                                             {h.name: h for h in hosts})  # fmt: skip
+        else:
+            outcome = run_playbook(request, ctx.home, ee)
     except Exception as exc:
         error = f"{type(exc).__name__}: {' '.join(str(exc).split())[:300]}"
         append_entry(
@@ -500,6 +540,7 @@ def content_store(ctx: ServiceContext) -> Any:
         settings.timeout_seconds,
         settings.ca_bundle,
         settings.mirror,
+        settings.local_mirror,
     )
 
 
@@ -640,6 +681,8 @@ def findings_import(
     if fmt != "locksmith" and (domain is not None or complete or observed_at is not None):
         raise FindingsError("domain, complete and observed_at: only for the locksmith format")
     content = _read_batch(source)
+    if fmt == "batch":
+        _refuse_reserved_scanner(content, source)
     if fmt == "pingcastle":
         from src.posture.scanners import pingcastle
 
@@ -652,6 +695,21 @@ def findings_import(
             content, inventory_ad_domains(ctx), domain=domain or "", complete=complete, observed=observed
         )
     return ingest_batch(ctx, content, str(source), actor)
+
+
+# posture's own scanners and report converters (and every `posture-*`): only posture writes them;
+# Trivy and Grype batches from elsewhere may be imported
+RESERVED_SCANNERS = ("pingcastle", "locksmith", "bloodhound", "checksec", "hardeningkitty", "hardeningkitty-admin",
+                     "kernel-hardening-checker", "lynis", "msrc", "nmap", "nmap-discovery", "nuclei", "openscap",
+                     "systemd-analyze", "vuxml")  # fmt: skip
+
+
+def _refuse_reserved_scanner(content: bytes, source: Path) -> None:
+    """A batch file may not claim to come from posture's own scanners or its report converters:
+    their findings are trusted further (AD guidance names objects from them)."""
+    name = str(parse_batch(content, str(source)).scanner.name or "").lower()
+    if name.startswith("posture-") or name in RESERVED_SCANNERS:
+        raise FindingsError(f"scanner {name!r} is posture's own: import its reports with --format, not as a batch")
 
 
 def ingest_batch(ctx: ServiceContext, content: bytes, source: str, actor: str, *, sync: bool = True) -> dict[str, Any]:
@@ -697,6 +755,7 @@ def ingest_batch(ctx: ServiceContext, content: bytes, source: str, actor: str, *
                         "host_count": len(hosts),
                         "hosts": hosts[:MAX_LEDGER_HOSTS],
                         "counts": result["counts"],
+                        **({"changed": result["changed"]} if any((result.get("changed") or {}).values()) else {}),
                         **({"recorded_late": True} if result["status"] != "ingested" else {}),
                     },
                 )
@@ -722,6 +781,12 @@ def _store_sync(ctx: ServiceContext, actor: str, *, full: bool = False) -> dict[
         with Enricher(ctx.home, config, ctx.now()) as enricher:
             enrich = lambda document: enricher.enrich(document, for_store=True)  # noqa: E731
             result = sync_findings(ctx.home, store, config.tenant, ctx.now(), full=full, enrich=enrich)
+        from src.posture.store.activity import sync_activity
+
+        try:  # posture's own runs, for IR to tell them from an attacker's
+            result = {**result, "activity": sync_activity(ctx.home, store, config.tenant)}
+        except (PostureError, OSError) as exc:
+            result = {**result, "activity": {"status": "failed", "errors": [str(exc)[:200]]}}
     except (PostureError, OSError) as exc:
         return {"status": "failed", "errors": [str(exc)], "hint": SYNC_RETRY_HINT}
     except Exception as exc:  # noqa: BLE001 - an odd reply must never undo a completed local import

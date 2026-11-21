@@ -31,6 +31,7 @@ from urllib.parse import quote
 
 from src.posture.config.models import ElasticsearchStoreConfig, _store_url
 from src.posture.errors import StoreError
+from src.posture.regular import SAFE_READ, fdopen_regular
 
 MAX_RESPONSE_BYTES = 32 * 1024 * 1024
 MAX_KEY_BYTES = 4096
@@ -41,13 +42,14 @@ def read_api_key(path: str | Path) -> str:
     """The encoded API key (base64 of `id:key`) from a file only the posture user can read."""
     target = Path(path).expanduser()
     try:
-        fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        fd = os.open(target, SAFE_READ)
     except OSError as exc:
         raise StoreError(f"API key file {target}: {exc.strerror or exc}") from None
-    with os.fdopen(fd, "rb") as handle:
-        info = os.fstat(handle.fileno())
-        if not stat.S_ISREG(info.st_mode):
-            raise StoreError(f"API key file {target} is not a regular file")
+    opened = fdopen_regular(fd)
+    if opened is None:
+        raise StoreError(f"API key file {target} is not a regular file")
+    handle, info = opened
+    with handle:
         if info.st_uid != os.geteuid():
             raise StoreError(f"API key file {target} is not owned by the posture user")
         if info.st_mode & (stat.S_IRWXG | stat.S_IRWXO):

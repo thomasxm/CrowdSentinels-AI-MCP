@@ -611,3 +611,25 @@ class TestMappingGaps:
         wanted = desired_fields()
         assert {"posture.risk.ssvc.decision", "posture.risk.sla.due", "posture.fix.state"} <= wanted
         assert field_paths({"a": {"properties": {"b": {"type": "keyword"}}}}) == {"a", "a.b"}
+
+
+# ── direct tests (CI policy: every public function named by a test) ──
+
+
+def test_check_replacement_accepts_newer_data_at_most_a_tenth_smaller():
+    current = feeds.FeedStatus("kev", NOW - timedelta(days=1), timedelta(days=7), records=100)
+    feeds.check_replacement(current, "kev", NOW, 90, NOW)
+    feeds.check_replacement(current, "kev", NOW + timedelta(minutes=5), 100, NOW)  # within the clock skew
+    feeds.check_replacement(current, "kev", current.built, 100, NOW)  # the same build time is no replay
+    feeds.check_replacement(feeds.FeedStatus("kev", None, timedelta(days=7)), "kev", None, 1, NOW)  # nothing installed
+
+
+@pytest.mark.parametrize(
+    ("built", "records", "reason"),
+    [(NOW + timedelta(hours=1), 100, "in the future"), (NOW - timedelta(days=2), 100, "refusing a replay"),
+     (NOW, 89, "89 records, down from 100")],
+)  # fmt: skip
+def test_check_replacement_refuses_future_older_or_much_smaller_data(built, records, reason):
+    current = feeds.FeedStatus("kev", NOW - timedelta(days=1), timedelta(days=7), records=100)
+    with pytest.raises(feeds.FeedError, match=reason):
+        feeds.check_replacement(current, "kev", built, records, NOW)

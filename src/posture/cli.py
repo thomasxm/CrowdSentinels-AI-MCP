@@ -21,6 +21,20 @@ EXIT_OK, EXIT_NOT_READY, EXIT_USAGE = 0, 1, 2
 EXTRA_HINT = "install the posture extra: pip install 'crowdsentinel-mcp-server[posture]' (Python >= 3.11)"
 
 
+class _TenantAction(argparse.Action):
+    """`posture --tenant NAME`: every command (and every job it starts) works in that team's home."""
+
+    def __call__(self, parser: Any, namespace: Any, value: Any, option_string: Any = None) -> None:
+        import os
+
+        from src.posture.home import ENV_TENANT, TENANT_NAME
+
+        if not TENANT_NAME.fullmatch(str(value)):
+            parser.error(f"--tenant {str(value)[:64]!r}: lowercase letters, digits, - and _ (at most 63)")
+        os.environ[ENV_TENANT] = str(value)
+        setattr(namespace, self.dest, value)
+
+
 def register(subparsers: Any, output_parent: argparse.ArgumentParser) -> None:
     posture = subparsers.add_parser(
         "posture",
@@ -28,10 +42,13 @@ def register(subparsers: Any, output_parent: argparse.ArgumentParser) -> None:
         description="Posture toolset. Nothing here touches a host outside the imported scope.",
     )
     posture.set_defaults(func=_print_help(posture))
+    posture.add_argument("--tenant", action=_TenantAction, metavar="NAME",
+                         help="a team's own posture home (<home>/tenants/NAME): its scope, inventory, keys, "
+                         "approvals, ledger and findings; default: the controller's own home")  # fmt: skip
     commands = posture.add_subparsers(
         dest="posture_command",
         metavar="{setup,doctor,scope,inventory,check-access,scan,sbom,data,jobs,leads,holds,findings,token,network,"
-        "remediate,approvals,upstream,bloodhound,tools}",
+        "remediate,approvals,upstream,bloodhound,bundle,executor,tools}",
     )
 
     _register_setup(commands, output_parent)
@@ -52,7 +69,7 @@ def register(subparsers: Any, output_parent: argparse.ArgumentParser) -> None:
     inventory.set_defaults(func=_print_help(inventory))
     inventory_commands = inventory.add_subparsers(dest="inventory_command", metavar="{resolve}")
     resolve = inventory_commands.add_parser("resolve", parents=[output_parent], help="Which hosts a selector reaches")
-    resolve.add_argument("selector", help="all | group:<name> | host:<name>")
+    resolve.add_argument("selector", help="all | group:<name> | host:<name> | handoff:<id> (an IR handoff's hosts)")
     resolve.set_defaults(func=_cmd_inventory_resolve)
 
     access = commands.add_parser(
@@ -60,7 +77,7 @@ def register(subparsers: Any, output_parent: argparse.ArgumentParser) -> None:
         parents=[output_parent],
         help="Read-only reach/authenticate check on in-scope hosts (exit 1 unless every host is ok)",
     )
-    access.add_argument("selector", help="all | group:<name> | host:<name>")
+    access.add_argument("selector", help="all | group:<name> | host:<name> | handoff:<id> (an IR handoff's hosts)")
     access.add_argument(
         "--ack-hold",
         action="append",
@@ -105,6 +122,21 @@ def register(subparsers: Any, output_parent: argparse.ArgumentParser) -> None:
     from src.posture import cli_bloodhound
 
     cli_bloodhound.register(commands, output_parent)
+    from src.posture import cli_bundle
+
+    cli_bundle.register(commands, output_parent)
+    from src.posture import cli_executor, cli_segments
+
+    cli_executor.register(commands, output_parent)
+    cli_segments.register(commands, output_parent)
+    from src.posture import cli_exceptions, cli_export, cli_fleet, cli_handoff, cli_tenants, cli_webhooks
+
+    cli_export.register(commands, output_parent)
+    cli_webhooks.register(commands, output_parent)
+    cli_tenants.register(commands, output_parent)
+    cli_handoff.register(commands, output_parent)
+    cli_fleet.register(commands, output_parent)
+    cli_exceptions.register(commands, output_parent)
 
     tools = commands.add_parser("tools", help="Pinned, hash-verified scanner binaries (tool store)")
     tools.set_defaults(func=_print_help(tools))
@@ -154,6 +186,8 @@ def _register_setup(commands: Any, output_parent: argparse.ArgumentParser) -> No
         "when the host already matches. Secrets are never read from the answers file.",
     )
     setup.add_argument("--answers", type=Path, metavar="FILE", help="answers file (setup.answers.yaml)")
+    setup.add_argument("--bundle", type=Path, metavar="DIR", help="install offline from this signed bundle")
+    setup.add_argument("--bundle-pubkey", type=Path, metavar="FILE", help="the public key the bundle was signed with")
     setup.add_argument("--mode", choices=["user", "system"], help="user (default): per-user install, no root")
     setup.add_argument(
         "--non-interactive", action="store_true", help="never prompt (setup asks nothing; accepted for setup.sh)"
@@ -197,7 +231,7 @@ def _register_scan(commands: Any, output_parent: argparse.ArgumentParser) -> Non
         help="Read-only scan of in-scope hosts (Linux, FreeBSD, Windows; Active Directory through a Windows "
         "host): OS package vulnerabilities, configuration, hardening, network and more (--layer)",
     )
-    scan.add_argument("selector", help="all | group:<name> | host:<name>")
+    scan.add_argument("selector", help="all | group:<name> | host:<name> | handoff:<id> (an IR handoff's hosts)")
     scan.add_argument("--scanner", action="append", choices=["trivy", "grype"], help="(repeatable; default both)")
     scan.add_argument(
         "--layer",
@@ -213,6 +247,7 @@ def _register_scan(commands: Any, output_parent: argparse.ArgumentParser) -> Non
             "lynis",
             "ad",
             "bloodhound",
+            "triage",
         ],
         help="os_packages (CVEs), integrity (integrity and hardening checks) and/or config (OpenSCAP benchmark"
         " with the host's own SCAP Security Guide content; on Windows hosts HardeningKitty's Microsoft security"
@@ -494,27 +529,7 @@ def _register_findings(commands: Any, output_parent: argparse.ArgumentParser) ->
     sync.add_argument("--full", action="store_true", help="forget what was sent and re-send every finding")
     sync.set_defaults(func=_cmd_findings_sync)
     listing = sub.add_parser("list", parents=[output_parent], help="Query findings (default: active ones)")
-    listing.add_argument("--host", action="append", default=[], help="host id or name (repeatable)")
-    listing.add_argument("--layer", action="append", default=[], help="e.g. os_packages, config (repeatable)")
-    states = listing.add_mutually_exclusive_group()
-    states.add_argument("--state", action="append", help="new, open, reopened, fixed (repeatable)")
-    states.add_argument("--all-states", action="store_true", help="include fixed findings")
-    listing.add_argument("--severity", action="append", default=[], help="critical, high, ... (repeatable)")
-    listing.add_argument("--issue", help="CVE/advisory id or check id")
-    listing.add_argument("--scanner", help="only findings this scanner reported")
-    listing.add_argument("--package", help="package name")
-    listing.add_argument("--conflict", action="store_true", help="only findings the scanners disagree on")
-    listing.add_argument("--kev", action="store_true", help="only findings in CISA's KEV catalogue")
-    listing.add_argument(
-        "--decision",
-        action="append",
-        default=[],
-        metavar="LEVEL",
-        help="SSVC decision: track, track*, attend, act (repeatable)",
-    )
-    listing.add_argument(
-        "--due-within", type=int, metavar="DAYS", help="BOD 26-04 due date within DAYS (overdue included)"
-    )
+    add_finding_filters(listing)
     listing.add_argument("--limit", type=int, default=50, help="page size (max 500)")
     listing.add_argument("--offset", type=int, default=0)
     listing.set_defaults(func=_cmd_findings_list)
@@ -541,6 +556,9 @@ def _run(
         print(f"posture unavailable ({exc}): {EXTRA_HINT}", file=sys.stderr)
         return EXIT_USAGE
     try:
+        from src.posture.exceptions import enforce_quietly
+
+        enforce_quietly(service.ServiceContext.from_env())  # an exception that has ended hides nothing from here on
         data = action(service, service.ServiceContext.from_env())
     except service.PostureError as exc:
         print(f"Error: {exc}", file=sys.stderr)
@@ -552,6 +570,12 @@ def _run(
         print(f"Error: {exc.strerror or exc}{f' ({exc.filename})' if exc.filename else ''}", file=sys.stderr)
         return EXIT_USAGE
     print(render(kind, data, args.output))
+    if not kind.startswith("webhook"):
+        from src.posture.exceptions import enforce_quietly
+        from src.posture.webhooks import deliver_quietly
+
+        enforce_quietly(service.ServiceContext.from_env())  # expired exceptions reopen their findings
+        deliver_quietly(service.ServiceContext.from_env())  # best effort: never changes the exit code
     return EXIT_OK if ok(data) else EXIT_NOT_READY
 
 
@@ -654,24 +678,44 @@ def _cmd_findings_sync(args: argparse.Namespace) -> int:
     )
 
 
+def add_finding_filters(parser: argparse.ArgumentParser) -> None:
+    """The flags that select findings, shared by `findings list` and `export`."""
+    parser.add_argument("--host", action="append", default=[], help="host id or name (repeatable)")
+    parser.add_argument("--layer", action="append", default=[], help="e.g. os_packages, config (repeatable)")
+    states = parser.add_mutually_exclusive_group()
+    states.add_argument("--state", action="append",
+                        help="new, open, reopened, fixed, accepted, not_affected, false_positive (repeatable)")  # fmt: skip
+    states.add_argument("--all-states", action="store_true", help="include fixed and excepted findings")
+    parser.add_argument("--severity", action="append", default=[], help="critical, high, ... (repeatable)")
+    parser.add_argument("--issue", help="CVE/advisory id or check id")
+    parser.add_argument("--scanner", help="only findings this scanner reported")
+    parser.add_argument("--package", help="package name")
+    parser.add_argument("--conflict", action="store_true", help="only findings the scanners disagree on")
+    parser.add_argument("--kev", action="store_true", help="only findings in CISA's KEV catalogue")
+    parser.add_argument("--decision", action="append", default=[], metavar="LEVEL",
+                        help="SSVC decision: track, track*, attend, act (repeatable)")  # fmt: skip
+    parser.add_argument(
+        "--due-within",
+        type=int,
+        metavar="DAYS",
+        help="due date (risk.sla_policy: BOD 26-04, PCI DSS or custom) within DAYS (overdue included)",
+    )
+
+
+def finding_filters(svc: Any, args: argparse.Namespace, limit: int = 50, offset: int = 0) -> tuple[Any, Any]:
+    """(Filters, RiskFilters) from the flags add_finding_filters adds."""
+    from src.posture.enrich.views import risk_filters
+
+    states = svc.ALL_STATES if args.all_states else (tuple(args.state) if args.state else None)
+    filters = svc.make_filters(hosts=tuple(args.host), layers=tuple(args.layer), states=states,
+                               severities=tuple(args.severity), issue=args.issue, scanner=args.scanner,
+                               package=args.package, conflict_only=args.conflict, limit=limit, offset=offset)  # fmt: skip
+    return filters, risk_filters(args.kev, tuple(args.decision), args.due_within)
+
+
 def _cmd_findings_list(args: argparse.Namespace) -> int:
     def query(svc: Any, ctx: Any) -> dict[str, Any]:
-        states = svc.ALL_STATES if args.all_states else (tuple(args.state) if args.state else None)
-        filters = svc.make_filters(
-            hosts=tuple(args.host),
-            layers=tuple(args.layer),
-            states=states,
-            severities=tuple(args.severity),
-            issue=args.issue,
-            scanner=args.scanner,
-            package=args.package,
-            conflict_only=args.conflict,
-            limit=args.limit,
-            offset=args.offset,
-        )
-        from src.posture.enrich.views import risk_filters
-
-        wanted = risk_filters(args.kev, tuple(args.decision), args.due_within)
+        filters, wanted = finding_filters(svc, args, args.limit, args.offset)
         return svc.findings_query(ctx, filters, wanted)
 
     return _run(args, "findings", query, lambda _data: True)
@@ -679,6 +723,30 @@ def _cmd_findings_list(args: argparse.Namespace) -> int:
 
 def _cmd_findings_show(args: argparse.Namespace) -> int:
     return _run(args, "finding", lambda svc, ctx: svc.findings_show(ctx, args.fingerprint), lambda _data: True)
+
+
+def _with_bundle(settings: Any, args: argparse.Namespace) -> Any:
+    """Settings that install from a signed offline bundle, verified here before any step runs:
+    its wheels for the Python environment, its mirror/ as tool_store.local_mirror."""
+    from dataclasses import replace
+
+    from src.posture import bundle
+    from src.posture.toolstore.store import controller_platform
+    from src.version import __version__
+
+    if args.bundle is None or args.bundle_pubkey is None or args.uninstall:
+        raise bundle.BundleError("--bundle DIR and --bundle-pubkey FILE go together, and not with --uninstall")
+    path = args.bundle.resolve()
+    verified = bundle.verify(path, bundle.keys_from(args.bundle_pubkey, ()))
+    if verified["posture_version"] != __version__:
+        raise bundle.BundleError(f"this bundle is posture {verified['posture_version']}, this is {__version__}: "
+                                 "install it with the bundle's setup.sh")  # fmt: skip
+    here = (controller_platform(), f"{sys.version_info.major}.{sys.version_info.minor}")
+    if (verified["platform"], verified["python"]) != here:
+        raise bundle.BundleError(f"this bundle is for {verified['platform']} with Python {verified['python']}; "
+                                 f"this controller is {here[0]} with Python {here[1]}: build one for it")  # fmt: skip
+    override = (("tool_store", "local_mirror"), str(path / "mirror"))
+    return replace(settings, bundle=path, config_overrides=(*settings.config_overrides, override))
 
 
 def _cmd_setup(args: argparse.Namespace) -> int:
@@ -704,6 +772,8 @@ def _cmd_setup(args: argparse.Namespace) -> int:
         answers = load_answers(args.answers, content) if args.answers else None
         answers_dir = None if from_stdin or not args.answers else args.answers.resolve().parent
         settings = resolve_settings(answers, answers_dir=answers_dir, mode_flag=args.mode, purge=args.purge)
+        if args.bundle is not None or args.bundle_pubkey is not None:
+            settings = _with_bundle(settings, args)
         ctx = engine.SetupContext.create(
             settings, check=args.check, actor=actor, uninstall=args.uninstall, lock_request=args.lock_request
         )

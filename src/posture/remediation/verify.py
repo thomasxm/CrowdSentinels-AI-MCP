@@ -28,12 +28,16 @@ def _state(store: FindingsStore, tenant: str, fingerprint: str) -> str:
 
 def verify_plan(ctx: ServiceContext, plan_id: str, actor: str) -> dict[str, Any]:
     plan, _ = plans.load(ctx.home, plan_id)
+    if plan.get("kind") == "onboard":
+        raise PostureError(f"{plan_id} prepared hosts; it fixed no finding: check them with `posture check-access` "
+                           "as the new scan account")  # fmt: skip
     outcome = applied(ctx, plan_id)
     if outcome is None:
         raise PostureError(f"plan {plan_id} has not been applied: nothing to verify")
     if outcome.get("in_progress"):
         raise PostureError(f"plan {plan_id} is being applied right now: verify when it has finished")
     changed = [r["host"] for r in outcome["hosts"] if r["status"] in CHANGED]
+    # Windows updates: the os_packages scan reads Windows hosts too (its findings are the os_patches layer)
     layer = "config" if plan.get("kind") == "config" else "os_packages"
     scans = {host: _rescan(ctx, host, actor, layer) for host in changed}
     tenant = load_posture_config(ctx.home).config.tenant

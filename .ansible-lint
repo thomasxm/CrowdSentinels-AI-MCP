@@ -13,4 +13,6 @@ kinds:
   - tasks: "**/scope_pin.yml"
   - tasks: "**/audit_identity.yml"
   - tasks: "**/patch_identity.yml"
+  - tasks: "**/winpatch_identity.yml"
+  - tasks: "**/onboard_identity.yml"
 offline: true

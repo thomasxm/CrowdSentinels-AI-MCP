@@ -1,4 +1,4 @@
-"""Selectors (`all`, `group:<name>`, `host:<name>`) resolved against inventory, through the guard.
+"""Selectors (`all`, `group:<name>`, `host:<name>`, `handoff:<id>`) resolved against inventory, through the guard.
 
 Hostname connection targets are DNS-resolved (only for the selected hosts, and only when a CIDR
 rule could apply) so the guard checks where Ansible would really connect. DNS can change before a
@@ -24,14 +24,17 @@ __all__ = ["Resolution", "Resolver", "Selector", "SelectorError", "dns_resolver"
 
 Resolver = Callable[[str], tuple[str, ...]]
 MAX_DNS_WORKERS = 32  # bounded parallelism for large selections; the system resolver does the rest
-_SELECTOR = re.compile(r"all|group:[A-Za-z0-9_][A-Za-z0-9_-]{0,127}|host:[A-Za-z0-9_.:-]{1,253}")
+_SELECTOR = re.compile(
+    r"all|group:[A-Za-z0-9_][A-Za-z0-9_-]{0,127}|host:[A-Za-z0-9_.:-]{1,253}|handoff:[A-Za-z0-9][A-Za-z0-9._:-]{0,127}"
+)
 
 
 @dataclass(frozen=True)
 class Selector:
-    kind: str  # all | group | host
+    kind: str  # all | group | host | handoff
     value: str | None
     raw: str
+    members: frozenset[str] = frozenset()  # handoff: the inventory hosts it names (src/posture/handoff.py)
 
 
 @dataclass(frozen=True)
@@ -63,7 +66,9 @@ class Resolution:
 def parse_selector(raw: str) -> Selector:
     text = (raw or "").strip()
     if not _SELECTOR.fullmatch(text):
-        raise SelectorError(f"invalid selector {text[:80]!r}: use 'all', 'group:<name>' or 'host:<name>'")
+        raise SelectorError(
+            f"invalid selector {text[:80]!r}: use 'all', 'group:<name>', 'host:<name>' or 'handoff:<investigation>'"
+        )
     if text == "all":
         return Selector(kind="all", value=None, raw=text)
     kind, value = text.split(":", 1)
@@ -84,6 +89,8 @@ def _matches(selector: Selector, host: Host) -> bool:
         return True
     if selector.kind == "group":
         return selector.value in host.groups
+    if selector.kind == "handoff":
+        return host.name in selector.members
     wanted = canonical_ip(selector.value) or canonical_name(selector.value) or (selector.value or "").lower()
     return wanted in {host.name.lower(), host.fqdn, host.connect_name, *host.addresses}
 

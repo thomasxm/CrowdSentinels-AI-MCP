@@ -40,14 +40,15 @@ def register(commands: Any, output_parent: argparse.ArgumentParser) -> None:
 def _register_request(sub: Any, output_parent: argparse.ArgumentParser) -> None:
     request = sub.add_parser("request", help="Ask an approver to sign one action")
     request.set_defaults(func=lambda args: (request.print_help(), 2)[1])
-    actions = request.add_subparsers(dest="request_action", metavar="{remediate,scope-import,hold-ack,token,setup}")
+    actions = request.add_subparsers(dest="request_action",
+                                     metavar="{remediate,scope-import,hold-ack,token,setup,exception}")  # fmt: skip
     remediate = actions.add_parser("remediate", parents=[output_parent], help="Approve exactly this plan")
     remediate.add_argument("plan_id")
     remediate.add_argument("--sha256", required=True, help="the plan's SHA-256 (`remediate show`)")
     scope = actions.add_parser("scope-import", parents=[output_parent], help="Install this scope file")
     scope.add_argument("file", type=Path)
     hold = actions.add_parser("hold-ack", parents=[output_parent], help="Scan or check hosts IR holds, for an hour")
-    hold.add_argument("selector", help="all | group:<name> | host:<name>")
+    hold.add_argument("selector", help="all | group:<name> | host:<name> | handoff:<id> (an IR handoff's hosts)")
     hold.add_argument("--investigation", action="append", required=True, help="(repeatable) from `holds list`")
     token = actions.add_parser("token", parents=[output_parent], help="Issue an HTTP bearer token")
     token.add_argument("subject")
@@ -56,7 +57,10 @@ def _register_request(sub: Any, output_parent: argparse.ArgumentParser) -> None:
     setup = actions.add_parser("setup", parents=[output_parent], help="Run setup with this answers file")
     setup.add_argument("answers", type=Path)
     setup.add_argument("--step", action="append", default=[], help="(repeatable) only these steps")
-    for parser in (remediate, scope, hold, token, setup):
+    exception = actions.add_parser("exception", parents=[output_parent], help="Approve exactly this exception")
+    exception.add_argument("exception_id")
+    exception.add_argument("--sha256", required=True, help="the request's SHA-256 (`exception show`)")
+    for parser in (remediate, scope, hold, token, setup, exception):
         parser.set_defaults(func=_cmd_request)
 
 
@@ -75,6 +79,8 @@ def _ask(args: argparse.Namespace, ctx: Any, actor: str) -> dict[str, Any]:
         return gated.hold_ack_request(ctx, args.selector, args.investigation, actor)
     if args.request_action == "token":
         return gated.token_create_request(ctx, args.subject, args.lifetime, args.scope, actor)
+    if args.request_action == "exception":
+        return gated.exception_approve_request(ctx, args.exception_id, args.sha256, actor)
     return gated.setup_apply_request(ctx, str(args.answers), args.step, actor)
 
 
@@ -86,7 +92,7 @@ def _cmd_request(args: argparse.Namespace) -> int:
 
 
 _RESULT_KINDS = {"remediate_approve": "remediate_decision", "scope_import": "scope_import", "hold_ack": "approval_grant",
-                 "token_create": "token", "setup_apply": "setup"}  # fmt: skip
+                 "token_create": "token", "setup_apply": "setup", "exception_approve": "exception_decision"}  # fmt: skip
 
 
 def _cmd_confirm(args: argparse.Namespace) -> int:
@@ -156,7 +162,7 @@ def _show_plan(ctx: Any, record: dict[str, Any], message: dict[str, Any]) -> lis
         more = f" ... and {len(specs) - MAX_SHOWN} more" if len(specs) > MAX_SHOWN else ""
         reboot = "; a reboot is likely" if host.get("reboot_likely") else ""
         lines.append(printable(f"  {host['name']}: {', '.join(specs[:MAX_SHOWN]) or '-'}{more}{reboot}"))
-    if document.get("kind") == "config":
+    if document.get("kind") in ("config", "onboard"):  # the signer sees exactly what will run as root
         lines.append(_scripts(document))
     return lines
 
