@@ -11,10 +11,11 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from src.posture import package_modes
 from src.posture.config.loader import load_posture_config
 from src.posture.findings.store import Filters, FindingsStore
 from src.posture.inventory.models import Host
-from src.posture.scanners import integrity
+from src.posture.scanners import integrity, package_truth
 from src.posture.service import PostureError, ServiceContext, _recorded_run, ingest_batch
 from src.version import __version__
 
@@ -35,9 +36,41 @@ def _held(ctx: ServiceContext, host: Host) -> set[str]:
     return {str((f.get("package") or {}).get("path") or "") for f in page["findings"]} - {""}
 
 
-def _row(host: Host, found: list[dict[str, Any]], missing: list[str]) -> dict[str, Any]:
+def _references(ctx: ServiceContext, outputs: dict[str, Any]) -> tuple[dict[str, dict[str, int] | None], list[str]]:
+    """({package: {path: mode} or None}, notes) for the packages owning a flagged file on a dpkg host."""
+    if str((outputs.get("package_manager") or {}).get("msg") or "").strip() != "dpkg":
+        return {}, []
+    wanted = package_truth.flagged(outputs)
+    if not wanted:
+        return {}, []
+    sources = load_posture_config(ctx.home).config.data_sources
+    if not sources.package_downloads:
+        return dict.fromkeys(wanted), ["package modes: downloads are turned off (data_sources.package_downloads)"]
+    distro, facts = package_modes.parse_facts(str((outputs.get("owners") or {}).get("stdout") or "").splitlines())
+    repos = [
+        integrity._decoded(item) for item in (outputs.get("repos") or {}).get("results", []) if isinstance(item, dict)
+    ]
+    bases = list(sources.package_archives) + package_modes.apt_bases(repos)
+    found: dict[str, dict[str, int] | None] = {}
+    errors: dict[str, str] = {}
+    for package, paths in sorted(wanted.items()):
+        if package not in facts:
+            found[package], errors[package] = None, "the host gave no version for it"
+            continue
+        try:
+            found[package] = package_modes.modes(
+                ctx.home, facts[package], distro, bases, paths, sources.feeds.ca_bundle
+            )
+        except package_modes.PackageError as exc:
+            found[package], errors[package] = None, str(exc)
+    return found, package_modes.summary(errors)
+
+
+def _row(host: Host, found: list[dict[str, Any]], missing: list[str], notes: list[str] | None = None) -> dict[str, Any]:
     counts = {layer: sum(1 for f in found if f["layer"] == layer) for layer in LAYERS}
     detail = f"covered partially, nothing retired: {'; '.join(missing)}" if missing else None
+    if notes:
+        detail = "; ".join(filter(None, [detail, *notes]))
     return {
         "host": host.name,
         "layer": "integrity",
@@ -61,13 +94,17 @@ def scan_integrity(
     for host in hosts:
         if host.name not in reached:
             continue
-        found, missing = integrity.observations(host.host_id, outcome.outputs.get(host.name, {}), _held(ctx, host))
+        outputs = outcome.outputs.get(host.name, {})
+        found, missing = integrity.observations(host.host_id, outputs, _held(ctx, host))
+        references, notes = _references(ctx, outputs)
+        found += package_truth.findings(host.host_id, outputs, references)
+        missing += package_truth.gaps(outputs)
         findings += found
         coverage += [
             {"host_id": host.host_id, "host_name": host.fqdn or host.name, "layer": layer, "complete": not missing}
             for layer in LAYERS
         ]
-        rows.append(_row(host, found, missing))
+        rows.append(_row(host, found, missing, notes))
     if not coverage:
         return outcome.summary(), warning, rows, {}
     batch = {

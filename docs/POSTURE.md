@@ -374,8 +374,22 @@ Every command takes `-o json|table|summary`.
   are reported as not inventoried. Components inside a file an OS package installed are left to the
   OS scan even when the package comes from a third-party repository whose packages the
   distribution's vulnerability data does not cover.
-- `integrity`: package files whose content changed, and SUID/SGID files no package owns (leads for IR),
-  plus host hardening checks.
+- `integrity`: leads for IR, each judged against the package manager's own record (no lists of
+  programs or paths):
+  - package files whose content changed;
+  - SUID/SGID files no package owns;
+  - SUID/SGID on a package file whose package does not set it;
+  - package files made writable by every account, and files no package installed that every
+    account may write;
+  - programs and libraries in system folders that no package installed (under `/usr/local`, inventory).
+
+  On Debian and Ubuntu, whose package database records no file modes, posture reads them from the
+  installed version's package file. It fetches that file over HTTPS from the host's own archive or
+  the distribution's, uses it only once its SHA-256 (from the host's apt lists) or the recorded
+  checksums match, and keeps only the modes, in the posture home. It also counts what the package's
+  install script and dpkg's override record set. Settings: `data_sources.package_downloads`
+  (default true), and `data_sources.package_archives` (HTTPS roots tried first, such as an internal
+  mirror). Plus host hardening checks.
 - `config`: OpenSCAP on Linux; HardeningKitty's Microsoft baselines or CIS lists on Windows.
 - `network`: nmap, only if the scope allows network scanning.
 - `kernel`: kernel-hardening-checker on the host's kernel configuration and settings.
@@ -493,7 +507,7 @@ crowdsentinel posture scan all --layer os_packages --layer config  # then the fu
 |---|---|---|
 | An account other than root with user id 0 | `triage.uid0_account` (critical) | integrity (IR lead) |
 | A key that may log in to a user id 0 account (one finding per key) | `triage.root_ssh_key` | integrity |
-| Any sudo rule that lets an account other than root run something as root, judged by what it allows (no list of programs): high when no password is asked, when it is for every account, or for a service account (system user id, or a shell that cannot log in); otherwise inventory | `triage.sudo_root_rule` (high, or info) | integrity, or triage |
+| Any sudo rule that lets an account other than root run something as root, judged by what it allows (no list of programs), from sudo's own reading of its policy (`cvtsudoers`; where the host has none, posture's simpler reader, and nothing is retired): high when no password is asked, when it is for every account, or for a service account (system user id, or a shell that cannot log in); otherwise inventory | `triage.sudo_root_rule` (high, or info) | integrity, or triage |
 | An account that is an admin only through its primary group (the group's member list does not show it), or a service account in an admin group. Admin groups are the ones the sudo rules themselves name. | `triage.admin_primary_group`, `triage.service_account_admin` | integrity |
 | sudo made to read a file outside its own folder, or its password check turned off | `triage.sudo_include`, `triage.sudo_no_authenticate` | integrity |
 | A cron line that downloads and runs code, or runs from /tmp, /var/tmp, /dev/shm | `triage.cron_fetch_and_run`, `triage.cron_temp_path` | integrity |

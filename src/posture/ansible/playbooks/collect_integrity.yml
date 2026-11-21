@@ -33,23 +33,94 @@
       failed_when: false
       timeout: "{{ posture_collect_timeout | int }}"
 
+    # every regular file any account may write, outside the temporary folders: none should be
+    # (a package file the package installs read-only, or a system file such as the account list)
+    - name: "collect: writable"
+      ansible.builtin.command:
+        argv: [find, /, -xdev, "(", -path, /tmp, -o, -path, /var/tmp, -o, -path, /dev/shm, -o, -path, /proc,
+               -o, -path, /sys, -o, -path, /run, ")", -prune, -o, -type, f, -perm, "-0002", -print]
+      register: posture_writable
+      changed_when: false
+      failed_when: false
+      timeout: "{{ posture_collect_timeout | int }}"
+
     - name: "collect: owners"
       vars:
-        found: "{{ (posture_suid.stdout_lines | select('match', '^/') | sort | list)[: posture_collect_max_paths | int] }}"
+        found: >-
+          {{ ((posture_suid.stdout_lines | select('match', '^/') | sort | list)[: posture_collect_max_paths | int]
+              + (posture_writable.stdout_lines | select('match', '^/') | sort | list)[: posture_collect_max_paths | int])
+             | unique | list }}
         # merged /usr: Debian's package database may record /bin/x for /usr/bin/x
         aliases: "{{ found | map('regex_replace', '^/usr/(bin|sbin|lib|lib32|lib64)/', '/\\1/') | list }}"
         dpkg: "{{ posture_pm.results[0].stat.exists }}"
         # one command on the host for every path (not one Ansible round trip each): each path is
-        # still looked up on its own and its exit code is the answer, printed as `rc<TAB>diversion<TAB>path`
+        # still looked up on its own and its exit code is the answer, printed as
+        # `rc<TAB>diversion<TAB>mode<TAB>packages<TAB>path` (the path last: it may hold tabs).
+        # dpkg records no file modes, so for the packages that own one of these files it then prints
+        # what the controller needs to read the package's own modes from its package file
+        # (scanners/package_truth.py): the distribution (O), the exact version (P), the package
+        # file's name and SHA-256 as the host's apt lists give them (F, H) and the package's
+        # recorded checksums (M), and dpkg's record of modes set by override (S: dpkg-statoverride,
+        # how packages give a file SUID or SGID at install). Package names are the host's: only plain
+        # names are used.
         script: |
           pm=$1; shift
+          all=
           for p in "$@"; do
             if [ "$pm" = dpkg ]; then out=$(dpkg-query -S -- "$p" 2>&1); rc=$?; else out=$(rpm -qf -- "$p" 2>&1); rc=$?; fi
             case "$out" in *diversion*) d=1 ;; *) d=0 ;; esac
-            printf '%s\t%s\t%s\n' "$rc" "$d" "$p"
+            if [ "$pm" = dpkg ]; then pk=$(printf '%s\n' "$out" | sed -n 's/^\([^ :][^:]*\): \/.*/\1/p' | head -n 1); else pk=$(printf '%s\n' "$out" | head -n 1); fi
+            [ "$rc" = 0 ] || pk=
+            m=$(stat -c %a -- "$p" 2>/dev/null || echo -)
+            printf '%s\t%s\t%s\t%s\t%s\n' "$rc" "$d" "$m" "$pk" "$p"
+            all="$all,$pk"
           done
+          [ "$pm" = dpkg ] || exit 0
+          sed -n 's/^ID=//p' /etc/os-release 2>/dev/null | head -n 1 | sed 's/^/O\t/'
+          [ -r /var/lib/dpkg/statoverride ] && head -n 5000 /var/lib/dpkg/statoverride | sed 's/^/S\t/'
+          printf '%s\n' "$all" | tr ',' '\n' | tr -d ' ' | sort -u | head -n 200 | while read -r pkg; do
+            case "$pkg" in ''|-*|*[!a-z0-9+.:-]*) continue ;; esac
+            info=$(dpkg-query -W -f='${binary:Package}\t${Version}\t${Architecture}' "$pkg" 2>/dev/null) || continue
+            printf 'P\t%s\t%s\n' "$pkg" "$info"
+            name=${pkg%%:*}; ver=$(printf '%s' "$info" | cut -f2)
+            apt-cache show "$name=$ver" 2>/dev/null | sed -n "s/^Filename: /F\t$pkg\t/p; s/^SHA256: /H\t$pkg\t/p" | head -n 2
+            for f in /var/lib/dpkg/info/"$pkg".md5sums /var/lib/dpkg/info/"$name":*.md5sums; do
+              [ -r "$f" ] && head -n 20000 -- "$f" | sed "s/^/M\t$pkg\t/"
+            done
+          done
+          exit 0
       ansible.builtin.command:
         argv: "{{ ['/bin/sh', '-c', script, 'posture-owners', ('dpkg' if dpkg else 'rpm')] + ((found + aliases) | unique if dpkg else found) }}"
+      environment:
+        LC_ALL: C
+      when: posture_pm.results | selectattr('stat.exists') | list | length > 0
+      changed_when: false
+      failed_when: false
+      timeout: "{{ posture_collect_timeout | int }}"
+
+    # programs and libraries in system folders no package installed, worked out on the host so
+    # only that short list comes back: the package database's file lists (and dpkg's diverted
+    # originals) against what is there; merged /usr: /bin/x and /usr/bin/x are the same file
+    - name: "collect: unowned"
+      vars:
+        dpkg: "{{ posture_pm.results[0].stat.exists }}"
+        script: |
+          pm=$1
+          {
+            if [ "$pm" = dpkg ]; then
+              cat /var/lib/dpkg/info/*.list 2>/dev/null
+              dpkg-divert --list 2>/dev/null | sed -n 's/^.* to \(\/.*\) by .*$/\1/p'
+            else
+              rpm -qal 2>/dev/null
+            fi | sed 's/^/O\t/'
+            find /usr/bin /usr/sbin /usr/lib /usr/lib32 /usr/lib64 /usr/libexec /usr/local/bin /usr/local/sbin \
+              /usr/local/lib /etc /bin /sbin /lib /lib64 -xdev -type f \
+              \( -perm -0100 -o -name '*.so' -o -name '*.so.[0-9]*' \) -print | sed 's/^/F\t/'
+          } | awk -F'\t' '{ p = $2; if (p ~ /^\/(bin|sbin|lib|lib32|lib64)\//) p = "/usr" p }
+                          $1 == "O" { own[p] = 1; next }
+                          $1 == "F" && !(p in own) && !(p in seen) { seen[p] = 1; print p }' | head -n 2000
+      ansible.builtin.command:
+        argv: "{{ ['/bin/sh', '-c', script, 'posture-unowned', ('dpkg' if dpkg else 'rpm')] }}"
       environment:
         LC_ALL: C
       when: posture_pm.results | selectattr('stat.exists') | list | length > 0

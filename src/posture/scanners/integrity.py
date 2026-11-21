@@ -76,10 +76,17 @@ def owned_paths(outputs: dict[str, Any], suid: list[str]) -> set[str]:
     return {p for p in suid if not _GLOB.search(p) and (owned_by.get(p) or owned_by.get(_alias(p)))}
 
 
+_OWNER5 = re.compile(r"^(\d{1,3})\t([01])\t(?:[0-7]{1,4}|-)\t[^\t]*\t(/.*)$")  # rc, diversion, mode, packages, path
+
+
 def _owner_lines(outputs: dict[str, Any]) -> list[tuple[str, str, str]]:
-    """The host-side loop's `rc<TAB>diversion<TAB>path` lines (a path may hold tabs: it is last)."""
+    """The host-side loop's `rc<TAB>diversion<TAB>mode<TAB>packages<TAB>path` lines (or an older
+    collector's `rc<TAB>diversion<TAB>path`); a path may hold tabs: it is last."""
     found = []
     for line in str((outputs.get("owners") or {}).get("stdout") or "").splitlines():
+        if match := _OWNER5.match(line):
+            found.append((match[1], match[2], match[3]))
+            continue
         parts = line.split("\t", 2)
         if len(parts) == 3 and parts[0].isdigit() and parts[1] in ("0", "1") and parts[2].startswith("/"):
             found.append((parts[0], parts[1], parts[2]))
@@ -335,7 +342,9 @@ def _verify_complete(outputs: dict[str, Any], held: set[str]) -> str | None:
         return "did not finish"
     if verify.get("rc") not in {0, 1}:
         return f"failed (exit {verify.get('rc')})"
-    unverifiable = {path for flags, path, _ in _verify_entries(outputs) if "?" in flags}
+    # the checksum (the third flag) could not be checked: dpkg prints `?` in every other position
+    # always (it checks checksums only), so a `?` there says nothing about this file
+    unverifiable = {path for flags, path, _ in _verify_entries(outputs) if len(flags) == 9 and flags[2] == "?"}
     hidden = sorted(held & unverifiable)
     return f"could not check held leads: {', '.join(hidden[:3])}" if hidden else None
 

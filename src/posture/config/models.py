@@ -585,6 +585,13 @@ class DataSourcesConfig(_Strict):
     # ones say more about the past than the host: scan it again
     sbom_max_age_days: int = Field(default=30, ge=1, le=365)
     feeds: FeedsConfig = Field(default_factory=FeedsConfig)
+    # dpkg hosts: the package files posture reads file modes from (src/posture/package_modes.py),
+    # fetched over HTTPS and kept only once verified; `package_archives` adds archive roots (an
+    # internal mirror) tried before the host's own and the distribution's
+    package_downloads: bool = True
+    package_archives: tuple[
+        Annotated[str, Field(pattern=r"^https://[A-Za-z0-9.-]{1,253}(:\d{1,5})?(/[A-Za-z0-9._~+/-]{0,400})?$")], ...
+    ] = ()
 
 
 _SCHEDULE = re.compile(r"off|daily|weekly|[A-Za-z0-9*:,./~ -]{1,64}")
