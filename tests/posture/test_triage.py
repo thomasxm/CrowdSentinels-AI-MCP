@@ -197,25 +197,38 @@ class TestLayer:
         monkeypatch.setattr(layer, "JUDGE_CPU_SECONDS", 0.3)  # the wall is at least 3 x the processor time
         monkeypatch.setattr(layer, "_judge", lambda h, o, m: time.sleep(60) if h.name == "h1" else real(h, o, m))
         _, rows, _, _ = self._run(monkeypatch, {"h1": _outputs(), "h2": _outputs()})
-        assert rows["h1"]["status"] == "failed" and "within 1 s" in rows["h1"]["detail"]
+        assert rows["h1"]["status"] == "failed" and "within 1.0 s" in rows["h1"]["detail"]
         assert rows["h2"]["status"] == "scanned"
 
     def test_no_process_fails_the_rest_of_the_run_without_trying_again(self, configured_home, monkeypatch):
         """Reviews of 9aafae8 and 95cb9e8: a controller out of processes or descriptors (EAGAIN,
         EMFILE). Each failed start leaks the standard library's pipes, so the run stops trying:
-        the hosts left are failed, the run (and its ingest) goes on."""
-        tries = []
+        the hosts left are failed; the hosts judged before are ingested as usual."""
+        real, tries = layer._start_child, []
 
-        def refuse(host, outputs, marker, cpu):
+        def refuse_from_h2(host, outputs, marker, cpu):
             tries.append(host.name)
-            raise BlockingIOError(11, "Resource temporarily unavailable")
+            if host.name != "h1":
+                raise BlockingIOError(11, "Resource temporarily unavailable")
+            return real(host, outputs, marker, cpu)
 
-        monkeypatch.setattr(layer, "_start_child", refuse)
+        monkeypatch.setattr(layer, "_start_child", refuse_from_h2)
         _, rows, ingested, _ = self._run(monkeypatch, {"h1": _outputs(), "h2": _outputs(), "h3": _outputs()})
-        assert tries == ["h1"]
+        assert tries == ["h1", "h2"]
+        assert rows["h1"]["status"] == "scanned"
         assert all(rows[h]["status"] == "failed" and "could not start a process" in rows[h]["detail"]
-                   for h in ("h1", "h2", "h3"))  # fmt: skip
-        assert ingested == {}, "no host judged: nothing to ingest, nothing retired"
+                   for h in ("h2", "h3"))  # fmt: skip
+        assert ingested["posture-triage-keys"]["counts"]["new"] == 2, "h1's keys, ingested"
+
+    def test_the_wall_limit_is_at_least_three_times_the_processor_time(self, configured_home, monkeypatch):
+        import time
+
+        real = layer._judge
+        monkeypatch.setattr(layer, "JUDGE_WALL_SECONDS", 0.5)
+        monkeypatch.setattr(layer, "JUDGE_CPU_SECONDS", 1.0)
+        monkeypatch.setattr(layer, "_judge", lambda h, o, m: time.sleep(60) if h.name == "h1" else real(h, o, m))
+        _, rows, _, _ = self._run(monkeypatch, {"h1": _outputs()})
+        assert rows["h1"]["status"] == "failed" and "within 3.0 s" in rows["h1"]["detail"]
 
     def test_a_judgement_that_never_stops_working_stops_at_its_processor_time(self, configured_home, monkeypatch):
         """The bound itself, whatever the reading costs (review of 95cb9e8)."""
@@ -964,12 +977,34 @@ def test_a_drop_in_name_that_is_not_ascii_is_a_gap_and_never_a_crash(name):
 
 
 # ── review of 95cb9e8: the bound's parts ────────────────────────────────────────────────────────────
-def test_the_budget_is_the_base_plus_a_rate_per_mib_sent():
+def test_the_budget_is_the_base_plus_a_rate_per_mib_of_the_largest_output():
+    """Review of 73eb8d4: the largest output, not the sum: padding every collector buys no more
+    than one full one (21 s at the 8 MiB collection cap, not 133 s)."""
     assert layer._budget({"passwd": {"stdout": "root:x:0:0::/root:/bin/sh\n"}, "sudo": None}) == pytest.approx(
         layer.JUDGE_CPU_SECONDS, abs=0.01
     )
-    four = {"cron": {"stdout": "x" * (3 << 20)}, "keys": {"stdout": "y" * (1 << 20)}}
-    assert layer._budget(four) == pytest.approx(layer.JUDGE_CPU_SECONDS + 4 * layer.JUDGE_CPU_PER_MIB)
+    padded = {"cron": {"stdout": "x" * (3 << 20)}, "caps": {"stdout": "y" * (3 << 20)}, "keys": {"stdout": "z"}}
+    assert layer._budget(padded) == pytest.approx(layer.JUDGE_CPU_SECONDS + 3 * layer.JUDGE_CPU_PER_MIB)
+
+
+def test_the_child_s_own_processor_limit_is_twice_its_budget(monkeypatch):
+    """The child's limit stands where the parent cannot read the child's processor time."""
+    limits, sent = [], []
+
+    class Conn:
+        def send(self, message):
+            sent.append(message)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(sys, "stdout", sys.stdout)  # the child points both at /dev/null
+    monkeypatch.setattr(sys, "stderr", sys.stderr)
+    monkeypatch.setattr(layer, "_limit_child", lambda memory, cpu: limits.append((memory, cpu)))
+    monkeypatch.setattr(layer, "_judge", lambda host, outputs, marker: ("row", {}))
+    layer._judge_child(Conn(), _host("h1"), {}, MARK, 10.3)
+    sys.stdout.close()
+    assert limits == [(layer.JUDGE_MEMORY, 21)] and sent == [("ok", ("row", {}))]
 
 
 @pytest.mark.parametrize(
@@ -1000,12 +1035,15 @@ def test_processor_time_is_read_only_for_our_own_children():
 
     spinner = subprocess.Popen([sys.executable, "-c", "while True: pass"])
     try:
-        time.sleep(0.6)
+        deadline = time.monotonic() + 20  # a loaded machine may give the spinner little time
+        while layer._cpu_seconds(spinner.pid) <= 0.1 and time.monotonic() < deadline:
+            time.sleep(0.1)
         assert layer._cpu_seconds(spinner.pid) > 0.1
     finally:
         spinner.kill()
         spinner.wait()
     assert layer._cpu_seconds(os.getppid()) == 0.0, "not our child: never read as one"
+    assert layer._cpu_seconds(os.getpid()) == 0.0, "ourselves: not our child either"
     assert layer._cpu_seconds(2**22 + 12345) == 0.0, "no such process"
 
 
@@ -1014,3 +1052,24 @@ def test_processor_time_is_read_only_for_our_own_children():
                                                   (-11, "(SIGSEGV)"), (3, "exit code 3")])  # fmt: skip
 def test_a_stopped_child_is_named_by_what_stopped_it(exitcode, words):
     assert words in layer._stopped(exitcode)
+
+
+def test_processor_time_is_never_read_through_another_namespace_s_proc(monkeypatch):
+    """Review of 73eb8d4: in a pid namespace without its own /proc, /proc/<pid> is another
+    process (a host daemon, parent pid 1): never read as our child."""
+    import os
+    import subprocess
+    import time
+
+    spinner = subprocess.Popen([sys.executable, "-c", "while True: pass"])
+    try:
+        deadline = time.monotonic() + 20
+        while layer._cpu_seconds(spinner.pid) <= 0.1 and time.monotonic() < deadline:
+            time.sleep(0.1)
+        assert layer._cpu_seconds(spinner.pid) > 0.1
+        real = os.readlink
+        monkeypatch.setattr(os, "readlink", lambda path: "1" if path == "/proc/self" else real(path))
+        assert layer._cpu_seconds(spinner.pid) == 0.0
+    finally:
+        spinner.kill()
+        spinner.wait()

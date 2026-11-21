@@ -487,8 +487,8 @@ not read. A file that could not be read gives no findings: posture never assumes
 for a configuration it did not see.
 
 Each host's collected files are judged in a process of their own, limited to 512 MB and to 5
-seconds of processor time plus 2 seconds for each MiB the host sent (a real host takes about a
-tenth of a second; realistic files cost at most about 0.7 seconds per MiB), and stopped if it
+seconds of processor time plus 2 seconds for each MiB of its largest output (a real host takes
+about a tenth of a second; realistic files cost at most about 0.7 seconds per MiB), and stopped if it
 waits 30 seconds, or three times its processor time, without finishing. A host whose files need
 more, crafted ones, is reported failed: nothing it collected retires a finding, and the scan goes
 on to the next host. A controller that cannot start a process (out of processes or open files)

@@ -37,7 +37,7 @@ _FILE_SETS = ("keys", "sudo", "cron", "sshd", "sockets")
 # One host's judgement runs in its own process, within these bounds, so no host's files can stall
 # or exhaust the controller, whatever they hold. A real host takes about a tenth of a second.
 JUDGE_CPU_SECONDS = 5.0  # processor time (a busy controller does not fail a real host), for any host,
-JUDGE_CPU_PER_MIB = 2.0  # plus this per MiB the host sent: realistic files cost at most about 0.7 s
+JUDGE_CPU_PER_MIB = 2.0  # plus this per MiB of its largest output: realistic files cost at most 0.7 s
 JUDGE_WALL_SECONDS = 30.0  # at least, or three times the processor time: a child that waits (it never should)
 JUDGE_MEMORY = 512 * 1024 * 1024  # bytes the judgement may add to the process
 
@@ -185,9 +185,11 @@ def _limit_child(memory: int, cpu_seconds: int) -> None:
 
 def _budget(outputs: dict[str, Any]) -> float:
     """Processor seconds one host's judgement may use: JUDGE_CPU_SECONDS, and JUDGE_CPU_PER_MIB
-    for each MiB of output it sent (reading is linear for real files; crafted ones are not)."""
-    sent = sum(len(str((result or {}).get("stdout") or "")) for result in outputs.values())
-    return JUDGE_CPU_SECONDS + JUDGE_CPU_PER_MIB * sent / (1 << 20)
+    for each MiB of its largest output (reading is linear for real files; crafted ones are not).
+    The largest, not the sum: at the 8 MiB collection cap a host gets at most 21 s, however many
+    collectors it pads."""
+    largest = max((len(str((result or {}).get("stdout") or "")) for result in outputs.values()), default=0)
+    return JUDGE_CPU_SECONDS + JUDGE_CPU_PER_MIB * largest / (1 << 20)
 
 
 def _judge_child(conn: Any, host: Host, outputs: dict[str, Any], marker: str, cpu: float) -> None:
@@ -226,8 +228,11 @@ def _start_child(host: Host, outputs: dict[str, Any], marker: str, cpu: float) -
 
 def _cpu_seconds(pid: int) -> float:
     """Processor time one of this process's children has used (Linux /proc); 0.0 where it cannot
-    be read, or where the pid is not our child (a pid namespace without its own /proc)."""
+    be read, where the pid is not our child, or where /proc is not this pid namespace's (its pids
+    are other processes'): the child's own processor-time limit then holds."""
     try:
+        if os.readlink("/proc/self") != str(os.getpid()):
+            return 0.0
         with open(f"/proc/{pid}/stat", encoding="ascii", errors="replace") as handle:
             fields = handle.read().rsplit(")", 1)[1].split()
         if int(fields[1]) != os.getpid():
@@ -243,10 +248,10 @@ def _wait(child: Any, receive: Any, cpu: float) -> str | None:
     deadline = time.monotonic() + wall
     while not receive.poll(0.05):
         if _cpu_seconds(child.pid) > cpu:
-            return (f"reading its files needed more than {cpu:.0f} s of processor time "
+            return (f"reading its files needed more than {cpu:.1f} s of processor time "
                     "(very large or crafted files)")  # fmt: skip
         if time.monotonic() > deadline:
-            return f"it did not finish within {wall:.0f} s"
+            return f"it did not finish within {wall:.1f} s"
     return None
 
 
