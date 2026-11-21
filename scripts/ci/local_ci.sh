@@ -53,8 +53,10 @@ job_tests() {  # test-suite.yml unit-coverage (and ci.yml tests): the suite with
     local version
     for version in 3.10 3.11 3.12; do
       log "tests on Python ${version}"
-      # each version in its own environment: never the worktree's .venv, which other runs use
-      UV_PROJECT_ENVIRONMENT="${WORK}/venv-${version}" timeout 1800 "${RUN[@]}" --python "${version}" \
+      # each version in its own environment, never the worktree's .venv (other runs use it), and in
+      # the checkout itself: posture setup knows a source checkout by its venv's parent folder
+      # (checkout_root), so a venv elsewhere fails its system-mode tests. uv makes it git-ignored.
+      UV_PROJECT_ENVIRONMENT="${ROOT}/.venv-${version}" timeout 1800 "${RUN[@]}" --python "${version}" \
         python -m pytest tests/ -q --tb=short -p no:cacheprovider \
         --ignore=tests/test_live_elasticsearch_integration.py \
         --ignore=tests/wireshark/test_tshark_executor.py | tail -2 || return 1
