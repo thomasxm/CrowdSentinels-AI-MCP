@@ -4,7 +4,9 @@ name and version must match the forms the apply step will pass back to apt/dnf.
 
 - apt (`ansible.builtin.apt`, check mode): `apt-get -s` stdout,
   `Inst <name> [<old>] (<new> <archives> [<arch>])` (upgrade), `Inst <name> (<new> ...)`
-  (new dependency), `Remv <name> [<old>]` (removal).
+  (new dependency), `Remv <name> [<old>]` (removal). apt may append any number of bracketed
+  dependency notes to each, e.g. `... [amd64]) [libpam-modules:amd64 on libpam-modules-bin:amd64]
+  [libpam-modules:amd64 ]` when a PAM update is ordered; nothing else may follow them.
 - dnf (`ansible.builtin.dnf`, check mode): `results`, `Installed: <name>-[<epoch>:]<ver>-<rel>.<arch>`
   and `Removed: ...`; an Installed/Removed pair with the same name and arch is an upgrade.
 """
@@ -18,10 +20,10 @@ from typing import Any
 NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9+._-]{0,127}")
 VERSION = re.compile(r"[0-9a-zA-Z][0-9a-zA-Z.+~:_-]{0,127}")
 ARCH = re.compile(r"[a-z0-9_]{1,16}")
-_TRAILER = r"(?: \[[^\]]*\])?"  # apt may append broken-dependency notes: `... [amd64]) []`
+_TRAILER = r"(?: \[[^\]]*\])*"  # apt's dependency notes, any number: `... [amd64]) [a on b] [a ]`
 _APT_UPGRADE = re.compile(rf"Inst (\S+) \[(\S+)\] \((\S+) .*\[(\S+)\]\){_TRAILER}")
 _APT_INSTALL = re.compile(rf"Inst (\S+) \((\S+) .*\[(\S+)\]\){_TRAILER}")
-_APT_REMOVE = re.compile(r"Remv (\S+) \[(\S+)\]")
+_APT_REMOVE = re.compile(rf"Remv (\S+) \[(\S+)\]{_TRAILER}")
 _DNF = re.compile(r"(Installed|Removed): (\S+)")
 _NEVRA = re.compile(r"(.+)-([^-]+)-([^-]+)\.([^.]+)")
 
