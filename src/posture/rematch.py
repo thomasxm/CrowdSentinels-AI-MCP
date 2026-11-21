@@ -125,9 +125,10 @@ def _rematch_applications(
 ) -> list[str]:
     """The stored full inventory (beyond OS packages), matched again: its own layer and coverage."""
     if not isinstance(copy, Path):
-        return []  # never inventoried (no Syft), or not in this record: the OS re-match stands alone
+        # never inventoried (no Syft): the OS re-match stands alone; a damaged copy is said
+        return [f"inventory: {copy}"] if isinstance(copy, str) and "applications" in record.files else []
     try:
-        found = applications.read(copy.read_bytes())
+        found = applications.read(copy.read_bytes()[: applications.MAX_INVENTORY_BYTES + 1])
     except (os_packages.ScanError, OSError) as exc:
         return [f"inventory: {exc}"]
     observed, problems = app_inventory.match(binaries, tuple(binaries), found, copy, record.host_id, ctx.home)

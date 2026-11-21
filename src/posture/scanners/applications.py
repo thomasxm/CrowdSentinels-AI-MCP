@@ -29,7 +29,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any
 
-from src.posture.scanners.os_packages import OS_PACKAGE_TYPES, ScanError
+from src.posture.scanners.os_packages import OS_PACKAGE_TYPES, PACKAGE_DBS, ScanError
 
 LAYER = "app_dependencies"
 INVENTORY_FILE = "inventory.cdx.json"
@@ -41,16 +41,31 @@ OWNED_TEMPLATE = (
     b'{{- range .artifactRelationships}}{{if eq .type "ownership-by-file-overlap"}}{{.parent}} {{.child}}\n'
     b"{{end}}{{end -}}\n"
 )
-MAX_INVENTORY_BYTES = 128 * 1024 * 1024
+MAX_INVENTORY_BYTES = 64 * 1024 * 1024  # parsing takes about 16 times this in memory
 MAX_COMPONENTS = 250_000
 MAX_PATHS_PER_COMPONENT = 64
+MAX_LOCATIONS = 100_000  # paths kept per host, all components together
+MAX_PATH = 1024
+# an OS package recorded in one of these (the system's own package database: only root writes
+# there) may claim the files a component was found in; a copy of a database anywhere else may not
+SYSTEM_PACKAGE_DBS = frozenset(PACKAGE_DBS)
+DPKG_STATUS_D = "/var/lib/dpkg/status.d/"  # one file per package (distroless images)
+# what is passed on to Trivy and Grype: plain strings, nothing else a host sent
+_FIELDS = ("type", "bom-ref", "group", "name", "version", "purl", "cpe")
 _LOCATION = re.compile(r"syft:location:\d+:path")
+_CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 _PACKAGE_ID = re.compile(r"[?&]package-id=([0-9a-f]{1,64})(?:&|$)")
 _BARE_ID = re.compile(r"([0-9a-f]{1,64})")
 _OWNED = re.compile(r"([0-9a-f]{1,64}) ([0-9a-f]{1,64})")
 _STATUS = re.compile(
     r"(?:rc=(?P<rc>\d{1,3}) uid=(?P<uid>\d{1,10})|(?P<skipped>skipped)) arch=(?P<arch>[A-Za-z0-9_]{1,32})"
 )
+_EXIT = {
+    124: "Syft ran out of time: partial at most",
+    126: "Syft could not run (the temporary directory may be on a file system that does not allow programs)",
+    127: "Syft could not run (not found)",
+    137: "Syft ran out of time: partial at most",
+}
 
 
 def purl_key(purl: Any) -> tuple[str, str, str] | None:
@@ -71,6 +86,7 @@ class AppInventory:
     kinds: dict[str, int]
     locations: dict[tuple[str, str, str], tuple[str, ...]] = field(default_factory=dict)
     os_owned: int = 0  # components left out: inside files an OS package installed
+    problems: tuple[str, ...] = ()  # why this inventory cannot retire findings, even taken as root
 
     def paths(self, purl: Any) -> tuple[str | None, ...]:
         """Where a matched component lives; (None,) when the inventory gave no location."""
@@ -78,13 +94,29 @@ class AppInventory:
         return self.locations.get(key, (None,)) if key else (None,)
 
 
+def _clean(raw: Any) -> dict[str, Any] | None:
+    """A component as posture passes it on: its plain string fields and properties, or None when
+    the host sent anything else in their place."""
+    if not isinstance(raw, dict):
+        return None
+    if any(key in raw and not isinstance(raw[key], str) for key in _FIELDS):
+        return None
+    properties = raw.get("properties", [])
+    if not isinstance(properties, list) or not all(
+        isinstance(p, dict) and isinstance(p.get("name"), str) and isinstance(p.get("value"), str) for p in properties
+    ):
+        return None
+    component = {key: raw[key][:2048] for key in _FIELDS if key in raw}
+    return {**component, "properties": [{"name": p["name"][:256], "value": p["value"][:2048]} for p in properties]}
+
+
 def _paths(component: dict[str, Any]) -> list[str]:
     """The component's locations, absolute: Syft writes them relative to the scanned root (`/`)."""
     found = []
-    for prop in component.get("properties") or []:
-        if isinstance(prop, dict) and _LOCATION.fullmatch(str(prop.get("name", ""))):
-            value = "/" + str(prop.get("value", ""))[:1024].lstrip("/")
-            if value != "/" and "\x00" not in value and ".." not in value.split("/"):
+    for prop in component["properties"]:
+        if _LOCATION.fullmatch(prop["name"]):
+            value = "/" + prop["value"].lstrip("/")
+            if value != "/" and len(value) <= MAX_PATH and not _CONTROL.search(value) and ".." not in value.split("/"):
                 found.append(value)
     return found
 
@@ -98,7 +130,7 @@ def canonical(purl: Any) -> tuple[str, str] | None:
     kind, name, version = key
     if kind == "golang":
         version = version.removeprefix("go").removeprefix("v")
-    return name, version
+    return (name, version) if name.strip() and version.strip() else None
 
 
 def owned(text: str) -> frozenset[tuple[str, str]]:
@@ -109,7 +141,7 @@ def owned(text: str) -> frozenset[tuple[str, str]]:
 
 def _package_id(component: dict[str, Any]) -> str | None:
     """Syft's id for a component: its whole bom-ref, or the bom-ref's package-id when it has a purl."""
-    ref = str(component.get("bom-ref", ""))[:2048]
+    ref = component.get("bom-ref", "")
     found = _PACKAGE_ID.search(ref) or _BARE_ID.fullmatch(ref)
     return found[1] if found else None
 
@@ -119,34 +151,47 @@ def _kind(component: dict[str, Any]) -> str:
     key = purl_key(component.get("purl"))
     if key:
         return key[0]
-    for prop in component.get("properties") or []:
-        if isinstance(prop, dict) and prop.get("name") == "syft:package:type":
-            return str(prop.get("value", "")).lower()
-    return ""
+    types = [p["value"].lower() for p in component["properties"] if p["name"] == "syft:package:type"]
+    return types[0] if types else ""
+
+
+def _os_package(component: dict[str, Any]) -> bool:
+    """An OS package recorded in the system's own package database (not a copy of one anywhere else;
+    its other locations, such as its copyright file, prove nothing)."""
+    return _kind(component) in OS_PACKAGE_TYPES and any(
+        p in SYSTEM_PACKAGE_DBS or p.startswith(DPKG_STATUS_D) for p in _paths(component)
+    )
 
 
 def _os_owned(components: list[dict[str, Any]], pairs: frozenset[tuple[str, str]]) -> set[str]:
-    """Ids of the components inside a file an OS package (deb, rpm, apk) installed."""
-    kinds = {pid: _kind(c) for c in components if (pid := _package_id(c))}
-    return {child for parent, child in pairs if kinds.get(parent) in OS_PACKAGE_TYPES}
+    """Ids of the components inside a file an OS package installed."""
+    owners = {pid for c in components if (pid := _package_id(c)) and _os_package(c)}
+    return {child for parent, child in pairs if parent in owners}
+
+
+def _document(content: bytes) -> tuple[dict[str, Any], list[Any]]:
+    if len(content) > MAX_INVENTORY_BYTES:
+        raise ScanError(f"the inventory is larger than {MAX_INVENTORY_BYTES} bytes")
+    try:
+        document = json.loads(content)
+    except (ValueError, RecursionError) as exc:
+        raise ScanError("the inventory is not JSON posture can read") from exc
+    components = document.get("components") if isinstance(document, dict) else None
+    if not isinstance(components, list):
+        raise ScanError("the inventory has no component list")
+    if len(components) > MAX_COMPONENTS:
+        raise ScanError(f"the inventory has more than {MAX_COMPONENTS} components")
+    return document, components
 
 
 def read(content: bytes, ownership: frozenset[tuple[str, str]] = frozenset()) -> AppInventory:
     """The host's inventory minus its OS packages and what is inside their files (`ownership`, see
     owned()). Raises ScanError on anything that is not a bounded CycloneDX document with a
-    component list."""
-    if len(content) > MAX_INVENTORY_BYTES:
-        raise ScanError(f"the inventory is larger than {MAX_INVENTORY_BYTES} bytes")
-    try:
-        document = json.loads(content)
-    except ValueError as exc:
-        raise ScanError("the inventory is not JSON") from exc
-    components = document.get("components") if isinstance(document, dict) else None
-    if not isinstance(components, list) or not all(isinstance(c, dict) for c in components):
-        raise ScanError("the inventory has no component list")
-    if len(components) > MAX_COMPONENTS:
-        raise ScanError(f"the inventory has more than {MAX_COMPONENTS} components")
-    kept, kinds, locations, inside = [], Counter(), {}, _os_owned(components, ownership)
+    component list; components the host sent malformed are left out and counted."""
+    document, raw = _document(content)
+    components = [c for c in map(_clean, raw) if c is not None]
+    malformed, inside = len(raw) - len(components), _os_owned(components, ownership)
+    kept, kinds, locations, truncated, total = [], Counter(), {}, 0, 0
     for component in components:
         key = purl_key(component.get("purl"))
         if component.get("type") == "operating-system":
@@ -156,18 +201,22 @@ def read(content: bytes, ownership: frozenset[tuple[str, str]] = frozenset()) ->
             continue
         kept.append(component)
         kinds[key[0]] += 1
-        merged = set(locations.get(key, ())) | set(_paths(component))
-        locations[key] = tuple(sorted(merged))[:MAX_PATHS_PER_COMPONENT]
-    inventory = {
-        k: v for k, v in document.items() if k in ("bomFormat", "specVersion", "metadata", "serialNumber", "version")
-    }
-    inventory["components"] = kept
+        merged = sorted(set(locations.get(key, ())) | set(_paths(component)))
+        room = max(0, min(MAX_PATHS_PER_COMPONENT, MAX_LOCATIONS - total + len(locations.get(key, ()))))
+        truncated += len(merged) > room
+        total += min(len(merged), room) - len(locations.get(key, ()))
+        locations[key] = tuple(merged[:room])
+    problems = ([f"inventory: {malformed} malformed components left out"] if malformed else []) + (
+        [f"inventory: {truncated} components have more locations than posture keeps"] if truncated else []
+    )
+    header = {k: v for k, v in document.items() if k in ("bomFormat", "specVersion", "serialNumber", "version")}
     return AppInventory(
-        json.dumps(inventory, sort_keys=True).encode(),
+        json.dumps({**header, "components": kept}, sort_keys=True).encode(),
         sum(kinds.values()),
         dict(sorted(kinds.items())),
         {k: v for k, v in locations.items() if v},
         sum(1 for c in components if _package_id(c) in inside),
+        tuple(problems),
     )
 
 
@@ -179,7 +228,8 @@ def status(text: str) -> tuple[bool, str | None]:
     if found["skipped"]:
         return False, f"inventory: no pinned Syft build for {found['arch']}: not taken"
     if found["rc"] != "0":
-        return False, f"inventory: Syft failed (exit {found['rc']}): partial at most"
+        code = int(found["rc"])
+        return False, "inventory: " + _EXIT.get(code, f"Syft failed (exit {code}): partial at most")
     if found["uid"] != "0":
         return False, "inventory: taken as a not root identity: unreadable directories are missing; nothing is retired"
     return True, None

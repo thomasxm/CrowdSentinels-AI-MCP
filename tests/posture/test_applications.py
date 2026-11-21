@@ -58,7 +58,7 @@ class TestRead:
         assert found.paths("pkg:MAVEN/org.example/Demo-Core@1.2.3?type=jar") == ("/opt/svc/lib/demo-core-1.2.3.jar",)
 
     @pytest.mark.parametrize(
-        "content", [b"not json", b"[]", b'{"components": "x"}', b'{"components": [1, 2]}'],
+        "content", [b"not json", b"[]", b'{"components": "x"}', b"[" * 100_000 + b"]" * 100_000],
     )  # fmt: skip
     def test_what_is_not_an_inventory_is_refused(self, content):
         with pytest.raises(os_packages.ScanError):
@@ -199,7 +199,8 @@ class TestInsideOsPackageFiles:
 
     def test_an_owner_without_a_purl_is_known_by_syfts_own_type_and_bare_id(self):
         owner = {"type": "library", "name": "demo-daemon", "bom-ref": "cc01",
-                 "properties": [{"name": "syft:package:type", "value": "deb"}]}  # fmt: skip
+                 "properties": [{"name": "syft:package:type", "value": "deb"},
+                                {"name": "syft:location:0:path", "value": "var/lib/dpkg/status"}]}  # fmt: skip
         inside = self._with_id(_component("pkg:golang/example.com/demo/lib@v1.2.0", "/usr/bin/demo-daemon"), "dd01")
         found = applications.read(_inventory(owner, inside), applications.owned("cc01 dd01"))
         assert found.os_owned == 1 and found.components == 0
@@ -222,3 +223,72 @@ class TestOneVulnerabilityId:
     def test_otherwise_the_advisory_id_stays(self, related):
         (o,) = os_packages.grype_observations(self._grype(related), "h1", applications.LAYER)
         assert o["vulnerability"]["id"] == "GHSA-demo-0001-0001"
+
+
+class TestWhatAHostSends:
+    @pytest.mark.parametrize(
+        "bad",
+        [{"purl": "pkg:npm/demo-bad@1.0.0", "properties": 1}, {"purl": "pkg:npm/demo-bad@1.0.0", "properties": True},
+         {"purl": "pkg:npm/demo-bad@1.0.0", "properties": [{"name": "x", "value": 3}]}, {"purl": 7}, "a string", 5],
+    )  # fmt: skip
+    def test_a_malformed_component_is_left_out_and_blocks_retirement(self, bad):
+        found = applications.read(_inventory(_component("pkg:npm/demo-good@1.0.0", "/srv/a/package-lock.json"), bad))
+        assert found.components == 1 and found.problems == ("inventory: 1 malformed components left out",)
+
+    def test_only_plain_fields_reach_the_scanners(self):
+        comp = {
+            **_component("pkg:npm/demo-x@1.0.0", "/srv/x/package-lock.json"),
+            "licenses": [{"x": "y"}],
+            "hashes": [],
+        }
+        (kept,) = [c for c in json.loads(applications.read(_inventory(comp)).sbom)["components"] if c.get("purl")]
+        assert set(kept) == {"type", "name", "version", "purl", "properties"}
+
+    @pytest.mark.parametrize("path", ["a" * 1024, "srv/x\nfake", "srv/\x1b[31m/x", "/srv/../etc/x"])
+    def test_paths_too_long_or_with_control_characters_are_dropped(self, path):
+        found = applications.read(_inventory(_component("pkg:npm/demo-p@1.0.0", path)))
+        assert found.paths("pkg:npm/demo-p@1.0.0") == (None,)
+
+    def test_a_purl_with_an_empty_name_has_no_canonical_name(self):
+        assert applications.canonical("pkg:npm/ @1.0.0") is None
+
+    def test_truncated_locations_block_retirement(self):
+        many = _component("pkg:npm/demo-many@1.0.0", *[f"/srv/b{i:02}/package-lock.json" for i in range(65)])
+        found = applications.read(_inventory(many))
+        assert found.problems == ("inventory: 1 components have more locations than posture keeps",)
+
+
+class TestOnlyTheSystemsOwnDatabaseOwnsFiles:
+    def test_a_decoy_package_database_elsewhere_hides_nothing(self):
+        decoy = {"type": "library", "name": "demo-decoy", "purl": "pkg:deb/ubuntu/demo-decoy@1.0", "bom-ref": "ee01",
+                 "properties": [{"name": "syft:location:0:path", "value": "home/eve/lib/dpkg/status"}]}  # fmt: skip
+        jar = {**_component("pkg:maven/org.example/demo-core@1.2.3", "/opt/app/lib/demo-core-1.2.3.jar"),
+               "bom-ref": "pkg:maven/org.example/demo-core@1.2.3?package-id=ff01"}  # fmt: skip
+        found = applications.read(_inventory(decoy, jar), applications.owned("ee01 ff01"))
+        assert found.os_owned == 0 and found.paths("pkg:maven/org.example/demo-core@1.2.3") == (
+            "/opt/app/lib/demo-core-1.2.3.jar",
+        )
+
+    @pytest.mark.parametrize("db", ["var/lib/dpkg/status", "var/lib/rpm/rpmdb.sqlite", "lib/apk/db/installed",
+                                    "usr/lib/sysimage/rpm/rpmdb.sqlite", "var/lib/dpkg/status.d/demo"])  # fmt: skip
+    def test_the_system_package_databases_do(self, db):
+        owner = {"type": "library", "name": "demo-o", "purl": "pkg:deb/x/demo-o@1", "bom-ref": "ee02",
+                 "properties": [{"name": "syft:location:0:path", "value": db}]}  # fmt: skip
+        inside = {**_component("pkg:golang/example.com/demo/m@v1.0.0", "/usr/bin/demo-o"),
+                  "bom-ref": "pkg:golang/example.com/demo/m@v1.0.0?package-id=ff02"}  # fmt: skip
+        assert applications.read(_inventory(owner, inside), applications.owned("ee02 ff02")).os_owned == 1
+
+
+@pytest.mark.parametrize(("rc", "words"), [(124, "out of time"), (126, "does not allow programs"), (2, "exit 2")])
+def test_exit_codes_say_what_happened(rc, words):
+    complete, note = applications.status(f"rc={rc} uid=0 arch=x86_64")
+    assert not complete and words in note
+
+
+def test_an_os_package_with_its_copyright_file_as_another_location_still_owns_its_files():
+    owner = {"type": "library", "name": "demo-d", "purl": "pkg:deb/ubuntu/demo-d@1", "bom-ref": "ee03",
+             "properties": [{"name": "syft:location:0:path", "value": "usr/share/doc/demo-d/copyright"},
+                            {"name": "syft:location:1:path", "value": "var/lib/dpkg/status"}]}  # fmt: skip
+    inside = {**_component("pkg:golang/example.com/demo/d@v1.0.0", "/usr/bin/demo-d"),
+              "bom-ref": "pkg:golang/example.com/demo/d@v1.0.0?package-id=ff03"}  # fmt: skip
+    assert applications.read(_inventory(owner, inside), applications.owned("ee03 ff03")).os_owned == 1

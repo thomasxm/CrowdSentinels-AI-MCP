@@ -279,8 +279,9 @@ def _standing(ctx: ServiceContext, analysis: _Analysis) -> dict[str, Any]:
         return {}
     tenant = load_posture_config(ctx.home).config.tenant
     store = FindingsStore(ctx.home.findings_db)
-    active = store.query(tenant, Filters(hosts=hosts, layers=(os_packages.LAYER,), limit=1))
-    conflicts = store.query(tenant, Filters(hosts=hosts, layers=(os_packages.LAYER,), conflict_only=True, limit=1))
+    layers = (os_packages.LAYER, applications.LAYER)
+    active = store.query(tenant, Filters(hosts=hosts, layers=layers, limit=1))
+    conflicts = store.query(tenant, Filters(hosts=hosts, layers=layers, conflict_only=True, limit=1))
     return {"hosts": len(hosts), **active["counts"], "active": active["total"], "conflicts": conflicts["total"]}
 
 
@@ -307,7 +308,8 @@ def _collect_and_analyse(
         shutil.rmtree(run_dir / "collected", ignore_errors=True)
         return outcome, "the run touched hosts outside the selection: nothing it collected is used", rows, _Analysis()
     reached = [h for h in posix if h.name in {r.host for r in outcome.hosts if r.status == "ok"}]
-    inventory = app_inventory.collect(ctx, selection, reached, actor, _recorded_run, active_lock)
+    held = frozenset(_acknowledged(selection, tuple(reached)))  # Syft runs a program and reads every file
+    inventory = app_inventory.collect(ctx, selection, reached, actor, _recorded_run, active_lock, held)
     analysis = _analyse(ctx, outcome.run_id, reached, scanners, inventory)
     warning = "; ".join(w for w in (warning, inventory.warning) if w) or None
     return outcome, warning, rows + analysis.rows, analysis

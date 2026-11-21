@@ -681,6 +681,117 @@ class TestScanEndToEndWithStandIns:
         assert first > 0 and still == first
 
 
+class TestScanWithTheSoftwareInventory:
+    """The whole `scan()` with an inventory: real selection, analysis, mixed-layer batches and the
+    findings store; only the SSH runs and the scanner binaries are stood in."""
+
+    INVENTORY = json.dumps({"bomFormat": "CycloneDX", "specVersion": "1.6", "components": [
+        {"type": "operating-system", "name": "rocky", "version": "9.8"},
+        {"type": "library", "name": "demo-widgets", "version": "2.3.4", "purl": "pkg:npm/demo-widgets@2.3.4",
+         "properties": [{"name": "syft:location:0:path", "value": "srv/app/package-lock.json"}]}]})  # fmt: skip
+
+    def _reports(self, vulnerable: bool) -> tuple[str, str]:
+        trivy = {"Metadata": {"OS": {"Family": "rocky", "Name": "9.8"}}, "Results": [{"Vulnerabilities": [
+            {"VulnerabilityID": "CVE-2099-0301", "PkgName": "demo-widgets", "InstalledVersion": "2.3.4",
+             "FixedVersion": "2.3.5", "Severity": "HIGH", "PkgIdentifier": {"PURL": "pkg:npm/demo-widgets@2.3.4"}}]
+            if vulnerable else []}]}  # fmt: skip
+        grype = {"distro": {"name": "rocky", "version": "9.8"}, "matches": [
+            {"vulnerability": {"id": "GHSA-demo-0301-0301", "severity": "High", "fix": {"state": "fixed", "versions": ["2.3.5"]}},
+             "relatedVulnerabilities": [{"id": "CVE-2099-0301"}],
+             "artifact": {"name": "demo-widgets", "version": "2.3.4", "purl": "pkg:npm/demo-widgets@2.3.4"}}]
+            if vulnerable else []}  # fmt: skip
+        return json.dumps(trivy), json.dumps(grype)
+
+    def _stand_ins(self, monkeypatch, tmp_path, vulnerable: bool, status: str = "rc=0 uid=0 arch=x86_64", run: int = 1):
+        from src.posture import app_inventory, scanning
+
+        tmp_path.mkdir(parents=True, exist_ok=True)
+        TestScanEndToEndWithStandIns()._stand_ins(monkeypatch, tmp_path)
+        tools = tmp_path / "bin"
+        for tool, report in zip(("trivy", "grype"), self._reports(vulnerable), strict=True):
+            (tools / f"{tool}.app.json").write_text(report)
+            os.replace(tools / tool, tools / f"{tool}-os")
+            (tools / tool).write_text(
+                "#!/bin/sh\n"
+                f'case "$*" in *applications.cdx.json*) cat "{tools}/{tool}.app.json";; '
+                f'*) exec "{tools}/{tool}-os" "$@";; esac\n'
+            )
+            (tools / tool).chmod(0o755)
+        os_run = scanning._recorded_run
+
+        def recorded_run(ctx, selection, playbook, hosts, actor, extravars=None, inputs=None, timeouts=None):
+            from src.posture.executors.runner import HostResult, RunOutcome
+
+            if playbook != app_inventory.PLAYBOOK:  # each scan its own run id: a batch is imported once
+                import dataclasses
+
+                outcome, warning = os_run(ctx, selection, playbook, hosts, actor, extravars)
+                run_id = f"{RUN_ID[:-1]}{run}"
+                os.replace(ctx.home.runs_dir / RUN_ID, ctx.home.runs_dir / run_id)
+                return dataclasses.replace(outcome, run_id=run_id), warning
+            folder = ctx.home.runs_dir / "inv1" / "collected" / "web01.corp.example"
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / "inventory.status").write_text(status)
+            (folder / "inventory.cdx.json").write_text(self.INVENTORY)
+            outputs = {h.name: {"fetch": {"failed": False}} for h in hosts}
+            return RunOutcome("inv1", playbook, "successful", 0, tuple(HostResult(h.name, "ok") for h in hosts),
+                              outputs=outputs), None  # fmt: skip
+
+        class Store:
+            def __init__(self, *args):
+                pass
+
+            def materialize(self, tool, into, platform):
+                (into / "syft").write_text("stand-in")
+                return into / "syft"
+
+        monkeypatch.setattr(scanning, "_recorded_run", recorded_run)
+        monkeypatch.setattr(app_inventory, "ToolStore", Store)
+
+    def _app_findings(self, ctx):
+        from src.posture.findings.store import Filters, FindingsStore
+
+        states = ("new", "open", "reopened", "fixed")
+        return FindingsStore(ctx.home.findings_db).query(
+            "default", Filters(layers=("app_dependencies",), states=states)
+        )
+
+    def test_one_batch_per_scanner_carries_both_layers_and_only_complete_coverage_retires(
+        self, configured_home, tmp_path, monkeypatch
+    ):
+        from src.posture import scanning
+        from src.posture.service import ServiceContext
+
+        self._stand_ins(monkeypatch, tmp_path, vulnerable=True)
+        ctx = ServiceContext.from_env()
+        first = scanning.scan(ctx, "host:web01.corp.example", "t")
+        (row,) = [r for r in first["results"] if r["host"] == "web01.corp.example"]
+        assert row["status"] == "scanned" and "applications: 1 components (npm 1)" in row["detail"]
+        (finding,) = self._app_findings(ctx)["findings"]
+        assert (
+            finding["vulnerability"]["id"] == "CVE-2099-0301"
+            and finding["package"]["path"] == "/srv/app/package-lock.json"
+        )
+        assert sorted(s["scanner"] for s in finding["posture"]["sources"]) == ["grype", "trivy"], "one finding, both"
+        os_active = first["standing"]["active"] - 1
+
+        monkeypatch.undo()
+        os.environ["CROWDSENTINEL_POSTURE_HOME"] = str(configured_home)
+        self._stand_ins(monkeypatch, tmp_path / "partial", vulnerable=False, status="rc=0 uid=1001 arch=x86_64", run=2)
+        scanning.scan(ctx, "host:web01.corp.example", "t")
+        assert self._app_findings(ctx)["findings"][0]["posture"]["state"] != "fixed", "partial: nothing retired"
+
+        monkeypatch.undo()
+        os.environ["CROWDSENTINEL_POSTURE_HOME"] = str(configured_home)
+        self._stand_ins(monkeypatch, tmp_path / "complete", vulnerable=False, run=3)
+        third = scanning.scan(ctx, "host:web01.corp.example", "t")
+        assert self._app_findings(ctx)["findings"][0]["posture"]["state"] == "fixed", (
+            third["results"],
+            third["ingested"],
+        )
+        assert third["standing"]["active"] == os_active, "the OS findings are untouched by the application layer"
+
+
 class TestDataCommands:
     class _Db:
         def __init__(self, statuses, fail=None):

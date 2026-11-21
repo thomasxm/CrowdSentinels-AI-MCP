@@ -608,6 +608,14 @@ class ScheduleConfig(_Strict):
     sbom_rematch: Annotated[str, AfterValidator(_schedule)] = "daily"
 
 
+class SoftwareInventoryConfig(_Strict):
+    """The full software inventory taken with Linux os_packages scans (src/posture/app_inventory.py):
+    posture's pinned Syft, run from a temporary directory on each host and removed afterwards."""
+
+    enabled: bool = True
+    timeout_seconds: int = Field(default=1800, ge=60, le=4 * 3600)  # per host, enforced on the host
+
+
 class NetworkConfig(_Strict):
     """nmap for the network layer (src/posture/network.py); scanning also needs the scope's
     `network_scanning: allowed: true`."""
@@ -1151,6 +1159,7 @@ class PostureConfig(_Strict):
     schedule: ScheduleConfig = Field(default_factory=ScheduleConfig)
     benchmarks: BenchmarkConfig = Field(default_factory=BenchmarkConfig)
     network: NetworkConfig = Field(default_factory=NetworkConfig)
+    software_inventory: SoftwareInventoryConfig = Field(default_factory=SoftwareInventoryConfig)
     upstreams: tuple[UpstreamConfig, ...] = ()
     bloodhound: BloodHoundConfig = Field(default_factory=BloodHoundConfig)
     segments: Annotated[tuple[Segment, ...], AfterValidator(_segments_coherent)] = ()

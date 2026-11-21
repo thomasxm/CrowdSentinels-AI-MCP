@@ -1,11 +1,15 @@
 ---
 # Full software inventory, read-only on the host's files. Posture's pinned, hash-verified Syft (a
 # run input, one build per CPU type: syft-<uname -m>) is copied into a private temporary directory
-# and run there as the scan identity, with update checks off and no network use, over the root
-# file system minus pseudo, temporary and container-storage file systems. Its CycloneDX inventory,
-# the list of components Syft found inside files an OS package installed (posture's template,
-# also a run input) and a one-line status (exit code, uid, CPU type) are fetched; the directory is
-# removed whatever happens. That directory, for the length of the run, is the only change on the host.
+# in the scan identity's home (where /tmp may not allow programs) and run there as the scan
+# identity: no network, no update check, at low priority and under the host's own time limit
+# (coreutils timeout), over the root file system minus pseudo, temporary, network and container
+# storage. Its CycloneDX inventory, the list of components Syft found inside files an OS package
+# installed (posture's template, also a run input) and a one-line status (exit code, uid, CPU type)
+# are fetched; the directory is removed whatever happens, and leftovers of a run that was stopped
+# before its cleanup are removed at the start of the next one. That directory, for the length of
+# the run, is the only change on the host. Syft's limit on each host, and run timeouts sized from
+# it (app_inventory.collect), let every host reach its cleanup.
 - name: Posture software inventory (temporary)
   hosts: all
   gather_facts: false
@@ -14,45 +18,82 @@
       ansible.builtin.import_tasks: scope_pin.yml
   tasks:
     - name: Inventory in a private temporary directory
+      vars:
+        posture_arch: "{{ posture_who.stdout_lines[0] | default('') }}"
+        posture_runs: "{{ posture_arch in posture_collect_inventory_arches }}"
+        # the scan identity's home when it is a plain absolute path, else the system default
+        posture_parent: >-
+          {{ (posture_who.stdout_lines[2] | default(''))
+             if (posture_who.stdout_lines[2] | default('')) is match('^/[A-Za-z0-9._/-]{1,200}$')
+                and (posture_who.stdout_lines[2] | default('')) != '/' else '' }}
       block:
-        - name: CPU type and identity
+        - name: CPU type, identity, home and mounts
           ansible.builtin.command:
-            argv: [sh, -c, "uname -m; id -u"]
+            argv: [sh, -c, 'uname -m; id -u; printf "%s\n" "$HOME"; cat /proc/mounts']
           environment: {PATH: /usr/bin:/bin}
           changed_when: false
           register: posture_who
+
+        - name: Leftovers of an earlier inventory run that was stopped before its cleanup
+          ansible.builtin.find:
+            paths: "{{ posture_parent or '/tmp' }}"
+            patterns: "posture-inventory.*"
+            file_type: directory
+            age: 1d
+            recurse: false
+          register: posture_leftovers
+
+        - name: Remove them (only the scan identity's own)
+          ansible.builtin.file:
+            path: "{{ item.path }}"
+            state: absent
+          loop: "{{ posture_leftovers.files | selectattr('uid', 'equalto', posture_who.stdout_lines[1] | int) | list }}"
+          loop_control: {label: "{{ item.path }}"}
 
         - name: Temporary directory
           ansible.builtin.tempfile:
             state: directory
             prefix: posture-inventory.
+            path: "{{ posture_parent or omit }}"
           register: posture_tmp
 
         - name: Copy the verified Syft build for this CPU type
           ansible.builtin.copy:
-            src: "{{ posture_run_dir }}/inputs/syft-{{ posture_who.stdout_lines[0] }}"
+            src: "{{ posture_run_dir }}/inputs/syft-{{ posture_arch }}"
             dest: "{{ posture_tmp.path }}/syft"
             mode: "0700"
-          when: posture_who.stdout_lines[0] in posture_collect_inventory_arches
+          when: posture_runs
 
         - name: Copy the template that lists components inside OS package files
           ansible.builtin.copy:
             src: "{{ posture_run_dir }}/inputs/syft-owned.tmpl"
             dest: "{{ posture_tmp.path }}/owned.tmpl"
             mode: "0600"
-          when: posture_who.stdout_lines[0] in posture_collect_inventory_arches
+          when: posture_runs
 
         - name: "collect: inventory"
-          timeout: 1800
+          timeout: "{{ (posture_collect_inventory_timeout | int) + 120 }}"
+          vars:
+            # mount points of network and kernel file systems (plain paths only; never `/` itself)
+            posture_skip_mounts: >-
+              {{ posture_who.stdout_lines[3:] | map('split', ' ')
+                 | selectattr('2', 'defined') | selectattr('2', 'in', posture_collect_inventory_skip_fs)
+                 | map(attribute='1') | select('match', '^/[A-Za-z0-9._/@+-]{1,256}$') | reject('equalto', '/')
+                 | map('regex_replace', '^/', '--exclude=./') | map('regex_replace', '$', '/**') | list }}
           ansible.builtin.command:
-            argv: "{{ [posture_tmp.path ~ '/syft', 'scan', 'dir:/', '-q', '-o',
+            argv: "{{ ['/usr/bin/timeout', '-k', '30', posture_collect_inventory_timeout | string,
+                       '/usr/bin/nice', '-n', '19',
+                       posture_tmp.path ~ '/syft', 'scan', 'dir:/', '-q', '-o',
                        'cyclonedx-json=' ~ posture_tmp.path ~ '/inventory.cdx.json',
                        '-o', 'template=' ~ posture_tmp.path ~ '/inventory.owned', '-t', posture_tmp.path ~ '/owned.tmpl']
-                      + (posture_collect_inventory_exclude | map('regex_replace', '^', '--exclude=') | list) }}"
+                      + ['--exclude=.' ~ posture_tmp.path ~ '/**', '--exclude=./**/posture-inventory.*/**']
+                      + (posture_collect_inventory_exclude | map('regex_replace', '^', '--exclude=') | list)
+                      + posture_skip_mounts }}"
             chdir: "{{ posture_tmp.path }}"
           environment:
             PATH: /usr/bin:/bin:/usr/sbin:/sbin
             HOME: "{{ posture_tmp.path }}"
+            TMPDIR: "{{ posture_tmp.path }}"
             XDG_CACHE_HOME: "{{ posture_tmp.path }}/cache"
             XDG_CONFIG_HOME: "{{ posture_tmp.path }}/config"
             SYFT_CHECK_FOR_APP_UPDATE: "false"
@@ -61,15 +102,14 @@
           changed_when: false
           failed_when: false
           register: posture_syft
-          when: posture_who.stdout_lines[0] in posture_collect_inventory_arches
+          when: posture_runs
 
         - name: Status
           ansible.builtin.copy:
             dest: "{{ posture_tmp.path }}/inventory.status"
             mode: "0600"
-            content: "{{ (('rc=' ~ posture_syft.rc ~ ' uid=' ~ posture_who.stdout_lines[1])
-                         if posture_who.stdout_lines[0] in posture_collect_inventory_arches else 'skipped')
-                         ~ ' arch=' ~ posture_who.stdout_lines[0] }}"
+            content: "{{ (('rc=' ~ posture_syft.rc ~ ' uid=' ~ posture_who.stdout_lines[1]) if posture_runs else 'skipped')
+                         ~ ' arch=' ~ posture_arch }}"
 
         - name: Inventory sizes
           ansible.builtin.stat:
@@ -80,9 +120,9 @@
           loop: [inventory.cdx.json, inventory.owned]
           register: posture_inventory
 
-        # registered as `collect: fetch`: a failed fetch leaves what arrived unused
+        # registered as `collect: fetch`: a failed fetch leaves what arrived unused (app_inventory.collect)
         - name: "collect: fetch"
-          timeout: 300
+          timeout: 600
           ansible.builtin.fetch:
             src: "{{ posture_tmp.path }}/{{ item }}"
             dest: "{{ posture_run_dir }}/collected/{{ inventory_hostname }}/{{ item }}"

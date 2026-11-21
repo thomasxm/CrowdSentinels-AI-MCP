@@ -96,28 +96,27 @@ class TestAnalyseHost:
         assert result.notes == ["inventory: unreachable (timeout)"] and not result.observations
 
 
+def _config(**inventory):
+    from src.posture.config.models import SoftwareInventoryConfig
+
+    config = SimpleNamespace(tool_store=None, software_inventory=SoftwareInventoryConfig(**inventory), segments=(),
+                             executor=SimpleNamespace(ansible_runner=SimpleNamespace(forks=10)))  # fmt: skip
+    return lambda home: SimpleNamespace(config=config)
+
+
+def _outcome(*hosts: str, fetch: dict | None = None, status: str = "successful"):
+    from src.posture.executors.runner import HostResult, RunOutcome
+
+    fetched = {"failed": False} if fetch is None else fetch
+    return RunOutcome("r1", "collect_inventory.yml", status, 0, tuple(HostResult(h, "ok") for h in hosts),
+                      outputs={h: {"fetch": fetched} for h in hosts})  # fmt: skip
+
+
 class TestCollect:
-    def _ctx(self, tmp_path):
+    def _ctx(self, tmp_path, monkeypatch, **inventory):
         home = PostureHome(tmp_path / "ph")
         home.runs_dir.mkdir(parents=True)
-        return SimpleNamespace(home=home)
-
-    def test_without_syft_every_host_gets_its_os_scan_and_a_note(self, tmp_path, monkeypatch):
-        monkeypatch.setattr(
-            app_inventory, "load_posture_config", lambda home: SimpleNamespace(config=SimpleNamespace(tool_store=None))
-        )
-        monkeypatch.setattr(app_inventory, "ToolStore", lambda *a: SimpleNamespace(materialize=lambda *a: (_ for _ in ()).throw(ToolStoreError("x"))))  # fmt: skip
-        ran = []
-        collected = app_inventory.collect(
-            self._ctx(tmp_path), None, [_host()], "op", lambda *a, **k: ran.append(a), lambda c: None
-        )
-        assert not ran and collected.folder is None and not collected.notes
-        assert "tools install syft" in collected.warning, "said once for the scan, not on every host"
-
-    def test_each_installed_build_is_offered_and_the_run_is_read_only_by_its_settings(self, tmp_path, monkeypatch):
-        monkeypatch.setattr(
-            app_inventory, "load_posture_config", lambda home: SimpleNamespace(config=SimpleNamespace(tool_store=None))
-        )
+        monkeypatch.setattr(app_inventory, "load_posture_config", _config(**inventory))
 
         def materialize(tool, into, platform):
             if platform != "linux-x86_64":
@@ -126,42 +125,69 @@ class TestCollect:
             return into / "syft"
 
         monkeypatch.setattr(app_inventory, "ToolStore", lambda *a: SimpleNamespace(materialize=materialize))
-        calls = []
+        return SimpleNamespace(home=home)
 
-        def recorded_run(ctx, selection, playbook, hosts, actor, extravars, inputs):
-            calls.append((playbook, extravars, sorted(inputs)))
-            outcome = SimpleNamespace(
-                run_id="r1",
-                status="ok",
-                unexpected_hosts=(),
-                hosts=[SimpleNamespace(host="web1", status="ok", detail=None)],
-            )
-            return outcome, None
+    def test_without_syft_every_host_gets_its_os_scan_and_a_note(self, tmp_path, monkeypatch):
+        ctx = self._ctx(tmp_path, monkeypatch)
+        monkeypatch.setattr(app_inventory, "ToolStore", lambda *a: SimpleNamespace(materialize=lambda *a: (_ for _ in ()).throw(ToolStoreError("x"))))  # fmt: skip
+        ran = []
+        collected = app_inventory.collect(ctx, None, [_host()], "op", lambda *a, **k: ran.append(a), lambda c: None)
+        assert not ran and collected.folder is None and not collected.notes
+        assert "tools install syft" in collected.warning, "said once for the scan, not on every host"
 
-        ctx = self._ctx(tmp_path)
+    def test_each_installed_build_is_offered_with_a_budget_and_timeouts(self, tmp_path, monkeypatch):
+        from src.posture.executors.runner import BUDGET_SLACK, INPUT_PREFIXES, RunRequest, collect_budget
+
+        ctx, calls = self._ctx(tmp_path, monkeypatch, timeout_seconds=600), []
+
+        def recorded_run(ctx, selection, playbook, hosts, actor, extravars, inputs, timeouts):
+            calls.append((playbook, extravars, sorted(inputs), timeouts))
+            return _outcome("web1"), None
+
         collected = app_inventory.collect(ctx, None, [_host()], "op", recorded_run, lambda c: None)
-        ((playbook, extravars, inputs),) = calls
+        ((playbook, extravars, inputs, timeouts),) = calls
         assert playbook == "collect_inventory.yml" and inputs == ["syft-owned.tmpl", "syft-x86_64"]
         assert extravars["posture_collect_inventory_arches"] == ["x86_64"]
-        from src.posture.executors.runner import INPUT_PREFIXES
-
         assert all(k.startswith(INPUT_PREFIXES) for k in extravars), "the runner drops any other extra variable"
         assert {"./proc/**", "./sys/**", "./var/lib/docker/**"} <= set(extravars["posture_collect_inventory_exclude"])
+        request = RunRequest("r1", playbook, ("web1",), (), 60, 60, extravars=extravars)
+        assert collect_budget(request) == app_inventory.BUDGET_BYTES + BUDGET_SLACK, "the runner stops it beyond"
+        assert timeouts[1] > 600 and timeouts[0] >= 2 * timeouts[1], "beyond Syft's own limit, per round of hosts"
         assert collected.folder == ctx.home.runs_dir / "r1" / "collected" and not collected.notes
 
     def test_a_run_that_touched_other_hosts_is_not_used(self, tmp_path, monkeypatch):
-        monkeypatch.setattr(
-            app_inventory, "load_posture_config", lambda home: SimpleNamespace(config=SimpleNamespace(tool_store=None))
-        )
-        monkeypatch.setattr(
-            app_inventory, "ToolStore", lambda *a: SimpleNamespace(materialize=lambda t, into, p: into / "syft")
-        )
+        ctx = self._ctx(tmp_path, monkeypatch)
+        outcome = _outcome(status="scope_violation")
+        collected = app_inventory.collect(ctx, None, [_host()], "op", lambda *a, **k: (outcome, None), lambda c: None)
+        assert collected.folder is None and "outside the selection" in collected.notes["web1"]
+
+    def test_a_host_under_an_ir_hold_is_not_inventoried(self, tmp_path, monkeypatch):
+        ctx, ran = self._ctx(tmp_path, monkeypatch), []
+        collected = app_inventory.collect(ctx, None, [_host()], "op", lambda *a, **k: ran.append(a), lambda c: None,
+                                          held=frozenset({"web1"}))  # fmt: skip
+        assert not ran and "IR hold" in collected.notes["web1"]
+
+    def test_turned_off_it_contacts_no_host(self, tmp_path, monkeypatch):
+        ctx, ran = self._ctx(tmp_path, monkeypatch, enabled=False), []
+        collected = app_inventory.collect(ctx, None, [_host()], "op", lambda *a, **k: ran.append(a), lambda c: None)
+        assert not ran and collected.folder is None and collected.warning is None
+
+    def test_a_failed_fetch_is_never_used(self, tmp_path, monkeypatch):
+        ctx = self._ctx(tmp_path, monkeypatch)
+        outcome = _outcome("web1", fetch={"failed": True})
+        collected = app_inventory.collect(ctx, None, [_host()], "op", lambda *a, **k: (outcome, None), lambda c: None)
+        assert "did not come back intact" in collected.notes["web1"]
+
+    def test_a_run_that_fails_leaves_the_os_scan_alone(self, tmp_path, monkeypatch):
+        from src.posture.errors import ExecutorError
+
+        ctx = self._ctx(tmp_path, monkeypatch)
 
         def recorded_run(*a, **k):
-            return SimpleNamespace(run_id="r1", status="scope_violation", unexpected_hosts=("other",), hosts=[]), None
+            raise ExecutorError("the run could not start")
 
-        collected = app_inventory.collect(self._ctx(tmp_path), None, [_host()], "op", recorded_run, lambda c: None)
-        assert collected.folder is None and "outside the selection" in collected.notes["web1"]
+        collected = app_inventory.collect(ctx, None, [_host()], "op", recorded_run, lambda c: None)
+        assert collected.folder is None and "the run failed" in collected.warning
 
 
 def test_the_record_keeps_the_application_inventory_and_reads_old_records(tmp_path):
@@ -196,7 +222,23 @@ class TestPlaybook:
     def test_only_a_verified_build_for_the_hosts_cpu_is_copied(self):
         copy = next(t for t in self.tasks["block"] if t["name"].startswith("Copy the verified Syft"))
         assert copy["ansible.builtin.copy"]["src"].startswith("{{ posture_run_dir }}/inputs/syft-")
-        assert "posture_collect_inventory_arches" in copy["when"]
+        assert (
+            copy["when"] == "posture_runs" and "posture_collect_inventory_arches" in self.tasks["vars"]["posture_runs"]
+        )
+
+    def test_syft_is_bounded_on_the_host(self):
+        run = next(t for t in self.tasks["block"] if t["name"] == "collect: inventory")
+        argv = run["ansible.builtin.command"]["argv"]
+        assert "'/usr/bin/timeout', '-k', '30', posture_collect_inventory_timeout" in argv and "/usr/bin/nice" in argv
+        assert run["environment"]["TMPDIR"] == "{{ posture_tmp.path }}", "unpacked archives stay in the cleaned folder"
+        assert "'--exclude=.' ~ posture_tmp.path ~ '/**'" in argv, "Syft never inventories itself"
+        assert "'--exclude=./**/posture-inventory.*/**'" in argv, "nor another run's copy on the same host"
+
+    def test_leftovers_of_a_stopped_run_are_removed_first_and_only_the_scan_identitys(self):
+        names = [t["name"] for t in self.tasks["block"]]
+        assert names.index("Remove them (only the scan identity's own)") < names.index("Temporary directory")
+        remove = next(t for t in self.tasks["block"] if t["name"].startswith("Remove them"))
+        assert "selectattr('uid', 'equalto'" in remove["loop"]
 
     def test_an_oversized_inventory_is_not_fetched(self):
         fetch = next(t for t in self.tasks["block"] if t["name"] == "collect: fetch")
@@ -262,3 +304,97 @@ def test_components_inside_os_package_files_are_counted_and_not_matched(tmp_path
     (collected.folder / "web1" / applications.OWNED_FILE).write_text("aa01 bb01\n")
     result = app_inventory.analyse_host(collected, {}, ("trivy",), _host(), tmp_path, PostureHome(tmp_path / "ph"))
     assert result.components == 0 and "1 inside OS package files" in " ".join(result.notes)
+
+
+class TestOneHostNeverBreaksTheScan:
+    def _run(self, tmp_path, inventory: bytes, status: str = "rc=0 uid=0 arch=x86_64"):
+        return app_inventory.analyse_host(_collected(tmp_path, status, inventory), {"trivy": Path("trivy")}, ("trivy",),
+                                          _host(), tmp_path, PostureHome(tmp_path / "ph"))  # fmt: skip
+
+    @pytest.mark.parametrize(
+        "content", [b"[" * 100_000 + b"]" * 100_000, b'{"components": [{"bom-ref": "ab", "properties": 1}]}',
+                    b'{"components": [{"properties": true}]}', b"\xff\xfe", b'{"components": null}'],
+    )  # fmt: skip
+    def test_whatever_the_host_sends_the_analysis_returns(self, tmp_path, content):
+        result = self._run(tmp_path, content)
+        assert not result.complete and result.notes
+
+    def test_a_scanner_that_runs_out_of_time_costs_only_this_hosts_retirement(self, tmp_path, monkeypatch):
+        import subprocess
+
+        def slow(*a, **k):
+            raise subprocess.TimeoutExpired("trivy", 900)
+
+        monkeypatch.setattr(app_inventory, "_report", slow)
+        result = self._run(tmp_path, _inventory())
+        assert not result.complete and "trivy ran out of time" in " ".join(result.notes)
+
+    def test_an_invalid_finding_is_left_out_not_the_batch(self, tmp_path, monkeypatch):
+        good = {"host_id": "web1", "layer": applications.LAYER, "vulnerability": {"id": "CVE-2099-0101"},
+                "package": {"name": "demo-widgets", "version": "2.3.4", "path": "/srv/app/package-lock.json"}}  # fmt: skip
+        bad = {**good, "package": {**good["package"], "name": "\u200b"}}
+        monkeypatch.setattr(app_inventory, "_report", lambda *a, **k: [good, bad])
+        result = self._run(tmp_path, _inventory())
+        assert result.observations["trivy"] == [good] and not result.complete
+        assert "1 findings were not valid" in " ".join(result.notes)
+        from src.posture.findings.models import parse_batch
+        from src.posture.scanners import os_packages
+
+        content = os_packages.batch("r1", "trivy", "1.0", datetime(2026, 1, 1, tzinfo=timezone.utc),
+                                    [("web1", "web1", False, applications.LAYER)], result.observations["trivy"])  # fmt: skip
+        assert len(parse_batch(content, "test").findings) == 1
+
+    def test_findings_beyond_the_per_host_cap_are_dropped_and_retire_nothing(self, tmp_path, monkeypatch):
+        many = [{"host_id": "web1", "layer": applications.LAYER, "vulnerability": {"id": f"CVE-2099-{n:04}"},
+                 "package": {"name": "demo-widgets", "version": "2.3.4"}} for n in range(1000, 1012)]  # fmt: skip
+        monkeypatch.setattr(app_inventory, "_report", lambda *a, **k: many)
+        monkeypatch.setattr(app_inventory, "MAX_FINDINGS_PER_HOST", 10)
+        result = self._run(tmp_path, _inventory())
+        assert len(result.observations["trivy"]) == 10 and not result.complete
+
+    def test_an_inventory_far_smaller_than_the_last_retires_nothing(self, tmp_path, fake_match):
+        home = PostureHome(tmp_path / "ph")
+        sboms.save(home, sboms.HostInventory("web1", "web1", datetime(2026, 1, 1, tzinfo=timezone.utc), "r0", "debian 12",
+                                             10, True, applications=40, applications_complete=True), {"trivy": b"{}"})  # fmt: skip
+        result = app_inventory.analyse_host(_collected(tmp_path, "rc=0 uid=0 arch=x86_64"), {}, ("trivy",), _host(),
+                                            tmp_path, home)  # fmt: skip
+        assert not result.complete and "shrank from 40 to 1" in " ".join(result.notes)
+
+
+class TestOneIdPerVulnerabilityOnlyWhereSafe:
+    def _match(self, vid: str, related: list[str], name: str = "demo-widgets") -> dict:
+        return {"vulnerability": {"id": vid, "severity": "High"}, "relatedVulnerabilities": [{"id": r} for r in related],
+                "artifact": {"name": name, "version": "2.3.4", "purl": f"pkg:npm/{name}@2.3.4"}}  # fmt: skip
+
+    def test_os_findings_keep_grypes_own_ids(self):
+        from src.posture.scanners import os_packages
+
+        report = {"matches": [self._match("ALSA-2099:0001", ["CVE-2099-0201"], name="libdemo")]}
+        (o,) = os_packages.grype_observations(report, "h1")
+        assert o["vulnerability"]["id"] == "ALSA-2099:0001", "existing OS fingerprints and exceptions stand"
+
+    def test_two_advisories_naming_one_cve_keep_their_own_ids(self):
+        from src.posture.scanners import os_packages
+
+        report = {"matches": [self._match("GHSA-demo-0001-0001", ["CVE-2099-0202"]),
+                              self._match("GHSA-demo-0002-0002", ["CVE-2099-0202"])]}  # fmt: skip
+        ids = sorted(o["vulnerability"]["id"] for o in os_packages.grype_observations(report, "h1", applications.LAYER))
+        assert ids == ["GHSA-demo-0001-0001", "GHSA-demo-0002-0002"], "no finding or fix version is lost"
+
+    def test_an_advisory_whose_cve_is_also_reported_keeps_its_id(self):
+        from src.posture.scanners import os_packages
+
+        report = {"matches": [self._match("CVE-2099-0203", []), self._match("GHSA-demo-0003-0003", ["CVE-2099-0203"])]}
+        ids = sorted(o["vulnerability"]["id"] for o in os_packages.grype_observations(report, "h1", applications.LAYER))
+        assert ids == ["CVE-2099-0203", "GHSA-demo-0003-0003"]
+
+
+def test_a_damaged_stored_application_inventory_is_said_on_a_rematch(tmp_path):
+    from src.posture import rematch
+    from src.posture.scanning import _Analysis
+
+    record = sboms.HostInventory("web1", "web1", datetime(2026, 1, 1, tzinfo=timezone.utc), "r1", "debian 12", 10, True,
+                                 files={"trivy": "a" * 64, "applications": "b" * 64})  # fmt: skip
+    problems = rematch._rematch_applications(SimpleNamespace(home=PostureHome(tmp_path / "ph")), record, {},
+                                             "applications does not match its inventory record", _Analysis())  # fmt: skip
+    assert problems == ["inventory: applications does not match its inventory record"]

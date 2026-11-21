@@ -260,31 +260,51 @@ def _grype_score(vuln: dict[str, Any]) -> tuple[float | None, str | None]:
 def grype_observations(
     report: dict[str, Any], host_id: str, layer: str = LAYER, paths: Paths | None = None
 ) -> list[dict[str, Any]]:
-    """`paths`: as for trivy_observations."""
+    """`paths`: as for trivy_observations. In an application layer, an advisory naming one CVE is
+    filed under it (see _cve_ids); OS findings keep Grype's own ids."""
+    matches = [m for m in report.get("matches") or [] if isinstance(m, dict)]
+    ids = _cve_ids(matches) if layer != LAYER else {}
     seen, found = set(), []
-    for match in report.get("matches") or []:
+    for n, match in enumerate(matches):
         vuln, artifact = match.get("vulnerability") or {}, match.get("artifact") or {}
+        issue = ids.get(n, vuln.get("id"))
         for path in paths(artifact.get("purl")) if paths else (None,):
-            key = (vuln.get("id") and _grype_id(match), artifact.get("name"), artifact.get("version"), path)
+            key = (issue, artifact.get("name"), artifact.get("version"), path)
             if not all(key[:3]) or key in seen:
                 continue
             seen.add(key)
-            found.append(_grype_observation({**vuln, "id": _grype_id(match)}, artifact, host_id, layer, path))
+            found.append(_grype_observation({**vuln, "id": issue}, artifact, host_id, layer, path))
     return found
 
 
-def _grype_id(match: dict[str, Any]) -> str:
-    """The id Trivy would file it under: an advisory (GHSA, a vendor's) that names exactly one CVE is
-    that CVE, so both scanners' findings correlate; the advisory stays the finding's reference."""
-    primary = str((match.get("vulnerability") or {})["id"])
-    if primary.upper().startswith("CVE-"):
-        return primary
+def _single_cve(match: dict[str, Any]) -> str | None:
     related = {
         str(r.get("id")).upper()
         for r in match.get("relatedVulnerabilities") or []
         if isinstance(r, dict) and _CVE.fullmatch(str(r.get("id", "")).upper())
     }
-    return related.pop() if len(related) == 1 else primary
+    return related.pop() if len(related) == 1 else None
+
+
+def _cve_ids(matches: list[dict[str, Any]]) -> dict[int, str]:
+    """Match index -> the CVE Trivy files it under: an advisory (GHSA, a vendor's) that names exactly
+    one CVE, when nothing else for the same package already does (two advisories, or the CVE itself,
+    keep their own ids: no finding or fix version is lost); the advisory stays the reference."""
+
+    def package(match: dict[str, Any]) -> tuple[Any, Any, Any]:
+        artifact = match.get("artifact") or {}
+        return artifact.get("purl") or artifact.get("name"), artifact.get("name"), artifact.get("version")
+
+    claims: dict[tuple[Any, ...], int] = {}
+    wanted: dict[int, str] = {}
+    for n, match in enumerate(matches):
+        primary = str((match.get("vulnerability") or {}).get("id", ""))
+        target = primary.upper() if primary.upper().startswith("CVE-") else _single_cve(match)
+        if target:
+            claims[(target, *package(match))] = claims.get((target, *package(match)), 0) + 1
+            if target != primary.upper():
+                wanted[n] = target
+    return {n: cve for n, cve in wanted.items() if claims[(cve, *package(matches[n]))] == 1}
 
 
 def _grype_observation(
