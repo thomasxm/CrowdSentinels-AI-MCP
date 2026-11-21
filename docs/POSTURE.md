@@ -493,10 +493,12 @@ crowdsentinel posture scan all --layer os_packages --layer config  # then the fu
 |---|---|---|
 | An account other than root with user id 0 | `triage.uid0_account` (critical) | integrity (IR lead) |
 | A key that may log in to a user id 0 account (one finding per key) | `triage.root_ssh_key` | integrity |
-| A sudo rule giving everything without a password to anyone but root | `triage.sudo_nopasswd_all` | integrity |
+| Any sudo rule that lets an account other than root run something as root, judged by what it allows (no list of programs): high when no password is asked, when it is for every account, or for a service account (system user id, or a shell that cannot log in); otherwise inventory | `triage.sudo_root_rule` (high, or info) | integrity, or triage |
+| An account that is an admin only through its primary group (the group's member list does not show it), or a service account in an admin group. Admin groups are the ones the sudo rules themselves name. | `triage.admin_primary_group`, `triage.service_account_admin` | integrity |
+| sudo made to read a file outside its own folder, or its password check turned off | `triage.sudo_include`, `triage.sudo_no_authenticate` | integrity |
 | A cron line that downloads and runs code, or runs from /tmp, /var/tmp, /dev/shm | `triage.cron_fetch_and_run`, `triage.cron_temp_path` | integrity |
 | A file capability with root powers (setuid, sys_admin, dac_override, ...) | `triage.risky_capability` | integrity |
-| Every other authorized key, member of sudo/wheel/admin/docker/lxd/disk, listening socket | `triage.ssh_key`, `triage.admin_group_member`, `triage.listening` | triage |
+| Every other authorized key, admin (members of the groups the sudo rules name, and of docker/lxd/disk), listening socket | `triage.ssh_key`, `triage.admin_account`, `triage.listening` | triage |
 | sshd allowing root logins, password logins or empty passwords | `triage.sshd_*` | hardening |
 
 Because everything that is there now is a finding, anything new shows as `new` on the next scan,

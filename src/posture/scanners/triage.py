@@ -42,7 +42,6 @@ from src.posture.scanners.sshd_config import (  # noqa: F401 - part of this modu
 
 RULESET, SCANNER = "posture", "posture-triage"
 INTEGRITY, TRIAGE, HARDENING = "integrity", "triage", "hardening"
-ADMIN_GROUPS = {"sudo": "low", "wheel": "low", "admin": "low", "docker": "medium", "lxd": "medium", "disk": "medium"}
 RISKY_CAPS = ("cap_setuid", "cap_setgid", "cap_sys_admin", "cap_sys_ptrace", "cap_sys_module", "cap_dac_override",
               "cap_dac_read_search", "cap_chown", "cap_fowner", "cap_sys_rawio", "cap_setfcap", "cap_setpcap",
               "cap_bpf")  # fmt: skip
@@ -148,13 +147,7 @@ def accounts(host_id: str, passwd: str, group: str) -> list[dict[str, Any]]:
         if len(parts) >= 7 and parts[2] == "0" and parts[0] != "root":
             found.append(_finding(host_id, _rule("triage.uid0_account", "critical",
                                                  f"account {_text(parts[0], 64)} has user id 0 (root's powers)", INTEGRITY), parts[0]))  # fmt: skip
-    for line in group.splitlines():
-        parts = line.split(":")
-        if len(parts) >= 4 and parts[0] in ADMIN_GROUPS:
-            for member in filter(None, parts[3].split(",")):
-                found.append(_finding(host_id, _rule("triage.admin_group_member", ADMIN_GROUPS[parts[0]],
-                                                     f"{_text(member, 64)} is in {parts[0]}", TRIAGE), member, parts[0]))  # fmt: skip
-    return found
+    return found  # admin groups and every other route to root: scanners/privilege.py
 
 
 def _fingerprint(blob: str) -> str | None:
@@ -204,11 +197,6 @@ def keys(host_id: str, listed: list[tuple[str, str, str, list[str] | None]], pas
 
 
 _COMMENT = re.compile(r"\s+#(?!\d).*$")  # `#123` is a user id in sudoers, not a comment
-_DEFAULTS = re.compile(r"^Defaults(?:[\s:!>@]|$)")
-_TAG = re.compile(
-    r"^(NOPASSWD|PASSWD|NOEXEC|EXEC|SETENV|NOSETENV|LOG_INPUT|NOLOG_INPUT|LOG_OUTPUT|NOLOG_OUTPUT|MAIL|NOMAIL|"
-    r"FOLLOW|NOFOLLOW|INTERCEPT|NOINTERCEPT)\s*:\s*"
-)
 
 
 def _sudo_lines(lines: list[str]) -> list[str]:
@@ -228,62 +216,6 @@ def _sudo_lines(lines: list[str]) -> list[str]:
         elif line and not line.startswith("#"):
             kept.append(_COMMENT.sub("", line))
     return kept
-
-
-def _all_aliases(lines: list[str]) -> set[str]:
-    aliases: set[str] = set()
-    for line in lines:
-        match = re.match(r"^Cmnd_Alias\s+(.*)$", line)
-        for part in match[1].split(":") if match else []:
-            name, _, value = part.partition("=")
-            if any(v.strip() == "ALL" or v.strip() in aliases for v in value.split(",")):
-                aliases.add(name.strip())
-    return aliases
-
-
-def _nopasswd_all(spec: str, aliases: set[str]) -> bool:
-    """Whether a user spec's commands include ALL (or an alias of it) under NOPASSWD."""
-    nopasswd = False
-    for part in spec.split(","):
-        text = re.sub(r"^\s*\([^)]*\)\s*", "", part.strip())  # runas
-        while tag := _TAG.match(text):
-            nopasswd = True if tag[1] == "NOPASSWD" else (False if tag[1] == "PASSWD" else nopasswd)
-            text = text[tag.end() :]
-        if nopasswd and (text.strip() == "ALL" or text.strip() in aliases):
-            return True
-    return False
-
-
-def sudo(host_id: str, listed: list[tuple[str, str, str, list[str] | None]]) -> list[dict[str, Any]]:
-    found = []
-    every = [(path, line) for path, _u, _m, lines in listed for line in _sudo_lines(lines or [])]
-    aliases = _all_aliases([line for _, line in every])
-    for path, line in every:
-        where = _text(path, 80)
-        include = re.match(r"^[#@]include(?:dir)?\s+(\S+)", line)
-        if include:
-            target = include[1]
-            if not (target in ("/etc/sudoers", "/etc/sudoers.d") or target.startswith("/etc/sudoers.d/")):
-                found.append(_finding(host_id, _rule("triage.sudo_include", "high",
-                                                     f"{where} makes sudo read {_text(target, 100)}", INTEGRITY), target, where))  # fmt: skip
-            continue
-        if _DEFAULTS.match(line):
-            if re.search(r"(?:^|[\s,])!\s*authenticate\b", line[8:]):
-                found.append(_finding(host_id, _rule("triage.sudo_no_authenticate", "high",
-                                                     f"{where} turns off sudo's password check: {line[:120]}", INTEGRITY),
-                                      "Defaults", where))  # fmt: skip
-            continue
-        if re.match(r"^(?:Cmnd|User|Host|Runas)_Alias\s", line):
-            continue
-        parts = line.split(None, 1)
-        who, rest = (parts[0], parts[1]) if len(parts) == 2 else (line, "")
-        groups = re.split(r"\s+:\s*(?=[^\s=:,]+\s*=)", rest)  # `host=cmds : host=cmds`
-        if who in ("root", "%root") or not any(_nopasswd_all(g.partition("=")[2], aliases) for g in groups):
-            continue
-        found.append(_finding(host_id, _rule("triage.sudo_nopasswd_all", "high",
-                                             f"{_text(who, 64)} may run everything as root without a password ({where})",
-                                             INTEGRITY), who, where))  # fmt: skip
-    return found
 
 
 def _in_temp(word: str) -> bool:
