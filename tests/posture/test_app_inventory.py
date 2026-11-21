@@ -232,7 +232,7 @@ class TestPlaybook:
         assert "'/usr/bin/timeout', '-k', '30', posture_collect_inventory_timeout" in argv and "/usr/bin/nice" in argv
         assert run["environment"]["TMPDIR"] == "{{ posture_tmp.path }}", "unpacked archives stay in the cleaned folder"
         assert "'--exclude=.' ~ posture_tmp.path ~ '/**'" in argv, "Syft never inventories itself"
-        assert "'--exclude=./**/posture-inventory.*/**'" in argv, "nor another run's copy on the same host"
+        assert "posture-inventory.*/**" not in argv, "a folder named like posture's must not hide software"
 
     def test_leftovers_of_a_stopped_run_are_removed_first_and_only_the_scan_identitys(self):
         names = [t["name"] for t in self.tasks["block"]]
@@ -242,7 +242,9 @@ class TestPlaybook:
 
     def test_an_oversized_inventory_is_not_fetched(self):
         fetch = next(t for t in self.tasks["block"] if t["name"] == "collect: fetch")
-        assert "posture_collect_inventory_max_bytes" in fetch["loop"] and "isreg" in fetch["loop"]
+        assert "isreg" in fetch["vars"]["posture_present"]
+        assert "'inventory.cdx.json')" in fetch["loop"] and "posture_collect_inventory_max_bytes" in fetch["loop"]
+        assert "'inventory.owned')" in fetch["loop"] and "posture_collect_inventory_owned_max_bytes" in fetch["loop"]
 
 
 class TestRematch:
@@ -398,3 +400,82 @@ def test_a_damaged_stored_application_inventory_is_said_on_a_rematch(tmp_path):
     problems = rematch._rematch_applications(SimpleNamespace(home=PostureHome(tmp_path / "ph")), record, {},
                                              "applications does not match its inventory record", _Analysis())  # fmt: skip
     assert problems == ["inventory: applications does not match its inventory record"]
+
+
+class TestTheShrinkCheckSurvivesFailedScans:
+    def _save(self, home, **fields):
+        record = sboms.HostInventory("web1", "web1", datetime(2026, 1, 1, tzinfo=timezone.utc), "r0", "debian 12", 10,
+                                     True, **fields)  # fmt: skip
+        sboms.save(home, record, {"trivy": b"{}"})
+
+    def test_an_incomplete_scan_in_between_keeps_the_baseline(self, tmp_path, fake_match):
+        home = PostureHome(tmp_path / "ph")
+        self._save(home, applications=3, applications_complete=False, applications_baseline=40)
+        result = app_inventory.analyse_host(_collected(tmp_path, "rc=0 uid=0 arch=x86_64"), {}, ("trivy",), _host(),
+                                            tmp_path, home)  # fmt: skip
+        assert not result.complete and "shrank from 40 to 1" in " ".join(result.notes)
+        assert result.baseline == 1, "held back only for shrinking: the next scan confirms"
+
+    def test_a_host_with_no_inventory_this_time_keeps_its_baseline(self, tmp_path):
+        home = PostureHome(tmp_path / "ph")
+        self._save(home, applications=40, applications_complete=True, applications_baseline=40)
+        collected = app_inventory.Collected(None, {"web1": "inventory: unreachable"})
+        assert app_inventory.analyse_host(collected, {}, ("trivy",), _host(), tmp_path, home).baseline == 40
+
+    def test_a_partial_inventory_does_not_lower_the_baseline(self, tmp_path, fake_match):
+        home = PostureHome(tmp_path / "ph")
+        self._save(home, applications=40, applications_complete=True, applications_baseline=40)
+        result = app_inventory.analyse_host(_collected(tmp_path, "rc=0 uid=1001 arch=x86_64"), {}, ("trivy",),
+                                            _host(), tmp_path, home)  # fmt: skip
+        assert result.baseline == 40
+
+    def test_the_baseline_is_kept_in_the_record(self, tmp_path):
+        home = PostureHome(tmp_path / "ph")
+        self._save(home, applications_baseline=40)
+        assert sboms.load(home, "web1").applications_baseline == 40
+
+
+def test_findings_beyond_the_per_host_byte_cap_are_dropped(tmp_path, monkeypatch):
+    many = [{"host_id": "web1", "layer": applications.LAYER, "vulnerability": {"id": f"CVE-2099-{n:04}"},
+             "package": {"name": "demo-widgets", "version": "2.3.4", "path": "/srv/" + "p" * 900}} for n in range(1000, 1100)]  # fmt: skip
+    monkeypatch.setattr(app_inventory, "MAX_FINDING_BYTES_PER_HOST", 20_000)
+    kept, problems = app_inventory._accepted(many)
+    assert 0 < len(kept) < 100 and "more findings than posture keeps" in problems[0]
+
+
+class TestApplicationFindingsHaveTheirOwnBatches:
+    def _analysis(self, hosts: int):
+        from src.posture.scanning import _Analysis
+
+        analysis = _Analysis()
+        for n in range(hosts):
+            analysis.covered["trivy"] += [(f"h{n}", f"h{n}", True), (f"h{n}", f"h{n}", True, applications.LAYER)]
+            analysis.observations["trivy"] += [{"host_id": f"h{n}", "layer": "os_packages"},
+                                               {"host_id": f"h{n}", "layer": applications.LAYER}]  # fmt: skip
+        return analysis
+
+    def test_the_os_batch_holds_only_os_findings_and_apps_go_a_few_hosts_at_a_time(self):
+        from src.posture.scanning import APP_HOSTS_PER_BATCH, _parts
+
+        parts = _parts(self._analysis(APP_HOSTS_PER_BATCH + 1), "trivy")
+        assert [p[0] for p in parts] == [None, "apps1", "apps2"]
+        os_part, first, second = parts
+        assert {o["layer"] for o in os_part[2]} == {"os_packages"} and all(len(c) == 3 for c in os_part[1])
+        assert len(first[1]) == APP_HOSTS_PER_BATCH and len(second[1]) == 1
+        assert {o["host_id"] for o in second[2]} == {second[1][0][0]}, "each batch carries only its hosts' findings"
+
+    def test_a_refused_application_batch_leaves_the_os_findings_in(self, tmp_path, monkeypatch):
+        from src.posture import scanning
+        from src.posture.errors import FindingsError
+        from src.posture.toolstore.lockfile import load_lockfile
+
+        def ingest(ctx, content, source, actor, *, sync=True):
+            if "apps" in source:
+                raise FindingsError("batch too large")
+            return {"status": "ingested", "counts": {"observed": 1}, "warning": None}
+
+        monkeypatch.setattr(scanning, "ingest_batch", ingest)
+        monkeypatch.setattr(scanning, "active_lock", lambda ctx: load_lockfile())
+        result = scanning._ingest(SimpleNamespace(now=lambda: datetime.now(timezone.utc)), "r1",
+                                  self._analysis(2), ("trivy",), "t")  # fmt: skip
+        assert result["trivy"]["status"] == "ingested" and result["trivy applications"]["status"] == "failed"

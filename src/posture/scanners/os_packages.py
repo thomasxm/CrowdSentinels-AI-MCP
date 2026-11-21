@@ -288,23 +288,26 @@ def _single_cve(match: dict[str, Any]) -> str | None:
 
 def _cve_ids(matches: list[dict[str, Any]]) -> dict[int, str]:
     """Match index -> the CVE Trivy files it under: an advisory (GHSA, a vendor's) that names exactly
-    one CVE, when nothing else for the same package already does (two advisories, or the CVE itself,
-    keep their own ids: no finding or fix version is lost); the advisory stays the reference."""
+    one CVE, when no other id for the same package version does (two advisories, or the CVE itself,
+    keep their own ids: no finding or fix version is lost). Copies of the package elsewhere do not
+    count: each is its own match with the same ids. The advisory stays the finding's reference."""
 
     def package(match: dict[str, Any]) -> tuple[Any, Any, Any]:
         artifact = match.get("artifact") or {}
         return artifact.get("purl") or artifact.get("name"), artifact.get("name"), artifact.get("version")
 
-    claims: dict[tuple[Any, ...], int] = {}
+    claims: dict[tuple[Any, ...], set[str]] = {}
     wanted: dict[int, str] = {}
     for n, match in enumerate(matches):
-        primary = str((match.get("vulnerability") or {}).get("id", ""))
-        target = primary.upper() if primary.upper().startswith("CVE-") else _single_cve(match)
+        primary = str((match.get("vulnerability") or {}).get("id") or "").upper()
+        if not primary:
+            continue  # no id of its own: skipped as before
+        target = primary if primary.startswith("CVE-") else _single_cve(match)
         if target:
-            claims[(target, *package(match))] = claims.get((target, *package(match)), 0) + 1
-            if target != primary.upper():
+            claims.setdefault((target, *package(match)), set()).add(primary)
+            if target != primary:
                 wanted[n] = target
-    return {n: cve for n, cve in wanted.items() if claims[(cve, *package(matches[n]))] == 1}
+    return {n: cve for n, cve in wanted.items() if len(claims[(cve, *package(matches[n]))]) == 1}
 
 
 def _grype_observation(
@@ -357,13 +360,14 @@ def batch(
     observed_at: datetime,
     hosts: list[Covered],
     observations: list[dict[str, Any]],
+    part: str | None = None,
 ) -> bytes:
     """A findings batch (batch_version 1) covering `hosts`: (host_id, host_name, complete), or
     (host_id, host_name, complete, layer) for a layer other than os_packages. Only complete coverage
     retires findings a host no longer shows, and only in its own layer."""
     data = {
         "batch_version": 1,
-        "run_id": f"{run_id}-{scanner}",
+        "run_id": f"{run_id}-{scanner}" + (f"-{part}" if part else ""),  # one batch per part of a run
         "scanner": {"name": scanner, "version": version},
         "observed_at": observed_at.isoformat(),
         "coverage": [_coverage(h) for h in hosts],

@@ -69,7 +69,8 @@ class TestRead:
             applications.read(b" " * (applications.MAX_INVENTORY_BYTES + 1))
 
     def test_paths_per_component_are_bounded(self):
-        many = _component("pkg:npm/demo-many@1.0.0", *[f"/srv/a{i}/package-lock.json" for i in range(500)])
+        limit = applications.MAX_PATHS_PER_COMPONENT
+        many = _component("pkg:npm/demo-many@1.0.0", *[f"/srv/a{i}/package-lock.json" for i in range(limit + 5)])
         found = applications.read(_inventory(many))
         assert len(found.paths("pkg:npm/demo-many@1.0.0")) == applications.MAX_PATHS_PER_COMPONENT
 
@@ -253,7 +254,8 @@ class TestWhatAHostSends:
         assert applications.canonical("pkg:npm/ @1.0.0") is None
 
     def test_truncated_locations_block_retirement(self):
-        many = _component("pkg:npm/demo-many@1.0.0", *[f"/srv/b{i:02}/package-lock.json" for i in range(65)])
+        limit = applications.MAX_PATHS_PER_COMPONENT
+        many = _component("pkg:npm/demo-many@1.0.0", *[f"/srv/b{i:05}/package-lock.json" for i in range(limit + 1)])
         found = applications.read(_inventory(many))
         assert found.problems == ("inventory: 1 components have more locations than posture keeps",)
 
@@ -292,3 +294,54 @@ def test_an_os_package_with_its_copyright_file_as_another_location_still_owns_it
     inside = {**_component("pkg:golang/example.com/demo/d@v1.0.0", "/usr/bin/demo-d"),
               "bom-ref": "pkg:golang/example.com/demo/d@v1.0.0?package-id=ff03"}  # fmt: skip
     assert applications.read(_inventory(owner, inside), applications.owned("ee03 ff03")).os_owned == 1
+
+
+def test_a_common_library_in_many_places_still_lets_the_host_retire():
+    common = _component(
+        "pkg:npm/demo-ms@2.1.2", *[f"/srv/app{i}/node_modules/demo-ms/package.json" for i in range(300)]
+    )
+    found = applications.read(_inventory(common))
+    assert len(found.paths("pkg:npm/demo-ms@2.1.2")) == 300 and found.problems == ()
+
+
+class TestAnotherRunsSyft:
+    def _syft(self, path: str, module: str = applications.SYFT_MODULE) -> dict:
+        comp = _component("pkg:golang/example.com/demo/dep@v1.0.0", path)
+        return {**comp, "properties": [*comp["properties"], {"name": "syft:metadata:mainModule", "value": module}]}
+
+    def test_another_posture_runs_syft_is_not_the_hosts_software(self):
+        found = applications.read(_inventory(self._syft("home/scan/posture-inventory.ab12_cd/syft")))
+        assert found.components == 0
+
+    @pytest.mark.parametrize(
+        ("path", "module"),
+        [("opt/posture-inventory.app/lib/demo.jar", applications.SYFT_MODULE),
+         ("home/eve/posture-inventory.ab12/syft", "example.com/other/tool"),
+         ("opt/syft", applications.SYFT_MODULE)],
+    )  # fmt: skip
+    def test_nothing_else_named_like_it_is_hidden(self, path, module):
+        assert applications.read(_inventory(self._syft(path, module))).components == 1
+
+
+@pytest.mark.parametrize("value", [{"nested": "x"}, ["x"], "x" * 300, True])
+def test_header_values_are_passed_on_only_when_plain_and_short(value):
+    content = json.dumps({"bomFormat": "CycloneDX", "specVersion": value, "components": []}).encode()
+    assert "specVersion" not in json.loads(applications.read(content).sbom)
+
+
+class TestOneCveIdWhateverTheCopies:
+    def _match(self, vid: str, related: list[str]) -> dict:
+        return {"vulnerability": {"id": vid, "severity": "High"}, "relatedVulnerabilities": [{"id": r} for r in related],
+                "artifact": {"name": "demo-lib", "version": "4.1.0", "purl": "pkg:npm/demo-lib@4.1.0"}}  # fmt: skip
+
+    def test_a_second_copy_of_a_package_keeps_the_cve_id(self):
+        found = applications.read(_inventory(_component("pkg:npm/demo-lib@4.1.0", "/a/package-lock.json",
+                                                        "/b/package-lock.json")))  # fmt: skip
+        report = {"matches": [self._match("GHSA-demo-0401-0401", ["CVE-2099-0401"])] * 2}
+        observed = os_packages.grype_observations(report, "h1", applications.LAYER, found.paths)
+        assert sorted((o["vulnerability"]["id"], o["package"]["path"]) for o in observed) == [
+            ("CVE-2099-0401", "/a/package-lock.json"), ("CVE-2099-0401", "/b/package-lock.json")]  # fmt: skip
+
+    def test_a_match_without_an_id_of_its_own_is_still_skipped(self):
+        report = {"matches": [{**self._match("", ["CVE-2099-0402"]), "vulnerability": {"severity": "High"}}]}
+        assert os_packages.grype_observations(report, "h1", applications.LAYER) == []

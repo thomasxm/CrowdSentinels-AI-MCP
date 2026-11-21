@@ -21,22 +21,23 @@
       vars:
         posture_arch: "{{ posture_who.stdout_lines[0] | default('') }}"
         posture_runs: "{{ posture_arch in posture_collect_inventory_arches }}"
-        # the scan identity's home when it is a plain absolute path, else the system default
+        # the scan identity's home when it is a plain absolute path, else its TMPDIR, else /tmp
         posture_parent: >-
-          {{ (posture_who.stdout_lines[2] | default(''))
-             if (posture_who.stdout_lines[2] | default('')) is match('^/[A-Za-z0-9._/-]{1,200}$')
-                and (posture_who.stdout_lines[2] | default('')) != '/' else '' }}
+          {{ ((posture_who.stdout_lines[2:4] | default([]))
+              | select('match', '^/[A-Za-z0-9._/-]{1,200}$') | reject('equalto', '/') | list + ['/tmp'])[0] }}
+        posture_ionice: "{{ (posture_who.stdout_lines[4] | default('')) == 'ionice' }}"
       block:
         - name: CPU type, identity, home and mounts
           ansible.builtin.command:
-            argv: [sh, -c, 'uname -m; id -u; printf "%s\n" "$HOME"; cat /proc/mounts']
+            argv: [sh, -c, 'uname -m; id -u; printf "%s\n%s\n" "$HOME" "${TMPDIR:-/tmp}";
+                   if [ -x /usr/bin/ionice ]; then echo ionice; else echo -; fi; cat /proc/mounts']
           environment: {PATH: /usr/bin:/bin}
           changed_when: false
           register: posture_who
 
         - name: Leftovers of an earlier inventory run that was stopped before its cleanup
           ansible.builtin.find:
-            paths: "{{ posture_parent or '/tmp' }}"
+            paths: "{{ posture_parent }}"
             patterns: "posture-inventory.*"
             file_type: directory
             age: 1d
@@ -54,7 +55,7 @@
           ansible.builtin.tempfile:
             state: directory
             prefix: posture-inventory.
-            path: "{{ posture_parent or omit }}"
+            path: "{{ posture_parent }}"
           register: posture_tmp
 
         - name: Copy the verified Syft build for this CPU type
@@ -76,17 +77,19 @@
           vars:
             # mount points of network and kernel file systems (plain paths only; never `/` itself)
             posture_skip_mounts: >-
-              {{ posture_who.stdout_lines[3:] | map('split', ' ')
+              {{ posture_who.stdout_lines[5:] | map('split', ' ')
                  | selectattr('2', 'defined') | selectattr('2', 'in', posture_collect_inventory_skip_fs)
-                 | map(attribute='1') | select('match', '^/[A-Za-z0-9._/@+-]{1,256}$') | reject('equalto', '/')
+                 | map(attribute='1') | map('regex_replace', '[\\\\]040', ' ')
+                 | select('match', '^/[A-Za-z0-9._/@+ -]{1,256}$') | reject('equalto', '/')
                  | map('regex_replace', '^/', '--exclude=./') | map('regex_replace', '$', '/**') | list }}
           ansible.builtin.command:
             argv: "{{ ['/usr/bin/timeout', '-k', '30', posture_collect_inventory_timeout | string,
-                       '/usr/bin/nice', '-n', '19',
-                       posture_tmp.path ~ '/syft', 'scan', 'dir:/', '-q', '-o',
+                       '/usr/bin/nice', '-n', '19']
+                      + (['/usr/bin/ionice', '-c', '3'] if posture_ionice else [])
+                      + [posture_tmp.path ~ '/syft', 'scan', 'dir:/', '-q', '-o',
                        'cyclonedx-json=' ~ posture_tmp.path ~ '/inventory.cdx.json',
                        '-o', 'template=' ~ posture_tmp.path ~ '/inventory.owned', '-t', posture_tmp.path ~ '/owned.tmpl']
-                      + ['--exclude=.' ~ posture_tmp.path ~ '/**', '--exclude=./**/posture-inventory.*/**']
+                      + ['--exclude=.' ~ posture_tmp.path ~ '/**']
                       + (posture_collect_inventory_exclude | map('regex_replace', '^', '--exclude=') | list)
                       + posture_skip_mounts }}"
             chdir: "{{ posture_tmp.path }}"
@@ -97,6 +100,7 @@
             XDG_CACHE_HOME: "{{ posture_tmp.path }}/cache"
             XDG_CONFIG_HOME: "{{ posture_tmp.path }}/config"
             SYFT_CHECK_FOR_APP_UPDATE: "false"
+            GOMEMLIMIT: 2GiB  # Go's own memory target: Syft collects garbage harder before it grows past it
             LANG: C
             LC_ALL: C
           changed_when: false
@@ -128,9 +132,15 @@
             dest: "{{ posture_run_dir }}/collected/{{ inventory_hostname }}/{{ item }}"
             flat: true
             validate_checksum: true
+          vars:
+            posture_present: "{{ posture_inventory.results | selectattr('stat.exists') | selectattr('stat.isreg') | list }}"
           loop: >-
-            {{ ['inventory.status'] + (posture_inventory.results | selectattr('stat.exists') | selectattr('stat.isreg')
-               | rejectattr('stat.size', 'gt', posture_collect_inventory_max_bytes | int) | map(attribute='item') | list) }}
+            {{ ['inventory.status']
+               + (posture_present | selectattr('item', 'equalto', 'inventory.cdx.json')
+                  | selectattr('stat.size', 'le', posture_collect_inventory_max_bytes | int) | map(attribute='item') | list)
+               + (posture_present | selectattr('item', 'equalto', 'inventory.owned')
+                  | selectattr('stat.size', 'le', posture_collect_inventory_owned_max_bytes | int)
+                  | map(attribute='item') | list) }}
           ignore_errors: true  # noqa: ignore-errors (a failed fetch must stay visible: see above) # keeps `failed` (failed_when: false would clear it)
       always:
         - name: Remove the temporary directory

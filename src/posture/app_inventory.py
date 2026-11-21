@@ -17,6 +17,7 @@ finished, and nothing in the inventory was malformed, truncated or far smaller t
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import shutil
@@ -61,6 +62,7 @@ STATUS_MAX_BYTES = 256
 OWNED_MAX_BYTES = 32 * 1024 * 1024
 BUDGET_BYTES = applications.MAX_INVENTORY_BYTES + OWNED_MAX_BYTES + (1 << 20)  # per host, what the runner allows
 MAX_FINDINGS_PER_HOST = 50_000  # per scanner; beyond it the rest are dropped and nothing is retired
+MAX_FINDING_BYTES_PER_HOST = 16 * 1024 * 1024  # per scanner, as serialised in a batch
 SHRINK_LIMIT = 0.5  # as the OS scan: an inventory below half of the last one does not retire findings
 HOST_SLACK_SECONDS = 300  # copy, fetch and cleanup on top of Syft's own limit
 # what one host's data can raise while it is read and matched; the scan goes on without it
@@ -101,8 +103,16 @@ def _extravars(arches: list[str], timeout: int) -> dict[str, Any]:
 
 def collect(ctx: Any, selection: Any, hosts: list[Host], actor: str, recorded_run: Any, active_lock: Any,
             held: frozenset[str] = frozenset()) -> Collected:  # fmt: skip
-    """Run the inventory playbook on `hosts` (minus `held`). Never raises for a host problem, nor
-    for a run that fails: those become notes and a warning, and the OS scan goes on."""
+    """Run the inventory playbook on `hosts` (minus `held`). Never raises: a host's problem becomes
+    its note and anything else a warning, and the OS scan goes on (and cleans up) either way."""
+    try:
+        return _collect(ctx, selection, hosts, actor, recorded_run, active_lock, held)
+    except (PostureError, ToolStoreError, OSError, ValueError) as exc:
+        return Collected(warning=f"no software inventory: the run failed ({type(exc).__name__})")
+
+
+def _collect(ctx: Any, selection: Any, hosts: list[Host], actor: str, recorded_run: Any, active_lock: Any,
+             held: frozenset[str]) -> Collected:  # fmt: skip
     config = load_posture_config(ctx.home).config
     settings = config.software_inventory
     notes = {h.name: "inventory: not taken on a host under an IR hold" for h in hosts if h.name in held}
@@ -120,13 +130,10 @@ def collect(ctx: Any, selection: Any, hosts: list[Host], actor: str, recorded_ru
         # hosts run in rounds of `forks` (zones can lower it), each round within Syft's limit on the host
         forks = segments.forks(config.executor.ansible_runner.forks, hosts, config.segments) or 5
         rounds = math.ceil(len(hosts) / max(1, forks))
-        try:
-            outcome, _ = recorded_run(ctx, selection, PLAYBOOK, tuple(hosts), actor,
-                                      _extravars(arches, settings.timeout_seconds),
-                                      inputs={**inputs, "syft-owned.tmpl": applications.OWNED_TEMPLATE},
-                                      timeouts=(min(86_400, (rounds + 1) * per_host), per_host))  # fmt: skip
-        except (PostureError, OSError) as exc:
-            return Collected(notes=notes, warning=f"no software inventory: the run failed ({type(exc).__name__})")
+        outcome, _ = recorded_run(ctx, selection, PLAYBOOK, tuple(hosts), actor,
+                                  _extravars(arches, settings.timeout_seconds),
+                                  inputs={**inputs, "syft-owned.tmpl": applications.OWNED_TEMPLATE},
+                                  timeouts=(min(86_400, (rounds + 1) * per_host), per_host))  # fmt: skip
     folder = ctx.home.runs_dir / outcome.run_id / "collected"
     if outcome.status == "scope_violation" or outcome.unexpected_hosts:
         shutil.rmtree(folder, ignore_errors=True)
@@ -147,6 +154,7 @@ class HostApps:
     complete: bool = False
     observations: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     notes: list[str] = field(default_factory=list)
+    baseline: int = 0  # what the host record keeps to compare the next inventory with (see sboms)
 
 
 def _small(path: Path, limit: int) -> bytes | None:
@@ -165,19 +173,25 @@ def _small(path: Path, limit: int) -> bytes | None:
 def _accepted(observed: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[str]]:
     """The observations a findings batch accepts, capped; one invalid observation must not get the
     whole batch (every host's findings with it) refused."""
-    valid = []
+    valid, invalid, size = [], 0, 0
     for observation in observed:
         try:
             Observation.model_validate(observation)
         except ValidationError:
+            invalid += 1
             continue
+        size += len(json.dumps(observation))
+        if len(valid) >= MAX_FINDINGS_PER_HOST or size > MAX_FINDING_BYTES_PER_HOST:
+            return valid, [
+                *_invalid(invalid),
+                "inventory: more findings than posture keeps per host: the rest were left out",
+            ]
         valid.append(observation)
-    problems = []
-    if len(valid) < len(observed):
-        problems.append(f"inventory: {len(observed) - len(valid)} findings were not valid and were left out")
-    if len(valid) > MAX_FINDINGS_PER_HOST:
-        problems.append(f"inventory: more than {MAX_FINDINGS_PER_HOST} findings: the rest were left out")
-    return valid[:MAX_FINDINGS_PER_HOST], problems
+    return valid, _invalid(invalid)
+
+
+def _invalid(count: int) -> list[str]:
+    return [f"inventory: {count} findings were not valid and were left out"] if count else []
 
 
 def _report(tool: str, binary: Path, sbom: Path, home: PostureHome, found: applications.AppInventory,
@@ -209,30 +223,36 @@ def match(binaries: dict[str, Path], scanners: tuple[str, ...], found: applicati
 
 
 def _previous(home: PostureHome, host_id: str) -> int | None:
+    """The count the last inventory able to judge the host had (sboms.HostInventory.applications_baseline)."""
     try:
         record = sboms.load(home, host_id)
     except sboms.SbomError:
         return None
-    return record.applications if record and record.applications_complete else None
+    if record is None:
+        return None
+    return record.applications_baseline or (record.applications if record.applications_complete else None)
 
 
 def analyse_host(collected: Collected, binaries: dict[str, Path], scanners: tuple[str, ...], host: Host,
                  scratch: Path, home: PostureHome) -> HostApps:  # fmt: skip
-    """One host's application findings. Never raises for the host's data."""
+    """One host's application findings. Never raises for the host's data. Whatever happens, the
+    count the next inventory is compared with carries over (see sboms.HostInventory)."""
+    previous = _previous(home, host.host_id)
     if collected.folder is None or host.name in collected.notes:
-        return HostApps(notes=[collected.notes[host.name]] if host.name in collected.notes else [])
+        notes = [collected.notes[host.name]] if host.name in collected.notes else []
+        return HostApps(notes=notes, baseline=previous or 0)
     try:
-        return _analyse(collected.folder / host.name, binaries, scanners, host, scratch, home)
+        return _analyse(collected.folder / host.name, binaries, scanners, host, scratch, home, previous)
     except _HOST_ERRORS as exc:
         reason = str(exc)[:300] if isinstance(exc, os_packages.ScanError) else type(exc).__name__
-        return HostApps(notes=[f"inventory: not used ({reason})"])
+        return HostApps(notes=[f"inventory: not used ({reason})"], baseline=previous or 0)
 
 
 def _analyse(folder: Path, binaries: dict[str, Path], scanners: tuple[str, ...], host: Host, scratch: Path,
-             home: PostureHome) -> HostApps:  # fmt: skip
+             home: PostureHome, previous: int | None) -> HostApps:  # fmt: skip
     text = (_small(folder / applications.STATUS_FILE, STATUS_MAX_BYTES) or b"").decode("ascii", "replace")
     complete, note = applications.status(text)
-    result = HostApps(notes=[note] if note else [])
+    result = HostApps(notes=[note] if note else [], baseline=previous or 0)
     content = _small(folder / applications.INVENTORY_FILE, applications.MAX_INVENTORY_BYTES)
     if content is None:
         result.notes.append("inventory: no inventory came back from the host")
@@ -240,8 +260,8 @@ def _analyse(folder: Path, binaries: dict[str, Path], scanners: tuple[str, ...],
     owned = (_small(folder / applications.OWNED_FILE, OWNED_MAX_BYTES) or b"")[:OWNED_MAX_BYTES]
     found = applications.read(content, applications.owned(owned.decode("ascii", "replace")))
     problems = list(found.problems)
-    previous = _previous(home, host.host_id)
-    if previous and found.components < previous * SHRINK_LIMIT:
+    shrank = bool(previous) and found.components < (previous or 0) * SHRINK_LIMIT
+    if shrank:
         problems.append(f"inventory: shrank from {previous} to {found.components} components: nothing is retired "
                         "(the next scan confirms a real change)")  # fmt: skip
     path = scratch / "applications.cdx.json"
@@ -249,6 +269,11 @@ def _analyse(folder: Path, binaries: dict[str, Path], scanners: tuple[str, ...],
     result.observations, failed = match(binaries, scanners, found, path, host.host_id, home)
     result.sbom, result.components = found.sbom, found.components
     result.complete = complete and not problems and not failed
+    # an inventory that could judge the host (root, finished, nothing malformed or truncated, both
+    # scanners matched) sets the count the next one is compared with, even when it shrank (so the
+    # next scan confirms a real change); anything less keeps the last one
+    judged = complete and not failed and not found.problems
+    result.baseline = found.components if judged else (previous or 0)
     kinds = ", ".join(f"{k} {n}" for k, n in found.kinds.items()) or "none"
     inside = f"; {found.os_owned} inside OS package files, left to the OS package scan" if found.os_owned else ""
     result.notes += [*problems, *failed, f"applications: {found.components} components ({kinds}){inside}"]

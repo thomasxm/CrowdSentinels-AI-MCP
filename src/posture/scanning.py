@@ -195,7 +195,7 @@ def _store_inventory(
     name = host.fqdn or host.name
     record = sboms.HostInventory(
         host.host_id, name, job.observed_at, job.run_id, found.os or "", found.packages, complete, exact=exact,
-        applications=apps.components, applications_complete=apps.complete,
+        applications=apps.components, applications_complete=apps.complete, applications_baseline=apps.baseline,
     )  # fmt: skip
     try:
         sboms.save(job.ctx.home, record, stored)
@@ -241,6 +241,29 @@ def _analyse(
             shutil.rmtree(inventory.folder, ignore_errors=True)
 
 
+APP_HOSTS_PER_BATCH = 8  # with the per-host caps (app_inventory), far below a batch's size and count limits
+
+
+def _parts(analysis: _Analysis, tool: str) -> list[tuple[str | None, list[Any], list[dict[str, Any]]]]:
+    """A scanner's batches: (part, coverage, observations). The OS findings are one batch, as
+    before; application findings go in batches of their own, a few hosts each, so no host's
+    inventory can get the OS findings, or more than a handful of hosts' findings, refused."""
+    covered, observed = analysis.covered[tool], analysis.observations[tool]
+    os_cover = [c for c in covered if len(c) == 3]
+    app_cover = [c for c in covered if len(c) == 4]
+    parts: list[tuple[str | None, list[Any], list[dict[str, Any]]]] = []
+    if os_cover:
+        parts.append((None, os_cover, [o for o in observed if o.get("layer") != applications.LAYER]))
+    by_host: dict[str, list[dict[str, Any]]] = {}
+    for observation in observed:
+        if observation.get("layer") == applications.LAYER:
+            by_host.setdefault(observation["host_id"], []).append(observation)
+    for n in range(0, len(app_cover), APP_HOSTS_PER_BATCH):
+        chunk = app_cover[n : n + APP_HOSTS_PER_BATCH]
+        parts.append((f"apps{n // APP_HOSTS_PER_BATCH + 1}", chunk, [o for c in chunk for o in by_host.get(c[0], [])]))
+    return parts
+
+
 def _ingest(
     ctx: ServiceContext,
     run_id: str,
@@ -250,20 +273,30 @@ def _ingest(
     label: str = "posture scan",
 ) -> dict:
     lock, ingested = active_lock(ctx), {}
+    observed_at = analysis.observed_at or ctx.now()
     for tool in scanners:
-        if not analysis.covered[tool]:
-            continue
-        observed_at = analysis.observed_at or ctx.now()
-        content = os_packages.batch(
-            run_id, tool, lock.tools[tool].version, observed_at, analysis.covered[tool], analysis.observations[tool]
-        )
-        try:
-            row = ingest_batch(ctx, content, f"{label} {run_id} ({tool})", actor, sync=False)
-        except PostureError as exc:  # the other scanner's batch still counts
-            ingested[tool] = {"status": "failed", "counts": {}, "warning": str(exc)}
-            continue
-        ingested[tool] = {"status": row["status"], "counts": row["counts"], "warning": row["warning"]}
+        for part, covered, observed in _parts(analysis, tool):
+            key = tool if part is None else f"{tool} applications"
+            content = os_packages.batch(run_id, tool, lock.tools[tool].version, observed_at, covered, observed, part)
+            source = f"{label} {run_id} ({tool})" if part is None else f"{label} {run_id} ({tool} {part})"
+            try:
+                row = ingest_batch(ctx, content, source, actor, sync=False)
+                result = {"status": row["status"], "counts": row["counts"], "warning": row["warning"]}
+            except PostureError as exc:  # the other batches still count
+                result = {"status": "failed", "counts": {}, "warning": str(exc)}
+            ingested[key] = _combined(ingested.get(key), result)
     return ingested
+
+
+def _combined(before: dict[str, Any] | None, row: dict[str, Any]) -> dict[str, Any]:
+    """One summary for a scanner's application batches."""
+    if before is None:
+        return row
+    counts = {k: before["counts"].get(k, 0) + row["counts"].get(k, 0) for k in {*before["counts"], *row["counts"]}}
+    failed = [r["status"] == "failed" for r in (before, row)]
+    status = "failed" if all(failed) else ("partial" if any(failed) else before["status"])
+    warning = "; ".join(w for w in (before["warning"], row["warning"]) if w) or None
+    return {"status": status, "counts": counts, "warning": warning}
 
 
 def _covered_hosts(analysis: _Analysis) -> tuple[str, ...]:

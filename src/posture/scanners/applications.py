@@ -43,7 +43,7 @@ OWNED_TEMPLATE = (
 )
 MAX_INVENTORY_BYTES = 64 * 1024 * 1024  # parsing takes about 16 times this in memory
 MAX_COMPONENTS = 250_000
-MAX_PATHS_PER_COMPONENT = 64
+MAX_PATHS_PER_COMPONENT = 4096  # copies of one component version; MAX_LOCATIONS bounds the host
 MAX_LOCATIONS = 100_000  # paths kept per host, all components together
 MAX_PATH = 1024
 # an OS package recorded in one of these (the system's own package database: only root writes
@@ -53,6 +53,10 @@ DPKG_STATUS_D = "/var/lib/dpkg/status.d/"  # one file per package (distroless im
 # what is passed on to Trivy and Grype: plain strings, nothing else a host sent
 _FIELDS = ("type", "bom-ref", "group", "name", "version", "purl", "cpe")
 _LOCATION = re.compile(r"syft:location:\d+:path")
+# another posture run's Syft on the same host (a concurrent scan as another identity): its own
+# modules are not the host's software; recognised by the folder posture makes and Syft's module
+_POSTURE_SYFT = re.compile(r"/[^\x00]{0,256}/posture-inventory\.[A-Za-z0-9_]{1,64}/syft")
+SYFT_MODULE = "github.com/anchore/syft"
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 _PACKAGE_ID = re.compile(r"[?&]package-id=([0-9a-f]{1,64})(?:&|$)")
 _BARE_ID = re.compile(r"([0-9a-f]{1,64})")
@@ -64,7 +68,7 @@ _EXIT = {
     124: "Syft ran out of time: partial at most",
     126: "Syft could not run (the temporary directory may be on a file system that does not allow programs)",
     127: "Syft could not run (not found)",
-    137: "Syft ran out of time: partial at most",
+    137: "Syft was stopped (out of time or memory): partial at most",
 }
 
 
@@ -163,6 +167,17 @@ def _os_package(component: dict[str, Any]) -> bool:
     )
 
 
+def _posture_syft(components: list[dict[str, Any]]) -> set[str]:
+    """Paths of posture's own Syft binaries (another run's, on the same host)."""
+    return {
+        path
+        for c in components
+        if any(p["name"] == "syft:metadata:mainModule" and p["value"] == SYFT_MODULE for p in c["properties"])
+        for path in _paths(c)
+        if _POSTURE_SYFT.fullmatch(path)
+    }
+
+
 def _os_owned(components: list[dict[str, Any]], pairs: frozenset[tuple[str, str]]) -> set[str]:
     """Ids of the components inside a file an OS package installed."""
     owners = {pid for c in components if (pid := _package_id(c)) and _os_package(c)}
@@ -190,7 +205,7 @@ def read(content: bytes, ownership: frozenset[tuple[str, str]] = frozenset()) ->
     component list; components the host sent malformed are left out and counted."""
     document, raw = _document(content)
     components = [c for c in map(_clean, raw) if c is not None]
-    malformed, inside = len(raw) - len(components), _os_owned(components, ownership)
+    malformed, inside, ours = len(raw) - len(components), _os_owned(components, ownership), _posture_syft(components)
     kept, kinds, locations, truncated, total = [], Counter(), {}, 0, 0
     for component in components:
         key = purl_key(component.get("purl"))
@@ -198,6 +213,8 @@ def read(content: bytes, ownership: frozenset[tuple[str, str]] = frozenset()) ->
             kept.append(component)
             continue
         if key is None or key[0] in OS_PACKAGE_TYPES or _package_id(component) in inside:
+            continue
+        if (paths := _paths(component)) and all(p in ours for p in paths):
             continue
         kept.append(component)
         kinds[key[0]] += 1
@@ -209,7 +226,8 @@ def read(content: bytes, ownership: frozenset[tuple[str, str]] = frozenset()) ->
     problems = ([f"inventory: {malformed} malformed components left out"] if malformed else []) + (
         [f"inventory: {truncated} components have more locations than posture keeps"] if truncated else []
     )
-    header = {k: v for k, v in document.items() if k in ("bomFormat", "specVersion", "serialNumber", "version")}
+    header = {k: v for k, v in document.items() if k in ("bomFormat", "specVersion", "serialNumber", "version")
+              and isinstance(v, str | int) and not isinstance(v, bool) and len(str(v)) <= 256}  # fmt: skip
     return AppInventory(
         json.dumps({**header, "components": kept}, sort_keys=True).encode(),
         sum(kinds.values()),

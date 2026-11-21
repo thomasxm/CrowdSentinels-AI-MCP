@@ -55,6 +55,9 @@ class HostInventory:
     exact: dict[str, bool] = field(default_factory=dict)  # scanner -> its SBOM re-matches the scan exactly
     applications: int = 0  # components of the full inventory beyond OS packages (applications.cdx.json)
     applications_complete: bool = False  # that inventory was taken as root and finished: it may retire
+    # component count of the last inventory that could judge the host (complete, or held back only
+    # because it shrank): the next one is compared with it, whatever scans failed in between
+    applications_baseline: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -69,6 +72,7 @@ class HostInventory:
             "exact": dict(sorted(self.exact.items())),
             "applications": self.applications,
             "applications_complete": self.applications_complete,
+            "applications_baseline": self.applications_baseline,
         }
 
     def retires(self, scanner: str) -> bool:
@@ -169,6 +173,7 @@ def _record(path: Path) -> HostInventory:
             exact={str(k): v is True for k, v in dict(data.get("exact") or {}).items()},
             applications=int(data.get("applications") or 0),
             applications_complete=data.get("applications_complete") is True,
+            applications_baseline=max(0, int(data.get("applications_baseline") or 0)),
         )
     except (SbomError, ValueError, KeyError, TypeError) as exc:
         raise SbomError(f"{path}: unreadable inventory record ({type(exc).__name__})") from exc
