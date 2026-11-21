@@ -134,19 +134,17 @@ class TestAdminRoutes:
 
 
 def test_posture_s_own_rules_are_named_as_such_and_nothing_else_is_excused():
-    own = {
-        "/etc/sudoers.d/posture-patch-file": ("patcher", "patch"),
-        "/etc/sudoers.d/posture-scan-file": ("scanner", "scan"),
-    }
-    lines_patch = ["patcher ALL=(ALL) NOPASSWD: ALL", f"{_name('u')} ALL=(ALL) NOPASSWD: ALL"]
-    lines_scan = ["scanner ALL=(root) NOPASSWD: /usr/bin/oscap xccdf eval --progress --profile p /x.xml",
-                  f"scanner ALL=(root) NOPASSWD: /bin/{_name()}"]  # fmt: skip
-    listed = [("/etc/sudoers.d/posture-patch-file", "0", "440", lines_patch),
-              ("/etc/sudoers.d/posture-scan-file", "0", "440", lines_scan)]  # fmt: skip
-    found = _by(privilege.findings("h", listed, "", "", own))["triage.sudo_root_rule"]
-    own_rules = [f for f in found if f["title"].startswith("posture's own")]
-    assert len(own_rules) == 2 and all(f["rule"]["severity"] == "info" for f in own_rules)
-    assert sorted(f["rule"]["severity"] for f in found if f not in own_rules) == ["high", "high"]
+    own = {"patch": "patcher", "scan": "scanner"}
+    exact = ("/usr/bin/oscap xccdf eval --progress --profile xccdf_org.ssgproject.content_profile_cis_level2_server "
+             "/usr/share/xml/scap/ssg/content/ssg-ubuntu2404-ds.xml")  # fmt: skip
+    lines = ["patcher ALL=(root) NOPASSWD: ALL", f"scanner ALL=(root) NOPASSWD: {exact}",
+             "scanner ALL=(root) NOPASSWD: /usr/bin/oscap xccdf eval *",
+             "scanner ALL=(root) NOPASSWD: /usr/bin/oscap xccdf eval --remediate --profile x /tmp/e.xml",
+             f"{_name('u')} ALL=(ALL) NOPASSWD: ALL"]  # fmt: skip
+    found = _by(privilege.findings("h", _sudo(*lines), "", "", own))["triage.sudo_root_rule"]
+    named = sorted(f["title"].split(":")[0] for f in found if f["title"].startswith("posture's own"))
+    assert named == ["posture's own patch account", "posture's own scan account"]
+    assert sorted(f["rule"]["severity"] for f in found if not f["title"].startswith("posture's own")) == ["high"] * 3
 
 
 def test_alias_loops_and_huge_lists_are_bounded():
@@ -154,3 +152,84 @@ def test_alias_loops_and_huge_lists_are_bounded():
              "Cmnd_Alias BIG = " + ", ".join(f"/bin/x{i}" for i in range(10_000)), "u ALL=(ALL) NOPASSWD: BIG"]  # fmt: skip
     found = privilege.findings("h", _sudo(*lines), "", "")
     assert len(found) < 50 and len(max((f["title"] for f in found), key=len)) <= 300
+
+
+def _policy(tmp_path, text: str) -> str:
+    """sudo's own reading of `text` (the controller's cvtsudoers), as the collector gets it from a host."""
+    import shutil
+    import subprocess
+
+    if not shutil.which("cvtsudoers"):
+        pytest.skip("needs sudo's cvtsudoers")
+    path = tmp_path / "sudoers"
+    path.write_text(text)
+    out = subprocess.run(["cvtsudoers", "-f", "json", "-e", str(path)], capture_output=True, text=True, timeout=30)
+    assert out.returncode == 0, out.stderr
+    return out.stdout
+
+
+class TestSudosOwnReading:
+    """The corners a second reader of sudo's grammar got wrong: judged from sudo's own reading."""
+
+    @pytest.mark.parametrize(
+        ("text", "who"),
+        [("# a note \\\n{u} ALL=(ALL) NOPASSWD: ALL\n", "{u}"),
+         ("#{n} ALL=(ALL) NOPASSWD: ALL\n", "#{n}"),
+         ("{u} h1 = ({o}) /bin/ls : h2,h3 = (root) NOPASSWD: ALL\n", "{u}"),
+         ("{u} ALL=(!root, ALL) NOPASSWD: /bin/{p}\n", "{u}"),
+         ("{u} ALL=(Root) NOPASSWD: /bin/{p}\n", "{u}"),
+         ("{u} ALL = /bin/echo (, NOPASSWD: ALL\n", "{u}"),
+         ('{u} ALL=(ALL) CWD="/a b" NOPASSWD: ALL\n', "{u}"),
+         ("{pad}{u} ALL=(ALL) NOPASSWD: ALL\n", "{u}")],
+    )  # fmt: skip
+    def test_a_rule_sudo_grants_without_a_password_is_high(self, tmp_path, text, who):
+        names = {"u": _name("u"), "o": _name("o"), "p": _name(), "n": str(2000 + secrets.randbelow(5000))}
+        names["pad"] = ",".join(_name("x") for _ in range(300)) + ","
+        policy = _policy(tmp_path, text.format(**names))
+        found = _by(privilege.findings("h", _sudo(), "", "", None, policy))["triage.sudo_root_rule"]
+        assert "high" in [f["rule"]["severity"] for f in found if f["package"]["name"] == who.format(**names)]
+        assert privilege.partial(_sudo(), policy, "", "") is None, "sudo's own reading is complete"
+
+    def test_the_root_group_is_an_admin_group_when_a_rule_names_it(self, tmp_path):
+        member = _name("m")
+        policy = _policy(tmp_path, "%root ALL=(ALL) NOPASSWD: ALL\n")
+        found = _by(privilege.findings("h", _sudo(), f"{member}:x:2001:2001::/h:/bin/bash\n", f"root:x:0:{member}\n",
+                                       None, policy))  # fmt: skip
+        assert [f["rule"]["severity"] for f in found["triage.sudo_root_rule"]] == ["high"]
+        assert [f["package"]["name"] for f in found["triage.admin_account"]] == [member]
+
+    def test_quoted_group_names_are_admin_groups_too(self, tmp_path):
+        member, group = _name("m"), f"{_name('g')} admins"
+        policy = _policy(tmp_path, f'"%{group}" ALL=(ALL) ALL\n')
+        found = _by(privilege.findings("h", _sudo(), f"{member}:x:2001:2001::/h:/bin/bash\n", f"{group}:x:4000:{member}\n",
+                                       None, policy))  # fmt: skip
+        assert [f["package"]["name"] for f in found["triage.admin_account"]] == [member]
+
+
+def test_without_sudos_own_reading_nothing_is_retired():
+    line = f"{_name('u')} ALL=(ALL) NOPASSWD: ALL"
+    assert privilege.partial(_sudo(line), None, "", "") and privilege.partial(_sudo(line), "not json", "", "")
+    assert "high" in _severities(privilege.findings("h", _sudo(line), "", "")), "still reported, as far as it can tell"
+
+
+def test_an_include_that_climbs_out_of_sudos_folder_is_flagged():
+    found = privilege.findings("h", _sudo("@include /etc/sudoers.d/../../tmp/x", path="/etc/sudoers"), "", "")
+    assert [f["rule"]["id"] for f in found] == ["triage.sudo_include"]
+
+
+def test_a_change_beyond_the_first_characters_of_a_long_rule_shows_as_new():
+    user, programs = _name("u"), [f"/opt/{_name()}/{_name()}" for _ in range(30)]
+    first = privilege.findings("h", _sudo(f"{user} ALL=(root) NOPASSWD: {', '.join(programs)}"), "", "")
+    second = privilege.findings("h", _sudo(f"{user} ALL=(root) NOPASSWD: {', '.join(programs + ['/bin/sh'])}"), "", "")
+    assert first[0]["package"]["version"] != second[0]["package"]["version"]
+
+
+def test_nested_aliases_cannot_make_the_reading_run_away():
+    import time
+
+    lines = [f"Cmnd_Alias A0 = {', '.join(f'/bin/x{i}' for i in range(16))}"]
+    lines += [f"Cmnd_Alias A{d} = {', '.join([f'A{d - 1}'] * 16)}" for d in range(1, 8)]
+    lines.append("u ALL=(ALL) NOPASSWD: A7")
+    start = time.monotonic()
+    privilege.findings("h", _sudo(*lines), "", "")
+    assert time.monotonic() - start < 2.0

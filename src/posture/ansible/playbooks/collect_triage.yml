@@ -51,6 +51,16 @@
       changed_when: false
       failed_when: false
 
+    # sudo's own reading of its policy (includes followed, aliases expanded, its grammar exactly):
+    # what posture judges (scanners/privilege.py); the files above are read for includes and as a
+    # partial fallback on hosts without cvtsudoers
+    - name: "collect: sudo_policy"
+      ansible.builtin.command:
+        argv: [cvtsudoers, -f, json, -e, /etc/sudoers]
+      environment: {PATH: /usr/bin:/bin:/usr/sbin:/sbin, LC_ALL: C}
+      changed_when: false
+      failed_when: false
+
     - name: "collect: cron"
       ansible.builtin.command:
         argv: "{{ ['find', '-L', '/etc/crontab', '/etc/anacrontab', '/etc/cron.d', '/etc/cron.hourly', '/etc/cron.daily',

@@ -48,7 +48,7 @@ FAMILIES: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     "accounts": (("passwd", "group"), (triage.INTEGRITY, triage.TRIAGE)),
     "keys": (("keys",), (triage.INTEGRITY, triage.TRIAGE)),
     # every route to root (scanners/privilege.py): the rules, and the admin groups they name
-    "sudo": (("sudo", "passwd", "group"), (triage.INTEGRITY, triage.TRIAGE)),
+    "sudo": (("sudo", "sudo_policy", "passwd", "group"), (triage.INTEGRITY, triage.TRIAGE)),
     "cron": (("cron",), (triage.INTEGRITY,)),
     "caps": (("caps",), (triage.INTEGRITY,)),
     "sockets": (("sockets",), (triage.TRIAGE,)),
@@ -123,11 +123,15 @@ def _gap(
     if family == "sshd":
         gaps = triage.sshd_gaps(listed.get("sshd", []), sshd)
         return f"sshd: {gaps[0]}" if gaps else None
+    if family == "sudo":
+        text = {name: str((outputs.get(name) or {}).get("stdout") or "") for name in ("sudo_policy", "passwd", "group")}
+        why = privilege.partial(listed.get("sudo", []), text["sudo_policy"], text["passwd"], text["group"])
+        return f"sudo: {why}" if why else None
     return None
 
 
 def _judge(
-    host: Host, outputs: dict[str, Any], marker: str, own: dict[str, tuple[str, str]] | None = None
+    host: Host, outputs: dict[str, Any], marker: str, own: dict[str, str] | None = None
 ) -> tuple[dict[str, Any], dict[str, tuple[list, str | None]]]:
     """(row, {family: (findings, gap or None)})."""
     text = {name: str((outputs.get(name) or {}).get("stdout") or "") for name in outputs}
@@ -139,7 +143,7 @@ def _judge(
     sshd_partial = _gap("sshd", outputs, listed, marker, sshd) is not None  # no defaults on a partial read
     found = {"accounts": triage.accounts(hid, text["passwd"], text.get("group", "")),
              "keys": triage.keys(hid, listed["keys"], text["passwd"]),
-             "sudo": privilege.findings(hid, listed["sudo"], text["passwd"], text.get("group", ""), own),
+             "sudo": privilege.findings(hid, listed["sudo"], text["passwd"], text.get("group", ""), own, text.get("sudo_policy", "")),
              "cron": triage.cron(hid, listed["cron"]), "caps": triage.capabilities(hid, text.get("caps", "")),
              "sockets": triage.listening(hid, listed["sockets"]), "sshd": triage.sshd(hid, listed["sshd"], partial=sshd_partial, config=sshd)}  # fmt: skip
     families = {}
@@ -336,17 +340,13 @@ def _ingest(ctx: ServiceContext, run_id: str, family: str, findings: list, cover
         return {"status": "failed", "counts": {}, "warning": str(exc)}
 
 
-def _own_sudo_files(ctx: ServiceContext) -> dict[str, tuple[str, str]]:
-    """The sudo files posture's onboarding writes, with the account each is for: their rules are
-    named as posture's own (scanners/privilege.py), never judged as an attacker's."""
-    from src.posture import onboarding
+def _own_sudo_files(ctx: ServiceContext) -> dict[str, str]:
+    """Posture's own scan and patch accounts: rules for them that are exactly what onboarding
+    writes are named as posture's own (scanners/privilege.py); anything else is judged as any rule."""
     from src.posture.config.loader import load_posture_config
 
     settings = load_posture_config(ctx.home).config.onboarding
-    return {
-        onboarding.SCAN_SUDOERS: (settings.scan_user, "scan"),
-        onboarding.PATCH_SUDOERS: (settings.patch_user, "patch"),
-    }
+    return {"scan": settings.scan_user, "patch": settings.patch_user}
 
 
 def scan_triage(

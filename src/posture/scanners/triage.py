@@ -9,14 +9,15 @@ Findings (ruleset `posture`, scanners `posture-triage-<family>`):
 - integrity layer, IR leads (an attacker's first changes):
   - `triage.uid0_account`: an account other than root with user id 0;
   - `triage.root_ssh_key`: a key that may log in to an account with user id 0 (one per key);
-  - `triage.sudo_nopasswd_all`: a sudo rule giving everything without a password to anyone but
-    root (tags, aliases and trailing comments resolved); `triage.sudo_no_authenticate`
-    (`Defaults !authenticate`); `triage.sudo_include` (an include outside /etc/sudoers.d);
+  - every route to root (the sudo family, scanners/privilege.py): every sudo rule that lets an
+    account other than root act as root, judged from sudo's own reading of its policy by what it
+    allows; admins through their primary group; service accounts with root;
   - `triage.cron_fetch_and_run` / `triage.cron_temp_path`: a cron line that downloads and runs
     code, or runs a program or script from /tmp, /var/tmp or /dev/shm;
   - `triage.risky_capability`: a file capability that grants root powers;
 - triage layer, what is there now (a new one shows as new): every other authorized SSH key,
-  members of root-equivalent groups (sudo, wheel, admin; docker, lxd, disk), listening sockets;
+  the admins (members of the groups the sudo rules name; docker, lxd, disk), the password-protected
+  sudo rules, listening sockets;
 - hardening layer: sshd allowing root login, password logins or empty passwords (also when only
   a Match block allows it).
 """
@@ -200,20 +201,26 @@ _COMMENT = re.compile(r"\s+#(?!\d).*$")  # `#123` is a user id in sudoers, not a
 
 
 def _sudo_lines(lines: list[str]) -> list[str]:
-    """Logical sudoers lines: continuations joined, trailing comments cut (includes kept)."""
+    """Logical sudoers lines: continuations joined, comments dropped (includes kept). As in sudo, a
+    comment ends at its line's end even when it ends in a backslash, and `#123` at the start of a
+    line is a user id (a rule), not a comment."""
     joined, current = [], ""
     for line in lines:
         stripped = line.strip()
+        if not current and stripped.startswith("#") and not re.match(r"^#(?:\d|include)", stripped):
+            continue  # a comment: it never continues onto the next line
         if stripped.endswith("\\"):
             current += stripped[:-1] + " "
             continue
         joined.append(current + stripped)
         current = ""
+    if current:
+        joined.append(current)
     kept = []
     for line in joined:
         if re.match(r"^[#@]include(?:dir)?\s", line):
             kept.append(line)
-        elif line and not line.startswith("#"):
+        elif line and (not line.startswith("#") or re.match(r"^#\d", line)):
             kept.append(_COMMENT.sub("", line))
     return kept
 

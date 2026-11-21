@@ -1,7 +1,9 @@
 """Who can become root on a Linux host: every sudo rule and every admin route, judged by effect.
 
-Input: the sudo files collect_triage.yml frames (every file sudo reads by default: /etc/sudoers and
-/etc/sudoers.d), and the account and group lists (getent). Every byte is the host's: data only.
+Input: sudo's own reading of its policy (`cvtsudoers -f json -e`: includes followed, aliases
+expanded, exactly as sudo parses it), the sudo files collect_triage.yml frames, and the account
+and group lists (getent). Every byte is the host's: data only. Where the host has no cvtsudoers,
+posture's own simpler reader of the files is used, and the result is partial (it retires nothing).
 
 No list of "dangerous commands": a program that can open a shell is as good as root, and almost
 any program can. So every rule that lets an account other than root run something as root is
@@ -27,6 +29,9 @@ such (info), never mistaken for an attacker's or hidden.
 
 from __future__ import annotations
 
+import hashlib
+import json
+import posixpath
 import re
 from dataclasses import dataclass
 from typing import Any
@@ -67,6 +72,19 @@ class Sudoers:
     includes: list[tuple[str, str]]  # (file, target) outside sudo's own folder
     no_authenticate: list[tuple[str, str]]  # (file, the Defaults line)
     read: bool  # some sudo file was read at all
+    partial: str | None = None  # why this reading cannot retire findings
+
+
+# posture's own rules, exactly as onboarding writes them (src/posture/onboarding.py)
+OWN_SCAN_COMMAND = re.compile(
+    r"/usr/bin/oscap xccdf eval --progress --profile xccdf_org\.ssgproject\.content_profile_[a-z0-9_]{1,50} "
+    r"/usr/share/xml/scap/ssg/content/ssg-[a-z0-9.-]{1,40}-ds\.xml"
+)
+MAX_EXPANDED = 20_000  # alias items expanded per file set: beyond it the reading is partial
+MAX_LINE = 16_384
+MAX_PRINCIPALS = 4096  # accounts one rule names: beyond it the reading is partial, never silently cut
+_PRINCIPALS = (("username", ""), ("usergroup", "%"), ("userid", "#"), ("usergroupid", "%#"), ("netgroup", "+"),
+               ("nonunixgroup", "%:"), ("nonunixgroupid", "%:#"))  # fmt: skip
 
 
 def _items(text: str) -> list[str]:
@@ -111,14 +129,21 @@ def _aliases(lines: list[str]) -> dict[str, dict[str, list[str]]]:
     return found
 
 
-def _expand(items: list[str], table: dict[str, list[str]], depth: int = 0) -> list[str]:
-    """Positive items with aliases replaced (negated ones dropped: they only narrow a list)."""
+def _expand(
+    items: list[str], table: dict[str, list[str]], depth: int = 0, budget: list[int] | None = None
+) -> list[str]:
+    """Positive items with aliases replaced (negated ones dropped: they only narrow a list), within
+    a shared budget of expanded items (nested aliases grow exponentially)."""
+    budget = budget if budget is not None else [MAX_EXPANDED]
     out: list[str] = []
     for item in items:
+        if budget[0] <= 0:
+            break
+        budget[0] -= 1
         if item.startswith("!"):
             continue
         if item in table and depth < MAX_ALIAS_DEPTH:
-            out += _expand(table[item], table, depth + 1)
+            out += _expand(table[item], table, depth + 1, budget)
         else:
             out.append(item)
     return out[:MAX_ITEMS_PER_LIST]
@@ -158,26 +183,42 @@ def _commands(text: str, aliases: dict[str, dict[str, list[str]]]) -> list[tuple
     return out
 
 
+def _outside_sudo(target: str) -> bool:
+    """An include outside sudo's own folder (after `..` is resolved, as the kernel would)."""
+    resolved = posixpath.normpath("/" + target.lstrip("/")) if target.startswith("/") else target
+    return not (resolved in ("/etc/sudoers", "/etc/sudoers.d") or resolved.startswith("/etc/sudoers.d/"))
+
+
+def file_checks(listed: list[tuple[str, str, str, list[str] | None]]) -> tuple[list, list]:
+    """(includes outside sudo's folder, `Defaults !authenticate` lines), from the files themselves."""
+    includes, no_auth = [], []
+    for path, _u, _m, lines in listed:
+        for line in _sudo_lines(lines or []):
+            if include := _INCLUDE.match(line):
+                if _outside_sudo(include[1]):
+                    includes.append((path, include[1]))
+            elif _DEFAULTS.match(line) and re.search(r"(?:^|[\s,])!\s*authenticate\b", line[8:]):
+                no_auth.append((path, line))
+    return includes, no_auth
+
+
 def parse(listed: list[tuple[str, str, str, list[str] | None]]) -> Sudoers:
-    every = [(path, line) for path, _u, _m, lines in listed for line in _sudo_lines(lines or [])]
+    """Posture's own simpler reading of the sudo files, for hosts without sudo's own reader: never
+    complete (sudo's grammar has more corners than a second reader can match)."""
+    every = [
+        (path, line) for path, _u, _m, lines in listed for line in _sudo_lines(lines or []) if len(line) <= MAX_LINE
+    ]
     aliases = _aliases([line for _, line in every])
-    found = Sudoers([], [], [], any(lines is not None for *_, lines in listed))
+    found = Sudoers([], *file_checks(listed), any(lines is not None for *_, lines in listed),
+                    partial="sudo's own reader (cvtsudoers) gave nothing: read by posture's simpler reader")  # fmt: skip
+    budget = [MAX_EXPANDED]
     for path, line in every:
-        if include := _INCLUDE.match(line):
-            target = include[1]
-            if not (target in ("/etc/sudoers", "/etc/sudoers.d") or target.startswith("/etc/sudoers.d/")):
-                found.includes.append((path, target))
-            continue
-        if _DEFAULTS.match(line):
-            if re.search(r"(?:^|[\s,])!\s*authenticate\b", line[8:]):
-                found.no_authenticate.append((path, line))
-            continue
-        if _ALIAS_LINE.match(line):
+        if _INCLUDE.match(line) or _DEFAULTS.match(line) or _ALIAS_LINE.match(line):
             continue
         spec = _SPEC.match(re.sub(r"(?<!\\),\s+", ",", line))
         if not spec:
             continue
-        principals = tuple(_expand(_items(spec["users"]), aliases["User"]))
+        principals = tuple(_expand(_items(spec["users"]), aliases["User"], budget=budget))
         for group in _GROUPS.split(spec["rest"]):
             commands = _commands(group.partition("=")[2], aliases)
             for nopasswd in (True, False):
@@ -185,6 +226,109 @@ def parse(listed: list[tuple[str, str, str, list[str] | None]]) -> Sudoers:
                 if names and principals:
                     found.rules.append(Rule(path, principals, names, nopasswd))
     return found
+
+
+def _principal(item: Any) -> str | None:
+    """One positive entry of a cvtsudoers user list, as sudoers writes it (negated ones narrow)."""
+    if not isinstance(item, dict) or item.get("negated"):
+        return None
+    for key, prefix in _PRINCIPALS:
+        if key in item:
+            value = _text(item[key], 128)
+            return "ALL" if key == "username" and value == "ALL" else prefix + value
+    return None
+
+
+def _policy_runs_as_root(spec: dict[str, Any], root_groups: set[str], root_gids: set[str]) -> bool:
+    """sudo's own matching of a run-as list against root: no list means root (its default), only a
+    group list means the account itself; otherwise the last entry that names root decides."""
+    users, groups = spec.get("runasusers"), spec.get("runasgroups")
+    if not isinstance(users, list) or not users:
+        return not groups
+    allowed = False
+    for item in users[: MAX_ITEMS_PER_LIST * 4]:
+        if not isinstance(item, dict):
+            continue
+        names_root = (
+            ("username" in item and (str(item["username"]) == "ALL" or str(item["username"]).lower() == "root"))
+            or ("userid" in item and str(item["userid"]) == "0")
+            or ("usergroup" in item and (str(item["usergroup"]) == "ALL" or str(item["usergroup"]) in root_groups))
+            or ("usergroupid" in item and str(item["usergroupid"]) in root_gids)
+        )
+        if names_root:
+            allowed = not item.get("negated", False)
+    return allowed
+
+
+def _command(item: Any) -> str:
+    if not isinstance(item, dict) or item.get("negated"):
+        return ""
+    command = _text(item.get("command"), 1024)
+    return f"{command} {_text(item['args'], 1024)}" if item.get("args") else command
+
+
+def from_policy(text: str, root_groups: set[str], root_gids: set[str]) -> Sudoers | None:
+    """sudo's own reading of its policy (`cvtsudoers -f json -e`), or None when it is not usable."""
+    try:
+        data = json.loads(text) if text.strip() else None
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("User_Specs", []), list):
+        return None
+    found = Sudoers([], [], [], True)
+    defaults = [e for e in data.get("Defaults") or [] if isinstance(e, dict)]
+
+    def off(options: Any) -> bool:
+        return isinstance(options, list) and any(
+            isinstance(o, dict) and o.get("authenticate") is False for o in options
+        )
+
+    everyone = any(off(e.get("Options")) and not e.get("Binding") for e in defaults)
+    for entry in defaults:
+        if off(entry.get("Options")):
+            bound = [b for b in (_principal(x) for x in entry.get("Binding") or []) if b]
+            found.no_authenticate.append(
+                ("sudo policy", f"Defaults{':' + ','.join(bound) if bound else ''} !authenticate")
+            )
+    specs = data.get("User_Specs") or []
+    if len(specs) > MAX_EXPANDED:
+        found.partial = "the sudo policy has more rules than posture reads"
+    for spec in specs[:MAX_EXPANDED]:
+        if not isinstance(spec, dict):
+            continue
+        listed_users = spec.get("User_List") or []
+        if len(listed_users) > MAX_PRINCIPALS:
+            found.partial = "a sudo rule names more accounts than posture reads"
+        principals = tuple(dict.fromkeys(p for p in map(_principal, listed_users[:MAX_PRINCIPALS]) if p))
+        for cmnd in (spec.get("Cmnd_Specs") or [])[:MAX_ITEMS_PER_LIST]:
+            if not isinstance(cmnd, dict) or not _policy_runs_as_root(cmnd, root_groups, root_gids):
+                continue
+            commands = tuple(c for c in map(_command, cmnd.get("Commands") or []) if c)
+            if len(commands) > MAX_ITEMS_PER_LIST * 4:
+                found.partial = "a sudo rule lists more commands than posture reads"
+            if commands and principals:
+                found.rules.append(Rule("sudo policy", principals, commands[: MAX_ITEMS_PER_LIST * 4],
+                                        everyone or off(cmnd.get("Options"))))  # fmt: skip
+    return found
+
+
+def _root_groups(accounts: dict, groups: dict) -> tuple[set[str], set[str]]:
+    """(names, ids) of the groups root belongs to: run-as `%group` naming one of them reaches root."""
+    gid = (accounts.get("root") or ("0", "0", ""))[1]
+    names = {name for name, (g, members) in groups.items() if g == gid or g == "0" or "root" in members}
+    return names | {"root"}, {g for name, (g, _m) in groups.items() if name in names} | {"0", gid}
+
+
+def reading(listed: list, policy: str | None, passwd: str, group: str) -> Sudoers:
+    """sudo's own reading when the host gave one, else posture's simpler one (partial)."""
+    accounts, groups = _accounts(passwd), _groups(group)
+    sudoers = from_policy(policy or "", *_root_groups(accounts, groups))
+    if sudoers is None:
+        return parse(listed)
+    includes, no_auth = file_checks(listed)
+    sudoers.includes = includes
+    sudoers.no_authenticate = sudoers.no_authenticate or no_auth
+    return sudoers
 
 
 def _accounts(passwd: str) -> dict[str, tuple[str, str, str]]:
@@ -223,30 +367,38 @@ def _who(principal: str) -> str:
     return f"account {principal}"
 
 
-def _own(rule: Rule, principal: str, own: dict[str, tuple[str, str]]) -> str | None:
-    """Which of posture's own accounts this rule is for, when it is posture's own (its file, its
-    account, its command)."""
-    user, kind = own.get(rule.path, ("", ""))
-    if principal != user:
+def _own(rule: Rule, principal: str, own: dict[str, str]) -> str | None:
+    """Which of posture's own accounts this rule is for, when it is exactly what onboarding writes:
+    the patch account may run everything as root without a password; the scan account only
+    OpenSCAP's evaluation of the benchmark content, as one exact command."""
+    if not rule.nopasswd:
         return None
-    if kind == "patch":
-        return kind
-    if kind == "scan" and all(c.startswith("/usr/bin/oscap xccdf eval ") for c in rule.commands):
-        return kind
+    if principal == own.get("patch") and rule.commands == ("ALL",):
+        return "patch"
+    if principal == own.get("scan") and all(OWN_SCAN_COMMAND.fullmatch(c) for c in rule.commands):
+        return "scan"
     return None
 
 
 def _rule_finding(host_id: str, rule: Rule, principal: str, accounts: dict, own: dict) -> dict[str, Any] | None:
-    if principal in ("root", "#0", "%root"):
+    if principal in ("root", "#0"):
         return None
-    what = "everything" if "ALL" in rule.commands else ", ".join(rule.commands)
+    full = ", ".join(rule.commands)
+    what = "everything" if "ALL" in rule.commands else full
     where, how = _text(rule.path, 80), "without a password" if rule.nopasswd else "with a password"
     title = f"{_who(principal)} may run {what} as root {how} ({where})"
-    name, version = _text(principal, 64), _text(f"{rule.path}: {what}", 256)
+    digest = hashlib.sha256(f"{rule.path}\0{rule.nopasswd}\0{full}".encode()).hexdigest()[:12]
+    name, version = _text(principal, 64), _text(f"{rule.path}: {what}", 200) + f" #{digest}"
     if kind := _own(rule, principal, own):
         return _finding(host_id, _rule("triage.sudo_root_rule", "info", f"posture's own {kind} account: {title}",
                                        TRIAGE), name, version)  # fmt: skip
-    service = not principal.startswith(("%", "+")) and principal != "ALL" and service_account(accounts.get(principal))
+    user = principal[1:] if principal.startswith("#") else principal
+    entry = (
+        next((e for n, e in accounts.items() if e[0] == user), None)
+        if principal.startswith("#")
+        else accounts.get(user)
+    )
+    service = not principal.startswith(("%", "+")) and principal != "ALL" and service_account(entry)
     if rule.nopasswd or principal == "ALL" or service:
         why = "a service account " if service else ""
         return _finding(host_id, _rule("triage.sudo_root_rule", "high", f"{why}{title}", INTEGRITY), name, version)
@@ -258,6 +410,7 @@ def admin_groups(sudoers: Sudoers, groups: dict[str, tuple[str, list[str]]]) -> 
     file could be read."""
     if not sudoers.read:
         return set(DEFAULT_ADMIN_GROUPS)
+    defaults = set(DEFAULT_ADMIN_GROUPS) if sudoers.partial else set()  # an incomplete reading names too few
     by_gid = {gid: name for name, (gid, _members) in groups.items()}
     found = set()
     for rule in sudoers.rules:
@@ -266,7 +419,7 @@ def admin_groups(sudoers: Sudoers, groups: dict[str, tuple[str, list[str]]]) -> 
                 found.add(by_gid.get(principal[2:], ""))
             elif principal.startswith("%") and not principal.startswith("%:"):
                 found.add(principal[1:])
-    return {g for g in found if g and g != "root"}
+    return {g for g in found | defaults if g}
 
 
 def _admins(host_id: str, sudoers: Sudoers, accounts: dict, groups: dict) -> list[dict[str, Any]]:
@@ -275,7 +428,7 @@ def _admins(host_id: str, sudoers: Sudoers, accounts: dict, groups: dict) -> lis
     for name, severity in sorted(wanted.items()):
         gid, members = groups.get(name, ("", []))
         primary = sorted(user for user, (_uid, pgid, _sh) in accounts.items() if gid and pgid == gid)
-        for user in sorted(set(members) | set(primary)):
+        for user in sorted((set(members) | set(primary)) - {"root"}):
             who = _text(user, 64)
             if user in primary and user not in members:
                 base = _rule("triage.admin_primary_group", "high",
@@ -290,10 +443,10 @@ def _admins(host_id: str, sudoers: Sudoers, accounts: dict, groups: dict) -> lis
 
 
 def findings(host_id: str, listed: list[tuple[str, str, str, list[str] | None]], passwd: str, group: str,
-             own: dict[str, tuple[str, str]] | None = None) -> list[dict[str, Any]]:  # fmt: skip
-    """Every route to root the sudo files, the account list and the group list show. `own`:
-    posture's own sudo files, {path: (account, "scan" | "patch")}."""
-    sudoers, accounts, groups = parse(listed), _accounts(passwd), _groups(group)
+             own: dict[str, str] | None = None, policy: str | None = None) -> list[dict[str, Any]]:  # fmt: skip
+    """Every route to root sudo's policy (`policy`: cvtsudoers' JSON), the sudo files, the account
+    list and the group list show. `own`: posture's own accounts, {"scan": name, "patch": name}."""
+    sudoers, accounts, groups = reading(listed, policy, passwd, group), _accounts(passwd), _groups(group)
     found = [_finding(host_id, _rule("triage.sudo_include", "high", f"{_text(path, 80)} makes sudo read {_text(target, 100)}",
                                      INTEGRITY), target, path) for path, target in sudoers.includes]  # fmt: skip
     found += [_finding(host_id, _rule("triage.sudo_no_authenticate", "high",
@@ -304,3 +457,8 @@ def findings(host_id: str, listed: list[tuple[str, str, str, list[str] | None]],
             if (item := _rule_finding(host_id, rule, principal, accounts, own or {})) is not None:
                 found.append(item)
     return found + _admins(host_id, sudoers, accounts, groups)
+
+
+def partial(listed: list, policy: str | None, passwd: str, group: str) -> str | None:
+    """Why this host's sudo reading cannot retire findings, or None."""
+    return reading(listed, policy, passwd, group).partial
