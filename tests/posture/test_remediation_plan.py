@@ -53,6 +53,28 @@ class TestTransactions:
         assert [(c.name, c.arch) for c in found.upgrades] == [("libc6", "i386")]
         assert found.unparsed == 2, "a name the apply step could not pass back, or a mismatched arch, is never taken"
 
+    def test_apt_lines_with_several_dependency_notes_are_read(self):
+        # Ubuntu 24.04, 2026-11-21: a PAM update ends with two notes; reading one only refused the whole host
+        found = transactions.parse_apt(
+            "Inst libpam-modules-bin [1.5.3-5ubuntu5.1] (1.5.3-5ubuntu5.7 Ubuntu:24.04/noble-updates, "
+            "Ubuntu:24.04/noble-security [amd64]) [libpam-modules:amd64 on libpam-modules-bin:amd64] [libpam-modules:amd64 ]\n"
+            "Inst libnew1 (1.0-1 Debian:12/stable [amd64]) [a:amd64 on b:amd64] [a:amd64 ]\n"
+            "Remv gone [2.0-1] [libx:amd64 ]"
+        )
+        assert [(c.name, c.old, c.new, c.arch) for c in found.upgrades] == [
+            ("libpam-modules-bin", "1.5.3-5ubuntu5.1", "1.5.3-5ubuntu5.7", "amd64")
+        ]
+        assert [c.name for c in found.installs] == ["libnew1"] and [c.name for c in found.removals] == ["gone"]
+        assert found.unparsed == 0
+
+    def test_anything_after_the_notes_is_still_refused(self):
+        found = transactions.parse_apt(
+            "Inst a [1] (2 x [amd64]) [n:amd64 ] ; rm -rf /\n"
+            "Inst b [1] (2 x [amd64]) [n:amd64 ]]\n"
+            "Remv c [1] trailing"
+        )
+        assert not found.upgrades and not found.removals and found.unparsed == 3
+
     def test_dnf_pairs_installed_and_removed(self):
         found = transactions.parse_dnf(
             DNF + ["Installed: kernel-core-5.14.0-570.el9.x86_64", "Removed: oldpkg-1.0-1.el9.noarch", "junk"]
