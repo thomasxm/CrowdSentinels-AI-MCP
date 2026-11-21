@@ -53,6 +53,8 @@ class HostInventory:
     complete: bool  # the scan that collected it could claim complete coverage
     files: dict[str, str] = field(default_factory=dict)  # scanner -> sha256 of its SBOM
     exact: dict[str, bool] = field(default_factory=dict)  # scanner -> its SBOM re-matches the scan exactly
+    applications: int = 0  # components of the full inventory beyond OS packages (applications.cdx.json)
+    applications_complete: bool = False  # that inventory was taken as root and finished: it may retire
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -65,6 +67,8 @@ class HostInventory:
             "complete": self.complete,
             "files": dict(sorted(self.files.items())),
             "exact": dict(sorted(self.exact.items())),
+            "applications": self.applications,
+            "applications_complete": self.applications_complete,
         }
 
     def retires(self, scanner: str) -> bool:
@@ -163,6 +167,8 @@ def _record(path: Path) -> HostInventory:
             complete=bool(data["complete"]),
             files={str(k): str(v) for k, v in dict(data["files"]).items()},
             exact={str(k): v is True for k, v in dict(data.get("exact") or {}).items()},
+            applications=int(data.get("applications") or 0),
+            applications_complete=data.get("applications_complete") is True,
         )
     except (SbomError, ValueError, KeyError, TypeError) as exc:
         raise SbomError(f"{path}: unreadable inventory record ({type(exc).__name__})") from exc

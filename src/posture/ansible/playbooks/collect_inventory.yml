@@ -1,0 +1,100 @@
+---
+# Full software inventory, read-only on the host's files. Posture's pinned, hash-verified Syft (a
+# run input, one build per CPU type: syft-<uname -m>) is copied into a private temporary directory
+# and run there as the scan identity, with update checks off and no network use, over the root
+# file system minus pseudo, temporary and container-storage file systems. Its CycloneDX inventory,
+# the list of components Syft found inside files an OS package installed (posture's template,
+# also a run input) and a one-line status (exit code, uid, CPU type) are fetched; the directory is
+# removed whatever happens. That directory, for the length of the run, is the only change on the host.
+- name: Posture software inventory (temporary)
+  hosts: all
+  gather_facts: false
+  pre_tasks:
+    - name: Posture scope pin
+      ansible.builtin.import_tasks: scope_pin.yml
+  tasks:
+    - name: Inventory in a private temporary directory
+      block:
+        - name: CPU type and identity
+          ansible.builtin.command:
+            argv: [sh, -c, "uname -m; id -u"]
+          environment: {PATH: /usr/bin:/bin}
+          changed_when: false
+          register: posture_who
+
+        - name: Temporary directory
+          ansible.builtin.tempfile:
+            state: directory
+            prefix: posture-inventory.
+          register: posture_tmp
+
+        - name: Copy the verified Syft build for this CPU type
+          ansible.builtin.copy:
+            src: "{{ posture_run_dir }}/inputs/syft-{{ posture_who.stdout_lines[0] }}"
+            dest: "{{ posture_tmp.path }}/syft"
+            mode: "0700"
+          when: posture_who.stdout_lines[0] in posture_collect_inventory_arches
+
+        - name: Copy the template that lists components inside OS package files
+          ansible.builtin.copy:
+            src: "{{ posture_run_dir }}/inputs/syft-owned.tmpl"
+            dest: "{{ posture_tmp.path }}/owned.tmpl"
+            mode: "0600"
+          when: posture_who.stdout_lines[0] in posture_collect_inventory_arches
+
+        - name: "collect: inventory"
+          timeout: 1800
+          ansible.builtin.command:
+            argv: "{{ [posture_tmp.path ~ '/syft', 'scan', 'dir:/', '-q', '-o',
+                       'cyclonedx-json=' ~ posture_tmp.path ~ '/inventory.cdx.json',
+                       '-o', 'template=' ~ posture_tmp.path ~ '/inventory.owned', '-t', posture_tmp.path ~ '/owned.tmpl']
+                      + (posture_collect_inventory_exclude | map('regex_replace', '^', '--exclude=') | list) }}"
+            chdir: "{{ posture_tmp.path }}"
+          environment:
+            PATH: /usr/bin:/bin:/usr/sbin:/sbin
+            HOME: "{{ posture_tmp.path }}"
+            XDG_CACHE_HOME: "{{ posture_tmp.path }}/cache"
+            XDG_CONFIG_HOME: "{{ posture_tmp.path }}/config"
+            SYFT_CHECK_FOR_APP_UPDATE: "false"
+            LANG: C
+            LC_ALL: C
+          changed_when: false
+          failed_when: false
+          register: posture_syft
+          when: posture_who.stdout_lines[0] in posture_collect_inventory_arches
+
+        - name: Status
+          ansible.builtin.copy:
+            dest: "{{ posture_tmp.path }}/inventory.status"
+            mode: "0600"
+            content: "{{ (('rc=' ~ posture_syft.rc ~ ' uid=' ~ posture_who.stdout_lines[1])
+                         if posture_who.stdout_lines[0] in posture_collect_inventory_arches else 'skipped')
+                         ~ ' arch=' ~ posture_who.stdout_lines[0] }}"
+
+        - name: Inventory sizes
+          ansible.builtin.stat:
+            path: "{{ posture_tmp.path }}/{{ item }}"
+            get_checksum: false
+            get_mime: false
+            get_attributes: false
+          loop: [inventory.cdx.json, inventory.owned]
+          register: posture_inventory
+
+        # registered as `collect: fetch`: a failed fetch leaves what arrived unused
+        - name: "collect: fetch"
+          timeout: 300
+          ansible.builtin.fetch:
+            src: "{{ posture_tmp.path }}/{{ item }}"
+            dest: "{{ posture_run_dir }}/collected/{{ inventory_hostname }}/{{ item }}"
+            flat: true
+            validate_checksum: true
+          loop: >-
+            {{ ['inventory.status'] + (posture_inventory.results | selectattr('stat.exists') | selectattr('stat.isreg')
+               | rejectattr('stat.size', 'gt', posture_collect_inventory_max_bytes | int) | map(attribute='item') | list) }}
+          ignore_errors: true  # noqa: ignore-errors (a failed fetch must stay visible: see above) # keeps `failed` (failed_when: false would clear it)
+      always:
+        - name: Remove the temporary directory
+          ansible.builtin.file:
+            path: "{{ posture_tmp.path }}"
+            state: absent
+          when: posture_tmp.path is defined

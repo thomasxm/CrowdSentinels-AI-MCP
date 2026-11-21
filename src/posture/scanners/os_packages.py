@@ -24,6 +24,7 @@ transaction's WAL. rpm checkpoints when the transaction ends, so the next scan i
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import datetime
@@ -63,6 +64,7 @@ PACKAGE_DBS = (
 COLLECT_PATHS = IDENTITY_FILES + PACKAGE_DBS
 COLLECT_MAX_BYTES = 512 * 1024 * 1024  # the largest rpm databases are a few hundred MB
 COLLECT_BUDGET_BYTES = 1024 * 1024 * 1024  # per host: one package database and the small identity files
+_CVE = re.compile(r"CVE-\d{4}-\d{4,7}")
 OS_PACKAGE_TYPES = ("deb", "rpm", "apk")
 _TRIVY_SEVERITY = {"CRITICAL": "critical", "HIGH": "high", "MEDIUM": "medium", "LOW": "low"}
 _GRYPE_SEVERITY = {"critical": "critical", "high": "high", "medium": "medium", "low": "low", "negligible": "info"}
@@ -188,45 +190,63 @@ def _trivy_score(vuln: dict[str, Any]) -> tuple[float | None, str | None]:
     return None, None
 
 
-def trivy_observations(report: dict[str, Any], host_id: str) -> list[dict[str, Any]]:
+Paths = Callable[[Any], tuple[str | None, ...]]
+
+
+def _package(name: Any, version: Any, kind: str | None, path: str | None, purl: Any = None) -> dict[str, Any]:
+    """A finding's package. `purl` (application components only): name and version are taken from
+    the package URL, so Trivy and Grype name the component the same way and their findings correlate."""
+    if purl is not None:
+        from src.posture.scanners.applications import canonical
+
+        name, version = canonical(purl) or (name, version)
+    package = {"name": str(name)[:256], "version": str(version)[:256], "type": kind}
+    return {**package, "path": path} if path else package
+
+
+def trivy_observations(
+    report: dict[str, Any], host_id: str, layer: str = LAYER, paths: Paths | None = None
+) -> list[dict[str, Any]]:
+    """`paths`: where each matched component lives (by purl), one observation per location."""
     seen, found = set(), []
     for result in report.get("Results") or []:
         for vuln in result.get("Vulnerabilities") or []:
-            key = (vuln.get("VulnerabilityID"), vuln.get("PkgName"), vuln.get("InstalledVersion"))
-            if not all(key) or key in seen or vuln.get("Status") == "not_affected":
-                continue
-            seen.add(key)
-            score, version = _trivy_score(vuln)
-            fixed = _text(vuln.get("FixedVersion"), 256)
             purl = (vuln.get("PkgIdentifier") or {}).get("PURL")
-            found.append(
-                {
-                    "host_id": host_id,
-                    "layer": LAYER,
-                    "vulnerability": {
-                        "id": str(vuln["VulnerabilityID"]),
-                        "severity": _TRIVY_SEVERITY.get(str(vuln.get("Severity", "")).upper(), "unknown"),
-                        "score_base": score,
-                        "score_version": version,
-                        "classification": _text((vuln.get("CweIDs") or [None])[0], 32),
-                        "reference": _text(vuln.get("PrimaryURL"), 2048),
-                        "description": _text(vuln.get("Description"), 4000),
-                    },
-                    "package": {
-                        "name": str(vuln["PkgName"])[:256],
-                        "version": str(vuln["InstalledVersion"])[:256],
-                        "type": _package_type(purl),
-                    },
-                    "fix": {
-                        "available": bool(fixed),
-                        "version": fixed,
-                        "state": "fixed" if fixed else _TRIVY_STATUS.get(str(vuln.get("Status")), "unknown"),
-                    },
-                    "title": _text(vuln.get("Title"), 300),
-                    "confidence": "high",
-                }
-            )
+            for path in paths(purl) if paths else (None,):
+                key = (vuln.get("VulnerabilityID"), vuln.get("PkgName"), vuln.get("InstalledVersion"), path)
+                if not all(key[:3]) or key in seen or vuln.get("Status") == "not_affected":
+                    continue
+                seen.add(key)
+                found.append(_trivy_observation(vuln, host_id, layer, purl, path))
     return found
+
+
+def _trivy_observation(vuln: dict[str, Any], host_id: str, layer: str, purl: Any, path: str | None) -> dict[str, Any]:
+    score, version = _trivy_score(vuln)
+    fixed = _text(vuln.get("FixedVersion"), 256)
+    return {
+        "host_id": host_id,
+        "layer": layer,
+        "vulnerability": {
+            "id": str(vuln["VulnerabilityID"]),
+            "severity": _TRIVY_SEVERITY.get(str(vuln.get("Severity", "")).upper(), "unknown"),
+            "score_base": score,
+            "score_version": version,
+            "classification": _text((vuln.get("CweIDs") or [None])[0], 32),
+            "reference": _text(vuln.get("PrimaryURL"), 2048),
+            "description": _text(vuln.get("Description"), 4000),
+        },
+        "package": _package(
+            vuln["PkgName"], vuln["InstalledVersion"], _package_type(purl), path, purl if layer != LAYER else None
+        ),
+        "fix": {
+            "available": bool(fixed),
+            "version": fixed,
+            "state": "fixed" if fixed else _TRIVY_STATUS.get(str(vuln.get("Status")), "unknown"),
+        },
+        "title": _text(vuln.get("Title"), 300),
+        "confidence": "high",
+    }
 
 
 def _grype_score(vuln: dict[str, Any]) -> tuple[float | None, str | None]:
@@ -237,43 +257,77 @@ def _grype_score(vuln: dict[str, Any]) -> tuple[float | None, str | None]:
     return None, None
 
 
-def grype_observations(report: dict[str, Any], host_id: str) -> list[dict[str, Any]]:
+def grype_observations(
+    report: dict[str, Any], host_id: str, layer: str = LAYER, paths: Paths | None = None
+) -> list[dict[str, Any]]:
+    """`paths`: as for trivy_observations."""
     seen, found = set(), []
     for match in report.get("matches") or []:
         vuln, artifact = match.get("vulnerability") or {}, match.get("artifact") or {}
-        key = (vuln.get("id"), artifact.get("name"), artifact.get("version"))
-        if not all(key) or key in seen:
-            continue
-        seen.add(key)
-        score, version = _grype_score(vuln)
-        fix = vuln.get("fix") or {}
-        versions = [str(v) for v in fix.get("versions") or []]
-        found.append(
-            {
-                "host_id": host_id,
-                "layer": LAYER,
-                "vulnerability": {
-                    "id": str(vuln["id"]),
-                    "severity": _GRYPE_SEVERITY.get(str(vuln.get("severity", "")).lower(), "unknown"),
-                    "score_base": score,
-                    "score_version": version,
-                    "reference": _text(vuln.get("dataSource"), 2048),
-                    "description": _text(vuln.get("description"), 4000),
-                },
-                "package": {
-                    "name": str(artifact["name"])[:256],
-                    "version": str(artifact["version"])[:256],
-                    "type": _package_type(artifact.get("purl"), artifact.get("type")),
-                },
-                "fix": {
-                    "available": fix.get("state") == "fixed" and bool(versions),
-                    "version": _text(", ".join(versions), 256),
-                    "state": _GRYPE_STATE.get(str(fix.get("state")), "unknown"),
-                },
-                "confidence": "high",
-            }
-        )
+        for path in paths(artifact.get("purl")) if paths else (None,):
+            key = (vuln.get("id") and _grype_id(match), artifact.get("name"), artifact.get("version"), path)
+            if not all(key[:3]) or key in seen:
+                continue
+            seen.add(key)
+            found.append(_grype_observation({**vuln, "id": _grype_id(match)}, artifact, host_id, layer, path))
     return found
+
+
+def _grype_id(match: dict[str, Any]) -> str:
+    """The id Trivy would file it under: an advisory (GHSA, a vendor's) that names exactly one CVE is
+    that CVE, so both scanners' findings correlate; the advisory stays the finding's reference."""
+    primary = str((match.get("vulnerability") or {})["id"])
+    if primary.upper().startswith("CVE-"):
+        return primary
+    related = {
+        str(r.get("id")).upper()
+        for r in match.get("relatedVulnerabilities") or []
+        if isinstance(r, dict) and _CVE.fullmatch(str(r.get("id", "")).upper())
+    }
+    return related.pop() if len(related) == 1 else primary
+
+
+def _grype_observation(
+    vuln: dict[str, Any], artifact: dict[str, Any], host_id: str, layer: str, path: str | None
+) -> dict[str, Any]:
+    score, version = _grype_score(vuln)
+    fix = vuln.get("fix") or {}
+    versions = [str(v) for v in fix.get("versions") or []]
+    return {
+        "host_id": host_id,
+        "layer": layer,
+        "vulnerability": {
+            "id": str(vuln["id"]),
+            "severity": _GRYPE_SEVERITY.get(str(vuln.get("severity", "")).lower(), "unknown"),
+            "score_base": score,
+            "score_version": version,
+            "reference": _text(vuln.get("dataSource"), 2048),
+            "description": _text(vuln.get("description"), 4000),
+        },
+        "package": _package(
+            artifact["name"],
+            artifact["version"],
+            _package_type(artifact.get("purl"), artifact.get("type")),
+            path,
+            artifact.get("purl") if layer != LAYER else None,
+        ),
+        "fix": {
+            "available": fix.get("state") == "fixed" and bool(versions),
+            "version": _text(", ".join(versions), 256),
+            "state": _GRYPE_STATE.get(str(fix.get("state")), "unknown"),
+        },
+        "confidence": "high",
+    }
+
+
+# what a scanner examined on one host: (host_id, host_name, complete), or with the layer when it is
+# not os_packages
+Covered = tuple[str, str, bool] | tuple[str, str, bool, str]
+
+
+def _coverage(entry: Covered) -> dict[str, Any]:
+    host_id, host_name, complete, *layer = entry
+    return {"host_id": host_id, "host_name": host_name, "layer": layer[0] if layer else LAYER, "complete": complete}
 
 
 def batch(
@@ -281,17 +335,18 @@ def batch(
     scanner: str,
     version: str,
     observed_at: datetime,
-    hosts: list[tuple[str, str, bool]],
+    hosts: list[Covered],
     observations: list[dict[str, Any]],
 ) -> bytes:
-    """A findings batch (batch_version 1) covering `hosts` ([(host_id, host_name, complete)]).
-    Only complete coverage retires findings a host no longer shows."""
+    """A findings batch (batch_version 1) covering `hosts`: (host_id, host_name, complete), or
+    (host_id, host_name, complete, layer) for a layer other than os_packages. Only complete coverage
+    retires findings a host no longer shows, and only in its own layer."""
     data = {
         "batch_version": 1,
         "run_id": f"{run_id}-{scanner}",
         "scanner": {"name": scanner, "version": version},
         "observed_at": observed_at.isoformat(),
-        "coverage": [{"host_id": h, "host_name": n, "layer": LAYER, "complete": c} for h, n, c in hosts],
+        "coverage": [_coverage(h) for h in hosts],
         "findings": observations,
     }
     return json.dumps(data, sort_keys=True).encode()

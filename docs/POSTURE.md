@@ -350,7 +350,17 @@ Every command takes `-o json|table|summary`.
 
 **Scan layers** (`--layer`, repeatable):
 - `os_packages`: missing security updates. Trivy and Grype on Linux, Microsoft's security updates on
-  Windows, VuXML on FreeBSD.
+  Windows, VuXML on FreeBSD. On Linux the same scan also takes a full software inventory with
+  posture's pinned Syft (install it once: `crowdsentinel posture tools install syft`). Syft is copied to
+  a temporary directory on the host, run there without network, and removed. It lists what the
+  package database does not: npm, pip, gem, Composer and Maven dependencies (including jars inside
+  jars), and the modules built into Go and Rust binaries. Trivy and Grype match that inventory on the
+  controller, and the vulnerabilities land in the `app_dependencies` layer, one finding per lockfile,
+  jar or binary they were found in. Components inside files an OS package installed are left to the
+  OS scan, as Trivy and Grype do in their own file system scans. The inventory is kept with the host's
+  other SBOMs in the posture home (never anywhere else), so `posture sbom rematch` checks it again
+  when the vulnerability data changes. Only an inventory taken as root is complete: from an
+  unprivileged identity it misses what that identity cannot read, so it never marks a finding fixed.
 - `integrity`: package files whose content changed, and SUID/SGID files no package owns (leads for IR),
   plus host hardening checks.
 - `config`: OpenSCAP on Linux; HardeningKitty's Microsoft baselines or CIS lists on Windows.

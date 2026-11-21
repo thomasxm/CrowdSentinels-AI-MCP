@@ -24,6 +24,8 @@ from src.posture.findings.models import ACTIVE_STATES, SEVERITY_RANK
 CATALOGUE: tuple[tuple[str, str, str, str, str | None], ...] = (
     ("os_packages", "trivy", "linux", "bundled", "trivy"),
     ("os_packages", "grype", "linux", "bundled", "grype"),
+    ("app_dependencies", "syft (inventory on the host)", "linux", "bundled", "syft"),
+    ("app_dependencies", "trivy + grype (matching on the controller)", "linux", "bundled", "trivy"),
     ("os_packages", "posture MSRC matcher", "windows", "posture (feed: msrc)", None),
     ("os_packages", "posture VuXML matcher", "freebsd", "posture (feed: vuxml)", None),
     ("os_patches", "posture lifecycle (endoflife.date)", "linux, windows, freebsd", "posture (feed: endoflife)", None),

@@ -23,11 +23,11 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
-from src.posture import sboms
+from src.posture import app_inventory, sboms
 from src.posture.config.loader import load_posture_config
 from src.posture.data.vulndb import SCANNER_TOOLS, DataError
 from src.posture.home import ensure_private_dir
-from src.posture.scanners import os_packages
+from src.posture.scanners import applications, os_packages
 from src.posture.scanning import _Analysis, _ingest, _reason, _standing, _vulndb
 from src.posture.service import ServiceContext, _new_run_id, _store_sync, active_lock
 from src.posture.setup.engine import run_command
@@ -89,7 +89,7 @@ def _rematch_host(
     ctx: ServiceContext, host_id: str, binaries: dict[str, Path], limit: timedelta, scratch: Path, work: _Rematch
 ) -> None:
     try:
-        record, copies = sboms.snapshot(ctx.home, host_id, tuple(binaries), scratch)
+        record, copies = sboms.snapshot(ctx.home, host_id, (*binaries, "applications"), scratch)
     except _ERRORS as exc:
         work.rows.append({"host": host_id, "status": "failed", "detail": _reason(exc)})
         return
@@ -112,11 +112,30 @@ def _rematch_host(
         analysis.observations[tool] += observed
         analysis.covered[tool].append((record.host_id, record.host_name, record.retires(tool)))
         counts[tool] = len(observed)
+    problems += _rematch_applications(ctx, record, binaries, copies.get("applications"), analysis)
     retiring = all(record.retires(tool) for tool in binaries)
     status = "rematched" if len(counts) == len(binaries) and retiring else ("partial" if counts else "failed")
     work.rows.append(
         {"host": record.host_name, "status": status, "detail": "; ".join(problems) or None, "findings": counts}
     )
+
+
+def _rematch_applications(
+    ctx: ServiceContext, record: sboms.HostInventory, binaries: dict[str, Path], copy: Path | str | None, analysis: Any
+) -> list[str]:
+    """The stored full inventory (beyond OS packages), matched again: its own layer and coverage."""
+    if not isinstance(copy, Path):
+        return []  # never inventoried (no Syft), or not in this record: the OS re-match stands alone
+    try:
+        found = applications.read(copy.read_bytes())
+    except (os_packages.ScanError, OSError) as exc:
+        return [f"inventory: {exc}"]
+    observed, problems = app_inventory.match(binaries, tuple(binaries), found, copy, record.host_id, ctx.home)
+    for tool, found_by_tool in observed.items():
+        analysis.observations[tool] += found_by_tool
+        complete = record.applications_complete and not problems
+        analysis.covered[tool].append((record.host_id, record.host_name, complete, applications.LAYER))
+    return problems
 
 
 def _merge(results: list[dict[str, Any]]) -> dict[str, Any]:
