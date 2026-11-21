@@ -486,10 +486,10 @@ unprivileged scan identity cannot read those, and the host is reported partial, 
 not read. A file that could not be read gives no findings: posture never assumes sshd's defaults
 for a configuration it did not see.
 
-Each host's collected files are judged in a process of their own, limited to 3 seconds and 512 MB
-(a real host takes about a tenth of a second). A host whose files need more, which only crafted
-files do, is reported failed: nothing it collected retires a finding, and the scan goes on to the
-next host.
+Each host's collected files are judged in a process of their own, limited to 5 seconds of
+processor time and 512 MB (a real host takes about a tenth of a second), and stopped if it waits
+30 seconds without finishing. A host whose files need more, very large or crafted ones, is
+reported failed: nothing it collected retires a finding, and the scan goes on to the next host.
 
 Each file arrives as a header carrying a marker posture chose for that run, then its content in
 base64, so no file's content can pass for a header. (Nothing read from a host proves anything: a

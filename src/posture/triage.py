@@ -19,7 +19,9 @@ import multiprocessing
 import os
 import re
 import secrets
+import signal
 import sys
+import time
 import warnings
 from typing import Any
 
@@ -33,7 +35,8 @@ _DENIED = re.compile(r"Permission denied")
 _FILE_SETS = ("keys", "sudo", "cron", "sshd", "sockets")
 # One host's judgement runs in its own process, within these bounds, so no host's files can stall
 # or exhaust the controller, whatever they hold. A real host takes about a tenth of a second.
-JUDGE_SECONDS = 3.0
+JUDGE_CPU_SECONDS = 5.0  # processor time, so a busy controller does not fail a large real host
+JUDGE_WALL_SECONDS = 30.0  # a child that waits without finishing (it never should)
 JUDGE_MEMORY = 512 * 1024 * 1024  # bytes the judgement may add to the process
 
 
@@ -154,69 +157,142 @@ def _unjudged(host: Host, why: str) -> tuple[dict[str, Any], dict]:
     return _row(host, "failed", f"its collected output was not judged: {why}"), {}
 
 
-def _limit_memory(extra: int) -> None:
-    """Cap this process's address space at its size now plus `extra` bytes (Linux)."""
+def _cap(kind: int, soft: int, hard: int) -> None:
+    """Lower one resource limit of this process, never above what it already allows."""
+    import resource
+
+    old_soft, old_hard = resource.getrlimit(kind)
+    hard = hard if old_hard == resource.RLIM_INFINITY else min(hard, old_hard)
+    soft = min(soft, hard) if old_soft == resource.RLIM_INFINITY else min(soft, hard, old_soft)
+    resource.setrlimit(kind, (soft, hard))
+
+
+def _limit_child(memory: int, cpu_seconds: int) -> None:
+    """This (forked) process's own bounds, on Linux: processor time (SIGKILL at the limit, for a
+    child whose parent died), and address space at its size now plus `memory` bytes."""
     try:
         import resource
 
+        _cap(resource.RLIMIT_CPU, cpu_seconds, cpu_seconds)
         with open("/proc/self/statm", encoding="ascii") as handle:
             size = int(handle.read().split()[0]) * os.sysconf("SC_PAGE_SIZE")
-        _soft, hard = resource.getrlimit(resource.RLIMIT_AS)
-        limit = size + extra if hard == resource.RLIM_INFINITY else min(size + extra, hard)
-        resource.setrlimit(resource.RLIMIT_AS, (limit, hard))
+        _cap(resource.RLIMIT_AS, size + memory, size + memory)
     except (ImportError, OSError, ValueError):
-        pass  # no /proc or no RLIMIT_AS: the time limit still holds
+        pass  # no resource module or no /proc (not Linux): the parent's limits still hold
 
 
 def _judge_child(conn: Any, host: Host, outputs: dict[str, Any], marker: str) -> None:
     """In the forked child: no output of its own (a buffer copied from the parent is never
-    flushed twice), the memory cap, the judgement, the result or the error's type sent back."""
+    flushed twice), its bounds, the judgement, then the result or the error's type sent back."""
     sys.stdout = sys.stderr = open(os.devnull, "w")  # noqa: SIM115 - the child exits with os._exit
     try:
-        _limit_memory(JUDGE_MEMORY)
+        _limit_child(JUDGE_MEMORY, int(JUDGE_CPU_SECONDS * 2))
         result: tuple[str, Any] = ("ok", _judge(host, outputs, marker))
     except BaseException as exc:  # noqa: BLE001 - MemoryError and the rest: the parent reports the type
         result = ("error", type(exc).__name__)
     try:
-        conn.send(result)
+        conn.send(result)  # pickled before anything is written: a failure here leaves the pipe clean
     except BaseException as exc:  # noqa: BLE001 - a result too large to send under the cap
         conn.send(("error", type(exc).__name__))
     finally:
         conn.close()
 
 
+def _start_child(host: Host, outputs: dict[str, Any], marker: str) -> tuple[Any, Any]:
+    """(the forked child judging this host, the end of the pipe its result arrives on)."""
+    context = multiprocessing.get_context("fork")
+    receive, send = context.Pipe(duplex=False)
+    try:
+        with warnings.catch_warnings():  # fork with threads (scan jobs have none): the child only reads strings
+            warnings.simplefilter("ignore", DeprecationWarning)
+            child = context.Process(target=_judge_child, args=(send, host, outputs, marker), daemon=True)
+            child.start()
+    except BaseException:
+        receive.close()
+        raise
+    finally:
+        send.close()
+    return child, receive
+
+
+def _cpu_seconds(pid: int) -> float:
+    """Processor time a process has used (Linux /proc); 0.0 where it cannot be read."""
+    try:
+        with open(f"/proc/{pid}/stat", encoding="ascii", errors="replace") as handle:
+            fields = handle.read().rsplit(")", 1)[1].split()
+        return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
+    except (OSError, IndexError, ValueError):
+        return 0.0
+
+
+def _wait(child: Any, receive: Any) -> str | None:
+    """None once the child's result is ready (or the child ended), else why it is stopped."""
+    deadline = time.monotonic() + JUDGE_WALL_SECONDS
+    while not receive.poll(0.05):
+        if _cpu_seconds(child.pid) > JUDGE_CPU_SECONDS:
+            return (f"reading its files needed more than {JUDGE_CPU_SECONDS:g} s of processor time "
+                    "(very large or crafted files)")  # fmt: skip
+        if time.monotonic() > deadline:
+            return f"it did not finish within {JUDGE_WALL_SECONDS:g} s"
+    return None
+
+
+def _stopped(exitcode: int | None) -> str:
+    if exitcode is not None and exitcode < 0:
+        try:
+            name = signal.Signals(-exitcode).name
+        except ValueError:
+            name = f"signal {-exitcode}"
+        return f"judging it was stopped ({name}: out of memory?)"
+    return f"judging it ended without a result (exit code {exitcode})"
+
+
+def _judge_guarded(
+    host: Host, outputs: dict[str, Any], marker: str
+) -> tuple[dict[str, Any], dict[str, tuple[list, str | None]]]:
+    try:
+        return _judge(host, outputs, marker)
+    except Exception as exc:  # noqa: BLE001 - one host's output never stops the run
+        return _unjudged(host, f"its files could not be read ({type(exc).__name__})")
+
+
 def _judge_bounded(
     host: Host, outputs: dict[str, Any], marker: str
 ) -> tuple[dict[str, Any], dict[str, tuple[list, str | None]]]:
-    """_judge in a forked child, bounded by JUDGE_SECONDS and JUDGE_MEMORY. A host past either
-    bound, or whose judgement fails, is failed (nothing it collected retires a finding) and the
-    run goes on. Where fork is missing, _judge runs here, guarded against errors only."""
+    """_judge in a forked child, within JUDGE_CPU_SECONDS of processor time, JUDGE_MEMORY more
+    memory and JUDGE_WALL_SECONDS. A host past a bound, whose judgement fails, or for which no
+    process could be started, is failed (nothing it collected retires a finding) and the run goes
+    on. Where fork is missing, _judge runs here, guarded against errors only."""
     if "fork" not in multiprocessing.get_all_start_methods():
-        try:
-            return _judge(host, outputs, marker)
-        except Exception as exc:  # noqa: BLE001 - one host's output never stops the run
-            return _unjudged(host, f"it could not be read ({type(exc).__name__})")
-    context = multiprocessing.get_context("fork")
-    receive, send = context.Pipe(duplex=False)
-    with warnings.catch_warnings():  # fork with threads (the MCP server): the child only reads strings
-        warnings.simplefilter("ignore", DeprecationWarning)
-        child = context.Process(target=_judge_child, args=(send, host, outputs, marker), daemon=True)
-        child.start()
-    send.close()
+        return _judge_guarded(host, outputs, marker)
     try:
-        if not receive.poll(JUDGE_SECONDS):
-            return _unjudged(host, f"it took longer than {JUDGE_SECONDS:g} s (only crafted files do)")
-        status, value = receive.recv()
-    except (EOFError, OSError):
-        return _unjudged(host, f"judging it was stopped (more than {JUDGE_MEMORY >> 20} MB?)")
+        child, receive = _start_child(host, outputs, marker)
+    except OSError as exc:  # no process or descriptor left on the controller
+        return _unjudged(host, f"the controller could not start a process for it ({type(exc).__name__})")
+    why, message = None, None
+    try:
+        why = _wait(child, receive)
+        message = None if why else receive.recv()
+    except Exception:  # noqa: BLE001 - EOF (the child ended without a result) or a cut result
+        message = None
     finally:
         receive.close()
-        child.kill()
-        child.join(5)
-    if status != "ok":
-        reason = f"it needed more than {JUDGE_MEMORY >> 20} MB" if value == "MemoryError" else "it could not be read"
-        return _unjudged(host, f"{reason} ({value})")
-    return value
+        if why:
+            child.kill()
+        child.join(0.5)
+        if child.is_alive():
+            child.kill()
+            child.join(5)
+    if why or message is None:
+        return _unjudged(host, why or _stopped(child.exitcode))
+    status, value = message
+    if status == "ok":
+        return value
+    if value == "MemoryError":
+        return _unjudged(
+            host, f"reading its files needed more than {JUDGE_MEMORY >> 20} MB (very large or crafted files)"
+        )
+    return _unjudged(host, f"its files could not be read ({value})")
 
 
 def _ingest(ctx: ServiceContext, run_id: str, family: str, findings: list, coverage: list, actor: str) -> dict:

@@ -155,14 +155,14 @@ class TestLayer:
 
     def test_crafted_files_that_stall_the_reading_fail_that_host_in_bounded_time(self, configured_home, monkeypatch):
         """Review of e7e3833: a sudo rule with 100,000 spaces costs the reading about 50 s. The
-        host's judgement stops at JUDGE_SECONDS, that host is failed, the next is judged as usual."""
+        host's judgement stops at JUDGE_CPU_SECONDS, that host is failed, the next is judged."""
         import time
 
         stall = {"rc": 0, "stdout": _files(("/etc/sudoers.d/x", "bob ALL=" + " " * 100_000 + "x\n"))}
         started = time.monotonic()
         _, rows, _, _ = self._run(monkeypatch, {"h1": _outputs(sudo=stall), "h2": _outputs()})
-        assert time.monotonic() - started < layer.JUDGE_SECONDS + 5
-        assert rows["h1"]["status"] == "failed" and "longer than" in rows["h1"]["detail"]
+        assert time.monotonic() - started < layer.JUDGE_CPU_SECONDS + 5
+        assert rows["h1"]["status"] == "failed" and "processor time" in rows["h1"]["detail"]
         assert rows["h2"]["status"] == "scanned"
 
     def test_a_judgement_that_needs_too_much_memory_fails_that_host_only(self, configured_home, monkeypatch):
@@ -170,7 +170,7 @@ class TestLayer:
 
         def hog(host, outputs, marker):
             if host.name == "h1":
-                bytearray(layer.JUDGE_MEMORY * 2)
+                bytearray(layer.JUDGE_MEMORY + (64 << 20))  # just over the cap
             return real(host, outputs, marker)
 
         monkeypatch.setattr(layer, "_judge", hog)
@@ -188,6 +188,56 @@ class TestLayer:
         _, rows, _, _ = self._run(monkeypatch, {"h1": _outputs(), "h2": _outputs()})
         assert rows["h1"]["status"] == "failed" and "stopped" in rows["h1"]["detail"]
         assert rows["h2"]["status"] == "scanned"
+
+    def test_a_child_that_waits_without_finishing_stops_at_the_wall_limit(self, configured_home, monkeypatch):
+        import time
+
+        real = layer._judge
+        monkeypatch.setattr(layer, "JUDGE_WALL_SECONDS", 1.0)
+        monkeypatch.setattr(layer, "_judge", lambda h, o, m: time.sleep(60) if h.name == "h1" else real(h, o, m))
+        _, rows, _, _ = self._run(monkeypatch, {"h1": _outputs(), "h2": _outputs()})
+        assert rows["h1"]["status"] == "failed" and "within 1 s" in rows["h1"]["detail"]
+        assert rows["h2"]["status"] == "scanned"
+
+    def test_no_process_for_a_host_fails_that_host_and_never_the_run(self, configured_home, monkeypatch):
+        """Review of 9aafae8: a controller out of processes or descriptors (EAGAIN, EMFILE)."""
+        real = layer._start_child
+
+        def refuse(host, outputs, marker):
+            if host.name == "h1":
+                raise BlockingIOError(11, "Resource temporarily unavailable")
+            return real(host, outputs, marker)
+
+        monkeypatch.setattr(layer, "_start_child", refuse)
+        _, rows, _, _ = self._run(monkeypatch, {"h1": _outputs(), "h2": _outputs()})
+        assert rows["h1"]["status"] == "failed" and "could not start a process" in rows["h1"]["detail"]
+        assert rows["h2"]["status"] == "scanned"
+
+    def test_without_fork_the_judgement_runs_in_process_guarded(self, configured_home, monkeypatch):
+        real = layer._judge
+
+        def judge(host, outputs, marker):
+            if host.name == "h1":
+                raise RuntimeError("boom")
+            return real(host, outputs, marker)
+
+        monkeypatch.setattr(layer.multiprocessing, "get_all_start_methods", lambda: ["spawn"])
+        monkeypatch.setattr(layer, "_judge", judge)
+        _, rows, _, _ = self._run(monkeypatch, {"h1": _outputs(), "h2": _outputs()})
+        assert rows["h1"]["status"] == "failed" and "RuntimeError" in rows["h1"]["detail"]
+        assert rows["h2"]["status"] == "scanned"
+
+    def test_a_large_real_host_stays_within_the_bounds(self, configured_home, monkeypatch):
+        """Review of 9aafae8: a shared-hosting box, 3,000 crontabs of 5 lines (about 1 s of
+        processor time), is judged, never failed."""
+        lines = ('MAILTO=""', "*/15 * * * * /usr/local/bin/php -q /home/{u}/public_html/wp-cron.php >/dev/null 2>&1",
+                 "0 3 * * * /usr/local/cpanel/bin/backup --user={u} --quiet",
+                 "30 2 * * 0 cd /home/{u}/public_html && /usr/local/bin/php artisan schedule:run >> /dev/null 2>&1",
+                 "*/5 * * * * wget -q -O /dev/null https://{u}.example.net/cron.php")  # fmt: skip
+        crontabs = [(f"/var/spool/cron/acct{n:05d}", "\n".join(x.format(u=f"acct{n:05d}") for x in lines) + "\n")
+                    for n in range(3_000)]  # fmt: skip
+        _, rows, _, _ = self._run(monkeypatch, {"h1": _outputs(cron={"rc": 0, "stdout": _files(*crontabs)})})
+        assert rows["h1"]["status"] != "failed", rows["h1"]["detail"]
 
     def test_the_child_writes_nothing_to_the_controller_s_output(self, configured_home, monkeypatch, capfd):
         """The MCP server speaks on stdout: a forked child must never write there (nor flush a
