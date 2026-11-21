@@ -15,7 +15,7 @@ from src.posture import package_modes
 from src.posture.config.loader import load_posture_config
 from src.posture.findings.store import Filters, FindingsStore
 from src.posture.inventory.models import Host
-from src.posture.scanners import integrity, package_truth
+from src.posture.scanners import integrity, package_truth, provenance
 from src.posture.service import PostureError, ServiceContext, _recorded_run, ingest_batch
 from src.version import __version__
 
@@ -97,8 +97,8 @@ def scan_integrity(
         outputs = outcome.outputs.get(host.name, {})
         found, missing = integrity.observations(host.host_id, outputs, _held(ctx, host))
         references, notes = _references(ctx, outputs)
-        found += package_truth.findings(host.host_id, outputs, references)
-        missing += package_truth.gaps(outputs)
+        found += package_truth.findings(host.host_id, outputs, references) + provenance.findings(host.host_id, outputs)
+        missing += package_truth.gaps(outputs) + provenance.gaps(outputs)
         findings += found
         coverage += [
             {"host_id": host.host_id, "host_name": host.fqdn or host.name, "layer": layer, "complete": not missing}

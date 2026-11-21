@@ -381,7 +381,17 @@ Every command takes `-o json|table|summary`.
   - SUID/SGID on a package file whose package does not set it;
   - package files made writable by every account, and files no package installed that every
     account may write;
-  - programs and libraries in system folders that no package installed (under `/usr/local`, inventory).
+  - programs and libraries in system folders that no package installed (under `/usr/local`, inventory);
+  - what root runs or loads automatically, traced back to the packages. Posture reads every
+    autostart place of the OS: systemd units (in systemd's own order, so an override counts), cron
+    and `at`, `rc.local`, init and profile scripts, PAM, the loader's preload and library paths,
+    udev, package-manager hooks, NSS and inetd. An entry no package installed, or a program,
+    script or library one of them makes root run or load that no package installed (or whose
+    content differs from its package), is `persistence.unowned_autorun`. Any of those another
+    account may change is `persistence.hijackable_autorun`. A listening port served by such a
+    program, or started by such a unit, is `persistence.unowned_listener`. Config files that
+    package tools generate (PAM's common files, nsswitch.conf) are judged by what they make root
+    run, not by who wrote them.
 
   On Debian and Ubuntu, whose package database records no file modes, posture reads them from the
   installed version's package file. It fetches that file over HTTPS from the host's own archive or

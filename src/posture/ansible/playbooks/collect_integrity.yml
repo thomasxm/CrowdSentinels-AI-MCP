@@ -128,6 +128,111 @@
       failed_when: false
       timeout: "{{ posture_collect_timeout | int }}"
 
+    # every file an autostart mechanism of the OS reads (systemd, cron, at, rc.local, init and
+    # profile scripts, PAM, the loader's preload and library paths, udev, apt hooks, NSS, inetd),
+    # the listening sockets' programs, and whether a package owns each file they name: judged on the
+    # controller (scanners/provenance.py). Read-only; one pass over the package file lists.
+    - name: "collect: autorun"
+      vars:
+        script: |
+          pm=$1
+          # every file an autostart mechanism of the OS reads: <mechanism><TAB><path>
+          entries() {
+            # in systemd's own order of precedence: the first unit of a name is the one it runs
+            for d in /etc/systemd/system /run/systemd/system /usr/local/lib/systemd/system /usr/lib/systemd/system \
+                     /lib/systemd/system /etc/systemd/user /usr/lib/systemd/user; do
+              [ -d "$d" ] && find "$d" -maxdepth 2 -type f \( -name '*.service' -o -name '*.timer' -o -name '*.socket' \
+                -o -name '*.path' -o -name '*.conf' \) -print | sed 's/^/systemd\t/'
+            done
+            for f in /etc/crontab /etc/anacrontab; do [ -f "$f" ] && printf 'cron\t%s\n' "$f"; done
+            for d in /etc/cron.d /var/spool/cron/crontabs /var/spool/cron/tabs /var/spool/cron; do
+              [ -d "$d" ] && find "$d" -maxdepth 1 -type f -print | sed 's/^/cron\t/'
+            done
+            for d in /etc/cron.hourly /etc/cron.daily /etc/cron.weekly /etc/cron.monthly /etc/update-motd.d /etc/init.d \
+                     /etc/profile.d /var/spool/cron/atjobs /var/spool/at; do
+              [ -d "$d" ] && find "$d" -maxdepth 1 -type f -print | sed 's/^/script\t/'
+            done
+            for f in /etc/rc.local /etc/profile /etc/bash.bashrc /etc/bashrc /etc/environment /root/.bashrc /root/.profile \
+                     /root/.bash_profile /root/.bash_login; do
+              [ -f "$f" ] && printf 'script\t%s\n' "$f"
+            done
+            [ -d /etc/pam.d ] && find /etc/pam.d -maxdepth 1 -type f -print | sed 's/^/pam\t/'
+            [ -f /etc/pam.conf ] && printf 'pam\t/etc/pam.conf\n'
+            [ -f /etc/ld.so.preload ] && printf 'preload\t/etc/ld.so.preload\n'
+            [ -f /etc/ld.so.conf ] && printf 'libpath\t/etc/ld.so.conf\n'
+            [ -d /etc/ld.so.conf.d ] && find /etc/ld.so.conf.d -maxdepth 1 -type f -print | sed 's/^/libpath\t/'
+            for d in /etc/udev/rules.d /usr/lib/udev/rules.d /lib/udev/rules.d; do
+              [ -d "$d" ] && find "$d" -maxdepth 1 -type f -name '*.rules' -print | sed 's/^/udev\t/'
+            done
+            [ -d /etc/apt/apt.conf.d ] && find /etc/apt/apt.conf.d -maxdepth 1 -type f -print | sed 's/^/apt\t/'
+            for f in /etc/nsswitch.conf /etc/inetd.conf; do [ -f "$f" ] && printf 'config\t%s\n' "$f"; done
+            for d in /etc/xinetd.d /etc/xdg/autostart; do
+              [ -d "$d" ] && find "$d" -maxdepth 1 -type f -print | sed 's/^/config\t/'
+            done
+          }
+          list=$(entries | awk -F'\t' '!seen[$2]++' | head -n 5000)
+          # N<TAB>how many files, then E<TAB>mechanism<TAB>content (base64, one line)<TAB>path (the path
+          # last; a file cannot fake a line), 16 MiB at most in all: the controller counts what arrived
+          printf 'N\t%s\n' "$(printf '%s\n' "$list" | grep -c '/')"
+          printf '%s\n' "$list" | while IFS="$(printf '\t')" read -r mech path; do
+            case "$path" in /*) ;; *) continue ;; esac
+            if [ ! -r "$path" ]; then printf 'R\t%s\n' "$path"; continue; fi
+            printf 'E\t%s\t%s\t%s\n' "$mech" "$(head -c 262144 -- "$path" 2>/dev/null | base64 -w0)" "$path"
+          done | head -c 16777216
+          # listening sockets with their process (root only sees them): L<TAB>pid<TAB>port<TAB>exe<TAB>unit
+          ss -Htlnup 2>/dev/null | head -n 500 | while read -r _netid _state _rq _sq local _peer users; do
+            port=${local##*:}
+            for pid in $(printf '%s\n' "$users" | grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u); do
+              exe=$(readlink "/proc/$pid/exe" 2>/dev/null)
+              unit=$(sed -n 's#^0::/.*/\([^/]*\)$#\1#p' "/proc/$pid/cgroup" 2>/dev/null | head -n 1)
+              printf 'L\t%s\t%s\t%s\t%s\n' "$pid" "$port" "$exe" "$unit"
+            done
+          done
+          # what those files and processes name: every absolute path, every pam_*.so and libnss name, every bare
+          # command word that is a file in the standard command folders; then whether a package owns each
+          # (the package database's file lists, as the unowned check reads them) and its mode and owner:
+          # C<TAB>owned (O or U)<TAB>mode<TAB>uid<TAB>gid<TAB>path
+          {
+            printf '%s\n' "$list" | cut -f2
+            printf '%s\n' "$list" | cut -f2 | while read -r path; do head -c 262144 -- "$path" 2>/dev/null; echo; done \
+              | sed 's/#.*$//' | tr -s ' \t=;|&()<>"`,\047' '\n' | grep -v '^$' | sort -u | head -n 50000 \
+              | while read -r w; do
+                  case "$w" in
+                    /dev/*|/proc/*|/sys/*) ;;
+                    /*) printf '%s\n' "$w" ;;
+                    pam_*.so) for d in /usr/lib/x86_64-linux-gnu/security /usr/lib/aarch64-linux-gnu/security /lib/security \
+                                   /lib64/security /usr/lib/security /usr/lib64/security /lib/x86_64-linux-gnu/security; do
+                                [ -e "$d/$w" ] && printf '%s\n' "$d/$w"; done ;;
+                    *[!A-Za-z0-9._+-]*) ;;
+                    *) for d in /usr/local/sbin /usr/local/bin /usr/sbin /usr/bin /sbin /bin /usr/lib/udev /lib/udev; do
+                         [ -f "$d/$w" ] && printf '%s\n' "$d/$w"; done
+                       for d in /usr/lib/x86_64-linux-gnu /usr/lib/aarch64-linux-gnu /lib/x86_64-linux-gnu /usr/lib64 /lib64; do
+                         [ -f "$d/libnss_$w.so.2" ] && printf '%s\n' "$d/libnss_$w.so.2"; done ;;
+                  esac
+                done
+            ss -Htlnup 2>/dev/null | grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u | while read -r pid; do readlink "/proc/$pid/exe"; done
+          } | sort -u | head -n 20000 | while read -r c; do
+            [ -e "$c" ] && printf '%s\t%s\n' "$c" "$(stat -L -c '%a %u %g' -- "$c" 2>/dev/null)"
+          done | awk -F'\t' -v pm="$pm" '
+            BEGIN {
+              if (pm == "dpkg") { cmd = "cat /var/lib/dpkg/info/*.list 2>/dev/null; dpkg-divert --list 2>/dev/null | sed -n \"s/^.* to \\(\\/.*\\) by .*$/\\1/p\"" }
+              else { cmd = "rpm -qal 2>/dev/null" }
+              while ((cmd | getline line) > 0) { if (line ~ /^\/(bin|sbin|lib|lib32|lib64)\//) line = "/usr" line; own[line] = 1 }
+              close(cmd)
+            }
+            { p = $1; q = p; if (q ~ /^\/(bin|sbin|lib|lib32|lib64)\//) q = "/usr" q
+              split($2, s, " "); printf "C\t%s\t%s\t%s\t%s\t%s\n", ((q in own) ? "O" : "U"), s[1], s[2], s[3], p }'
+          exit 0
+      ansible.builtin.command:
+        argv: "{{ ['/bin/sh', '-c', script, 'posture-autorun', ('dpkg' if posture_pm.results[0].stat.exists else 'rpm')] }}"
+      environment:
+        LC_ALL: C
+        PATH: /usr/bin:/bin:/usr/sbin:/sbin
+      when: posture_pm.results | selectattr('stat.exists') | list | length > 0
+      changed_when: false
+      failed_when: false
+      timeout: "{{ posture_collect_timeout | int }}"
+
     - name: "collect: verify"
       ansible.builtin.command:
         argv: "{{ ['dpkg', '--verify'] if posture_pm.results[0].stat.exists else ['rpm', '-Va', '--nomtime'] }}"
