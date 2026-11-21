@@ -28,7 +28,7 @@ from src.posture.config.loader import load_posture_config
 from src.posture.data.vulndb import SCANNER_TOOLS, DataError
 from src.posture.home import ensure_private_dir
 from src.posture.scanners import applications, os_packages
-from src.posture.scanning import _Analysis, _ingest, _reason, _standing, _vulndb
+from src.posture.scanning import _Analysis, _ingest, _reason, _standing, _vulndb, combined_status
 from src.posture.service import ServiceContext, _new_run_id, _store_sync, active_lock
 from src.posture.setup.engine import run_command
 from src.posture.toolstore.store import ToolStore
@@ -144,14 +144,11 @@ def _merge(results: list[dict[str, Any]]) -> dict[str, Any]:
     merged: dict[str, Any] = {}
     for result in results:
         for tool, row in result.items():
-            entry = merged.setdefault(tool, {"status": "ingested", "counts": {}, "warning": None, "batches": 0})
+            entry = merged.setdefault(tool, {"status": None, "counts": {}, "warning": None, "batches": 0})
             entry["batches"] += 1
             for key, value in row["counts"].items():
                 entry["counts"][key] = entry["counts"].get(key, 0) + value
-            if row["status"] in ("failed", "partial"):  # partial: one of a scanner's application batches failed
-                entry["status"] = (
-                    "partial" if entry["batches"] > 1 or len(results) > 1 or row["status"] == "partial" else "failed"
-                )
+            entry["status"] = combined_status(entry["status"], row["status"])
             entry["warning"] = "; ".join(w for w in (entry["warning"], row["warning"]) if w) or None
     return merged
 

@@ -288,17 +288,26 @@ def _ingest(
     return ingested
 
 
+def combined_status(before: str | None, now: str) -> str:
+    """Two batch statuses as one: failed only when both failed, partial when either failed (or was
+    partial), else ingested if either was."""
+    if before is None:
+        return now
+    statuses = (before, now)
+    if all(status == "failed" for status in statuses):
+        return "failed"
+    if any(status in ("failed", "partial") for status in statuses):
+        return "partial"
+    return "ingested" if "ingested" in statuses else before
+
+
 def _combined(before: dict[str, Any] | None, row: dict[str, Any]) -> dict[str, Any]:
     """One summary for a scanner's application batches."""
     if before is None:
         return row
     counts = {k: before["counts"].get(k, 0) + row["counts"].get(k, 0) for k in {*before["counts"], *row["counts"]}}
-    statuses = (before["status"], row["status"])
-    failed = [status in ("failed", "partial") for status in statuses]
-    status = "failed" if all(st == "failed" for st in statuses) else ("partial" if any(failed) else (
-        "ingested" if "ingested" in statuses else before["status"]))  # fmt: skip
     warning = "; ".join(w for w in (before["warning"], row["warning"]) if w) or None
-    return {"status": status, "counts": counts, "warning": warning}
+    return {"status": combined_status(before["status"], row["status"]), "counts": counts, "warning": warning}
 
 
 def _covered_hosts(analysis: _Analysis) -> tuple[str, ...]:

@@ -519,3 +519,16 @@ def test_ionice_never_stops_syft_where_the_system_refuses_it():
     block = yaml.safe_load(PLAYBOOK.read_text())[0]["tasks"][0]["block"]
     run = next(t for t in block if t["name"] == "collect: inventory")
     assert "'/usr/bin/ionice', '-t', '-c', '3'" in run["ansible.builtin.command"]["argv"]
+
+
+@pytest.mark.parametrize(
+    ("runs", "expected"),
+    [(["failed", "failed"], "failed"), (["failed", None], "failed"), (["ingested", "failed"], "partial"),
+     (["partial"], "partial"), (["ingested", "ingested"], "ingested")],
+)  # fmt: skip
+def test_a_rematch_summary_says_failed_only_when_every_batch_failed(runs, expected):
+    from src.posture import rematch
+
+    results = [{"trivy": {"status": s, "counts": {}, "warning": None}} if s else {"grype": {"status": "ingested",
+               "counts": {}, "warning": None}} for s in runs]  # fmt: skip
+    assert rematch._merge(results)["trivy"]["status"] == expected
