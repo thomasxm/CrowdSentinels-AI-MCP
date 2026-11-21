@@ -479,3 +479,43 @@ class TestApplicationFindingsHaveTheirOwnBatches:
         result = scanning._ingest(SimpleNamespace(now=lambda: datetime.now(timezone.utc)), "r1",
                                   self._analysis(2), ("trivy",), "t")  # fmt: skip
         assert result["trivy"]["status"] == "ingested" and result["trivy applications"]["status"] == "failed"
+
+
+class TestBatchSummaries:
+    @pytest.mark.parametrize(
+        ("first", "second", "expected"),
+        [("ingested", "failed", "partial"), ("failed", "failed", "failed"), ("already_ingested", "ingested", "ingested"),
+         ("ingested", "ingested", "ingested"), ("partial", "ingested", "partial")],
+    )  # fmt: skip
+    def test_a_scanners_application_batches_add_up(self, first, second, expected):
+        from src.posture.scanning import _combined
+
+        row = lambda status: {"status": status, "counts": {"observed": 1}, "warning": None}  # noqa: E731
+        assert _combined(row(first), row(second))["status"] == expected
+
+    def test_a_rematch_says_when_one_application_batch_was_refused(self):
+        from src.posture import rematch
+
+        merged = rematch._merge(
+            [{"trivy applications": {"status": "partial", "counts": {"observed": 3}, "warning": "refused"}}]
+        )
+        assert merged["trivy applications"]["status"] == "partial"
+
+
+def test_a_failed_run_keeps_the_ir_hold_notes(tmp_path, monkeypatch):
+    from src.posture.errors import ExecutorError
+
+    ctx = TestCollect()._ctx(tmp_path, monkeypatch)
+
+    def recorded_run(*a, **k):
+        raise ExecutorError("the run could not start")
+
+    collected = app_inventory.collect(ctx, None, [_host(), _host("web2")], "op", recorded_run, lambda c: None,
+                                      held=frozenset({"web2"}))  # fmt: skip
+    assert "IR hold" in collected.notes["web2"] and "the run failed" in collected.warning
+
+
+def test_ionice_never_stops_syft_where_the_system_refuses_it():
+    block = yaml.safe_load(PLAYBOOK.read_text())[0]["tasks"][0]["block"]
+    run = next(t for t in block if t["name"] == "collect: inventory")
+    assert "'/usr/bin/ionice', '-t', '-c', '3'" in run["ansible.builtin.command"]["argv"]

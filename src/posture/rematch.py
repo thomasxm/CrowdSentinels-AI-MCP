@@ -148,8 +148,10 @@ def _merge(results: list[dict[str, Any]]) -> dict[str, Any]:
             entry["batches"] += 1
             for key, value in row["counts"].items():
                 entry["counts"][key] = entry["counts"].get(key, 0) + value
-            if row["status"] == "failed":
-                entry["status"] = "partial" if entry["batches"] > 1 or len(results) > 1 else "failed"
+            if row["status"] in ("failed", "partial"):  # partial: one of a scanner's application batches failed
+                entry["status"] = (
+                    "partial" if entry["batches"] > 1 or len(results) > 1 or row["status"] == "partial" else "failed"
+                )
             entry["warning"] = "; ".join(w for w in (entry["warning"], row["warning"]) if w) or None
     return merged
 

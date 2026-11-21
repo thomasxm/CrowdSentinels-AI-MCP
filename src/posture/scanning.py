@@ -293,8 +293,10 @@ def _combined(before: dict[str, Any] | None, row: dict[str, Any]) -> dict[str, A
     if before is None:
         return row
     counts = {k: before["counts"].get(k, 0) + row["counts"].get(k, 0) for k in {*before["counts"], *row["counts"]}}
-    failed = [r["status"] == "failed" for r in (before, row)]
-    status = "failed" if all(failed) else ("partial" if any(failed) else before["status"])
+    statuses = (before["status"], row["status"])
+    failed = [status in ("failed", "partial") for status in statuses]
+    status = "failed" if all(st == "failed" for st in statuses) else ("partial" if any(failed) else (
+        "ingested" if "ingested" in statuses else before["status"]))  # fmt: skip
     warning = "; ".join(w for w in (before["warning"], row["warning"]) if w) or None
     return {"status": status, "counts": counts, "warning": warning}
 

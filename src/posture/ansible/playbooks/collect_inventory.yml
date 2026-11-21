@@ -85,7 +85,7 @@
           ansible.builtin.command:
             argv: "{{ ['/usr/bin/timeout', '-k', '30', posture_collect_inventory_timeout | string,
                        '/usr/bin/nice', '-n', '19']
-                      + (['/usr/bin/ionice', '-c', '3'] if posture_ionice else [])
+                      + (['/usr/bin/ionice', '-t', '-c', '3'] if posture_ionice else [])
                       + [posture_tmp.path ~ '/syft', 'scan', 'dir:/', '-q', '-o',
                        'cyclonedx-json=' ~ posture_tmp.path ~ '/inventory.cdx.json',
                        '-o', 'template=' ~ posture_tmp.path ~ '/inventory.owned', '-t', posture_tmp.path ~ '/owned.tmpl']

@@ -62,7 +62,8 @@ STATUS_MAX_BYTES = 256
 OWNED_MAX_BYTES = 32 * 1024 * 1024
 BUDGET_BYTES = applications.MAX_INVENTORY_BYTES + OWNED_MAX_BYTES + (1 << 20)  # per host, what the runner allows
 MAX_FINDINGS_PER_HOST = 50_000  # per scanner; beyond it the rest are dropped and nothing is retired
-MAX_FINDING_BYTES_PER_HOST = 16 * 1024 * 1024  # per scanner, as serialised in a batch
+# per scanner, as serialised in a batch; times APP_HOSTS_PER_BATCH (scanning) stays under a batch's 256 MB
+MAX_FINDING_BYTES_PER_HOST = 24 * 1024 * 1024
 SHRINK_LIMIT = 0.5  # as the OS scan: an inventory below half of the last one does not retire findings
 HOST_SLACK_SECONDS = 300  # copy, fetch and cleanup on top of Syft's own limit
 # what one host's data can raise while it is read and matched; the scan goes on without it
@@ -105,18 +106,19 @@ def collect(ctx: Any, selection: Any, hosts: list[Host], actor: str, recorded_ru
             held: frozenset[str] = frozenset()) -> Collected:  # fmt: skip
     """Run the inventory playbook on `hosts` (minus `held`). Never raises: a host's problem becomes
     its note and anything else a warning, and the OS scan goes on (and cleans up) either way."""
+    notes = {h.name: "inventory: not taken on a host under an IR hold" for h in hosts if h.name in held}
     try:
-        return _collect(ctx, selection, hosts, actor, recorded_run, active_lock, held)
+        return _collect(ctx, selection, [h for h in hosts if h.name not in held], actor, recorded_run, active_lock,
+                        notes)  # fmt: skip
     except (PostureError, ToolStoreError, OSError, ValueError) as exc:
-        return Collected(warning=f"no software inventory: the run failed ({type(exc).__name__})")
+        return Collected(notes=notes, warning=f"no software inventory: the run failed ({type(exc).__name__})")
 
 
 def _collect(ctx: Any, selection: Any, hosts: list[Host], actor: str, recorded_run: Any, active_lock: Any,
-             held: frozenset[str]) -> Collected:  # fmt: skip
+             notes: dict[str, str]) -> Collected:  # fmt: skip
     config = load_posture_config(ctx.home).config
     settings = config.software_inventory
-    notes = {h.name: "inventory: not taken on a host under an IR hold" for h in hosts if h.name in held}
-    hosts = [h for h in hosts if h.name not in held]
+    notes = dict(notes)
     if not hosts or not settings.enabled:
         return Collected(notes=notes)
     store = ToolStore(ctx.home, active_lock(ctx), config.tool_store)
