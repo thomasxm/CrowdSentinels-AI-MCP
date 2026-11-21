@@ -4,7 +4,8 @@
 # as the workflows; where a job cannot run the same way here, the difference is printed.
 #
 #   scripts/ci/local_ci.sh                  every job, the tests on this Python
-#   scripts/ci/local_ci.sh --matrix         the tests on Python 3.10, 3.11, 3.12 and 3.13 too
+#   scripts/ci/local_ci.sh --matrix         the tests on Python 3.10, 3.11 and 3.12 as well (one
+#                                           --matrix run at a time per checkout: they share .venv-<version>)
 #   scripts/ci/local_ci.sh lint secrets     only the named jobs
 #   BASE=origin/main scripts/ci/local_ci.sh policy
 #
@@ -131,7 +132,7 @@ PYEOF
 }
 
 job_secrets() {  # ci.yml secrets: a finding in src/ that is not in .secrets.baseline fails
-  uvx --from detect-secrets detect-secrets scan --exclude-files '\.venv/.*' --exclude-files 'uv\.lock' \
+  uvx --from detect-secrets detect-secrets scan --exclude-files '\.venv[^/]*/.*' --exclude-files 'uv\.lock' \
     --exclude-files 'detection-rules/.*' --exclude-files '.*\.pyc' >"${WORK}/secrets.json" || return 1
   python3 - "${WORK}/secrets.json" <<'PYEOF'
 import json, sys
@@ -226,11 +227,16 @@ WANTED=()
 for arg in "$@"; do
   case "${arg}" in
     --matrix) MATRIX=1 ;;
-    -h|--help) sed -n '2,13p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,14p' "$0"; exit 0 ;;
     *) WANTED+=("${arg}") ;;
   esac
 done
 [ "${#WANTED[@]}" -gt 0 ] || WANTED=("${ALL[@]}")
+if [ "${MATRIX}" = 1 ] && command -v flock >/dev/null 2>&1; then
+  # every --matrix run in this checkout uses the same .venv-<version> folders: one run at a time
+  exec 9>"${ROOT}/.venv-matrix.lock"
+  flock -n 9 || { echo "local_ci: another --matrix run in this checkout is using its .venv-<version> folders" >&2; exit 2; }
+fi
 
 FAILED=0
 for job in "${WANTED[@]}"; do
