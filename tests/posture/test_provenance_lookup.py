@@ -55,7 +55,7 @@ class TestTheLookupScript:
         link.symlink_to(payload)
         got = _lookup([f"P {link}", f"P {packaged}"], tmp_path, packaged)
         assert got.files[2].owner == "O", "the stand-in package file is the package's"
-        assert 1 not in got.files and 1 in got.unreadable, "the payload is not answered under the package file's name"
+        assert 1 not in got.files and 1 in got.linefeed, "the payload is not answered under the package file's name"
 
     def test_a_library_link_to_a_name_ending_in_a_line_feed_is_not_read_whole_and_not_twice(self, tmp_path):
         folder = tmp_path / "lib"
@@ -161,7 +161,7 @@ class TestLinksToNothing:
             [], {link: _file("U", 0o777, kind="l")}, dangling={link: "/usr/lib/systemd/system/x.service"}
         )
         (finding,) = provenance.findings("h", outputs)
-        assert finding["rule"]["id"] == "persistence.unowned_autorun" and finding["rule"]["severity"] == "medium"
+        assert finding["rule"]["id"] == "persistence.unowned_autorun" and finding["rule"]["severity"] == "low"
 
     def test_a_target_name_with_a_line_feed_is_not_asked_and_is_a_gap(self):
         link = f"/etc/cron.daily/{_name()}"
@@ -207,3 +207,124 @@ class TestKernelSettings:
         outputs = _outputs([("config", conf, "kernel.core_pattern = /tmp/core.%e.%p\nkernel/modprobe = /opt/m\n")],
                            {conf: _file(kind="-"), "/tmp": _file(mode=0o1777, kind="d"), "/opt/m": _file("U")})  # fmt: skip
         assert _found(outputs) == {("unowned_autorun", "/opt/m")}
+
+
+def _answer_as(outputs: dict, path: str, kind: str) -> dict:
+    """The lookup's answer for `path` replaced by `kind` (N: a file whose name holds a line feed;
+    X: there but not readable)."""
+    n = provenance.requests(outputs).index(f"P {path}") + 1
+    lines = [line for line in outputs["lookup"]["stdout"].splitlines()
+             if line[:1] not in ("C", "M", "X") or line.split("\t")[1] != str(n)]  # fmt: skip
+    outputs["lookup"]["stdout"] = "\n".join([f"{kind}\t{n}", *lines]) + "\n"
+    return outputs
+
+
+class TestWhatTheTextSays:
+    def test_backticks_are_commands_and_a_glob_is_no_path_to_run(self):
+        conf = f"/etc/logrotate.d/{_name()}"
+        text = ("/var/log/app/app.log {\n postrotate\n  if [ -s /run/app/app.pid ]; then kill -1 `cat /run/app/app.pid`; fi\n"
+                "  logs=`ls /var/log/app/app.log.*`\n  chown app:app $logs\n endscript\n}\n")  # fmt: skip
+        table = {conf: _file(kind="-"), "/var/log/app": _file(mode=0o755, uid="999", gid="999", kind="d")}
+        for tool in ("cat", "kill", "ls", "chown", "["):
+            table[f"/usr/bin/{tool}"] = _file()
+        outputs = _outputs([("config", conf, text)], table)
+        assert _found(outputs) == set(), "no glob or pid file is a program, and cat is"
+        assert "P /usr/bin/cat" in provenance.requests(outputs)
+
+    def test_an_autostart_interpreter_is_read_with_its_own_options(self):
+        script = f"/opt/{_name()}.py"
+        outputs = _outputs([("script", "/root/.bashrc", f"/usr/bin/python3 -X /usr/bin/ls {script}\n")],
+                           {"/root/.bashrc": _file(kind="-"), "/usr/bin/python3": _file(), "/usr/bin/ls": _file(),
+                            script: _file("U", 0o644, kind="-")})  # fmt: skip
+        assert _found(outputs) == {("unowned_autorun", script)}
+
+    @pytest.mark.parametrize("kind", ["w~", "f+~", "F~"])
+    def test_tmpfiles_fields_are_read_as_systemd_tmpfiles_reads_them(self, kind):
+        """Quotes taken off, and a base64 argument: nothing of the program is in the file's text."""
+        program, conf = f"/opt/{_name()}", f"/etc/tmpfiles.d/{_name()}.conf"
+        line = f'{kind} "/proc/sys/kernel/core_pattern" - - - - "{_b64(f"|{program} %p")}"\n'
+        outputs = _outputs([("config", conf, line)], {conf: _file(kind="-"), program: _file("U")})
+        assert ("unowned_autorun", program) in _found(outputs)
+
+    def test_a_glob_root_runs_is_judged_by_the_folder_it_expands_in(self):
+        script = f"/etc/cron.daily/{_name()}"
+        outputs = _outputs([("script", script, "for job in /var/spool/jobs/*.sh; do :; done\n/var/spool/jobs/*.sh\n")],
+                           {script: _file(kind="s"), "/var/spool/jobs": _file(mode=0o1777, kind="d")})  # fmt: skip
+        assert ("hijackable_autorun", "/var/spool/jobs") in _found(outputs)
+
+    def test_a_real_path_with_a_line_feed_is_no_packages(self):
+        unit, tool = f"/etc/systemd/system/{_name()}.service", f"/usr/bin/{_name()}"
+        outputs = _outputs(
+            [("systemd", unit, f"[Service]\nExecStart={tool}\n")], {unit: _file(kind="-"), tool: _file()}
+        )
+        found = _found(_answer_as(outputs, tool, "N"))
+        assert found == {("unowned_autorun", tool)} and provenance.gaps(outputs) == []
+
+    def test_a_candidate_that_cannot_be_read_is_the_one_used(self):
+        tool, unit = _name("t"), f"/etc/systemd/system/{_name()}.service"
+        table = {unit: _file(kind="-"), f"/usr/bin/{tool}": _file("U")}
+        outputs = _answer_as(_outputs([("systemd", unit, f"[Service]\nExecStart={tool}\n")], table),
+                             f"/usr/local/sbin/{tool}", "X")  # fmt: skip
+        assert _found(outputs) == set(), "the later one is not what runs"
+        assert any("could not be read" in g for g in provenance.gaps(outputs))
+
+    def test_a_link_targets_trailing_line_feed_is_kept(self):
+        link = f"/etc/cron.daily/{_name()}"
+        outputs = _outputs([], {link: _file("U", 0o777, kind="l")}, dangling={link: "/usr/bin/true\n"})
+        assert "P /usr/bin/true" not in provenance.requests(outputs)
+        assert any("cannot look up exactly" in g for g in provenance.gaps(outputs))
+
+
+class TestAccountsCannotCrowdOutRoot:
+    def test_an_accounts_own_crontab_naming_more_than_posture_reads_leaves_roots_entries_judged(self):
+        spool, unit = "/var/spool/cron/crontabs/u", f"/etc/systemd/system/{_name()}.service"
+        text = "".join(f"* * * * * /home/u/{i}/x /home/u/{i}/y\n" for i in range(15000))
+        entries = [("cron", spool, text), ("systemd", unit, "[Service]\nExecStart=/opt/planted/run\n")]
+        table = {spool: _file(mode=0o600, uid="1000", kind="-"), unit: _file("U", 0o644, kind="-"),
+                 "/opt/planted/run": _file("U")}  # fmt: skip
+        outputs = _outputs(entries, table)
+        assert {("unowned_autorun", unit), ("unowned_autorun", "/opt/planted/run")} <= _found(outputs)
+        assert len(provenance.requests(outputs)) <= provenance.OWN_LOOKUPS + 10
+        assert any("cannot look up exactly" in g for g in provenance.gaps(outputs))
+
+    def test_queued_jobs_without_number_cannot_crowd_out_roots_entries_either(self):
+        unit = f"/etc/systemd/system/{_name()}.service"
+        jobs = [
+            ("atjob", f"/var/spool/cron/atjobs/a{i:05x}", "#!/bin/sh\ntrue\n") for i in range(provenance.MAX_LOOKUPS)
+        ]
+        table = {unit: _file("U", 0o644, kind="-")}
+        outputs = _outputs([*jobs, ("systemd", unit, "[Service]\nExecStart=/usr/bin/true\n")], table)
+        assert ("unowned_autorun", unit) in _found(outputs)
+        assert not any("more paths to look up than posture reads" in g for g in provenance.gaps(outputs))
+
+
+class TestScriptsAsTheShellReadsThem:
+    def _runs(self, text: str) -> set[str]:
+        return {r.candidates[-1] for r in refs.references("script", "/etc/init.d/x", text, ()) if r.how == refs.RUN}
+
+    def test_a_here_documents_body_is_data(self):
+        text = "cat << EOF\n/opt/not/a/command here\nEOF\ncat <<-'END'\n\t/opt/nor/this\n\tEND\n/opt/real\n"
+        assert self._runs(text) >= {"/opt/real"} and not self._runs(text) & {"/opt/not/a/command", "/opt/nor/this"}
+
+    def test_a_continued_line_is_one_command(self):
+        assert "/run/x.pid" not in self._runs("start-stop-daemon --stop --pidfile \\\n    /run/x.pid --name x\n")
+
+    def test_redirections_are_never_words_and_input_is_code_only_for_an_interpreter(self):
+        runs = self._runs("while read a b; do :; done < /etc/crypttab\nfoo >/dev/null 2>&1 </etc/motd\n")
+        assert not runs & {"/etc/crypttab", "/etc/motd", "/dev/null"}
+        found = refs.references("script", "/etc/init.d/x", "sh < /opt/setup.sh\n", ())
+        assert any(r.how == refs.SOURCED and r.candidates == ("/opt/setup.sh",) for r in found)
+
+    def test_case_patterns_are_words_to_match_and_their_commands_run(self):
+        text = 'case "$1" in\n  start|/dev/zram*) /opt/a/run ;;\n  (stop) /opt/b/run;;\n  *) case $y in z) /opt/c ;; esac ;;\nesac\n'
+        assert self._runs(text) == {"/opt/a/run", "/opt/b/run", "/opt/c"}
+
+    def test_a_file_a_packaged_script_sources_is_the_vendors_and_one_a_planted_script_sources_is_judged(self):
+        sourced = f"/etc/default/{_name()}"
+        text = f". {sourced}\n"
+        shipped, planted = f"/etc/init.d/{_name()}", f"/etc/init.d/{_name()}"
+        table = {shipped: _file(kind="s"), planted: _file("U", kind="s"), sourced: _file("U", 0o644, kind="-")}
+        outputs = _outputs([("script", shipped, text), ("script", planted, text)], table)
+        assert _found(outputs) == {("unowned_autorun", planted), ("unowned_autorun", sourced)}
+        (finding,) = [f for f in provenance.findings("h", outputs) if f["package"]["path"] == sourced]
+        assert planted in finding["title"] and shipped not in finding["title"]

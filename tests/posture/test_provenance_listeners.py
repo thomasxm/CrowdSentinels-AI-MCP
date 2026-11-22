@@ -39,6 +39,18 @@ class TestInterpreterCode:
         outputs = _outputs([], table, listeners=[("7", "9001", "x.service", argv, PY)])
         assert _rules(outputs) == {f"{PY}:9001": "unowned_listener"}
 
+    @pytest.mark.parametrize(("argv", "program"), [
+        (["ruby", "--enable", "/usr/bin/x", "{s}"], "/usr/bin/ruby3.3"),  # --enable and --disable take a value
+        (["zsh", "--emulate", "/usr/bin/x", "{s}"], "/usr/bin/zsh"),
+        (["perl", "-l0", "-w", "{s}"], "/usr/bin/perl"),
+    ])  # fmt: skip
+    def test_an_options_value_is_never_taken_for_the_script(self, argv, program):
+        script = f"/tmp/{_name()}"
+        argv = [w.replace("{s}", script) for w in argv]
+        table = {program: _file(), "/usr/bin/x": _file(kind="s"), script: _file("U", 0o644, kind="-")}
+        outputs = _outputs([], table, listeners=[("7", "9001", "x.service", argv, program)])
+        assert _rules(outputs) == {f"{program}:9001": "unowned_listener"}
+
     def test_a_script_deleted_after_it_started(self):
         outputs = _outputs(
             [], {PY: _file()}, listeners=[("7", "9001", "x.service", ["python3", f"/tmp/{_name()}.py"], PY)]
@@ -49,12 +61,25 @@ class TestInterpreterCode:
     @pytest.mark.parametrize(("argv", "cwd"), [
         (["python3", "-c", "import socket"], "/"),
         (["python3", "-m", "gunicorn", "-c", "/etc/gunicorn.conf.py", "app:app"], "/srv"),
-        (["python3", "app.py"], "/" + "d" * 1100),
         (["python3"], "/"),
+        (["perl", "-MEvil", "/usr/bin/x"], "/"),  # a module it finds by searching
+        (["perl", "-I", "/tmp/m", "/usr/bin/x"], "/"),  # a folder it finds modules in
+        (["perl", "-S", "x"], "/"),  # its own PATH
+        (["perl", "-x -e1", "/usr/bin/x"], "/"),  # a switch word holding a blank
+        (["node", "--import", "data:text/javascript,1", "/usr/bin/x"], "/"),
+        (["node", "-r", "dotenv/config", "/usr/bin/x"], "/"),
+        (["php", "-d", "auto_prepend_file=/tmp/a.php", "/usr/bin/x"], "/"),
+        (["php", "-c", "/tmp/php.ini", "/usr/bin/x"], "/"),
     ])  # fmt: skip
     def test_code_that_cannot_be_named_is_said_not_passed_and_blinds_nothing(self, argv, cwd):
-        table = {PY: _file(), "/etc/gunicorn.conf.py": _file("U", 0o644, kind="-")}
-        outputs = _outputs([], table, listeners=[("7", "9001", "x.service", argv, PY, "8:1", cwd)])
+        program = {
+            "perl": "/usr/bin/perl",
+            "node": "/usr/bin/node",
+            "php": "/usr/bin/php8.2",
+            "ruby": "/usr/bin/ruby",
+        }.get(argv[0], PY)
+        table = {program: _file(), "/etc/gunicorn.conf.py": _file("U", 0o644, kind="-"), "/usr/bin/x": _file(kind="s")}
+        outputs = _outputs([], table, listeners=[("7", "9001", "x.service", argv, program, "8:1", cwd)])
         (finding,) = provenance.findings("h", outputs)
         assert finding["rule"]["id"] == "persistence.untraced_listener" and finding["rule"]["severity"] == "info"
         assert provenance.gaps(outputs) == []
@@ -157,3 +182,10 @@ class TestTheCollectionScript:
         titles = {f["title"] for f in provenance.findings("h", outputs)}
         for script in (folder / "srv.py", folder / "my app.py"):
             assert any(f"it runs {script}, which no package installed" in t for t in titles), titles
+
+
+def test_this_hosts_interpreter_in_another_namespace_is_said_not_judged_through_this_hosts_files():
+    script = "/usr/lib/app/server.py"  # packaged here; what the process sees at that path is its own namespace's
+    table = {PY: _file(inode="8:7"), script: _file(kind="-")}
+    outputs = _outputs([], table, listeners=[("7", "9001", "x.service", ["python3", script], PY, "8:7", "/", "other")])
+    assert _rules(outputs) == {f"{PY}:9001": "namespaced_listener"}

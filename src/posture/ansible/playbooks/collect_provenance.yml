@@ -11,6 +11,7 @@
 #       kind: x executable, s script (#!), e ELF, d folder, c a device, - other)
 #   M<TAB>n<TAB>mode uid gid<TAB>folder (base64)   (not there; the nearest folder of it that is: whoever may
 #       change that folder may create it)      X<TAB>n   (there, but it cannot be read)
+#   N<TAB>n   (there, but really a file whose name holds a line feed: no line carries it, no package has it)
 #   D<TAB>n<TAB>owner<TAB>shadows<TAB>mode<TAB>uid<TAB>gid<TAB>library   (shadows: 1 when a
 #       library of that name is in a folder the loader trusts, so this one is loaded instead)
 #   H<TAB>n<TAB>mode uid gid<TAB>folder (base64)<TAB>link (base64)   (a library link in it that leads nowhere yet,
@@ -61,7 +62,7 @@
             st=$(stat -L -c '%a %u %g %d:%i %F' -- "$p" 2>/dev/null) || { printf '=X\t%s\n' "$1"; return; }
             exact "$p" || exact=$p
             real=$exact
-            case "$real" in *"$nl"*) printf '=X\t%s\n' "$1"; return ;; esac  # no line could carry it whole
+            case "$real" in *"$nl"*) printf '=N\t%s\n' "$1"; return ;; esac  # no line carries it, no package has it
             set -- "$1" $st
             kind=-
             case "$6 $7" in

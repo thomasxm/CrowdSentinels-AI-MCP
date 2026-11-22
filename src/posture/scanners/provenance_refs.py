@@ -23,9 +23,12 @@ import shlex
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 
-from src.posture.scanners.triage import INTERPRETERS, SHELL_WORDS, _command, _cron_kind, _inner, _program, _tokens
+from src.posture.scanners import interpreted
+from src.posture.scanners.triage import SHELL_WORDS, _command, _cron_kind, _inner, _program, _tokens
 
-RUN, NAMED, READ, FOLDER = "run", "named", "read", "folder"
+# SOURCED: shell code a script reads into itself (`.`, `source`, `sh < file`): the vendor's design when
+# the script is its package's own, and judged as code to run otherwise
+RUN, NAMED, READ, FOLDER, SOURCED = "run", "named", "read", "folder", "sourced"
 PATH_DIRS = ("/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin")
 CRON_PATH = ("/usr/bin", "/bin")  # cron's own PATH when a crontab sets none
 PAM_DIRS = ("/usr/lib/x86_64-linux-gnu/security", "/usr/lib/aarch64-linux-gnu/security", "/usr/lib64/security",
@@ -49,7 +52,10 @@ _APT_HOOK = re.compile(r"(?:pre|post)-invoke(?:-success)?$|pre-install-pkgs$|::h
 _APT_TOKEN = re.compile(r'"((?:[^"\\]|\\.)*)"|([{};])|([^\s{};"]+)')
 _PATHS = re.compile(r"(?<![A-Za-z0-9_.~-])/[^\s'\"`;|&()<>,={}\[\]:*?$]+")
 _LOGROTATE = ("prerotate", "postrotate", "firstaction", "lastaction", "preremove")
-_TMPFILES_WRITE = re.compile(r"w[-+!~^=]*")  # tmpfiles.d's write, with any of its modifiers
+_TMPFILES_WRITE = re.compile(r"[wfF][-+!~^=]*")  # tmpfiles.d's writes (w, f, F), with any of their modifiers
+_SUBSTITUTION = re.compile(r"\$\(([^()]*)\)|`([^`]*)`")
+_REDIRECT = re.compile(r"^(\d*|&)(<<<|<<-|<<|<>|<&|<|>>|>&|>\||>)(.*)$")  # an operator, its target attached or next
+_HEREDOC = re.compile(r"<<(-?)\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2")
 # kernel settings whose value is a program the kernel runs as root (core_pattern runs one only when piped)
 _PROGRAM_SETTINGS = ("/proc/sys/kernel/modprobe", "/proc/sys/kernel/hotplug", "/sys/kernel/uevent_helper")
 
@@ -105,8 +111,12 @@ def _ref(how: str, *paths: str, word: str = "", dirs: tuple[str, ...] = ()) -> R
 
 
 def _abs(word: str) -> str | None:
+    """An absolute path as written (a glob too: not there as written, it is judged by the folder it
+    expands in, where whoever may create a match makes root run it)."""
     word = word.strip("'\"`")
-    return None if not word.startswith("/") or word.startswith(NOT_FILES) or "\n" in word else word.rstrip("/") or "/"
+    if not word.startswith("/") or word.startswith(NOT_FILES) or "\n" in word:
+        return None
+    return word.rstrip("/") or "/"
 
 
 # the shell's own words: never a program to look for
@@ -128,17 +138,138 @@ def _found(word: str, dirs: tuple[str, ...], how: str = RUN) -> list[Ref]:
     return [_ref(how, word=word, dirs=dirs)] if _bare(word) and dirs else []
 
 
-def shell(command: str, dirs: tuple[str, ...] = PATH_DIRS, depth: int = 0) -> list[Ref]:
+def _substitutions(command: str) -> tuple[str, list[str]]:
+    """The command with each `$(...)` and backtick substitution taken out (an empty word in its
+    place), and the commands they run: taken out before the line is split into words, so a
+    substitution's own words are never read as the outer command's."""
+    inner: list[str] = []
+
+    def take(match: re.Match[str]) -> str:
+        inner.append(match[1] if match[1] is not None else match[2])
+        return '""'
+
+    for _ in range(4):  # nested ones, innermost first
+        command, count = _SUBSTITUTION.subn(take, command)
+        if not count:
+            break
+    return command, inner
+
+
+def _redirects(raw: list[str]) -> tuple[list[str], list[str]]:
+    """A command's words without its redirections (`< f`, `2>&1`, `>/dev/null`, `<<EOF`), and the
+    files it reads as input: redirections are never words, nor programs."""
+    words, inputs, i = [], [], 0
+    while i < len(raw):
+        match = _REDIRECT.match(raw[i])
+        if not match:
+            words.append(raw[i])
+            i += 1
+            continue
+        target = match[3] or (raw[i + 1] if i + 1 < len(raw) else "")
+        if match[2] in ("<", "<>"):
+            inputs.append(target)
+        i += 1 if match[3] else 2
+    return words, inputs
+
+
+def script_lines(text: str) -> list[str]:
+    """A shell script's command lines as the shell reads them: a line ending in a backslash goes on
+    in the next, a here-document's body is data (never commands), comments are dropped."""
+    found, held, ending = [], "", None
+    for raw in text.splitlines():
+        if ending is not None:
+            if (raw.lstrip("\t") if ending[0] else raw) == ending[1]:
+                ending = None
+            continue
+        if not held and raw.lstrip().startswith("#"):
+            continue
+        trailing = len(raw) - len(raw.rstrip("\\"))
+        if trailing % 2 == 1:
+            held += raw[:-1]
+            continue
+        line, held = held + raw, ""
+        found.append(line)
+        if heredoc := _HEREDOC.search(line):
+            ending = (heredoc[1] == "-", heredoc[3])
+    if held:
+        found.append(held)
+    return found
+
+
+def _script_text(text: str) -> list[Ref]:
+    """What a shell script runs, line by line, its `case` state kept across lines."""
+    case = Case()
+    return [found for line in script_lines(text) for found in shell(line, case=case)]
+
+
+def _script(words: list[str], program: str, cwd: str | None, inputs: list[str]) -> list[Ref]:
+    """The files of code an interpreter (or `.`/`source`, or `exec`) is given, read with the
+    interpreter's own options (scanners/interpreted.py), and an interpreter's input file."""
+    if program in (".", "source"):
+        return [_ref(SOURCED, p) for p in [next(filter(None, map(_abs, words[1:])), None)] if p]
+    if program.rsplit("/", 1)[-1] == "exec":
+        return [_ref(RUN, p) for p in [next(filter(None, map(_abs, words[1:])), None)] if p]
+    code = interpreted.code(words, program)
+    if code is None:
+        return []
+    paths = [
+        p for w in code.files for p in [_abs(w) or (f"{cwd}/{w}" if cwd and w and not w.startswith("/") else None)] if p
+    ]
+    return [_ref(RUN, p) for p in paths] + [_ref(SOURCED, p) for p in map(_abs, inputs) if p]
+
+
+@dataclass
+class Case:
+    """Where a script is in a `case`: its patterns are words to match, never commands."""
+
+    inside: int = 0  # how many `case`s it is in
+    pattern: bool = False  # the words up to the next `)` are a pattern
+
+
+_PATTERN_ENDS = (";;", ";&", ";;&")
+
+
+def _is_pattern(raw: list[str], ender: str, case: Case) -> bool:
+    """Whether this segment is (part of) a `case` pattern, or `case`/`esac` itself, which run nothing."""
+    first = next((w for w in raw if w not in SHELL_WORDS), None)  # after `then`, `do`, `{` ...
+    if first == "case":
+        case.inside += 1
+        case.pattern = "in" in raw and not (
+            raw[-1] != "in" and ender == ")"
+        )  # `case x in pat)`: that pattern ends here
+        return True
+    if first == "esac" and case.inside:
+        case.inside -= 1
+        case.pattern = False
+        return True
+    if case.inside and case.pattern:
+        case.pattern = ender != ")"
+        return True
+    if case.inside and ender in _PATTERN_ENDS:
+        case.pattern = True
+    return False
+
+
+def shell(command: str, dirs: tuple[str, ...] = PATH_DIRS, depth: int = 0, case: Case | None = None) -> list[Ref]:
     """What a shell command line runs: each command's program, the scripts and files an
-    interpreter (or `.`/`source`) is given, input redirections into one, inner command strings."""
+    interpreter (or `.`/`source`) is given, input redirections into one, inner command strings.
+    `case`: where the script is in a `case`, kept from line to line."""
     found: list[Ref] = []
     segment: list[str] = []
     cwd = None
-    for token in [*_tokens(command[:MAX_TEXT]), ";"]:
-        if token not in (";", "&&", "||", "|", "&", "(", ")", ";;", "\n"):
+    command, substituted = _substitutions(command[:MAX_TEXT])
+    if depth < 4:
+        for inner in substituted:
+            found += shell(inner, dirs, depth + 1)
+    case = case if case is not None else Case()
+    for token in [*_tokens(command), ";"]:
+        if token not in (";", "&&", "||", "|", "&", "(", ")", *_PATTERN_ENDS, "\n"):
             segment.append(token)
             continue
         raw, segment = segment, []
+        if _is_pattern(raw, token, case):
+            continue
+        raw, inputs = _redirects(raw)
         if depth < 4:
             for inner in _inner(raw):
                 found += shell(inner, dirs, depth + 1)
@@ -154,11 +285,7 @@ def shell(command: str, dirs: tuple[str, ...] = PATH_DIRS, depth: int = 0) -> li
             found += [_ref(RUN, f"{cwd}/{program.removeprefix('./')}")] if cwd else []  # `..` the host resolves
         else:
             found += _found(program, dirs)
-        if (program in (".", "source") or INTERPRETERS.fullmatch(name) or name == "exec") and "-m" not in words:
-            # the script it is given: its first path (later ones are the script's own arguments)
-            script = next(filter(None, map(_abs, words[1:])), None)
-            found += [_ref(RUN, script)] if script else []
-        found += [_ref(RUN, p) for i, w in enumerate(raw[:-1]) if w == "<" and (p := _abs(raw[i + 1]))]
+        found += _script(words, program, cwd, inputs)
     return found
 
 
@@ -278,6 +405,16 @@ def _kernel_setting(kind: str, target: str, value: str) -> list[Ref]:
     return []
 
 
+def _tmpfiles(line: str) -> list[str] | None:
+    """A tmpfiles.d line's fields as systemd-tmpfiles reads them (quotes and escapes removed); None
+    when it has no argument."""
+    try:
+        fields = shlex.split(line)  # a # inside a line is part of it (lines starting with one are skipped)
+    except ValueError:
+        fields = line.split("#", 1)[0].split()
+    return fields if len(fields) >= 7 else None
+
+
 def _config(path: str, text: str, folders: tuple[str, ...]) -> list[Ref]:
     found = []
     name = path.rsplit("/", 1)[-1]
@@ -302,8 +439,8 @@ def _config(path: str, text: str, folders: tuple[str, ...]) -> list[Ref]:
             found += shell(" ".join(words[2:]))
         elif "post-transaction-actions" in path and stripped.count(":") >= 2:  # dnf: glob:state:command
             found += shell(stripped.split(":", 2)[2])
-        elif "tmpfiles" in path and len(words) >= 7 and _TMPFILES_WRITE.fullmatch(words[0]):
-            found += _kernel_setting(words[0], words[1], stripped.split(None, 6)[6])
+        elif "tmpfiles" in path and (fields := _tmpfiles(stripped)) and _TMPFILES_WRITE.fullmatch(fields[0]):
+            found += _kernel_setting(fields[0], fields[1], " ".join(fields[6:]))
         elif "dpkg" in path and (
             hook := re.match(r"^(?:pre-invoke|post-invoke|status-logger)\s*[= ]\s*(.*)$", stripped)
         ):
@@ -353,7 +490,7 @@ def references(mechanism: str, path: str, text: str, loader: tuple[str, ...]) ->
     if mechanism == "systemd":
         found += _systemd(text)
     elif mechanism in ("cron", "atjob"):
-        found += _cron(path, text) if mechanism == "cron" else [r for line in text.splitlines() for r in shell(line)]
+        found += _cron(path, text) if mechanism == "cron" else _script_text(text)
     elif mechanism == "pam":
         found += _pam(text)
     elif mechanism == "preload":
@@ -368,7 +505,7 @@ def references(mechanism: str, path: str, text: str, loader: tuple[str, ...]) ->
     elif mechanism == "apt":
         found += _apt(text)
     elif mechanism == "script":
-        found += [r for line in text.splitlines() if not line.lstrip().startswith("#") for r in shell(line)]
+        found += _script_text(text)
         found += [r for line in text.splitlines() for r in _loader_vars(line)]
     elif mechanism == "config":
         found += _config(path, text, loader)

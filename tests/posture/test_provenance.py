@@ -454,12 +454,17 @@ class TestFourthReview:
                            dangling={link: "/tmp/.zz"})  # fmt: skip
         assert _found(outputs) == {("unowned_autorun", link), ("hijackable_autorun", link)}
 
-    def test_a_working_folder_with_a_line_feed_or_bytes_not_utf8_is_said_and_shifts_nothing(self):
-        for cwd in ("/tmp/a\nP /home/u/.local/bin", "/tmp/\ufffd"):
-            outputs = _outputs([], {"/usr/bin/python3": _file()},
-                               listeners=[("5", "22", "x.service", "python3 uv", "/usr/bin/python3", "8:1", cwd)])  # fmt: skip
+    def test_a_working_folder_with_a_line_feed_or_bytes_not_utf8_shifts_nothing(self):
+        def listening(cwd):
+            return _outputs([], {"/usr/bin/python3": _file()},
+                            listeners=[("5", "22", "x.service", "python3 uv", "/usr/bin/python3", "8:1", cwd)])  # fmt: skip
+
+        nameless, unnamed = listening("/tmp/a\nP /home/u/.local/bin"), listening("/tmp/\ufffd")
+        for outputs in (nameless, unnamed):
             assert provenance.requests(outputs) == ["P /usr/bin/python3"], "nothing of the folder is asked"
-            assert _found(outputs) == {("untraced_listener", "/usr/bin/python3:22")} and provenance.gaps(outputs) == []
+        # no package's file has a name holding a line feed; a name posture cannot look up is a gap
+        assert _found(nameless) == {("unowned_listener", "/usr/bin/python3:22")} and provenance.gaps(nameless) == []
+        assert _found(unnamed) == set() and any("cannot look up exactly" in g for g in provenance.gaps(unnamed))
 
     def test_a_listener_whose_program_is_nowhere_or_in_another_namespace(self):
         outputs = _outputs([], {}, listeners=[("5", "4444", "x.service", "x", "/opt/x"),
