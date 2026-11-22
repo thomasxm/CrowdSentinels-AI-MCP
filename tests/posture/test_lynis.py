@@ -65,7 +65,7 @@ class TestLayer:
         return tuple(Host(name=n, host_id=n, fqdn=None, addresses=("192.0.2.1",), groups=(), asset_class="unknown",
                           connection=None) for n in names)  # fmt: skip
 
-    def _run(self, monkeypatch, report: bytes | None, fetch: dict | None, installed=True, run: int = 1):
+    def _run(self, monkeypatch, report: bytes | None, fetch: dict | None, installed=True, run: int = 1, uid="0"):
         from src.posture.executors.runner import HostResult, RunOutcome
         from src.posture.service import ServiceContext
         from src.posture.toolstore.lockfile import ContentPack
@@ -91,7 +91,8 @@ class TestLayer:
                 folder = context.home.runs_dir / run_id / "collected" / "h1"
                 folder.mkdir(parents=True, exist_ok=True)
                 (folder / "report.dat").write_bytes(report)
-            outputs = {"h1": {"audit": {"rc": 0, "stderr": "lynis stopped"}, **({"fetch": fetch} if fetch else {})}}
+            outputs = {"h1": {"audit": {"rc": 0, "stderr": "lynis stopped"}, "uid": {"stdout": uid, "rc": 0},
+                              **({"fetch": fetch} if fetch else {})}}  # fmt: skip
             return RunOutcome(run_id, playbook, "successful", 0, (HostResult("h1", "ok"),), (), outputs), None
 
         monkeypatch.setattr(layer, "_recorded_run", fake_run)
@@ -109,6 +110,12 @@ class TestLayer:
         fewer = REPORT.replace(b"suggestion[]=KRNL-6000|Another kernel suggestion|-|-|\n", b"")
         _, ingested, _ = self._run(monkeypatch, fewer, {"failed": False}, run=2)
         assert ingested["lynis"]["counts"]["fixed"] == 1
+
+    def test_a_run_without_root_skips_tests_so_it_retires_nothing(self, configured_home, monkeypatch):
+        self._run(monkeypatch, REPORT, {"failed": False})
+        fewer = REPORT.replace(b"suggestion[]=KRNL-6000|Another kernel suggestion|-|-|\n", b"")
+        row, ingested, _ = self._run(monkeypatch, fewer, {"failed": False}, run=2, uid="1001")
+        assert row["status"] == "partial" and "--pentest" in row["detail"] and ingested["lynis"]["counts"]["fixed"] == 0
 
     def test_an_unfinished_report_is_partial(self, configured_home, monkeypatch):
         row, _, _ = self._run(monkeypatch, REPORT.replace(b"report_datetime_end", b"x"), {"failed": False})
@@ -131,9 +138,20 @@ def test_the_playbook_cleans_up_and_never_escalates():
         (Path(__file__).resolve().parents[2] / "src/posture/ansible/playbooks/collect_lynis.yml").read_text()
     )[0]
     assert play["pre_tasks"][0]["ansible.builtin.import_tasks"] == "scope_pin.yml"
-    (block,) = play["tasks"]
+    uid, block = play["tasks"]
+    assert uid["name"] == "collect: uid" and uid["ansible.builtin.command"]["argv"] == ["id", "-u"]
     assert block["block"][0]["ansible.builtin.tempfile"]["state"] == "directory"
     assert block["always"][0]["ansible.builtin.file"] == {"path": "{{ posture_tmp.path }}", "state": "absent"}
     audit = next(t for t in block["block"] if t["name"] == "collect: audit")["ansible.builtin.command"]["argv"]
-    assert "--pentest" in audit and audit[:2] == ["sh", "./lynis"]
+    assert audit[:2] == ["sh", "./lynis"] and "become" not in str(play)
+    mode = next(a for a in audit if "pentest" in a)
+    assert mode == "{{ '--quick' if (posture_uid.stdout | default('')) == '0' else '--pentest' }}", "full only as root"
     assert "become" not in str(play)
+
+
+def test_what_a_test_found_is_kept_with_its_finding():
+    report = lynis.parse(REPORT.replace(b"hardening_index=59", b"details[]=AUTH-9230|login.defs|desc:hashing rounds;"
+                                        b"field:SHA_CRYPT_MIN_ROUNDS;prefval:5000;value:0;\n"
+                                        b"details[]=nonsense\nhardening_index=59"))  # fmt: skip
+    (finding,) = [f for f in lynis.findings("h1", report["items"]) if "AUTH-9230" in f["title"]]
+    assert "SHA_CRYPT_MIN_ROUNDS: 0 (expected 5000)" in finding["title"]

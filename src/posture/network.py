@@ -1,7 +1,8 @@
 """The `network` layer of `posture scan`: the unauthenticated view of in-scope hosts.
 
 nmap runs on the controller (`-sV --version-light`, TCP connect when not root, `--max-rate` and
-`--top-ports` from posture.yaml `network`) against exactly the addresses the scope guard admitted
+every TCP port `-p-`, or `--top-ports` when `all_ports` is false, from posture.yaml `network`)
+against exactly the addresses the scope guard admitted
 for the selected hosts, and only when the scope allows network scanning (`network_scanning:
 allowed: true`): a person decides that in the rules of engagement, not the LLM. No NSE scripts
 (`vulners` would send what it found to an outside service). Each run is in the ledger.
@@ -67,8 +68,9 @@ def _registry(binary: str) -> dict[tuple[str, int], str]:
 
 
 def _nmap(binary: str, addresses: list[str], settings: Any) -> bytes:
-    argv = [binary, "-sV", "--version-light", "-Pn", "-n", "--max-rate", str(settings.max_rate),
-            "--top-ports", str(settings.top_ports), "--host-timeout", f"{settings.host_timeout_seconds}s",
+    ports = ["-p-"] if settings.all_ports else ["--top-ports", str(settings.top_ports)]
+    argv = [binary, "-sV", "--version-light", "-Pn", "-n", "--max-rate", str(settings.max_rate), *ports,
+            "--host-timeout", f"{settings.host_timeout_seconds}s",
             "-oX", "-", "--", *addresses]  # fmt: skip
     limit = settings.host_timeout_seconds * max(1, len(addresses)) + 60
     try:
@@ -137,7 +139,11 @@ def scan_network(
     if not by_address:
         return summary, None, rows, {}
     settings = config.network
-    detail = {"targets": sorted(by_address), "max_rate": settings.max_rate, "top_ports": settings.top_ports}
+    detail = {
+        "targets": sorted(by_address),
+        "max_rate": settings.max_rate,
+        "ports": "all" if settings.all_ports else f"top {settings.top_ports}",
+    }
     append_entry(ctx.home.ledger_file, actor=actor, action="network_scan_started", subject=run_id, detail=detail)
     try:
         results = network.parse(_nmap(binary, sorted(by_address), settings), _registry(binary))

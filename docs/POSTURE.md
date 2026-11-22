@@ -498,10 +498,19 @@ Every command takes `-o json|table|summary`.
     If that name is a clear-text service, the finding is `network.cleartext_possible.*`, at low
     severity. TCP wrappers in front of rsh do this, but so do a service refusing this sender and a
     firewall that completes every handshake.
+  - **Ports:** every TCP port (`-p-`) at 300 packets per second, with up to 30 minutes per host.
+    Set `network.all_ports: false` to scan only the `top_ports` most common ones.
+  - **Nuclei:** runs on the services nmap found, on by default in its `safe` profile. That
+    profile skips templates that prove a bug by sending its payload. Set `network.nuclei: false`
+    to turn it off.
 - `kernel`: kernel-hardening-checker on the host's kernel configuration and settings.
 - `systemd`: `systemd-analyze security` for running services with little sandboxing.
 - `binaries`: checksec on service executables and setuid/setgid files.
-- `lynis`: posture's pinned Lynis, run unprivileged from a temporary directory.
+- `lynis`: posture's pinned Lynis, run from a temporary directory.
+  - **As root:** it runs the full audit, every test, and each finding keeps what the test found
+    (the setting, the value seen, the value Lynis prefers).
+  - **As any other account:** it runs only the unprivileged tests (`--pentest`). That run is
+    partial, so it retires nothing.
 - `ad`: Active Directory (see below).
 - `bloodhound`: a SharpHound collection uploaded to your BloodHound CE (see below).
 

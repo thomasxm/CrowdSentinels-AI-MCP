@@ -1,16 +1,24 @@
 ---
-# Lynis audit, as the scan identity, unprivileged (`--pentest`). Posture's pinned,
+# Lynis audit, as the scan identity: in full (every test, as root) when that identity is root,
+# otherwise unprivileged (`--pentest`, the tests an ordinary account can run). Posture's pinned,
 # hash-verified Lynis archive (a run input, never an extra var) is copied into a private temporary
 # directory on the host, unpacked and run there with its report and log in that directory; the
 # report is fetched and the directory removed whatever happens. That directory, for the length of
 # the run, is the only change on the host.
-- name: Posture Lynis audit (unprivileged, temporary)
+- name: Posture Lynis audit (temporary)
   hosts: all
   gather_facts: false
   pre_tasks:
     - name: Posture scope pin
       ansible.builtin.import_tasks: scope_pin.yml
   tasks:
+    - name: "collect: uid"
+      ansible.builtin.command:
+        argv: [id, -u]
+      changed_when: false
+      failed_when: false
+      register: posture_uid
+
     - name: Lynis in a private temporary directory
       block:
         - name: Temporary directory
@@ -40,7 +48,7 @@
               - ./lynis
               - audit
               - system
-              - --pentest
+              - "{{ '--quick' if (posture_uid.stdout | default('')) == '0' else '--pentest' }}"
               - --quick
               - --no-colors
               - --report-file

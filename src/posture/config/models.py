@@ -627,11 +627,14 @@ class NetworkConfig(_Strict):
     """nmap for the network layer (src/posture/network.py); scanning also needs the scope's
     `network_scanning: allowed: true`."""
 
-    max_rate: int = Field(default=100, ge=1, le=10_000)  # packets per second
+    max_rate: int = Field(default=300, ge=1, le=10_000)  # packets per second
+    # every TCP port (nmap -p-), the full-strength default; false: only the `top_ports` most common
+    # ones nmap's service list knows (a service on any other port is never seen)
+    all_ports: bool = True
     top_ports: int = Field(default=1000, ge=1, le=65_535)
-    host_timeout_seconds: int = Field(default=300, ge=30, le=3600)
+    host_timeout_seconds: int = Field(default=1800, ge=30, le=3600)  # all ports at 300/s: minutes per host
     # Nuclei on the services nmap found (pinned binary and templates; see src/posture/scanners/nuclei.py)
-    nuclei: bool = False
+    nuclei: bool = True
     nuclei_severities: tuple[Literal["info", "low", "medium", "high", "critical"], ...] = Field(
         default=("low", "medium", "high", "critical"), min_length=1
     )

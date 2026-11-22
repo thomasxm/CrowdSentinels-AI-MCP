@@ -1,10 +1,12 @@
 """The `lynis` layer of `posture scan`: a Lynis audit, unprivileged on the host.
 
 collect_lynis.yml runs posture's pinned Lynis from a private temporary directory on the host
-(removed afterwards) as the scan identity with `--pentest` (no root), and fetches its report;
+(removed afterwards) as the scan identity, in full when that identity is root (otherwise
+`--pentest`, the unprivileged tests), and fetches its report;
 src/posture/scanners/lynis.py turns warnings and suggestions into findings (scanner `lynis`, layer
 `hardening`). The archive is the content pack's verified bytes, passed as a run input. Coverage is
-complete when Lynis finished its report (the same unprivileged test set every run), else partial.
+complete when Lynis finished a full audit as root; an unprivileged run skips tests, so it retires
+nothing.
 """
 
 from __future__ import annotations
@@ -57,12 +59,16 @@ def _judge(host: Host, outputs: dict[str, Any], collected: Path) -> tuple[dict, 
     found = lynis.findings(host.host_id, report["items"])
     warnings = sum(1 for item in report["items"] if item["kind"] == "warning")
     index = f", hardening index {report['hardening_index']}" if report["hardening_index"] is not None else ""
-    note = "" if report["finished"] else "; partial: Lynis did not finish its report"
+    full = str((outputs.get("uid") or {}).get("stdout") or "").strip() == "0"  # root: every test, not --pentest
+    complete = report["finished"] and full
+    note = ("" if report["finished"] else "; partial: Lynis did not finish its report") + (
+        "" if full else "; partial: run without root (--pentest), the tests root alone can run were skipped"
+    )
     detail = f"{warnings} warnings, {len(found) - warnings} suggestions{index}{note}"
     coverage = {"host_id": host.host_id, "host_name": host.fqdn or host.name, "layer": "hardening",
-                "complete": report["finished"]}  # fmt: skip
+                "complete": complete}  # fmt: skip
     return (
-        _row(host, "scanned" if report["finished"] else "partial", detail, len(found)),
+        _row(host, "scanned" if complete else "partial", detail, len(found)),
         found,
         coverage,
         report["version"],
