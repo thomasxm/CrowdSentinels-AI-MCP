@@ -226,7 +226,7 @@
               folder config "$d" 1
             done
           }
-          list=$(entries | awk -F'\t' '!seen[$2]++')
+          list=$(entries | awk -F'\t' '!seen[($1 == "trust") "\t" $2]++')  # a trust file is also judged as its other mechanism
           printf 'N\t%s\n' "$(printf '%s\n' "$list" | grep -c /)"
           # E<TAB>mechanism<TAB>content (base64 of the first MiB, one line)<TAB>path, and Z<TAB>size<TAB>path
           # (the path last: a file cannot fake a line); 7 MiB of E lines at most, under the runner's 8 MiB

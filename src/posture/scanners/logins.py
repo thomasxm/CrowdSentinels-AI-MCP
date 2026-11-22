@@ -38,7 +38,8 @@ ACTIONS = ("ignore", "ok", "done", "bad", "die", "reset")
 MUST_FAIL = "perm_denied"  # PAM_MUST_FAIL_CODE
 MAX_LEVEL = 16  # PAM_SUBSTACK_MAX_LEVEL: an include or substack nested deeper is a line that fails
 MAX_STACK = 1024  # lines one service's auth stack may expand to: beyond, nothing is said of it
-MAX_RUNS = 4096  # ways one stack is run (each module's possible returns): beyond, nothing is claimed
+MAX_RUNS = 65536  # ways one stack is run (each module's possible returns): beyond, it is said, never claimed
+MAX_LINES = 50_000  # lines all of one host's stacks may expand to (each service once): beyond, said
 MAX_STEPS = 4_000_000  # lines one host's stacks may run in all
 MAX_TRUST_LINES = 4096
 # what the lookup is asked, so pam_securetty and pam_nologin answer as their sources do
@@ -86,18 +87,20 @@ def _control(word: str) -> tuple[dict[str, str], str] | None:
     if not (word.startswith("[") and word.endswith("]")):
         return {}, "bad"
     explicit: dict[str, str] = {}
-    default, rest = None, word[1:-1]
-    while rest.strip():
-        match = _PAIR.match(rest)
+    default, rest, at = None, word[1:-1], 0
+    end = len(rest.rstrip())
+    while at < end:  # one pass: each pair matched where the last ended
+        match = _PAIR.match(rest, at)
         if not match or not (match[1] in RETURNS or match[1] == "default"):
             return {}, "bad"
-        if not (match[2] in ACTIONS or (match[2].isdigit() and int(match[2]) > 0)):
+        jump = match[2]
+        if not (jump in ACTIONS or (jump.isascii() and jump.isdigit() and len(jump) <= 6 and int(jump) > 0)):
             return {}, "bad"
         if match[1] == "default":
-            default = default or match[2]  # it fills the codes not named yet: a later default fills none
+            default = default or jump  # it fills the codes not named yet: a later default fills none
         else:
-            explicit[match[1]] = match[2]
-        rest = rest[match.end() :]
+            explicit[match[1]] = jump
+        at = match.end()
     return explicit, default or "bad"
 
 
@@ -129,20 +132,25 @@ def _fails(name: str, number: int, level: int, control: tuple[dict[str, str], st
 class _Reading:
     files: dict[str, list[str]]
     left: int = MAX_STACK
+    total: list[int] = field(default_factory=lambda: [MAX_LINES])  # shared by every service of the host
+    parsed: dict[str, tuple[list[tuple[int, str]], bool]] = field(default_factory=dict)  # each file read once
 
 
 def _stack(reading: _Reading, name: str, depth: int, level: int) -> list[Line] | None:
     """The auth lines of one file, includes inlined and substacks nested (pam_handlers.c); None
     when the stack is longer than posture follows."""
-    lines, broken = _logical(reading.files[name])
+    if name not in reading.parsed:
+        reading.parsed[name] = _logical(reading.files[name])
+    lines, broken = reading.parsed[name]
     if broken:
         return [_fails(name, len(reading.files[name]), level)]  # a file libpam cannot read lets no one in
     found: list[Line] = []
     for number, text in lines:
         reading.left -= 1
-        if reading.left < 0:
+        reading.total[0] -= 1
+        if reading.left < 0 or reading.total[0] < 0:
             return None
-        tokens = _TOKEN.findall(text)
+        tokens = _TOKEN.findall(text) or [""]  # a lone `[`: no type, a line libpam keeps as one that fails
         if tokens[0] == "@include":  # Debian's: the named file's lines, as `include`
             inner = _included(reading, tokens[1:2], name, number, depth, level, substack=False)
             if inner is None:
@@ -181,8 +189,10 @@ def _included(
 
 
 def services(files: dict[str, list[str]]) -> dict[str, list[Line] | None]:
-    """Every PAM service's auth stack, from the files of /etc/pam.d by name (None: too long to follow)."""
-    return {name: _stack(_Reading(files), name, 0, 0) for name in sorted(files)}
+    """Every PAM service's auth stack, from the files of /etc/pam.d by name (None: too long to
+    follow, or past the lines posture expands for one host). Each file is read once."""
+    total, parsed = [MAX_LINES], {}
+    return {name: _stack(_Reading(files, MAX_STACK, total, parsed), name, 0, 0) for name in sorted(files)}
 
 
 @dataclass(frozen=True)
@@ -281,16 +291,23 @@ def _run(lines: list[Line], codes: tuple[str, ...], steps: list[int]) -> tuple[b
     return impression is True and status == "success", decider
 
 
+class TooMany(Exception):
+    """A stack with more ways to run than posture follows: said, never taken as safe."""
+
+
 def lets_in(lines: list[Line], root: bool, trusted: bool, facts: Facts, steps: list[int] | None = None) -> Line | None:
     """The line that lets someone with no password in, when the stack does so whatever each module
-    may return; None when it does not, or posture cannot tell."""
+    may return; None when it does not. Raises TooMany past MAX_RUNS, Spent past the steps."""
     steps = steps if steps is not None else [MAX_STEPS]
+    steps[0] -= len(lines)  # working out each line's returns costs a step a line too
+    if steps[0] < 0:
+        raise Spent
     options = [("-",) if line.header else _returns(line, root, trusted, facts) for line in lines]
     runs = 1
     for choice in options:
         runs *= len(choice)
         if runs > MAX_RUNS:
-            return None
+            raise TooMany
     decider = None
     for codes in itertools.product(*options):
         ok, at = _run(lines, codes, steps)
@@ -352,12 +369,12 @@ def trusts(items: list[tuple[str, str, int, Marks, list[str]]]) -> Trusts:
     found = Trusts()
     for path, owner, mode, marks, lines in items:
         base = path.rsplit("/", 1)[-1]
+        trust = _trust(path, lines)  # read once, whatever number of accounts share the home
+        if trust is None:
+            continue
         for name, uid in marks.accounts or (("", "0"),):
             if marks.link or marks.links != 1 or owner not in ("0", uid) or mode & 0o022:
                 continue  # not a regular file, hard-linked, another's, or writable by another
-            trust = _trust(path, lines)
-            if trust is None:
-                continue
             if base in ("shosts.equiv", ".shosts"):
                 found.ssh.append((name or "any account other than root", trust))
             elif not marks.accounts:
@@ -394,16 +411,25 @@ def judge(
     what posture could not tell)."""
     routes: dict[tuple[str, int, str], list[str]] = {}
     readers: dict[str, list[str]] = {}
+    long = sorted(name for name, s in stacks.items() if s is None)
     problems = [
-        f"/etc/pam.d/{name} expands to more lines than posture follows" for name, s in stacks.items() if s is None
-    ]
+        f"{len(long)} PAM services expand to more lines than posture follows ({', '.join(long[:3])} ...)"
+    ] * bool(long)
     steps = [MAX_STEPS]
     try:
         for service, lines in stacks.items():
             if not lines:
                 continue  # a stack posture could not expand: said in `problems`
+            known: dict[tuple[bool, bool], Line | None] = {}  # it depends only on (root, trusted)
             for who, root, files in _whom(found):
-                if (line := lets_in(lines, root, bool(files), facts, steps)) is None:
+                key = (root, bool(files))
+                if key not in known:
+                    try:
+                        known[key] = lets_in(lines, root, bool(files), facts, steps)
+                    except TooMany:
+                        known[key] = None
+                        problems.append(f"/etc/pam.d/{service} has more ways to run than posture follows")
+                if (line := known[key]) is None:
                     continue
                 for path in files:
                     readers.setdefault(path, []).append(service)
@@ -411,7 +437,11 @@ def judge(
                     routes.setdefault((line.file, line.number, who), []).append(service)
     except Spent:
         problems.append("the PAM stacks take more steps than posture spends on one host")
-    return [Route(f, n, who, tuple(sorted(s))) for (f, n, who), s in routes.items()], readers, problems
+    return (
+        [Route(f, n, who, tuple(sorted(s))) for (f, n, who), s in routes.items()],
+        readers,
+        list(dict.fromkeys(problems)),
+    )
 
 
 def findings(
@@ -437,7 +467,10 @@ def findings(
         ways = [route for route in routes if route.file == file]
         path = f"/etc/pam.d/{file}"
         info = answer(path)
-        not_its = why(info) if info is not None else "which posture could not look up"
+        if info is None:  # not looked up (the lookup step's gap says why): neither claimed nor cleared
+            problems.append(f"{path} lets someone in with no password, and was not looked up")
+            continue
+        not_its = why(info)
         how = not_its or "as its package ships it (the programs that use these services choose who logs in)"
         names = sorted({s for way in ways for s in way.services})
         who = " and ".join(f"{way.who} (line {way.number})" for way in ways)

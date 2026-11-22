@@ -11,7 +11,7 @@ import base64
 import pytest
 from tests.posture.test_provenance import _file, _name, _outputs
 
-from src.posture.scanners import logins, provenance
+from src.posture.scanners import logins, provenance, provenance_host
 
 DEBIAN_COMMON_AUTH = "auth\t[success=1 default=ignore]\tpam_unix.so nullok\nauth\trequisite\tpam_deny.so\nauth\trequired\tpam_permit.so\n"
 RHEL_SYSTEM_AUTH = ("auth required pam_env.so\nauth required pam_faildelay.so delay=2000000\n"
@@ -229,3 +229,82 @@ class TestJudgedOnTheHost:
         assert free["title"].startswith(f"{service}: root (line 1) and an account other than root (line 1) may log in")
         (guarded,) = provenance.findings("h", _host(pam, facts={"/etc/securetty": _file("O", 0o644, kind="-")}))
         assert guarded["title"].startswith(f"{service}: an account other than root (line 1) may log in")
+
+
+class TestReview:
+    """The review of 72219df: host input that crashed or grew without bound, a stack with more runs
+    than the old limit, a stack not looked up, and a trust file that is another mechanism's too."""
+
+    @pytest.mark.parametrize("text", ["[\n", "auth required pam_permit.so\n[ [\n", "[[[\n"])
+    def test_a_line_of_brackets_is_a_line_that_fails(self, text):
+        name = _name("s")
+        stack = logins.services({name: text.split("\n")})[name]
+        assert stack is not None and stack[-1].module == ""
+
+    @pytest.mark.parametrize("count", ["²", "١", "9" * 5000])
+    def test_odd_digits_from_the_host_are_no_number(self, count):
+        outputs = _host({}, {})
+        outputs["autorun"]["stdout"] += f"U\t-\t\tf\t{count}\t/etc/hosts.equiv\n"
+        outputs["lookup"]["stdout"] += f"C\t{count}\tx\n"
+        provenance.findings("h", outputs)  # no exception
+        assert provenance.parse(outputs["autorun"]).broken >= 1
+
+    def test_many_services_sharing_one_long_stack_stay_bounded(self):
+        import resource
+        import time
+
+        shared = "".join(f"auth optional pam_env.so x{i}\n" for i in range(990))
+        files = {f"s{i:05}": ["@include common"] for i in range(8000)} | {"common": shared.split("\n")}
+        start, before = time.process_time(), resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        stacks = logins.services(files)
+        routes, _readers, problems = logins.judge(stacks, logins.Trusts(), NO_FILES)
+        assert (
+            time.process_time() - start < 10 and resource.getrusage(resource.RUSAGE_SELF).ru_maxrss - before < 400_000
+        )
+        assert (
+            routes == []
+            and len(problems) == 1
+            and "PAM services expand to more lines than posture follows" in problems[0]
+        )
+
+    def test_each_stack_runs_once_per_kind_of_account(self):
+        import time
+
+        stacks = logins.services(
+            {f"s{i}": ["auth sufficient pam_permit.so"] + ["auth optional pam_unknown.so"] * 3 for i in range(40)}
+        )  # fmt: skip (each run lets in: every run is followed)
+        found = logins.Trusts(own={f"u{i}": [logins.Trust(f"/home/u{i}/.rhosts", True, ())] for i in range(2000)})
+        start = time.process_time()
+        _routes, _readers, problems = logins.judge(stacks, found, NO_FILES)
+        assert time.process_time() - start < 5 and problems == [], "once per kind of account, not once per account"
+
+    def test_trust_lines_past_the_bound_are_said_and_read_in_linear_time(self):
+        import time
+
+        outputs = _host({}, {})
+        outputs["autorun"]["stdout"] += "".join(f"U\t{1000 + i}\tdQ==\tf\t1\t/home/x/.rhosts\n" for i in range(40000))
+        start = time.process_time()
+        collected = provenance.parse(outputs["autorun"])
+        assert time.process_time() - start < 3 and collected.cut_trust
+        assert len(collected.trust["/home/x/.rhosts"].accounts) == provenance_host.MAX_TRUST_LINES
+
+    def test_a_stack_with_many_runs_is_followed_or_said(self):
+        many = "".join("auth optional pam_unknown.so\n" for _ in range(6)) + "auth required pam_permit.so\n"
+        assert _in("auth sufficient pam_permit.so\n" + many), "past the old limit (5184 runs here) it is still found"
+        name = _name("s")
+        huge = logins.services(
+            {name: (("auth optional pam_unknown.so\n" * 40) + "auth required pam_permit.so\n").split("\n")}
+        )
+        _routes, _readers, problems = logins.judge(huge, logins.Trusts(), NO_FILES)
+        assert problems == [f"/etc/pam.d/{name} has more ways to run than posture follows"]
+
+    def test_a_stack_that_was_not_looked_up_is_said_not_judged(self):
+        service = _name("s")
+        outputs = _host({service: ("auth required pam_permit.so\n", _file("O", 0o644, kind="-"))})
+        outputs["lookup"]["stdout"] = ""
+        assert _ways(outputs) == {}, "neither a high (not known to be changed) nor cleared"
+        assert any("was not looked up" in g for g in provenance.gaps(outputs))
+
+    def test_a_trust_file_that_is_another_mechanisms_file_is_judged_as_both(self):
+        playbook = provenance.__file__.rsplit("/src/", 1)[0] + "/src/posture/ansible/playbooks/collect_integrity.yml"
+        assert '!seen[($1 == "trust") "\\t" $2]++' in open(playbook).read(), "one dedup per kind, not per path"
