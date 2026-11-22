@@ -192,6 +192,21 @@ CONTENT: dict[str, dict] = {
         "commit": "df329b76f70b1ca1e47bf872024d5a55d41a6ae0",
         "license": "Apache-2.0",
     },
+    # the SCAP Security Guide's built benchmarks (one datastream per distribution and release),
+    # pushed to a host that lacks matching content for its OpenSCAP scan (src/posture/benchmark.py):
+    # the release zip, checked against its .sha512, read one datastream at a time
+    "ssg-content": {
+        "repo": "ComplianceAsCode/content",
+        "version": "0.1.82",
+        "license": "BSD-3-Clause",
+        "tag": "v{v}",
+        "asset": "scap-security-guide-{v}.zip",
+        "checksum_algorithm": "sha512",
+        "format": "zip",
+        "root": "scap-security-guide-{v}",
+        "members": "ssg-*-ds.xml",
+        "max_bytes": 256 * 1024 * 1024,
+    },
     # the ComplianceAsCode content source it reads (rules, profiles, controls; its `ssg` modules
     # are imported by the server): the release's source tarball, checked against its .sha512
     "ssg-source": {
@@ -214,7 +229,7 @@ def _asset_entry(spec: dict) -> dict:
     version = spec["version"]
     asset = spec["asset"].format(v=version)
     url = _release_url(spec["repo"], version, asset, spec["tag"])
-    content = _fetch(url, MAX_CONTENT_BYTES)
+    content = _fetch(url, spec.get("max_bytes", MAX_CONTENT_BYTES))
     digest = hashlib.sha256(content).hexdigest()
     algorithm = spec.get("checksum_algorithm", "sha256")
     checksums_url = f"{url}.{algorithm}"
@@ -223,9 +238,10 @@ def _asset_entry(spec: dict) -> dict:
     if published != hashlib.new(algorithm, content).hexdigest():
         raise SystemExit(f"{url}: its {algorithm} is not the one {checksums_url} lists ({published})")
     root = spec.get("root")
-    return {"version": version, "license": spec["license"], "url": url, "sha256": digest,
-            "format": spec.get("format", "zip"), "root": root.format(v=version) if root else None,
-            "pinned": "upstream-checksums", "checksums_url": checksums_url}  # fmt: skip
+    entry = {"version": version, "license": spec["license"], "url": url, "sha256": digest,
+             "format": spec.get("format", "zip"), "root": root.format(v=version) if root else None,
+             "pinned": "upstream-checksums", "checksums_url": checksums_url}  # fmt: skip
+    return entry | {key: spec[key] for key in ("members", "max_bytes") if key in spec}
 
 
 def _content_entry(spec: dict) -> dict:

@@ -394,13 +394,32 @@ Every command takes `-o json|table|summary`.
     run, not by who wrote them.
 
   On Debian and Ubuntu, whose package database records no file modes, posture reads them from the
-  installed version's package file. It fetches that file over HTTPS from the host's own archive or
-  the distribution's, uses it only once its SHA-256 (from the host's apt lists) or the recorded
-  checksums match, and keeps only the modes, in the posture home. It also counts what the package's
-  install script and dpkg's override record set. Settings: `data_sources.package_downloads`
-  (default true), and `data_sources.package_archives` (HTTPS roots tried first, such as an internal
-  mirror). Plus host hardening checks.
+  installed version's package file:
+  - It fetches that file over HTTPS from the distribution's archives, or from the ones you
+    configure, never from an address a host gives.
+  - It reads the file only once its SHA-256 (from the host's apt lists) or the checksums dpkg
+    recorded at install match. The package file must also name the same package, version and
+    architecture.
+  - It keeps only the modes, per package build, in the posture home. A host is judged by a kept
+    reading only when its own facts match it.
+  - It also counts what the package's install script and dpkg's override record set.
+
+  Settings: `data_sources.package_downloads` (default true), and `data_sources.package_archives`
+  (HTTPS roots tried first, such as an internal mirror). Plus host hardening checks.
 - `config`: OpenSCAP on Linux; HardeningKitty's Microsoft baselines or CIS lists on Windows.
+  - **Profile:** posture evaluates the first profile in `benchmarks.profiles` that the content
+    offers. The default is CIS Level 2 Server (`cis_level2_server` on Debian and Ubuntu, `cis` on
+    the Red Hat family, SUSE and Amazon Linux), then Level 1, then `standard`.
+  - **Content:** the datastream for exactly the host's distribution and version. Posture uses the
+    first of these that exists:
+    1. its pinned SCAP Security Guide release, placed by onboarding in `/var/lib/crowdsentinel/ssg`;
+    2. the host's own `scap-security-guide` package;
+    3. its pinned release, sent for this scan only.
+  - **Sent content:** the copy goes into a private temporary folder, which is removed when the
+    evaluation ends. Install the release once with `crowdsentinel posture tools install
+    ssg-content`. It is checked against its published SHA-512 and read one datastream at a time.
+  - **Requirements:** the host needs the OpenSCAP scanner (`openscap-scanner`). Verdicts count in
+    full only when the evaluation runs as root.
 - `network`: nmap, only if the scope allows network scanning.
 - `kernel`: kernel-hardening-checker on the host's kernel configuration and settings.
 - `systemd`: `systemd-analyze security` for running services with little sandboxing.

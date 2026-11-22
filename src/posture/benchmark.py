@@ -14,9 +14,14 @@ for exactly this command) and every rule could be judged: unprivileged checks th
 root-only files fail falsely (seen live: 2 of 8 failures on Rocky 9), so those findings are
 recorded with low confidence and nothing is retired. The row says which sudoers line would fix it.
 
-A host without matching content is not run, with the reason: distribution packages often lag
-(Debian 12 ships content for Debian 10 and 11 only); pushing posture's pinned SSG release is a
-follow-up.
+Content, in this order: posture's pinned SSG release placed by onboarding (PLACED_CONTENT,
+root-owned, named exactly by the scan account's sudo rule), the host's own package
+(scap-security-guide), and otherwise posture's pinned release sent for this scan only. Distribution
+packages often lag (Debian 12 ships content for Debian 10 and 11 only; Ubuntu 24.04 none), so a
+host the first run finds without content is run once more with the datastream for exactly its
+distribution and version copied from the verified release (lockfile `ssg-content`, read one member
+at a time) into a private temporary directory, removed when the evaluation ends. Its rule index is
+built on the controller from the same bytes, so nothing is fetched back.
 """
 
 from __future__ import annotations
@@ -25,6 +30,7 @@ import hashlib
 import json
 import re
 import shutil
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -32,7 +38,7 @@ from src.posture.config.loader import load_posture_config
 from src.posture.home import ensure_private_dir
 from src.posture.inventory.models import Host
 from src.posture.scanners import benchmark
-from src.posture.service import PostureError, ServiceContext, _recorded_run, ingest_batch
+from src.posture.service import PostureError, ServiceContext, _recorded_run, content_store, ingest_batch
 from src.posture.setup.files import atomic_write
 
 PLAYBOOK = "collect_openscap.yml"
@@ -40,7 +46,16 @@ SCANNER = "openscap"
 OSCAP = "/usr/bin/oscap"
 COLLECT_TIMEOUT = 480  # under the run's idle timeout (600 s); `timeout` on the host stops oscap 60 s sooner
 INDEX_VERSION = 1  # part of the cache key: a parser change re-indexes
-DATASTREAM_PATH = re.compile(r"/usr/share/xml/scap/ssg/content/ssg-[a-z0-9]{1,40}-ds\.xml")
+HOST_CONTENT = "/usr/share/xml/scap/ssg/content"  # the distribution's scap-security-guide package
+PLACED_CONTENT = "/var/lib/crowdsentinel/ssg"  # posture's pinned release, placed by onboarding
+PACK = "ssg-content"  # the lockfile's pinned SSG release
+# a copy sent for one scan: the host's temporary folder (no `.` or `..` part), then Ansible's tempfile name
+_TEMP = r"(?:/[A-Za-z0-9_][A-Za-z0-9._-]{0,63}){1,8}/posture-benchmark\.[A-Za-z0-9_]{1,32}"
+SENT = re.compile(rf"{_TEMP}/(?P<name>ssg-[a-z0-9]{{1,40}}-ds\.xml)")
+DATASTREAM_PATH = re.compile(
+    rf"(?:{re.escape(HOST_CONTENT)}|{re.escape(PLACED_CONTENT)}|{_TEMP})/ssg-[a-z0-9]{{1,40}}-ds\.xml"
+)
+NO_CONTENT = "no SCAP Security Guide content for this distribution and version"
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _RC = {1: "an error (content or profile that does not fit this system?)", 124: "timed out"}
 # Ansible distribution -> SSG datastream names for exactly that release ({major}, {version}: 24.04 -> 2404)
@@ -56,6 +71,15 @@ DATASTREAMS = {
     "SLES": ["ssg-sle{major}-ds.xml"],
     "Amazon": ["ssg-al{major}-ds.xml"],
 }
+
+
+def names(platform: str) -> list[str]:
+    """The datastream names for exactly this platform ("<distribution>|<major>|<version>" as the
+    playbook reports it), the playbook's own mapping."""
+    distribution, major, version = ([*platform.split("|"), "", ""])[:3]
+    digits = (re.sub(r"[^0-9]", "", major), re.sub(r"[^0-9]", "", version))
+    found = [t.replace("{major}", digits[0]).replace("{version}", digits[1]) for t in DATASTREAMS.get(distribution, [])]
+    return [n for n in found if re.fullmatch(r"ssg-[a-z0-9]{1,40}-ds\.xml", n)]
 
 
 def index_dir(ctx: ServiceContext) -> Path:
@@ -125,6 +149,8 @@ def _evaluation(outputs: dict[str, Any]) -> tuple[dict[str, Any], bool]:
 
 
 def _sudoers(profile: str, datastream: str) -> str:
+    if sent := SENT.fullmatch(datastream):  # a copy sent for one scan has no fixed path a rule could name
+        return f"`posture onboard plan` places posture's content at {PLACED_CONTENT}/{sent['name']} with the exact sudo rule"
     return f"<scan user> ALL=(root) NOPASSWD: {OSCAP} xccdf eval --progress --profile {profile} {datastream}"
 
 
@@ -134,8 +160,10 @@ def _not_run(host: Host, status: str, detail: str) -> dict[str, Any]:
 
 def _precondition(outputs: dict[str, Any], path: str, profile: str) -> tuple[str, str] | None:
     """(status, why) when the host cannot be evaluated, else None."""
+    if _msg(outputs, "scanner") == "missing":
+        return "not_run", f"no OpenSCAP scanner at {OSCAP} (openscap-scanner package)"
     if not DATASTREAM_PATH.fullmatch(path):
-        return "not_run", "no SCAP Security Guide content for this distribution and version (scap-security-guide)"
+        return "not_run", f"{NO_CONTENT} (scap-security-guide)"
     if "profile" not in outputs:
         return "not_run", f"no OpenSCAP scanner at {OSCAP} (openscap-scanner package)"
     if not profile.startswith(benchmark.PROFILE_PREFIX):
@@ -149,14 +177,20 @@ def _precondition(outputs: dict[str, Any], path: str, profile: str) -> tuple[str
     return None
 
 
-def _analyse(ctx: ServiceContext, host: Host, outputs: dict[str, Any], collected: Path) -> dict[str, Any]:
-    """{row, findings, coverage (None: nothing claimed), scanner} for one host."""
+def _analyse(
+    ctx: ServiceContext, host: Host, outputs: dict[str, Any], collected: Path, sent: dict[str, str] | None = None
+) -> dict[str, Any]:
+    """{row, findings, coverage (None: nothing claimed), scanner} for one host. `sent`: {datastream
+    name: SHA-256} of the copies of posture's content this run sent."""
     reported = _msg(outputs, "datastream").split(" ")  # "<path> <sha256> <size>"
     path, sha256 = (reported[0], reported[1]) if len(reported) == 3 else ("", "")
     profile = _msg(outputs, "profile")
     stop = _precondition(outputs, path, profile)
     if stop:
         return _not_run(host, *stop)
+    copy = SENT.fullmatch(path)
+    if copy and (sent or {}).get(copy["name"]) != sha256:
+        return _not_run(host, "failed", "the copy of posture's content on the host is not the one posture sent")
     evaluated, privileged = _evaluation(outputs)
     verdicts, other = benchmark.parse_progress(str(evaluated.get("stdout") or ""))
     if not verdicts:
@@ -169,6 +203,8 @@ def _analyse(ctx: ServiceContext, host: Host, outputs: dict[str, Any], collected
     for result in verdicts.values():
         counts[result] = counts.get(result, 0) + 1
     notes = [f"{short}: " + ", ".join(f"{n} {r}" for r, n in sorted(counts.items()))]
+    if copy:
+        notes.append("evaluated with posture's pinned SCAP Security Guide, sent for this scan and removed after")
     if not privileged:
         notes.append(f"run without root: failures may be false, nothing retired; allow: {_sudoers(profile, path)}")
     notes += [f"not judged: {', '.join(unjudged[:5])}"] if unjudged else []
@@ -209,27 +245,86 @@ def _ingest(ctx: ServiceContext, run_id: str, analyses: list[dict[str, Any]], ac
     return ingested
 
 
-def scan_benchmark(
-    ctx: ServiceContext, selection: Any, hosts: tuple[Host, ...], actor: str
-) -> tuple[dict[str, Any], str | None, list[dict[str, Any]], dict[str, Any]]:
-    """(run summary, warning, result rows, ingest summary) for the config layer."""
-    extravars = {
+def _stage(ctx: ServiceContext, wanted: set[str], folder: Path) -> tuple[dict[str, Path], dict[str, str], str | None]:
+    """({name: file} to send, {name: SHA-256}, why nothing can be sent) for the datastreams wanted,
+    each written once from the verified release and indexed from those same bytes."""
+    try:
+        store = content_store(ctx)
+        offered = set(store.member_names(PACK))
+        version = store.version(PACK)
+    except PostureError as exc:
+        return {}, {}, f"posture's pinned content cannot be used: {exc}"
+    files, digests = {}, {}
+    for name in sorted(wanted & offered):
+        try:
+            data = store.member(PACK, name)
+        except PostureError as exc:
+            return {}, {}, f"posture's pinned content cannot be used: {exc}"
+        if len(data) > benchmark.MAX_DATASTREAM_BYTES:
+            continue
+        files[name], digests[name] = folder / name, hashlib.sha256(data).hexdigest()
+        files[name].write_bytes(data)
+        files[name].chmod(0o600)
+        _index(ctx, digests[name], files[name])  # cached by its SHA-256: the host need not send it back
+    missing = wanted - set(files)
+    return files, digests, (f"posture's pinned SCAP Security Guide ({version}) has none of {', '.join(sorted(missing))}"
+                            if missing and not files else None)  # fmt: skip
+
+
+def _extravars(ctx: ServiceContext, sent: list[str]) -> dict[str, Any]:
+    return {
         "posture_collect_timeout": COLLECT_TIMEOUT,
         "posture_collect_max_bytes": benchmark.MAX_DATASTREAM_BYTES,
         "posture_collect_oscap_datastreams": DATASTREAMS,
         "posture_collect_oscap_profiles": list(load_posture_config(ctx.home).config.benchmarks.profiles),
         "posture_collect_oscap_known": _known(ctx),
+        "posture_collect_oscap_sent": sent,
     }
-    outcome, warning = _recorded_run(ctx, selection, PLAYBOOK, hosts, actor, extravars)
+
+
+def _evaluated(
+    ctx: ServiceContext, selection: Any, hosts: tuple[Host, ...], actor: str, inputs: dict[str, Path],
+    sent: dict[str, str],
+) -> tuple[Any, str | None, list[dict[str, Any]], list[dict[str, Any]]]:  # fmt: skip
+    """One run: (outcome, warning, rows of hosts not reached, analyses of those reached)."""
+    outcome, warning = _recorded_run(ctx, selection, PLAYBOOK, hosts, actor, _extravars(ctx, sorted(inputs)),
+                                     inputs=dict(inputs))  # fmt: skip
     collected = ctx.home.runs_dir / outcome.run_id / "collected"
     try:
         rows = [{**r.to_dict(), "layer": "config"} for r in outcome.hosts if r.status != "ok"]
         if outcome.status == "scope_violation" or outcome.unexpected_hosts:
-            note = "the run touched hosts outside the selection: nothing it collected is used"
-            return outcome.summary(), note, rows, {}
+            return outcome, "the run touched hosts outside the selection: nothing it collected is used", rows, []
         reached = {r.host for r in outcome.hosts if r.status == "ok"}
-        analyses = [_analyse(ctx, h, outcome.outputs.get(h.name, {}), collected) for h in hosts if h.name in reached]
+        analyses = [{**_analyse(ctx, h, outcome.outputs.get(h.name, {}), collected, sent), "host": h,
+                     "platform": _msg(outcome.outputs.get(h.name, {}), "platform")}
+                    for h in hosts if h.name in reached]  # fmt: skip
     finally:
         shutil.rmtree(collected, ignore_errors=True)
+    return outcome, warning, rows, analyses
+
+
+def scan_benchmark(
+    ctx: ServiceContext, selection: Any, hosts: tuple[Host, ...], actor: str
+) -> tuple[dict[str, Any], str | None, list[dict[str, Any]], dict[str, Any]]:
+    """(run summary, warning, result rows, ingest summary) for the config layer: hosts the first
+    run finds without content are run once more with posture's pinned content sent."""
+    outcome, warning, rows, analyses = _evaluated(ctx, selection, hosts, actor, {}, {})
+    lacking = [a for a in analyses if NO_CONTENT in str(a["row"]["detail"]) and names(a["platform"])]
+    if lacking and not warning:
+        with tempfile.TemporaryDirectory(prefix="posture-benchmark-") as scratch:
+            folder = ensure_private_dir(Path(scratch) / "send")
+            files, digests, why = _stage(ctx, {n for a in lacking for n in names(a["platform"])[:1]}, folder)
+            again = tuple(a["host"] for a in lacking if set(names(a["platform"])[:1]) & set(files))
+            if again:
+                _second, warning, more_rows, redone = _evaluated(ctx, selection, again, actor, files, digests)
+                done, gone = {a["host"].name: a for a in redone}, {r["host"] for r in more_rows}
+                analyses = [done.get(a["host"].name, a) for a in analyses if a["host"].name not in gone]
+                rows += more_rows
+            if why:
+                analyses = [_with_note(a, why) if a in lacking else a for a in analyses]
     rows += [a["row"] for a in analyses]
     return outcome.summary(), warning, rows, _ingest(ctx, outcome.run_id, analyses, actor)
+
+
+def _with_note(analysis: dict[str, Any], note: str) -> dict[str, Any]:
+    return {**analysis, "row": {**analysis["row"], "detail": f"{analysis['row']['detail']}; {note}"}}

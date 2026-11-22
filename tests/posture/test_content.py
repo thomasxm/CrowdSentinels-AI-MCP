@@ -390,3 +390,68 @@ def test_the_generator_pins_a_release_asset_to_its_own_checksum_file(monkeypatch
                         else f"{'0' * 64} *SharpHound_v2.17.1_windows_x86.zip\n".encode())  # fmt: skip
     with pytest.raises(SystemExit, match="is not the one"):
         module._content_entry(spec)
+
+
+# ── member-read packs: a zip too large to unpack whole, read one member at a time ─────────────
+class TestMemberPacks:
+    def _store(self, tmp_path, monkeypatch, members, pattern="ds-*.xml"):
+        from src.posture.service import ServiceContext
+
+        sha = _zip(tmp_path / "src.zip", members)
+        pack = ContentPack(version="1.0", license="BSD-3-Clause", url="https://example.invalid/c.zip", sha256=sha,
+                           format="zip", root="c-1.0", pinned="upstream-checksums", members=pattern,
+                           max_bytes=1 << 20)  # fmt: skip
+
+        def fake_download(url, destination, *, max_bytes, timeout, ca_bundle=None):
+            data = (tmp_path / "src.zip").read_bytes()
+            destination.write_bytes(data)
+            return type("D", (), {"path": destination, "sha256": hashlib.sha256(data).hexdigest(), "size": len(data)})()
+
+        monkeypatch.setattr(content.sources, "download", fake_download)
+        lock = Lockfile(lock_version=1, tools={}, content={"bench": pack})
+        return content.ContentStore(ServiceContext.from_env().home, lock, 64, 60, None)
+
+    def test_only_offered_members_are_read_and_nothing_is_unpacked(self, posture_home, tmp_path, monkeypatch):
+        cs = self._store(tmp_path, monkeypatch, [("c-1.0/", b"", 0o040755), ("c-1.0/ds-a.xml", b"<a/>", 0o100644),
+                                                 ("c-1.0/ds-b.xml", b"<b/>", 0o100644), ("c-1.0/other.html", b"x", 0o100644)])  # fmt: skip
+        monkeypatch.setattr(content, "extract", lambda *a, **k: pytest.fail("a member-read pack is never unpacked"))
+        outcome, record = cs.install("bench")
+        assert outcome == "installed" and record["files"] == 2
+        assert cs.member_names("bench") == ["ds-a.xml", "ds-b.xml"] and cs.member("bench", "ds-b.xml") == b"<b/>"
+        for name in ("other.html", "../ds-a.xml"):
+            with pytest.raises(ToolStoreError, match="no member"):
+                cs.member("bench", name)
+        with pytest.raises(ToolStoreError, match="one member at a time"):
+            cs.archive_bytes("bench")
+
+    def test_a_changed_archive_is_refused_on_every_read(self, posture_home, tmp_path, monkeypatch):
+        cs = self._store(tmp_path, monkeypatch, [("c-1.0/ds-a.xml", b"<a/>", 0o100644)])
+        cs.install("bench")
+        slot = cs._slot("bench", cs._pack("bench"))
+        (slot / content.ARCHIVE).write_bytes((slot / content.ARCHIVE).read_bytes() + b"\0")
+        with pytest.raises(ToolStoreError, match="does not match"):
+            cs.member("bench", "ds-a.xml")
+        assert {r.content_id: r.state for r in cs.status()}["bench"] == "tampered"
+
+    @pytest.mark.parametrize("members", [
+        [("c-1.0/ds-a.xml", b"<a/>", 0o100644), ("c-1.0/../x", b"x", 0o100644)],
+        [("c-1.0/ds-a.xml", b"target", 0o120777)],
+        [("c-1.0/other.xml", b"<a/>", 0o100644)],
+    ])  # fmt: skip
+    def test_a_bad_name_a_special_member_or_nothing_offered_is_refused_at_install(self, posture_home, tmp_path,
+                                                                                 monkeypatch, members):  # fmt: skip
+        with pytest.raises(ToolStoreError):
+            self._store(tmp_path, monkeypatch, members).install("bench")
+
+    def test_a_member_larger_than_the_cap_once_decompressed_is_refused(self, posture_home, tmp_path, monkeypatch):
+        cs = self._store(tmp_path, monkeypatch, [("c-1.0/ds-a.xml", b"\0" * 8192, 0o100644)])
+        monkeypatch.setattr(content, "MAX_MEMBER_BYTES", 1024)
+        with pytest.raises(ToolStoreError, match="larger than posture reads"):
+            cs.install("bench")
+
+    def test_only_a_zip_is_read_member_by_member(self):
+        from pydantic import ValidationError
+
+        with pytest.raises(ValidationError, match="only a zip"):
+            ContentPack(version="1", license="MIT", url="https://example.invalid/x", sha256="a" * 64, format="tar.gz",
+                        root="x", pinned="lock-time", members="*.xml")  # fmt: skip

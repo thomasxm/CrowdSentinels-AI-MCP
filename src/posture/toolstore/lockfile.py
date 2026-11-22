@@ -196,11 +196,17 @@ class ContentPack(_Strict):
     root: str | None = Field(default=None, pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
     pinned: Literal["upstream-checksums", "lock-time"]
     checksums_url: str | None = None
+    # a zip too large to unpack whole (benchmark content: 2 GB unpacked) is kept as its verified
+    # archive and read one member at a time, only members matching this pattern (fnmatch, below root)
+    members: str | None = Field(default=None, pattern=r"^[A-Za-z0-9*][A-Za-z0-9._*-]{0,127}$")
+    max_bytes: int | None = Field(default=None, ge=1, le=512 << 20)  # the archive's size cap, when not 64 MiB
 
     @model_validator(mode="after")
     def _rooted_tarball(self) -> ContentPack:
         if self.format in ("tar.gz", "tar.bz2") and self.root is None:
             raise ValueError("a tarball content pack names its top-level directory (root)")
+        if self.members is not None and self.format != "zip":
+            raise ValueError("only a zip content pack is read member by member")
         return self
 
     @field_validator("url", "checksums_url")

@@ -200,6 +200,17 @@ content:
     root: content-mcp-df329b76f70b1ca1e47bf872024d5a55d41a6ae0
     pinned: lock-time
     checksums_url: null
+  ssg-content:
+    version: 0.1.82
+    license: BSD-3-Clause
+    url: https://github.com/ComplianceAsCode/content/releases/download/v0.1.82/scap-security-guide-0.1.82.zip
+    sha256: 765e84bdce7f9055f9b9c2dd0ee2b713d4255f8eec94eac6d35ea4973c28919c
+    format: zip
+    root: scap-security-guide-0.1.82
+    pinned: upstream-checksums
+    checksums_url: https://github.com/ComplianceAsCode/content/releases/download/v0.1.82/scap-security-guide-0.1.82.zip.sha512
+    members: ssg-*-ds.xml
+    max_bytes: 268435456
   ssg-source:
     version: 0.1.82
     license: BSD-3-Clause

@@ -6,6 +6,7 @@ below follow the shape `oscap` 1.3 and SCAP Security Guide content for Rocky 9 p
 from __future__ import annotations
 
 import hashlib
+from pathlib import Path
 
 import pytest
 import yaml
@@ -154,8 +155,8 @@ class TestOrchestrator:
         run_id = f"20261114T00000{run}Z-0000abcd"
         seen = {}
 
-        def fake_run(context, selection, playbook, hosts, actor, extravars):
-            assert playbook == "collect_openscap.yml"
+        def fake_run(context, selection, playbook, hosts, actor, extravars, inputs=None):
+            assert playbook == "collect_openscap.yml" and not inputs, "content is sent only to hosts without it"
             seen.update(extravars)
             for name in fetched:
                 folder = context.home.runs_dir / run_id / "collected" / name
@@ -173,7 +174,8 @@ class TestOrchestrator:
         ctx, rows, ingested, _, seen = self._run(monkeypatch, {"h1": _outputs()}, fetched=("h1",))
         assert all(k.startswith("posture_collect") for k in seen), "the runner passes only posture_collect* inputs"
         assert (
-            seen["posture_collect_oscap_known"] == [] and seen["posture_collect_oscap_profiles"][0] == "cis_server_l1"
+            seen["posture_collect_oscap_known"] == []
+            and seen["posture_collect_oscap_profiles"][0] == "cis_level2_server"
         )
         row = rows["h1"]
         assert row["status"] == "partial" and row["findings"] == {"config": 2}
@@ -273,22 +275,39 @@ class TestOrchestrator:
         assert "outside the selection" in warning and ingested == {} and rows == {}
 
 
-def test_the_playbook_writes_nothing_and_uses_only_the_exact_sudo_command():
+def _flat(tasks: list) -> list:
+    """Every task of a play, the ones inside blocks (and their `always`) included."""
+    out = []
+    for task in tasks:
+        out.append(task)
+        out += _flat(task.get("block", [])) + _flat(task.get("always", []))
+    return out
+
+
+def test_the_playbook_writes_only_a_copy_it_removes_and_uses_only_the_exact_sudo_command():
     from src.posture.executors.runner import BUILTIN_PLAYBOOKS, PLAYBOOK_DIR
 
     text = (PLAYBOOK_DIR / "collect_openscap.yml").read_text()
     play = yaml.safe_load(text)[0]
-    (block,) = [t for t in play["tasks"] if "block" in t]
-    tasks = play["tasks"] + block["block"]
-    modules = {key for task in tasks for key in task if key.startswith("ansible.")}
+    tasks = {t["name"]: t for t in _flat(play["tasks"])}
+    modules = {key for task in tasks.values() for key in task if key.startswith("ansible.")}
     assert "collect_openscap.yml" in BUILTIN_PLAYBOOKS and "import_tasks: scope_pin.yml" in text
     assert modules == {
-        "ansible.builtin.setup", "ansible.builtin.stat", "ansible.builtin.debug",
-        "ansible.builtin.command", "ansible.builtin.fetch",
+        "ansible.builtin.setup", "ansible.builtin.set_fact", "ansible.builtin.stat", "ansible.builtin.debug",
+        "ansible.builtin.command", "ansible.builtin.fetch", "ansible.builtin.tempfile", "ansible.builtin.copy",
+        "ansible.builtin.file",
     }  # fmt: skip
     assert "become" not in yaml.safe_dump(play).replace("never privilege", "") and "--results" not in text
-    argv = {t["name"]: t["ansible.builtin.command"]["argv"] for t in block["block"] if "ansible.builtin.command" in t}
-    oscap = block["vars"]["posture_oscap_argv"]
+    # the one thing written: posture's copy, in a private temporary folder, removed whatever happens
+    outer = tasks["Evaluate, with posture's content sent when the host has none"]
+    (cleanup,) = outer["always"]
+    assert cleanup["ansible.builtin.file"] == {"path": "{{ posture_sent_dir.path }}", "state": "absent"}
+    assert tasks["Private temporary directory"]["ansible.builtin.tempfile"]["prefix"] == "posture-benchmark."
+    assert tasks["Copy posture's datastream"]["ansible.builtin.copy"]["src"].startswith("{{ posture_run_dir }}/inputs/")
+    assert "posture_on_host | length) == 0" in outer["vars"]["posture_send"], "sent only when the host has none"
+    evaluate = tasks["Evaluate"]
+    argv = {n: t["ansible.builtin.command"]["argv"] for n, t in tasks.items() if "ansible.builtin.command" in t}
+    oscap = evaluate["vars"]["posture_oscap_argv"]
     assert oscap[:5] == ["/usr/bin/oscap", "xccdf", "eval", "--progress", "--profile"] and len(oscap) == 7
     # the command sudo is asked about is exactly the one run under sudo
     assert argv["collect: sudo"] == "{{ ['sudo', '-n', '-l'] + posture_oscap_argv }}"
@@ -296,10 +315,16 @@ def test_the_playbook_writes_nothing_and_uses_only_the_exact_sudo_command():
         "(['sudo', '-n'] if (posture_sudo.rc | default(1)) == 0 else []) + posture_oscap_argv }}"
     )
     assert "sudo" not in argv["collect: evaluate_unprivileged"]
-    # the host's datastream path is checked before anything uses it
-    assert block["when"][0] == (
-        "posture_datastream.msg.split(' ')[0] is match('^/usr/share/xml/scap/ssg/content/ssg-[a-z0-9]{1,40}-ds[.]xml$')"
-    )
+    # the datastream path is checked before anything uses it, by the controller's own pattern
+    import re
+
+    pattern = evaluate["vars"]["posture_ds_pattern"].strip()
+    assert evaluate["when"][0] == "posture_datastream.msg.split(' ')[0] is match(posture_ds_pattern)"
+    for path in (DS_PATH, "/var/lib/crowdsentinel/ssg/ssg-ubuntu2404-ds.xml",
+                 "/tmp/posture-benchmark.k2j_9x/ssg-ubuntu2404-ds.xml", "/tmp/../etc/posture-benchmark.x/ssg-a-ds.xml",
+                 "/etc/ssg-a-ds.xml", f"{DS_PATH}/../x-ds.xml"):  # fmt: skip
+        assert bool(re.fullmatch(pattern.strip("^$"), path)) == bool(layer.DATASTREAM_PATH.fullmatch(path)), path
+    assert not layer.DATASTREAM_PATH.fullmatch("/tmp/../etc/posture-benchmark.x/ssg-a-ds.xml")
     # YAML block and plain scalars keep a backslash literally, so a regex escape there never matches (seen live)
     assert chr(92) not in text
 
@@ -315,7 +340,7 @@ def test_profiles_config_is_validated():
 
     from src.posture.config.models import BenchmarkConfig
 
-    assert BenchmarkConfig().profiles[0] == "cis_server_l1"
+    assert BenchmarkConfig().profiles[:2] == ("cis_level2_server", "cis"), "CIS Level 2 Server in both spellings"
     for bad in (("CIS",), ("x" * 51,), ("a b",), ()):
         with pytest.raises(ValidationError):
             BenchmarkConfig(profiles=bad)
@@ -335,3 +360,98 @@ def test_scan_dispatches_the_config_layer(configured_home, monkeypatch):
     monkeypatch.setattr(scanning, "_vulndb", lambda c: pytest.fail("the config layer needs no vulnerability data"))
     result = scanning.scan(ServiceContext.from_env(), "group:linux", "t", layers=("config",))
     assert result["layers"] == ["config"] and called["hosts"] == ["web01.corp.example"]
+
+
+class TestContentSent:
+    """A host without content is run once more with posture's pinned copy for exactly its platform."""
+
+    SENT_PATH = "/tmp/posture-benchmark.ab12_cd/ssg-ubuntu2404-ds.xml"
+
+    def _store(self, monkeypatch, members: dict[str, bytes] | None, error: str | None = None):
+        from src.posture.errors import ToolStoreError
+
+        class Store:
+            def member_names(self, pack):
+                if error:
+                    raise ToolStoreError(error)
+                return sorted(members or {})
+
+            def member(self, pack, name):
+                return members[name]
+
+            def version(self, pack):
+                return "0.1.82"
+
+        monkeypatch.setattr(layer, "content_store", lambda ctx: Store())
+
+    def _run(self, monkeypatch, first: dict, second: dict | None = None):
+        from src.posture.executors.runner import HostResult, RunOutcome
+        from src.posture.service import ServiceContext
+
+        ctx, calls = ServiceContext.from_env(), []
+
+        def fake_run(context, selection, playbook, hosts, actor, extravars, inputs=None):
+            calls.append({"hosts": [h.name for h in hosts], "sent": extravars["posture_collect_oscap_sent"],
+                          "known": list(extravars["posture_collect_oscap_known"]),
+                          "inputs": {n: Path(f).read_bytes() for n, f in (inputs or {}).items()}})  # fmt: skip
+            outputs = first if len(calls) == 1 else (second or {})
+            results = tuple(HostResult(n, "ok") for n in outputs)
+            return RunOutcome(
+                f"20261122T00000{len(calls)}Z-0000abcd", playbook, "successful", 0, results, (), outputs
+            ), None
+
+        monkeypatch.setattr(layer, "_recorded_run", fake_run)
+        hosts = TestOrchestrator()._hosts(*first)
+        summary, warning, rows, ingested = layer.scan_benchmark(ctx, None, hosts, "tester")
+        return ctx, calls, {r["host"]: r for r in rows}, ingested
+
+    def _lacking(self, platform="Ubuntu|24|24.04"):
+        return _outputs(uid="uid=0", sudo_rc=None, datastream=_out(msg=" - 0"), platform=_out(msg=platform))
+
+    def test_the_exact_datastream_is_sent_indexed_from_its_bytes_and_evaluated(self, configured_home, monkeypatch):
+        self._store(monkeypatch, {"ssg-ubuntu2404-ds.xml": DATASTREAM.encode(), "ssg-debian12-ds.xml": b"<other/>"})
+        sent = _outputs(uid="uid=0", sudo_rc=None, datastream=_out(msg=f"{self.SENT_PATH} {SHA} {len(DATASTREAM)}"))
+        ctx, calls, rows, ingested = self._run(monkeypatch, {"h1": self._lacking(), "h2": _outputs(uid="uid=0")},
+                                               {"h1": sent})  # fmt: skip
+        assert [c["hosts"] for c in calls] == [["h1", "h2"], ["h1"]], "only the host without content runs again"
+        assert calls[0]["sent"] == [] and calls[1]["sent"] == ["ssg-ubuntu2404-ds.xml"]
+        assert calls[1]["inputs"] == {"ssg-ubuntu2404-ds.xml": DATASTREAM.encode()} and SHA in calls[1]["known"]
+        assert rows["h1"]["status"] == "scanned" and "sent for this scan and removed after" in rows["h1"]["detail"]
+        assert ingested["openscap"]["counts"]["new"] == 4, "both hosts' failures, with titles from the index"
+
+    def test_a_copy_that_is_not_the_one_sent_is_not_used(self, configured_home, monkeypatch):
+        self._store(monkeypatch, {"ssg-ubuntu2404-ds.xml": DATASTREAM.encode()})
+        changed = _outputs(uid="uid=0", sudo_rc=None, datastream=_out(msg=f"{self.SENT_PATH} {'0' * 64} 10"))
+        _, _, rows, ingested = self._run(monkeypatch, {"h1": self._lacking()}, {"h1": changed})
+        assert rows["h1"]["status"] == "failed" and "not the one posture sent" in rows["h1"]["detail"]
+        assert ingested == {}
+
+    @pytest.mark.parametrize(("members", "error", "why"), [
+        ({"ssg-debian12-ds.xml": b"<x/>"}, None, "has none of ssg-ubuntu2404-ds.xml"),
+        (None, "ssg-content 0.1.82 is not installed (`posture tools install ssg-content`)", "posture tools install"),
+    ])  # fmt: skip
+    def test_without_a_matching_pinned_datastream_the_host_says_why_and_is_not_run_again(
+        self, configured_home, monkeypatch, members, error, why
+    ):
+        self._store(monkeypatch, members, error)
+        _, calls, rows, ingested = self._run(monkeypatch, {"h1": self._lacking()})
+        assert len(calls) == 1 and rows["h1"]["status"] == "not_run" and why in rows["h1"]["detail"]
+
+    def test_a_host_without_the_scanner_says_so_and_is_sent_nothing(self, configured_home, monkeypatch):
+        self._store(monkeypatch, {"ssg-ubuntu2404-ds.xml": DATASTREAM.encode()})
+        lacking = {**self._lacking(), "scanner": _out(msg="missing")}
+        _, calls, rows, _ = self._run(monkeypatch, {"h1": lacking})
+        assert len(calls) == 1 and rows["h1"]["status"] == "not_run" and "no OpenSCAP scanner" in rows["h1"]["detail"]
+
+    def test_a_platform_posture_has_no_mapping_for_is_not_run_again(self, configured_home, monkeypatch):
+        self._store(monkeypatch, {"ssg-ubuntu2404-ds.xml": DATASTREAM.encode()})
+        _, calls, rows, _ = self._run(monkeypatch, {"h1": self._lacking("Gentoo|2|2.17")})
+        assert len(calls) == 1 and rows["h1"]["status"] == "not_run"
+
+    def test_the_names_follow_the_playbook_mapping_and_take_only_digits_from_the_host(self):
+        assert layer.names("Ubuntu|24|24.04") == ["ssg-ubuntu2404-ds.xml"]
+        assert layer.names("RedHat|9|9.4") == ["ssg-rhel9-ds.xml"] and layer.names("Debian|12|12.7") == [
+            "ssg-debian12-ds.xml"
+        ]
+        assert layer.names("Ubuntu|24|24.04/../../x") == ["ssg-ubuntu2404-ds.xml"] and layer.names("") == []
+        assert "posture onboard plan" in layer._sudoers(PROFILE, self.SENT_PATH)

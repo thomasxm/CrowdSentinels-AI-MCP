@@ -785,8 +785,11 @@ class BenchmarkConfig(_Strict):
     preference, by the SCAP Security Guide's short id (`xccdf_org.ssgproject.content_profile_<id>`);
     the first one the host's content offers is evaluated. Windows: HardeningKitty's lists."""
 
+    # CIS Level 2 Server first, in both of the SSG's spellings (Debian and Ubuntu:
+    # cis_level2_server; the Red Hat family, SUSE and Amazon: cis), then Level 1, then the
+    # distribution's own baseline where there is no CIS profile
     profiles: tuple[Annotated[str, Field(pattern=r"^[a-z0-9_]{1,50}$")], ...] = Field(
-        default=("cis_server_l1", "cis_level1_server", "cis", "standard"), min_length=1
+        default=("cis_level2_server", "cis", "cis_level1_server", "cis_server_l1", "standard"), min_length=1
     )
     # Windows (src/posture/windows_config.py): HardeningKitty's Microsoft security baselines (`msft`)
     # or CIS benchmarks (`cis`); `windows_levels` picks the CIS rows (L1, L2, NG next-generation
