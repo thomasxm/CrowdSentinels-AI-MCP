@@ -891,10 +891,19 @@ What the script does, as root, on each host that needs it:
 - **Accounts:** creates the scan and patch accounts if missing, with no password (`*`), so only
   key logins work. Each gets exactly one authorized key, with `restrict`; the patch key may also
   be limited to `patch_key_from`.
+- **Benchmark content:** where the host lacks it, the script installs the OpenSCAP scanner
+  (`openscap-scanner`) from the host's own repositories. A failed install is reported but does not
+  stop onboarding. It also places posture's pinned SCAP Security Guide datastream for exactly the
+  host's distribution and version at `/var/lib/crowdsentinel/ssg`:
+  - The plan names the file and its SHA-256, and the script checks it on the host before
+    installing it.
+  - The file and its folders must be root's own; posture never writes through a link.
+  - Install the release once on the controller: `crowdsentinel posture tools install ssg-content`.
 - **Scan account's sudo rule:** `/etc/sudoers.d/crowdsentinel-scan` lets it run exactly the
   OpenSCAP evaluation posture runs, `oscap xccdf eval --progress --profile <profile>
-  <datastream>`, for the configured profiles and the host's own SCAP Security Guide content, and
-  nothing else.
+  <datastream>`, and nothing else. It covers the configured profiles, and both the host's own and
+  the placed SCAP Security Guide content. With the placed content, an unprivileged scan account's
+  benchmark verdicts count in full.
 - **Patch account's sudo rule:** `/etc/sudoers.d/crowdsentinel-patch` lets it run anything as
   root without a password. Ansible's privilege escalation needs that, so the patch key is the
   guard. Keep it on the controller only, and limit it with `patch_key_from`.

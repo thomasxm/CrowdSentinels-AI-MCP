@@ -10,9 +10,13 @@ host, the exact script that would run as root and what it changes:
   password (`*`: key logins only) and exactly one authorized key each (from
   `onboarding.scan_public_key_file` / `patch_public_key_file`, `restrict`; the patch key limited
   to `onboarding.patch_key_from` when set);
+- benchmark content: the OpenSCAP scanner (`openscap-scanner`, from the host's own repositories)
+  where it is missing, and posture's pinned SCAP Security Guide datastream for exactly the host's
+  distribution and version, placed root-owned at /var/lib/crowdsentinel/ssg (its SHA-256, in the
+  plan, checked on the host before it is installed);
 - `/etc/sudoers.d/crowdsentinel-scan`: the scan account may run exactly the OpenSCAP evaluation
   posture runs (`oscap xccdf eval --progress --profile <profile> <datastream>`, for the configured
-  profiles and the host's SCAP Security Guide content), nothing else;
+  profiles and the host's own and the placed SCAP Security Guide content), nothing else;
 - `/etc/sudoers.d/crowdsentinel-patch`: the patch account may run anything as root without a
   password, because Ansible's privilege escalation needs it; its key is the guard;
 - the organisation's SSH user CA (`onboarding.ssh_user_ca_file`, `TrustedUserCAKeys`), where the
@@ -46,6 +50,9 @@ PUBLIC_KEY = re.compile(
     r"sk-ecdsa-sha2-nistp256@openssh\.com) (?P<blob>[A-Za-z0-9+/]{40,}={0,2})(?: (?P<comment>[A-Za-z0-9@._+-]{1,100}))?"
 )
 DATASTREAM = re.compile(r"/usr/share/xml/scap/ssg/content/ssg-[a-z0-9.-]{1,40}-ds\.xml")
+PLACED = re.compile(r"/var/lib/crowdsentinel/ssg/ssg-[a-z0-9]{1,40}-ds\.xml")
+PLACED_DIR = "/var/lib/crowdsentinel/ssg"
+PLATFORM = re.compile(r"[A-Za-z0-9]{1,40}\|[0-9]{0,8}\|[0-9.]{0,16}")
 PYTHON_MIN = (3, 8)
 SYSTEM_UID_MAX = 999  # existing accounts at or below this are system accounts: never taken over
 NOBODY_UID = 65534
@@ -91,7 +98,8 @@ def desired(config: Any) -> dict[str, Any]:
 
 def facts(stdout: str) -> dict[str, Any]:
     """onboard_check.yml's report, every value checked (it comes from the host)."""
-    found: dict[str, Any] = {"users": {}, "keys": {}, "files": {}, "python": [], "datastreams": [], "uids": {}}
+    found: dict[str, Any] = {"users": {}, "keys": {}, "files": {}, "python": [], "datastreams": [], "uids": {},
+                             "placed": {}}  # fmt: skip
     for line in stdout.splitlines():
         words = line.split()
         if len(words) >= 3 and words[0] == "user":
@@ -115,17 +123,49 @@ def facts(stdout: str) -> dict[str, Any]:
             found["uids"][words[1]] = int(words[2])
         elif len(words) == 2 and words[0] == "sshd_t":
             found["sshd_t"] = words[1] == "yes"
+        elif len(words) == 2 and words[0] == "oscap":
+            found["oscap"] = words[1] == "yes"
+        elif (
+            len(words) == 3
+            and words[0] == "placed"
+            and PLACED.fullmatch(words[1])
+            and re.fullmatch(r"[0-9a-f]{64}", words[2])
+        ):
+            found["placed"][words[1]] = words[2]
+        elif len(words) == 2 and words[0] == "platform" and PLATFORM.fullmatch(words[1]):
+            found["platform"] = words[1]
     return found
+
+
+def benchmark_for(ctx: ServiceContext, platform: str) -> tuple[dict[str, Any] | None, str | None]:
+    """({name, path, sha256, version} of posture's pinned datastream for exactly this platform, or
+    None; why not, when there is none)."""
+    from src.posture.benchmark import PACK, names
+    from src.posture.service import content_store
+
+    wanted = names(platform)[:1]
+    if not wanted:
+        return None, f"posture has no SCAP Security Guide mapping for {platform or 'this platform'}"
+    try:
+        store = content_store(ctx)
+        if wanted[0] not in store.member_names(PACK):
+            return None, f"posture's pinned SCAP Security Guide ({store.version(PACK)}) has no {wanted[0]}"
+        data = store.member(PACK, wanted[0])
+        return {"name": wanted[0], "path": f"{PLACED_DIR}/{wanted[0]}", "sha256": hashlib.sha256(data).hexdigest(),
+                "version": store.version(PACK)}, None  # fmt: skip
+    except PostureError as exc:
+        return None, f"posture's pinned SCAP Security Guide cannot be placed: {exc}"
 
 
 def _sha(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
 
 
-def _contents(want: dict[str, Any], datastreams: list[str]) -> dict[str, str]:
+def _contents(want: dict[str, Any], datastreams: list[str], bench: dict[str, Any] | None = None) -> dict[str, str]:
     """Each file the script writes, exactly."""
+    every = sorted({*datastreams, *([bench["path"]] if bench else [])})
     scan = "".join(f"{want['scan_user']} ALL=(root) NOPASSWD: /usr/bin/oscap xccdf eval --progress --profile {p} {d}\n"
-                   for d in sorted(datastreams) for p in want["profiles"])  # fmt: skip
+                   for d in every for p in want["profiles"])  # fmt: skip
     files = {SCAN_SUDOERS: scan, PATCH_SUDOERS: f"{want['patch_user']} ALL=(root) NOPASSWD: ALL\n",
              f"keys:{want['scan_user']}": want["scan_key"] + "\n", f"keys:{want['patch_user']}": want["patch_key"] + "\n"}  # fmt: skip
     if want["ssh_user_ca"]:
@@ -133,16 +173,21 @@ def _contents(want: dict[str, Any], datastreams: list[str]) -> dict[str, str]:
     return files
 
 
-def changes(want: dict[str, Any], seen: dict[str, Any]) -> list[str]:
+def changes(want: dict[str, Any], seen: dict[str, Any], bench: dict[str, Any] | None = None) -> list[str]:
     """What the script would change on a host that has `seen` (empty: nothing to do)."""
     found = []
+    if bench and not seen.get("oscap"):
+        found.append("install the OpenSCAP scanner (openscap-scanner, from the host's own repositories)")
+    if bench and seen["placed"].get(bench["path"]) != bench["sha256"]:
+        found.append(f"place posture's SCAP Security Guide {bench['version']} at {bench['path']} "
+                     f"(sha256 {bench['sha256']})")  # fmt: skip
     for user in (want["scan_user"], want["patch_user"]):
         state = seen["users"].get(user) or {}
         if not state.get("present"):
             found.append(f"create account {user}")
         elif state.get("password") not in ("*",):
             found.append(f"set account {user} to key logins only (its password, or a lock, is replaced by '*')")
-    for name, content in _contents(want, seen["datastreams"]).items():
+    for name, content in _contents(want, seen["datastreams"], bench).items():
         current = (
             seen["keys"].get(name.split(":", 1)[1], "none")
             if name.startswith("keys:")
@@ -195,6 +240,33 @@ sudoers() {{  # a sudoers drop-in, exactly stdin, installed only if visudo accep
 }}
 """
 
+SCRIPT_OSCAP = """
+# the OpenSCAP scanner, from the host's own repositories; benchmark scans need it, onboarding does not
+if ! [ -x /usr/bin/oscap ]; then
+  if command -v apt-get >/dev/null; then
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get install -y --no-install-recommends openscap-scanner || {{ apt-get update && apt-get install -y --no-install-recommends openscap-scanner; }}
+  elif command -v dnf >/dev/null; then dnf -y install openscap-scanner
+  elif command -v yum >/dev/null; then yum -y install openscap-scanner
+  elif command -v zypper >/dev/null; then zypper -n install openscap-utils
+  else false
+  fi || echo "posture: the OpenSCAP scanner could not be installed; benchmark scans need it" >&2
+fi
+"""
+
+SCRIPT_CONTENT = """
+# posture's pinned SCAP Security Guide datastream, as approved: checked before it is installed
+[ "$(sha256sum < ./{name} | cut -c1-64)" = "{sha256}" ] || {{ echo "posture: the benchmark content is not the approved one; not placed" >&2; exit 3; }}
+for d in /var/lib/crowdsentinel {folder}; do  # root's own folders, never a link or another account's
+  if [ -L "$d" ] || {{ [ -e "$d" ] && [ "$(stat -c %u "$d")" != 0 ]; }}; then
+    echo "posture: $d is not a folder of root's own; the benchmark content is not placed" >&2; exit 3
+  fi
+  install -d -m 0755 -o root -g root "$d"
+done
+install -m 0644 -o root -g root ./{name} {folder}/.{name}.posture-new
+mv -f {folder}/.{name}.posture-new {folder}/{name}
+"""
+
 SCRIPT_CA = """
 # the organisation's SSH user CA, kept only if sshd accepts its configuration (the earlier one back otherwise)
 install -m 0644 /dev/stdin {ca_file} {ca}
@@ -216,12 +288,17 @@ fi
 """
 
 
-def script_for(plan_id: str, host: str, want: dict[str, Any], seen: dict[str, Any]) -> str:
-    contents = _contents(want, seen["datastreams"])
+def script_for(
+    plan_id: str, host: str, want: dict[str, Any], seen: dict[str, Any], bench: dict[str, Any] | None = None
+) -> str:
+    contents = _contents(want, seen["datastreams"], bench)
     parts = [SCRIPT_HEAD.format(plan=plan_id, host=host)]
     parts += [f"\nordinary '{user}'" for user in (want["scan_user"], want["patch_user"])]
     for user in (want["scan_user"], want["patch_user"]):
         parts.append(f"\naccount '{user}'\nkeys '{user}' {_heredoc(contents['keys:' + user])}")
+    if bench:
+        parts.append(SCRIPT_OSCAP.format())
+        parts.append(SCRIPT_CONTENT.format(name=bench["name"], sha256=bench["sha256"], folder=PLACED_DIR))
     if contents[SCAN_SUDOERS]:
         parts.append(f"\nsudoers {SCAN_SUDOERS} {_heredoc(contents[SCAN_SUDOERS])}")
     parts.append(f"\nsudoers {PATCH_SUDOERS} {_heredoc(contents[PATCH_SUDOERS])}")
@@ -245,10 +322,10 @@ def _ca_applies(want: dict[str, Any], seen: dict[str, Any]) -> bool:
     return bool(want["ssh_user_ca"] and seen.get("sshd_include") and seen.get("sshd_t") and not seen.get("other_ca"))
 
 
-def _warnings(want: dict[str, Any], seen: dict[str, Any]) -> list[str]:
+def _warnings(want: dict[str, Any], seen: dict[str, Any], why_no_bench: str | None = None) -> list[str]:
     found = []
-    if not seen["datastreams"]:
-        found.append("no SCAP Security Guide content on the host: the scan account gets no OpenSCAP rule")
+    if why_no_bench and not seen["datastreams"]:
+        found.append(f"{why_no_bench}: the scan account gets no OpenSCAP rule")
     if want["ssh_user_ca"] and not seen.get("sshd_include"):
         found.append("sshd does not include sshd_config.d: the SSH user CA is not configured here")
     if want["ssh_user_ca"] and seen.get("other_ca"):
@@ -268,12 +345,14 @@ def _warnings(want: dict[str, Any], seen: dict[str, Any]) -> list[str]:
     return found
 
 
-def _entry(plan_id: str, host: Host, outputs: dict[str, Any], status: str, want: dict[str, Any]) -> dict[str, Any]:
+def _entry(ctx: ServiceContext, plan_id: str, host: Host, outputs: dict[str, Any], status: str,
+           want: dict[str, Any]) -> dict[str, Any]:  # fmt: skip
     base = {"name": host.name, "host_id": host.host_id, "connect_target": host.connect_target}
     state = outputs.get("state") or {}
     if status != "ok" or state.get("rc") != 0:
         return {**base, "status": "failed", "apply": [], "reasons": [f"the check did not run ({status})"]}
     seen = facts(str(state.get("stdout") or ""))
+    bench, why_no_bench = benchmark_for(ctx, seen.get("platform", ""))
     if not seen.get("visudo"):
         return {**base, "status": "refused", "apply": [],
                 "reasons": ["visudo is not installed: sudoers rules cannot be checked"]}  # fmt: skip
@@ -283,13 +362,14 @@ def _entry(plan_id: str, host: Host, outputs: dict[str, Any], status: str, want:
             f"{', '.join(system)} is an existing system account (user id {SYSTEM_UID_MAX} or lower, nobody, or not "
             "read): posture never "
             "takes over a system account; choose other onboarding.scan_user/patch_user names"]}  # fmt: skip
-    todo = changes(want, seen)
+    todo = changes(want, seen, bench)
     if not todo:
         return {**base, "status": "unchanged", "apply": [], "reasons": ["already onboarded"],
-                "warnings": _warnings(want, seen)}  # fmt: skip
-    script = script_for(plan_id, host.name, want, seen)
-    return {**base, "status": "ready", "changes": todo, "apply": todo, "reasons": [], "warnings": _warnings(want, seen),
-            "script": script, "script_sha256": _sha(script)}  # fmt: skip
+                "warnings": _warnings(want, seen, why_no_bench)}  # fmt: skip
+    script = script_for(plan_id, host.name, want, seen, bench)
+    return {**base, "status": "ready", "changes": todo, "apply": todo, "reasons": [],
+            "warnings": _warnings(want, seen, why_no_bench), "script": script, "script_sha256": _sha(script),
+            **({"benchmark": bench} if bench else {})}  # fmt: skip
 
 
 def make_plan(ctx: ServiceContext, selector: str, actor: str) -> dict[str, Any]:
@@ -317,8 +397,8 @@ def make_plan(ctx: ServiceContext, selector: str, actor: str) -> dict[str, Any]:
     plan_id = f"plan-{run.run_id}"
     statuses = {r.host: r.status for r in run.hosts}
     trusted = not run.unexpected_hosts and run.status != "scope_violation"
-    entries = [_entry(plan_id, h, run.outputs.get(h.name, {}), statuses.get(h.name, "missing") if trusted else "not trusted",
-                      want) for h in hosts]  # fmt: skip
+    entries = [_entry(ctx, plan_id, h, run.outputs.get(h.name, {}),
+                      statuses.get(h.name, "missing") if trusted else "not trusted", want) for h in hosts]  # fmt: skip
     now, policy = ctx.now(), config.remediation
     plan = {
         "plan_version": 1, "plan_id": plan_id, "kind": "onboard", "created_at": now.isoformat(), "created_by": actor,

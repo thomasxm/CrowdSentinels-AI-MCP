@@ -11,6 +11,10 @@
     - name: Posture onboard identity
       ansible.builtin.import_tasks: onboard_identity.yml
   tasks:
+    - name: Distribution facts only (the benchmark content posture would place)
+      ansible.builtin.setup:
+        gather_subset: [distribution]
+
     - name: "collect: state"
       ansible.builtin.command:
         argv:
@@ -51,10 +55,19 @@
               [ -x "$p" ] && echo "python $p $("$p" -c 'import sys; print("%d.%d" % sys.version_info[:2])')"
             done
             for d in /usr/share/xml/scap/ssg/content/ssg-*-ds.xml; do [ -f "$d" ] && echo "datastream $d"; done
+            for d in /var/lib/crowdsentinel/ssg/ssg-*-ds.xml; do
+              [ -f "$d" ] && echo "placed $d $(sha256sum < "$d" | cut -c1-64)"
+            done
+            [ -x /usr/bin/oscap ] && echo "oscap yes" || echo "oscap no"
+            echo "platform $3"
             exit 0
           - posture-onboarding-check
           - "{{ posture_onboarding_scan_user }}"
           - "{{ posture_onboarding_patch_user }}"
+          - >-
+            {{ ansible_facts['distribution'] | default('') | string | regex_replace('[^A-Za-z0-9]', '') }}|{{
+               ansible_facts['distribution_major_version'] | default('') | string | regex_replace('[^0-9]', '') }}|{{
+               ansible_facts['distribution_version'] | default('') | string | regex_replace('[^0-9.]', '') }}
       environment: {PATH: /usr/bin:/bin:/usr/sbin:/sbin, LC_ALL: C}
       changed_when: false
       failed_when: false

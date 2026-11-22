@@ -115,7 +115,9 @@ class TestRunsAndPlans:
 
         hosts = []
 
-        def fake_run(context, selection, playbook, chosen, actor, extravars, identity="scan", inputs=None, timeouts=None):
+        def fake_run(
+            context, selection, playbook, chosen, actor, extravars, identity="scan", inputs=None, timeouts=None
+        ):
             assert (playbook, identity) == ("onboard_check.yml", "onboard")
             assert extravars == {
                 "posture_onboarding_scan_user": "posture-scan",
@@ -135,7 +137,8 @@ class TestRunsAndPlans:
         assert entry["status"] == "ready" and entry["script_sha256"] == onboarding._sha(entry["script"])
         playbook, extravars, inputs = apply._batch_run([entry], {}, "onboard")
         assert playbook == "onboard_apply.yml" and inputs == {f"{entry['name']}.sh": entry["script"].encode()}
-        assert extravars == {"posture_onboarding_script_sha256": {entry["name"]: entry["script_sha256"]}}
+        assert extravars == {"posture_onboarding_script_sha256": {entry["name"]: entry["script_sha256"]},
+                             "posture_onboarding_benchmark": {}}, "no platform reported: no benchmark content"  # fmt: skip
         assert "onboard identity" in apply._host_problem(entry, _host(entry["name"], onboard=False), "onboard")
         assert apply._host_problem(entry, _host(entry["name"]), "onboard") is None
 
@@ -232,7 +235,7 @@ class TestThirdReviewOnboarding:
             "rc": 0,
             "stdout": SEEN_NEW.replace("user posture-scan absent", "user posture-scan present *\nuid posture-scan 2"),
         }
-        entry = onboarding._entry("plan-x", host, {"state": state}, "ok", onboarding.desired(config))
+        entry = onboarding._entry(None, "plan-x", host, {"state": state}, "ok", onboarding.desired(config))
         assert entry["status"] == "refused" and "system account" in entry["reasons"][0]
         script = onboarding.script_for("plan-x", "h1", onboarding.desired(config), onboarding.facts(SEEN_NEW))
         assert '[ "$uid" -gt 999 ] && [ "$uid" -ne 65534 ]' in script, "the script refuses one too"
@@ -240,7 +243,7 @@ class TestThirdReviewOnboarding:
         for uid_line in ("uid posture-scan 65534", ""):  # nobody, or a user id that was not read
             text = SEEN_NEW.replace("user posture-scan absent", f"user posture-scan present *\n{uid_line}")
             entry = onboarding._entry(
-                "plan-x", host, {"state": {"rc": 0, "stdout": text}}, "ok", onboarding.desired(config)
+                None, "plan-x", host, {"state": {"rc": 0, "stdout": text}}, "ok", onboarding.desired(config)
             )
             assert entry["status"] == "refused", uid_line
 
@@ -251,3 +254,63 @@ class TestThirdReviewOnboarding:
         assert any("sshd -T" in w for w in onboarding._warnings(want, blind))
         two = onboarding.facts(SEEN_NEW + "trustedusercakeys /etc/ssh/a.pub /etc/ssh/b.pub\n")
         assert two["other_ca"] is True
+
+
+class TestBenchmarkContent:
+    """Onboarding installs the OpenSCAP scanner and places posture's pinned datastream for exactly
+    the host's platform, root-owned, checked on the host, with the exact sudo rule for it."""
+
+    BENCH = {"name": "ssg-debian12-ds.xml", "path": "/var/lib/crowdsentinel/ssg/ssg-debian12-ds.xml",
+             "sha256": "ab" * 32, "version": "0.1.82"}  # fmt: skip
+
+    def test_the_plan_names_the_install_the_content_and_its_sudo_rule(self, config):
+        want, seen = onboarding.desired(config), onboarding.facts(SEEN_NEW + "oscap no\nplatform Debian|12|12.7\n")
+        todo = onboarding.changes(want, seen, self.BENCH)
+        assert any(t.startswith("install the OpenSCAP scanner") for t in todo)
+        assert any(self.BENCH["path"] in t and self.BENCH["sha256"] in t for t in todo), (
+            "the approver sees what is placed"
+        )
+        script = onboarding.script_for("plan-x", "h1", want, seen, self.BENCH)
+        assert subprocess.run(["bash", "-n"], input=script, text=True).returncode == 0
+        sudo = onboarding._contents(want, seen["datastreams"], self.BENCH)[onboarding.SCAN_SUDOERS]
+        assert f"--profile {want['profiles'][0]} {self.BENCH['path']}\n" in sudo and f" {DS}\n" in sudo
+        assert script.index(self.BENCH["sha256"]) < script.index("install -m 0644"), "checked before it is placed"
+
+    def test_a_host_with_the_scanner_and_the_same_content_needs_neither(self, config):
+        placed = f"oscap yes\nplaced {self.BENCH['path']} {self.BENCH['sha256']}\n"
+        seen = onboarding.facts(SEEN_NEW + placed)
+        assert not any(
+            "OpenSCAP" in t or "place " in t for t in onboarding.changes(onboarding.desired(config), seen, self.BENCH)
+        )
+
+    def test_host_values_are_checked(self):
+        seen = onboarding.facts(
+            "placed /etc/shadow " + "a" * 64 + "\nplacement x\nplatform Debian|12;rm|x\noscap yes\n"
+        )
+        assert seen["placed"] == {} and "platform" not in seen and seen["oscap"] is True
+
+    def test_the_placed_content_goes_only_into_roots_own_folders(self, tmp_path):
+        part = onboarding.SCRIPT_CONTENT.format(
+            name="ssg-x-ds.xml", sha256="0" * 64, folder="/var/lib/crowdsentinel/ssg"
+        )
+        assert '[ -L "$d" ]' in part and 'stat -c %u "$d")" != 0' in part and "posture-new" in part
+        (tmp_path / "ssg-x-ds.xml").write_text("other")
+        ran = subprocess.run(["bash", "-c", "set -euo pipefail\n" + part], cwd=tmp_path, capture_output=True, text=True)
+        assert ran.returncode == 3 and "not the approved one" in ran.stderr, "nothing placed from another file"
+
+    def test_apply_sends_exactly_the_approved_content(self, monkeypatch):
+        from src.posture.remediation import apply
+
+        data = b"<datastream/>"
+        bench = {**self.BENCH, "sha256": __import__("hashlib").sha256(data).hexdigest()}
+
+        class Store:
+            def member(self, pack, name):
+                return data
+
+        monkeypatch.setattr("src.posture.service.content_store", lambda ctx: Store())
+        entry = {"name": "h1", "script": "#!/bin/bash\n", "script_sha256": "s", "benchmark": bench}
+        playbook, extravars, inputs = apply._batch_run([entry], {}, "onboard")
+        assert extravars["posture_onboarding_benchmark"] == {"h1": bench["name"]} and inputs[bench["name"]] == data
+        with pytest.raises(apply.PostureError, match="not the one the plan approved"):
+            apply._batch_run([{**entry, "benchmark": {**bench, "sha256": "0" * 64}}], {}, "onboard")
