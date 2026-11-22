@@ -245,7 +245,7 @@ def _apply(systemd: Systemd, changes: tuple[Change, ...], files: Files, director
             systemd.must("restart", change.target)  # an active timer keeps its old next run until restarted
 
 
-def _remove_all(systemd: Systemd, directory: Path, owner: int | None, home: object = None) -> list[Change]:
+def _remove_all(directory: Path, owner: int | None, home: object = None) -> list[Change]:
     jobs, worker = named_jobs(home)
     found = [directory / f"{job.name}.{kind}" for job in (*jobs, worker) for kind in ("service", job.trigger)]
     return [
@@ -279,7 +279,7 @@ class TimersStep(Step):
             return "a system-mode home: root installs the system timers"
         systemd = Systemd(ctx, user=True)
         problem = (
-            user_manager_problem(ctx, systemd, user_unit_dir(ctx)) if systemd.reachable() else "no systemd user manager"
+            user_manager_problem(systemd, user_unit_dir(ctx)) if systemd.reachable() else "no systemd user manager"
         )
         if problem:
             jobs = "; ".join(f"crowdsentinel posture {' '.join(job.command)}" for job in JOBS)
@@ -309,11 +309,11 @@ class RemoveTimersStep(Step):
     id = "remove_timers"
 
     def plan(self, ctx: SetupContext) -> tuple[Change, ...]:
-        return tuple(_remove_all(Systemd(ctx, user=True), user_unit_dir(ctx), None, ctx.home))
+        return tuple(_remove_all(user_unit_dir(ctx), None, ctx.home))
 
     def apply(self, ctx: SetupContext, changes: tuple[Change, ...]) -> None:
         systemd = Systemd(ctx, user=True)
-        owns = systemd.reachable() and user_manager_problem(ctx, systemd, user_unit_dir(ctx)) is None
+        owns = systemd.reachable() and user_manager_problem(systemd, user_unit_dir(ctx)) is None
         _apply_removal(systemd, changes, manager_owns=owns)  # never stop the session's own timers
 
 
@@ -358,7 +358,7 @@ class RemoveSystemTimersStep(Step):
 
     def plan(self, ctx: SetupContext) -> tuple[Change, ...]:
         layout = ctx.settings.layout
-        return tuple(_remove_all(Systemd(ctx, user=False), layout.systemd_dir, layout.root_uid, ctx.home))
+        return tuple(_remove_all(layout.systemd_dir, layout.root_uid, ctx.home))
 
     def apply(self, ctx: SetupContext, changes: tuple[Change, ...]) -> None:
         _apply_removal(Systemd(ctx, user=False), changes)

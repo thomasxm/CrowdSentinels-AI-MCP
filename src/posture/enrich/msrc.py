@@ -211,7 +211,7 @@ def parse_isolated(path: Path, month: str, workdir: Path) -> list[tuple]:
     out = workdir / f"{month}.rows.json"
     env = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "PYTHONDONTWRITEBYTECODE": "1"}
     try:
-        done = subprocess.run(  # noqa: S603 - posture's own interpreter and module, fixed arguments
+        done = subprocess.run(  # posture's own interpreter and module, fixed arguments
             [sys.executable, "-I", "-c", _CHILD, str(path), month, str(out)], cwd=workdir, env=env, capture_output=True,
             timeout=PARSE_TIMEOUT, check=False, preexec_fn=_limit,
         )  # fmt: skip

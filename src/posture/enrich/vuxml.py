@@ -23,11 +23,11 @@ import re
 import resource
 import subprocess
 import sys
-import xml.etree.ElementTree as ET  # noqa: S405 - only TreeBuilder/Element: expat below does the parsing
+import xml.etree.ElementTree as ET  # only TreeBuilder/Element: expat below does the parsing
 from collections.abc import Iterable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 from xml.parsers import expat
 
 from src.posture.enrich.pkgversion import compare
@@ -149,7 +149,7 @@ def _entry_rows(vuln: ET.Element) -> list[list[Any]]:
     return [[vid, name, json.dumps(found), *common] for name, found in sorted(ranges.items())]
 
 
-def _refuse(*_args: Any) -> None:
+def _refuse(*_args: Any) -> NoReturn:
     raise VuxmlError("the VuXML document declares a DTD or entities: refused")
 
 
@@ -228,7 +228,7 @@ def parse_isolated(path: Path, workdir: Path) -> list[tuple]:
     out = workdir / "vuxml.rows.json"
     env = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "PYTHONDONTWRITEBYTECODE": "1"}
     try:
-        done = subprocess.run(  # noqa: S603 - posture's own interpreter and module, fixed arguments
+        done = subprocess.run(  # posture's own interpreter and module, fixed arguments
             [sys.executable, "-I", "-c", _CHILD, str(path), str(out)], cwd=workdir, env=env, capture_output=True,
             timeout=PARSE_TIMEOUT, check=False, preexec_fn=_limit,
         )  # fmt: skip

@@ -10,6 +10,7 @@ host or widens the scope; check-access passes IR holds only with a person's sign
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from typing import Any
 
 from src.posture.errors import PostureError
@@ -40,58 +41,85 @@ def _names(values: Any, field: str, limit: int = 200, pattern: re.Pattern[str] =
     return list(dict.fromkeys(names))
 
 
+def _check_access(request: dict[str, Any]) -> dict[str, Any]:
+    selector = str(request.get("selector") or "")
+    if not selector or len(selector) > 256:
+        raise OperationError("selector: all | group:<name> | host:<name> | handoff:<id>")
+    held = _names(request.get("acknowledged"), "acknowledged", 50, _INVESTIGATION)
+    until = request.get("acknowledged_until")
+    if until is not None and not isinstance(until, str):
+        raise OperationError("acknowledged_until: when the hold grant ends (ISO 8601)")
+    return {"selector": selector, "acknowledged": held, "acknowledged_until": until if held else None}
+
+
+def _tools_install(request: dict[str, Any]) -> dict[str, Any]:
+    tools = _names(request.get("tools"), "tools", 50)
+    if not tools:
+        raise OperationError("tools: one or more tool or content pack names from `posture_tools_list`")
+    return {"tools": tools}
+
+
+def _data_refresh(request: dict[str, Any]) -> dict[str, Any]:
+    parts = _names(request.get("parts") or list(PARTS), "parts", 2)
+    if any(p not in PARTS for p in parts):
+        raise OperationError(f"parts: {' and/or '.join(PARTS)}")
+    return {"parts": parts, "feeds": _names(request.get("feeds"), "feeds", 20)}
+
+
+def _sbom_rematch(request: dict[str, Any]) -> dict[str, Any]:
+    scanners = _names(request.get("scanners") or list(SCANNERS), "scanners", 2)
+    if any(s not in SCANNERS for s in scanners):
+        raise OperationError("scanners: trivy and/or grype")
+    return {"hosts": _names(request.get("hosts"), "hosts"), "scanners": scanners}
+
+
+def _findings_sync(request: dict[str, Any]) -> dict[str, Any]:
+    return {"full": bool(request.get("full"))}
+
+
+def _bundle_build(request: dict[str, Any]) -> dict[str, Any]:
+    name, platform, python = (str(request.get(k) or "") for k in ("name", "platform", "python"))
+    from src.posture.bundle import BUNDLE_NAME
+
+    if not BUNDLE_NAME.fullmatch(name) or name in (".", ".."):
+        raise OperationError("name: letters, digits, . _ - (the bundle's name under <posture home>/bundles/)")
+    if platform not in PLATFORMS or not re.fullmatch(r"3\.1[0-9]", python):
+        raise OperationError("platform: linux-x86_64 or linux-aarch64; python: e.g. 3.13")
+    feeds = request.get("feeds") or []
+    if not isinstance(feeds, list) or not set(feeds) <= {"msrc", "vuxml"}:
+        raise OperationError("feeds: msrc and/or vuxml (the opt-in feeds)")
+    return {"name": name, "platform": platform, "python": python, "data": request.get("data") is not False,
+            "feeds": sorted(set(feeds)), "ee": request.get("ee") is not False}  # fmt: skip
+
+
+def _webhook(kind: str, request: dict[str, Any]) -> dict[str, Any]:
+    name = request.get("name")
+    now = bool(request.get("now")) if kind == "webhooks_deliver" else False
+    if name is None and kind == "webhooks_deliver":
+        return {"name": None, "now": now}
+    if not isinstance(name, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,62}", name):
+        raise OperationError("name: a webhook name from posture.yaml")
+    return {"name": name, "now": now}
+
+
+_CHECKS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
+    "check_access": _check_access,
+    "tools_install": _tools_install,
+    "data_refresh": _data_refresh,
+    "sbom_rematch": _sbom_rematch,
+    "findings_sync": _findings_sync,
+    "bundle_build": _bundle_build,
+}
+
+
 def validate(kind: str, request: dict[str, Any]) -> dict[str, Any]:
     """The request as the job stores it; raises OperationError."""
     if kind not in KINDS:
         raise OperationError(f"unknown operation {kind!r}")
-    if kind == "check_access":
-        selector = str(request.get("selector") or "")
-        if not selector or len(selector) > 256:
-            raise OperationError("selector: all | group:<name> | host:<name> | handoff:<id>")
-        held = _names(request.get("acknowledged"), "acknowledged", 50, _INVESTIGATION)
-        until = request.get("acknowledged_until")
-        if until is not None and not isinstance(until, str):
-            raise OperationError("acknowledged_until: when the hold grant ends (ISO 8601)")
-        return {"selector": selector, "acknowledged": held, "acknowledged_until": until if held else None}
-    if kind == "tools_install":
-        tools = _names(request.get("tools"), "tools", 50)
-        if not tools:
-            raise OperationError("tools: one or more tool or content pack names from `posture_tools_list`")
-        return {"tools": tools}
-    if kind == "data_refresh":
-        parts = _names(request.get("parts") or list(PARTS), "parts", 2)
-        if any(p not in PARTS for p in parts):
-            raise OperationError(f"parts: {' and/or '.join(PARTS)}")
-        return {"parts": parts, "feeds": _names(request.get("feeds"), "feeds", 20)}
-    if kind == "sbom_rematch":
-        scanners = _names(request.get("scanners") or list(SCANNERS), "scanners", 2)
-        if any(s not in SCANNERS for s in scanners):
-            raise OperationError("scanners: trivy and/or grype")
-        return {"hosts": _names(request.get("hosts"), "hosts"), "scanners": scanners}
-    if kind == "findings_sync":
-        return {"full": bool(request.get("full"))}
-    if kind == "bundle_build":
-        name, platform, python = (str(request.get(k) or "") for k in ("name", "platform", "python"))
-        from src.posture.bundle import BUNDLE_NAME
-
-        if not BUNDLE_NAME.fullmatch(name) or name in (".", ".."):
-            raise OperationError("name: letters, digits, . _ - (the bundle's name under <posture home>/bundles/)")
-        if platform not in PLATFORMS or not re.fullmatch(r"3\.1[0-9]", python):
-            raise OperationError("platform: linux-x86_64 or linux-aarch64; python: e.g. 3.13")
-        feeds = request.get("feeds") or []
-        if not isinstance(feeds, list) or not set(feeds) <= {"msrc", "vuxml"}:
-            raise OperationError("feeds: msrc and/or vuxml (the opt-in feeds)")
-        return {"name": name, "platform": platform, "python": python, "data": request.get("data") is not False,
-                "feeds": sorted(set(feeds)), "ee": request.get("ee") is not False}  # fmt: skip
     if kind in ("webhooks_deliver", "webhook_test"):
-        name = request.get("name")
-        now = bool(request.get("now")) if kind == "webhooks_deliver" else False
-        if name is None and kind == "webhooks_deliver":
-            return {"name": None, "now": now}
-        if not isinstance(name, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,62}", name):
-            raise OperationError("name: a webhook name from posture.yaml")
-        return {"name": name, "now": now}
-    return {}
+        return _webhook(kind, request)
+    check = _CHECKS.get(kind)
+    return check(request) if check is not None else {}
 
 
 def run(ctx: ServiceContext, kind: str, request: dict[str, Any], actor: str) -> dict[str, Any]:

@@ -94,11 +94,11 @@ def run_command(
     *,
     timeout: int = COMMAND_TIMEOUT,
     env: dict[str, str] | None = None,
-    input: str | None = None,  # noqa: A002 - mirrors subprocess.run
+    input: str | None = None,
     cwd: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run a fixed argv (no shell), output captured. stdin is `input`, or closed."""
-    return subprocess.run(  # noqa: S603 - argv built by the steps, no shell
+    return subprocess.run(
         list(argv),
         capture_output=True,
         text=True,
@@ -189,7 +189,7 @@ class Step:
     requires: tuple[str, ...] = ()
     privilege: str = "user"
 
-    def skip_reason(self, ctx: SetupContext) -> str | None:
+    def skip_reason(self, _ctx: SetupContext) -> str | None:
         return None
 
     def plan(self, ctx: SetupContext) -> tuple[Change, ...]:
@@ -198,7 +198,7 @@ class Step:
     def apply(self, ctx: SetupContext, changes: tuple[Change, ...]) -> None:
         raise NotImplementedError
 
-    def describe(self, ctx: SetupContext) -> str:
+    def describe(self, _ctx: SetupContext) -> str:
         return ""
 
 

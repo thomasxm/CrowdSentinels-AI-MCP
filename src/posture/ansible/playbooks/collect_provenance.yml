@@ -1,0 +1,191 @@
+---
+# Read-only. The second step of the autostart check (src/posture/scanners/provenance.py): the
+# controller has read every autostart file collect_integrity.yml returned and worked out every
+# path they make root run, load or read; this looks up exactly those, nothing it chose itself.
+#
+# The request list arrives on stdin (posture_collect_lookup: this host's file in the run's
+# inputs), one per line: `P <path>` (that path), `S <path>` (a link itself, not what it points at),
+# `L <folder>` (the libraries in a folder the loader searches) or `R <path>` (the text of a file
+# root's shell reads in). Each is answered by its line number, so a path never has to be parsed back:
+#   C<TAB>n<TAB>owner<TAB>mode<TAB>uid<TAB>gid<TAB>kind<TAB>device:inode<TAB>real path (last; owner: O a package's,
+#       U no package's, L moved aside by a local dpkg diversion: what is here is not the package's;
+#       kind: x executable, s script (#!), e ELF, d folder, c a device, - other)
+#   M<TAB>n<TAB>mode uid gid<TAB>folder (base64)   (not there; the nearest folder of it that is: whoever may
+#       change that folder may create it)      X<TAB>n   (there, but it cannot be read)
+#   N<TAB>n   (there, but really a file whose name holds a line feed: no line carries it, no package has it)
+#   D<TAB>n<TAB>owner<TAB>shadows<TAB>mode<TAB>uid<TAB>gid<TAB>library   (shadows: 1 when a
+#       library of that name is in a folder the loader trusts, so this one is loaded instead)
+#   H<TAB>n<TAB>mode uid gid<TAB>folder (base64)<TAB>link (base64)   (a library link in it that leads nowhere yet,
+#       and the nearest folder its target would be made in)
+#   K<TAB>n   (the folder was listed)    T<TAB>n   (it holds more libraries than are listed, or a name
+#       no line can carry whole)
+#   R<TAB>n<TAB>cut<TAB>text (base64)   (its first 16384 bytes; cut: 1 when it is longer; M: no file there)
+#   Q<TAB>count   (how many requests were read: the controller checks every one was answered)
+# Paths go to commands only as "$p" after `--`.
+- name: Posture autostart lookup (POSIX)
+  hosts: all
+  gather_facts: false
+  pre_tasks:
+    - name: Posture scope pin
+      ansible.builtin.import_tasks: scope_pin.yml
+  tasks:
+    - name: Which package manager owns this host
+      ansible.builtin.stat:
+        path: /var/lib/dpkg/status
+        get_checksum: false
+        get_mime: false
+        get_attributes: false
+      register: posture_dpkg
+
+    - name: "collect: lookup"
+      vars:
+        script: |
+          pm=$1
+          merged=0; [ -L /bin ] && merged=1
+          tab=$(printf '\t'); nl='
+          '; nl=${nl%"${nl#?}"}
+          exact() {  # the path a link really is, every byte kept (a command substitution drops trailing line feeds)
+            exact=$(readlink -f -- "$1" 2>/dev/null && printf x) || return 1
+            exact=${exact%x}; exact=${exact%"$nl"}
+          }
+          nearest() {  # mode uid gid<TAB>folder (base64): the nearest folder of a path (links followed)
+            # that is there; whoever may change it may create the path
+            a=$(readlink -m -- "$1" 2>/dev/null && printf x) || a=${1}x
+            a=${a%x}; a=${a%"$nl"}
+            while [ ! -d "$a" ]; do
+              case "$a" in */*) a=${a%/*} ;; *) a= ;; esac
+              [ -n "$a" ] || a=/
+            done
+            printf '%s\t%s' "$(stat -L -c '%a %u %g' -- "$a" 2>/dev/null || echo '- - -')" "$(printf '%s' "$a" | base64 -w0)"
+          }
+          kernel() {  # whether a real path is a kernel view (proc, sysfs ...: a read there may block, or take what it gives)
+            case "$1" in /proc|/proc/*|/sys|/sys/*) return 0 ;; esac
+            case "$(stat -f -c %T -- "$1" 2>/dev/null)" in
+              proc|sysfs|tracefs|debugfs|securityfs|configfs|cgroup*|bpf_fs|pstore|efivarfs|binfmt_misc) return 0 ;;
+            esac
+            return 1
+          }
+          answer() {  # <n> <path>: the lookup line awk adds the owner to (the real path last: it may hold tabs)
+            p=$2
+            if [ ! -e "$p" ]; then printf '=M\t%s\t%s\n' "$1" "$(nearest "$p")"; return; fi
+            st=$(stat -L -c '%a %u %g %d:%i %F' -- "$p" 2>/dev/null) || { printf '=X\t%s\n' "$1"; return; }
+            exact "$p" || exact=$p
+            real=$exact
+            case "$real" in *"$nl"*) printf '=N\t%s\n' "$1"; return ;; esac  # no line carries it, no package has it
+            set -- "$1" $st
+            kind=-
+            if ! kernel "$real"; then  # a kernel view is never read
+                case "$6 $7" in
+                  directory*) kind=d ;;
+                  character*|block*|fifo*|socket*) kind=c ;;
+                  regular*)
+                    if [ $((0$2 & 0111)) -ne 0 ]; then kind=x
+                    else
+                      case "$(head -c 4 -- "$real" 2>/dev/null | od -An -tx1 | tr -d ' \n')" in
+                        7f454c46) kind=e ;; 2321*) kind=s ;;
+                      esac
+                    fi ;;
+                esac
+            fi
+            printf 'C\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" "$kind" "$5" "$real"
+          }
+          libraries() {  # <n> <folder>: its libraries, and whether one shadows a trusted folder's
+            n=$1; d=$2
+            [ -d "$d" ] || { printf '=M\t%s\t%s\n' "$n" "$(nearest "$d")"; return; }
+            # a name no line can carry whole: the folder is not read whole (T), never answered twice
+            if [ -n "$(find "$d" -mindepth 1 -maxdepth 1 -name "*$nl*" -print -quit 2>/dev/null)" ]; then
+              printf '=T\t%s\n' "$n"
+            fi
+            # the cut counts every name found, listed or not (a link that leads nowhere uses a place too)
+            find "$d" -mindepth 1 -maxdepth 1 ! -name "*$nl*" \( -type f -o -type l \) \( -name '*.so' -o -name '*.so.*' \) \
+              -print 2>/dev/null \
+              | awk -v n="$n" 'NR <= 2000; END { if (NR > 2000) print "=T\t" n }' | while IFS= read -r f; do
+                  case "$f" in "=T$tab"*) printf '%s\n' "$f"; continue ;; esac
+                  name=${f##*/}; shadows=0
+                  if ! st=$(stat -L -c '%a %u %g' -- "$f" 2>/dev/null); then
+                    # a link to nothing loads nothing yet: the folder its target would be made in, and who may
+                    printf '=H\t%s\t%s\t%s\n' "$n" "$(nearest "$f")" "$(printf '%s' "$f" | base64 -w0)"
+                    continue
+                  fi
+                  exact "$f" || { printf '=T\t%s\n' "$n"; continue; }
+                  mine=$exact
+                  case "$mine" in *"$nl"*) printf '=T\t%s\n' "$n"; continue ;; esac
+                  for t in /lib /usr/lib /lib64 /usr/lib64 /lib/*-linux-gnu* /usr/lib/*-linux-gnu*; do
+                    if [ -e "$t/$name" ] && [ "$(readlink -f -- "$t/$name")" != "$mine" ]; then shadows=1; fi
+                  done
+                  printf 'F\t%s\t%s\t%s\t%s\n' "$n" "$shadows" "$st" "$mine"
+                done
+            printf '=K\t%s\n' "$n"
+          }
+          text() {  # <n> <path>: the first 16384 bytes of a file root's shell reads in, and whether it is longer
+            [ -f "$2" ] || { printf '=M\t%s\n' "$1"; return; }  # no file to read in: what is there, P says
+            exact "$2" || { printf '=X\t%s\n' "$1"; return; }
+            if kernel "$exact"; then printf '=M\t%s\n' "$1"; return; fi  # a kernel view is never read
+            [ -r "$exact" ] || { printf '=X\t%s\n' "$1"; return; }
+            size=$(head -c 16385 -- "$exact" 2>/dev/null | wc -c)
+            cut=0; [ "$size" -gt 16384 ] && cut=1
+            printf '=R\t%s\t%s\t%s\n' "$1" "$cut" "$(head -c 16384 -- "$exact" 2>/dev/null | base64 -w0)"
+          }
+          link() {  # <n> <path>: the link itself, not what it points at (its maker: the package that lists it)
+            [ -L "$2" ] || { printf '=M\t%s\n' "$1"; return; }
+            st=$(stat -c '%a %u %g %d:%i' -- "$2" 2>/dev/null) || { printf '=X\t%s\n' "$1"; return; }
+            set -- "$1" "$2" $st
+            printf 'C\t%s\t%s\t%s\t%s\tl\t%s\t%s\n' "$1" "$3" "$4" "$5" "$6" "$2"
+          }
+          {
+            n=0
+            while IFS= read -r line; do
+              [ -n "$line" ] || continue  # the end of the list: not a request
+              n=$((n + 1))
+              case "$line" in
+                "P "/*) answer "$n" "${line#P }" ;;
+                "L "/*) libraries "$n" "${line#L }" ;;
+                "S "/*) link "$n" "${line#S }" ;;
+                "R "/*) text "$n" "${line#R }" ;;
+                *) printf '=X\t%s\n' "$n" ;;
+              esac
+            done
+            printf '=Q\t%s\n' "$n"
+          } | awk -F"$tab" -v pm="$pm" -v merged="$merged" '
+            function usr(p) { return (merged && p ~ /^\/(bin|sbin|lib|lib32|lib64)\//) ? "/usr" p : p }
+            function rest(line, skip,   i) { for (i = 0; i < skip; i++) line = substr(line, index(line, "\t") + 1); return line }
+            BEGIN {
+              if (pm == "dpkg") {
+                cmd = "cat /var/lib/dpkg/info/*.list 2>/dev/null"
+                while ((cmd | getline p) > 0) own[usr(p)] = "O"
+                close(cmd)
+                cmd = "dpkg-divert --list 2>/dev/null"
+                while ((cmd | getline p) > 0) {
+                  if (p ~ /^local diversion of /) {
+                    sub(/^local diversion of /, "", p); split(p, part, " to ")
+                    own[usr(part[1])] = "L"; own[usr(part[2])] = "O"
+                  } else if (p ~ / to .* by /) {
+                    sub(/^.* to /, "", p); sub(/ by .*$/, "", p); own[usr(p)] = "O"
+                  }
+                }
+                close(cmd)
+              } else {
+                cmd = "rpm -qal 2>/dev/null"
+                while ((cmd | getline p) > 0) own[usr(p)] = "O"
+                close(cmd)
+              }
+            }
+            /^=/ { print substr($0, 2); next }
+            $1 == "C" {
+              real = rest($0, 7); o = (usr(real) in own) ? own[usr(real)] : "U"
+              printf "C\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", $2, o, $3, $4, $5, $6, $7, real; next
+            }
+            $1 == "F" {
+              real = rest($0, 4); split($4, s, " "); o = (real in own) ? own[real] : "U"
+              printf "D\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", $2, o, $3, s[1], s[2], s[3], real
+            }'
+      ansible.builtin.command:
+        argv: "{{ ['/bin/sh', '-c', script, 'posture-lookup', ('dpkg' if posture_dpkg.stat.exists else 'rpm')] }}"
+        stdin: "{{ lookup('ansible.builtin.file', posture_run_dir ~ '/inputs/' ~ posture_collect_lookup[inventory_hostname], rstrip=False) }}"
+      environment:
+        LC_ALL: C
+        PATH: /usr/bin:/bin:/usr/sbin:/sbin
+      when: inventory_hostname in posture_collect_lookup
+      changed_when: false
+      failed_when: false
+      timeout: "{{ posture_collect_timeout | int }}"

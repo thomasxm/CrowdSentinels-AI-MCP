@@ -27,6 +27,13 @@
             dest: "{{ posture_tmp.path }}/onboard.sh"
             mode: "0700"
 
+        - name: Copy posture's benchmark content (checked by the script before it is placed)
+          ansible.builtin.copy:
+            src: "{{ posture_run_dir }}/inputs/{{ posture_onboarding_benchmark[inventory_hostname] }}"
+            dest: "{{ posture_tmp.path }}/{{ posture_onboarding_benchmark[inventory_hostname] }}"
+            mode: "0600"
+          when: inventory_hostname in (posture_onboarding_benchmark | default({}))
+
         - name: Script as approved
           ansible.builtin.stat:
             path: "{{ posture_tmp.path }}/onboard.sh"

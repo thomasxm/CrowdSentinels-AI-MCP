@@ -54,8 +54,10 @@ class DataStep(Step):
         installed |= {f"feed:{f.feed}": f.built for f in self._feeds(ctx).status()}
         manifest = bundle_data.manifest_of(bundle)
         shas = {f"feed:{f.feed}": f.sha256 for f in self._feeds(ctx).status()}
-        data = manifest.get("data") if isinstance(manifest.get("data"), dict) else {}
-        listed = data.get("feeds") if isinstance(data.get("feeds"), dict) else {}
+        raw_data = manifest.get("data")
+        data = raw_data if isinstance(raw_data, dict) else {}
+        raw_listed = data.get("feeds")
+        listed = raw_listed if isinstance(raw_listed, dict) else {}
         offered_shas = {
             f"feed:{name}": entry.get("sha256") for name, entry in listed.items() if isinstance(entry, dict)
         }

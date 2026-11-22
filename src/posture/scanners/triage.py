@@ -1,4 +1,4 @@
-"""Exercise triage: what an attacker on a Linux host changes first, read in seconds.
+"""Triage: what an attacker on a Linux host changes first, read in seconds.
 
 Input: the outputs of collect_triage.yml (getent, find + base64 with a per-run marker, getcap, the
 kernel's socket tables). Every byte comes from a host that may be compromised: data, never
@@ -9,14 +9,15 @@ Findings (ruleset `posture`, scanners `posture-triage-<family>`):
 - integrity layer, IR leads (an attacker's first changes):
   - `triage.uid0_account`: an account other than root with user id 0;
   - `triage.root_ssh_key`: a key that may log in to an account with user id 0 (one per key);
-  - `triage.sudo_nopasswd_all`: a sudo rule giving everything without a password to anyone but
-    root (tags, aliases and trailing comments resolved); `triage.sudo_no_authenticate`
-    (`Defaults !authenticate`); `triage.sudo_include` (an include outside /etc/sudoers.d);
+  - every route to root (the sudo family, scanners/privilege.py): every sudo rule that lets an
+    account other than root act as root, judged from sudo's own reading of its policy by what it
+    allows; admins through their primary group; service accounts with root;
   - `triage.cron_fetch_and_run` / `triage.cron_temp_path`: a cron line that downloads and runs
     code, or runs a program or script from /tmp, /var/tmp or /dev/shm;
   - `triage.risky_capability`: a file capability that grants root powers;
 - triage layer, what is there now (a new one shows as new): every other authorized SSH key,
-  members of root-equivalent groups (sudo, wheel, admin; docker, lxd, disk), listening sockets;
+  the admins (members of the groups the sudo rules name; docker, lxd, disk), the password-protected
+  sudo rules, listening sockets;
 - hardening layer: sshd allowing root login, password logins or empty passwords (also when only
   a Match block allows it).
 """
@@ -42,11 +43,10 @@ from src.posture.scanners.sshd_config import (  # noqa: F401 - part of this modu
 
 RULESET, SCANNER = "posture", "posture-triage"
 INTEGRITY, TRIAGE, HARDENING = "integrity", "triage", "hardening"
-ADMIN_GROUPS = {"sudo": "low", "wheel": "low", "admin": "low", "docker": "medium", "lxd": "medium", "disk": "medium"}
 RISKY_CAPS = ("cap_setuid", "cap_setgid", "cap_sys_admin", "cap_sys_ptrace", "cap_sys_module", "cap_dac_override",
               "cap_dac_read_search", "cap_chown", "cap_fowner", "cap_sys_rawio", "cap_setfcap", "cap_setpcap",
               "cap_bpf")  # fmt: skip
-TEMP_DIRS = ("/tmp", "/var/tmp", "/dev/shm")
+TEMP_DIRS = ("/tmp", "/var/tmp", "/dev/shm")  # noqa: S108 - the hosts' folders anyone may write, checked there
 INTERPRETERS = re.compile(r"(?:ba|da|z|k|c|tc)?sh|python[0-9.]*|perl[0-9.]*|ruby[0-9.]*|php[0-9.]*|node|lua[0-9.]*")
 RUNNERS = {
     "sudo",
@@ -62,8 +62,14 @@ RUNNERS = {
     "busybox",
     "xargs",
     "command",
+    "builtin",
     "time",
     "flock",
+    "chrt",
+    "taskset",
+    "unshare",
+    "setpriv",
+    "watch",
 }
 FETCH = r"\b(?:curl|wget|fetch|lwp-download|GET)\b"
 FETCH_RUN = re.compile(
@@ -120,8 +126,8 @@ def _framed(stdout: str, marker: str) -> tuple[list[tuple[str, str, str, list[st
             content: str | None = base64.b64decode(line, validate=True).decode("utf-8", "replace")
         except (binascii.Error, ValueError):
             content = None
-        path, uid, mode, lines = found[current]
-        if lines is None and content is not None:
+        path, uid, mode, read = found[current]
+        if read is None and content is not None:
             found[current] = (path, uid, mode, [x.rstrip("\r") for x in content.split("\n")])
         current = None
     return list(found.values()), strays
@@ -141,20 +147,14 @@ def most_severe(items: list[dict[str, Any]], limit: int = MAX_ITEMS) -> list[dic
     return sorted(items, key=lambda f: SEVERITY_ORDER.get(f["rule"]["severity"], 9))[:limit]
 
 
-def accounts(host_id: str, passwd: str, group: str) -> list[dict[str, Any]]:
+def accounts(host_id: str, passwd: str) -> list[dict[str, Any]]:
     found = []
     for line in passwd.splitlines():
         parts = line.split(":")
         if len(parts) >= 7 and parts[2] == "0" and parts[0] != "root":
             found.append(_finding(host_id, _rule("triage.uid0_account", "critical",
                                                  f"account {_text(parts[0], 64)} has user id 0 (root's powers)", INTEGRITY), parts[0]))  # fmt: skip
-    for line in group.splitlines():
-        parts = line.split(":")
-        if len(parts) >= 4 and parts[0] in ADMIN_GROUPS:
-            for member in filter(None, parts[3].split(",")):
-                found.append(_finding(host_id, _rule("triage.admin_group_member", ADMIN_GROUPS[parts[0]],
-                                                     f"{_text(member, 64)} is in {parts[0]}", TRIAGE), member, parts[0]))  # fmt: skip
-    return found
+    return found  # admin groups and every other route to root: scanners/privilege.py
 
 
 def _fingerprint(blob: str) -> str | None:
@@ -204,86 +204,31 @@ def keys(host_id: str, listed: list[tuple[str, str, str, list[str] | None]], pas
 
 
 _COMMENT = re.compile(r"\s+#(?!\d).*$")  # `#123` is a user id in sudoers, not a comment
-_DEFAULTS = re.compile(r"^Defaults(?:[\s:!>@]|$)")
-_TAG = re.compile(
-    r"^(NOPASSWD|PASSWD|NOEXEC|EXEC|SETENV|NOSETENV|LOG_INPUT|NOLOG_INPUT|LOG_OUTPUT|NOLOG_OUTPUT|MAIL|NOMAIL|"
-    r"FOLLOW|NOFOLLOW|INTERCEPT|NOINTERCEPT)\s*:\s*"
-)
 
 
 def _sudo_lines(lines: list[str]) -> list[str]:
-    """Logical sudoers lines: continuations joined, trailing comments cut (includes kept)."""
+    """Logical sudoers lines: continuations joined, comments dropped (includes kept). As in sudo, a
+    comment ends at its line's end even when it ends in a backslash, and `#123` at the start of a
+    line is a user id (a rule), not a comment."""
     joined, current = [], ""
     for line in lines:
         stripped = line.strip()
+        if not current and stripped.startswith("#") and not re.match(r"^#(?:\d|include)", stripped):
+            continue  # a comment: it never continues onto the next line
         if stripped.endswith("\\"):
             current += stripped[:-1] + " "
             continue
         joined.append(current + stripped)
         current = ""
+    if current:
+        joined.append(current)
     kept = []
     for line in joined:
         if re.match(r"^[#@]include(?:dir)?\s", line):
             kept.append(line)
-        elif line and not line.startswith("#"):
+        elif line and (not line.startswith("#") or re.match(r"^#\d", line)):
             kept.append(_COMMENT.sub("", line))
     return kept
-
-
-def _all_aliases(lines: list[str]) -> set[str]:
-    aliases: set[str] = set()
-    for line in lines:
-        match = re.match(r"^Cmnd_Alias\s+(.*)$", line)
-        for part in match[1].split(":") if match else []:
-            name, _, value = part.partition("=")
-            if any(v.strip() == "ALL" or v.strip() in aliases for v in value.split(",")):
-                aliases.add(name.strip())
-    return aliases
-
-
-def _nopasswd_all(spec: str, aliases: set[str]) -> bool:
-    """Whether a user spec's commands include ALL (or an alias of it) under NOPASSWD."""
-    nopasswd = False
-    for part in spec.split(","):
-        text = re.sub(r"^\s*\([^)]*\)\s*", "", part.strip())  # runas
-        while tag := _TAG.match(text):
-            nopasswd = True if tag[1] == "NOPASSWD" else (False if tag[1] == "PASSWD" else nopasswd)
-            text = text[tag.end() :]
-        if nopasswd and (text.strip() == "ALL" or text.strip() in aliases):
-            return True
-    return False
-
-
-def sudo(host_id: str, listed: list[tuple[str, str, str, list[str] | None]]) -> list[dict[str, Any]]:
-    found = []
-    every = [(path, line) for path, _u, _m, lines in listed for line in _sudo_lines(lines or [])]
-    aliases = _all_aliases([line for _, line in every])
-    for path, line in every:
-        where = _text(path, 80)
-        include = re.match(r"^[#@]include(?:dir)?\s+(\S+)", line)
-        if include:
-            target = include[1]
-            if not (target in ("/etc/sudoers", "/etc/sudoers.d") or target.startswith("/etc/sudoers.d/")):
-                found.append(_finding(host_id, _rule("triage.sudo_include", "high",
-                                                     f"{where} makes sudo read {_text(target, 100)}", INTEGRITY), target, where))  # fmt: skip
-            continue
-        if _DEFAULTS.match(line):
-            if re.search(r"(?:^|[\s,])!\s*authenticate\b", line[8:]):
-                found.append(_finding(host_id, _rule("triage.sudo_no_authenticate", "high",
-                                                     f"{where} turns off sudo's password check: {line[:120]}", INTEGRITY),
-                                      "Defaults", where))  # fmt: skip
-            continue
-        if re.match(r"^(?:Cmnd|User|Host|Runas)_Alias\s", line):
-            continue
-        parts = line.split(None, 1)
-        who, rest = (parts[0], parts[1]) if len(parts) == 2 else (line, "")
-        groups = re.split(r"\s+:\s*(?=[^\s=:,]+\s*=)", rest)  # `host=cmds : host=cmds`
-        if who in ("root", "%root") or not any(_nopasswd_all(g.partition("=")[2], aliases) for g in groups):
-            continue
-        found.append(_finding(host_id, _rule("triage.sudo_nopasswd_all", "high",
-                                             f"{_text(who, 64)} may run everything as root without a password ({where})",
-                                             INTEGRITY), who, where))  # fmt: skip
-    return found
 
 
 def _in_temp(word: str) -> bool:
@@ -305,9 +250,20 @@ def _tokens(command: str) -> list[str]:
         return command.split()
 
 
-_RUNNER_ARGS = {"sudo": {"-u", "-g", "-C", "-h", "-p", "-r", "-t", "-U", "-D", "-R", "-T"},
-                "nice": {"-n"}, "ionice": {"-c", "-n", "-p"}, "timeout": {"-k", "-s"}, "xargs": {"-I", "-n", "-P", "-d", "-a"},
-                "env": {"-u", "-C", "-S", "--split-string", "--unset", "--chdir"}, "stdbuf": {"-i", "-o", "-e"},
+# each launcher's options that take their value as the next word (its own manual)
+_RUNNER_ARGS = {"sudo": {"-u", "-g", "-C", "-h", "-p", "-r", "-t", "-U", "-D", "-R", "-T", "--user", "--group",
+                         "--close-from", "--host", "--prompt", "--role", "--type", "--other-user", "--chdir",
+                         "--chroot", "--command-timeout"},
+                "nice": {"-n", "--adjustment"}, "ionice": {"-c", "-n", "-p", "--class", "--classdata"},
+                "timeout": {"-k", "-s", "--kill-after", "--signal"}, "exec": {"-a"},
+                "xargs": {"-I", "-n", "-P", "-d", "-a", "-L", "-s", "-E", "--max-args", "--max-procs", "--delimiter",
+                          "--arg-file", "--max-lines", "--max-chars"},
+                "env": {"-u", "-C", "-S", "--split-string", "--unset", "--chdir"},
+                "stdbuf": {"-i", "-o", "-e", "--input", "--output", "--error"}, "chroot": {"--userspec", "--groups"},
+                "unshare": {"-S", "-G", "-R", "-w", "--setuid", "--setgid", "--root", "--wd", "--map-user", "--map-group"},
+                "setpriv": {"--reuid", "--regid", "--ruid", "--rgid", "--euid", "--egid", "--groups", "--inh-caps",
+                            "--ambient-caps", "--bounding-set", "--securebits"},
+                "watch": {"-n", "--interval", "-d", "--differences"}, "chrt": {"-T", "-P", "-D"},
                 "flock": {"-w", "-E", "--wait", "--timeout", "--conflict-exit-code"}}  # fmt: skip
 _SU_SHORT_ARGS = "sgGwc"  # su's short options that take a value
 _SU_LONG = {"--shell": "s", "--group": "g", "--supp-group": "G", "--whitelist-environment": "w", "--command": "c",
@@ -320,15 +276,17 @@ MAX_LINE = (
 )
 
 
-def _walk(words: list[str]) -> tuple[list[str], list[str]]:
+def _walk(words: list[str], keywords: bool = True) -> tuple[list[str], list[str]]:
     """The words of a command from its program on (shell keywords, variable assignments and
     launchers with their options and arguments skipped), and the command strings launchers carry
-    (`env -S S`, `flock FILE -c S`). Walks by index: a million assignments cost one pass."""
-    i, n, inner = 0, len(words), []
+    (`env -S S`, `flock FILE -c S`). Walks by index: a million assignments cost one pass. A caller
+    that has removed the shell's reserved words itself (scanners/shell_read.py) turns `keywords` off:
+    then a quoted `'fi'` is a command named fi."""
+    i, n, inner = 0, len(words), list[str]()
     while i < n:
         word = words[i]
         name = word.rsplit("/", 1)[-1]
-        if word in SHELL_WORDS or re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", word):
+        if (keywords and word in SHELL_WORDS) or re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", word):
             i += 1
             continue
         if name not in RUNNERS:
@@ -343,16 +301,16 @@ def _walk(words: list[str]) -> tuple[list[str], list[str]]:
             elif name == "env" and option.startswith("-S") and len(option) > 2:  # -SCOMMAND
                 inner.append(option[2:])
             i += 2 if option in _RUNNER_ARGS.get(name, set()) else 1
-        if name in ("timeout", "chroot", "flock") and i < n:
-            i += 1  # the duration, the new root, the lock file
+        if name in ("timeout", "chroot", "flock", "chrt", "taskset") and i < n:
+            i += 1  # the duration, the new root, the lock file, the priority, the CPU mask
         if name == "flock" and i < n and words[i] in ("-c", "--command"):  # flock FILE -c COMMAND
             inner += words[i + 1 : i + 2]
             return [], inner
     return [], inner
 
 
-def _program(words: list[str]) -> list[str]:
-    return _walk(words)[0]
+def _program(words: list[str], keywords: bool = True) -> list[str]:
+    return _walk(words, keywords)[0]
 
 
 def _su_option(words: list[str], i: int) -> tuple[str | None, str, int]:
@@ -396,11 +354,12 @@ def _su(words: list[str]) -> tuple[list[str], list[str]]:
     return inner, programs
 
 
-def _inner(raw: list[str]) -> list[str]:
+def _inner(raw: list[str], *, substitutions: bool = True, interpreters: bool = True) -> list[str]:
     """Command strings a command runs: `$(S)` / backticks anywhere; those its launchers carry;
-    `sh -c S`, `su ... -c S`, `eval S...` and `find ... -exec CMD ;`."""
+    `sh -c S`, `su ... -c S`, `eval S...` and `find ... -exec CMD ;`. A caller that reads the
+    substitutions, and the interpreters' own code, itself (scanners/shell_read.py) turns those off."""
     found = []
-    for word in raw:
+    for word in raw if substitutions else ():
         found += [a or b for a, b in re.findall(r"\$\(([^()]*)\)|`([^`]*)`", word)]
     words, carried = _walk(raw)
     found += carried
@@ -409,13 +368,17 @@ def _inner(raw: list[str]) -> list[str]:
         found.append(" ".join(words[1:]))
     elif name == "su":
         found += _su(words)[0]
+    elif name == "script":  # script [options] -c COMMAND (-c may be among other short options: -qc)
+        found += [words[k + 1] for k, word in enumerate(words[:-1])
+                  if word == "--command" or (word.startswith("-") and not word.startswith("--") and "c" in word)][:1]  # fmt: skip
+        found += [w.split("=", 1)[1] for w in words if w.startswith("--command=")][:1]
     elif name == "find":
         for k, word in enumerate(words):
             if word in ("-exec", "-execdir", "-ok", "-okdir"):
                 rest = words[k + 1 :]
                 end = next((m for m, w in enumerate(rest) if w in (";", "+", "{}")), len(rest))
                 found.append(shlex.join(rest[:end]))
-    elif "-c" in words[1:] and INTERPRETERS.fullmatch(name):
+    elif interpreters and "-c" in words[1:] and INTERPRETERS.fullmatch(name):
         found += words[words.index("-c") + 1 :][:1]
     return found
 

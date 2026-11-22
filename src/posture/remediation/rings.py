@@ -144,7 +144,7 @@ def apply_next_ring(ctx: ServiceContext, plan_id: str, actor: str, config: Any) 
         unhealthy = _health_problems(ctx, plan, done, actor) if done else []
         if unhealthy:
             state["halted"] = "health re-check before the next ring failed: " + "; ".join(unhealthy)
-            return _close(ctx, plan_id, digest, actor, layout, state, ring, index)
+            return _close(ctx, plan_id, digest, actor, layout, state, index)
         plans._write_once(_path(ctx, plan_id, f"apply-ring-{index}-started.json"), plans.canonical({"ring": ring}))
         closed: dict[str, Any] | None = None
         try:
@@ -155,7 +155,7 @@ def apply_next_ring(ctx: ServiceContext, plan_id: str, actor: str, config: Any) 
         finally:
             _record_ring(ctx, plan_id, actor, index, ring, state, previous)
             if state["halted"] or index == len(layout) - 1:
-                closed = _close(ctx, plan_id, digest, actor, layout, state, ring, index)
+                closed = _close(ctx, plan_id, digest, actor, layout, state, index)
         if closed is not None:
             return closed
     return {"plan_id": plan_id, "status": "soaking", "ring": ring, "next_ring": layout[index + 1][0],
@@ -174,7 +174,7 @@ def _record_ring(
     append_entry(ctx.home.ledger_file, actor=actor, action="apply_ring_finished", subject=plan_id, detail=detail)
 
 
-def _close(ctx, plan_id: str, digest: str, actor: str, layout: list, state: dict, ring: str, index: int) -> dict:
+def _close(ctx, plan_id: str, digest: str, actor: str, layout: list, state: dict, index: int) -> dict:
     """The rollout ends (last ring done, or halted/aborted): apply.json with every host. Hosts of
     the ring that stopped and were not tried are unknown if it aborted; later rings' are not_started."""
     tried = {r["host"] for r in state["results"]}
@@ -182,7 +182,7 @@ def _close(ctx, plan_id: str, digest: str, actor: str, layout: list, state: dict
         state["results"] += [{"host": n, "status": "unknown", "reasons": ["the ring aborted"], "reboot": "unknown"}
                              for n in layout[index][2] if n not in tried]  # fmt: skip
     record = apply._finish(ctx, plan_id, digest, actor, [n for _, _, names in layout for n in names], state)
-    return {**record, "status": "halted" if state["halted"] else "finished", "ring": ring, "notes": []}
+    return {**record, "status": "halted" if state["halted"] else "finished", "ring": layout[index][0], "notes": []}
 
 
 def rollout(ctx: ServiceContext, plan_id: str) -> dict[str, Any] | None:

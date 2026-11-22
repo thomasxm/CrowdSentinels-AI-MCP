@@ -15,7 +15,7 @@ from __future__ import annotations
 import os
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
@@ -190,7 +190,7 @@ class Settings:
     bundled_tools: Literal["all"] | tuple[str, ...]
     mcp_clients: tuple[str, ...]
     purge: bool = False  # uninstall only: also remove <home>
-    layout: SystemLayout = SystemLayout()  # system mode only
+    layout: SystemLayout = field(default_factory=SystemLayout)  # system mode only
     operators: tuple[str, ...] = ()  # system mode: members of the operators group
     store_admin_key_file: Path | None = None  # Elasticsearch admin key: setup reads it, nothing stores it
     # files setup imports, as a person signed them (src/posture/gated.py): read instead of the path
@@ -226,7 +226,8 @@ def _other_home(raw: str) -> bool:
 
 
 def _overrides(answers: Answers, base: Path) -> tuple[tuple[tuple[str, ...], Any], ...]:
-    posture, wanted = answers.posture, []
+    posture = answers.posture
+    wanted: list[tuple[tuple[str, ...], Any]] = []
     if posture.inventory_sources is not None:
         wanted.append((("inventory", "sources"), tuple(str(_path(s, base)) for s in posture.inventory_sources)))
     if posture.remediation_enabled is not None:
@@ -271,14 +272,14 @@ def _service_overrides(service: ServiceAnswers, base: Path) -> tuple[tuple[tuple
 def _store_overrides(store: StoreAnswers, base: Path) -> tuple[tuple[tuple[str, ...], Any], ...]:
     prefix = ("stores", "elasticsearch")
     values: list[tuple[tuple[str, ...], Any]] = [
-        (prefix + ("enabled",), store.enabled),
-        (prefix + ("hosts",), store.hosts),
-        (prefix + ("hosts_env",), store.hosts_env),
-        (prefix + ("index_prefix",), store.index_prefix),
-        (prefix + ("retention", "findings_days"), store.retention_findings_days),
+        ((*prefix, "enabled"), store.enabled),
+        ((*prefix, "hosts"), store.hosts),
+        ((*prefix, "hosts_env"), store.hosts_env),
+        ((*prefix, "index_prefix"), store.index_prefix),
+        ((*prefix, "retention", "findings_days"), store.retention_findings_days),
     ]
     for key, raw in (("ca_cert", store.ca_cert), ("api_key_file", store.writer_api_key_file)):
-        values.append((prefix + (key,), str(_path(raw, base)) if raw is not None else None))
+        values.append(((*prefix, key), str(_path(raw, base)) if raw is not None else None))
     return tuple((key, value) for key, value in values if value is not None)
 
 

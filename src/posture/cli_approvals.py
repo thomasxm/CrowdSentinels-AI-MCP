@@ -39,7 +39,7 @@ def register(commands: Any, output_parent: argparse.ArgumentParser) -> None:
 
 def _register_request(sub: Any, output_parent: argparse.ArgumentParser) -> None:
     request = sub.add_parser("request", help="Ask an approver to sign one action")
-    request.set_defaults(func=lambda args: (request.print_help(), 2)[1])
+    request.set_defaults(func=lambda _args: (request.print_help(), 2)[1])
     actions = request.add_subparsers(dest="request_action",
                                      metavar="{remediate,scope-import,hold-ack,token,setup,exception}")  # fmt: skip
     remediate = actions.add_parser("remediate", parents=[output_parent], help="Approve exactly this plan")

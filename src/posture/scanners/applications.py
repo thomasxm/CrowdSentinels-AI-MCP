@@ -206,7 +206,9 @@ def read(content: bytes, ownership: frozenset[tuple[str, str]] = frozenset()) ->
     document, raw = _document(content)
     components = [c for c in map(_clean, raw) if c is not None]
     malformed, inside, ours = len(raw) - len(components), _os_owned(components, ownership), _posture_syft(components)
-    kept, kinds, locations, truncated, total = [], Counter(), {}, 0, 0
+    kept, truncated, total = [], 0, 0
+    kinds: Counter[str] = Counter()
+    locations: dict[tuple[str, str, str], tuple[str, ...]] = {}
     for component in components:
         key = purl_key(component.get("purl"))
         if component.get("type") == "operating-system":

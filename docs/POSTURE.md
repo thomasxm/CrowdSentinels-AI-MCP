@@ -374,9 +374,92 @@ Every command takes `-o json|table|summary`.
   are reported as not inventoried. Components inside a file an OS package installed are left to the
   OS scan even when the package comes from a third-party repository whose packages the
   distribution's vulnerability data does not cover.
-- `integrity`: package files whose content changed, and SUID/SGID files no package owns (leads for IR),
-  plus host hardening checks.
+- `integrity`: leads for IR, each judged against the package manager's own record (no lists of
+  programs or paths):
+  - package files whose content changed;
+  - SUID/SGID files no package owns;
+  - SUID/SGID on a package file whose package does not set it;
+  - package files made writable by every account, and files no package installed that every
+    account may write;
+  - programs and libraries in system folders that no package installed (under `/usr/local`, inventory);
+  - what root runs or loads automatically, traced back to the packages. It works in two steps,
+    so the host never decides what is looked at:
+    1. The host returns the autostart files of the OS:
+       - systemd: units in the folders systemd itself lists, in its own order (so an override
+         counts), plus generators and shutdown and sleep hooks;
+       - cron and `at`, `rc.local`, and init, profile, completion and hook scripts (network,
+         kernel, initramfs);
+       - PAM, the loader's preload and library folders, and NSS;
+       - udev, apt and dpkg hooks;
+       - inetd and xinetd, sysctl, modprobe, modules-load, binfmt, tmpfiles, logrotate, rsyslog,
+         audit plugins, polkit rules, and D-Bus and desktop services;
+       - the listening sockets' processes.
+    2. Posture works out everything those files make root run, load or read, each in its
+       mechanism's own syntax and search order, and looks up exactly those paths. For each one
+       the host reports its package owner, mode, owner account, the kind of file and the path it
+       really is.
+       - Shell scripts are read the way the shell reads them (quotes, comments, here-documents,
+         substitutions, `case` patterns, redirections), in bash's dialect and in dash's: a script
+         whose shell is unknown is read in both. A shell's here-document, here-string or piped
+         input is read as its code.
+       - Interpreters are read with their own options (`bash -ec CODE`, `ruby -C dir`, `perl -I`).
+       - tmpfiles.d lines are read with systemd-tmpfiles' own quoting, escapes and specifiers.
+  - What is reported:
+    - `persistence.unowned_autorun`: an entry no package installed, or a program, script or
+      library it makes root run or load that no package installed. The same applies when a local
+      dpkg diversion put the file in its package's place, or its content differs from its package.
+    - `persistence.hijackable_autorun`: any of those, or a library folder, that another account
+      may change.
+    - `persistence.unowned_listener`: a listening port served by such a program, or by one no
+      longer on disk, or started by such a unit.
+    - `persistence.untraced_autorun` (info): code root runs that posture cannot name, such as a
+      module found by searching, code read from a pipe, or a script relative to an unknown
+      folder. It is reported only for entries that are not their package's own unchanged file.
+  - What is judged differently:
+    - A settings file a package's own unchanged script reads into root's shell (`.`, `source`)
+      is judged by its text. If no package installed it, it is high when it runs commands and
+      info when it only sets variables. If it is a package's file changed here, it is medium when
+      it runs commands.
+    - Configuration that package tools generate or people keep, and units systemd generates at
+      run time, are judged by what they make root run.
+    - A user's own crontab is judged only by whether other accounts may change it.
+    - Snaps are checked against the images snapd mounted.
+  - Every limit on either step is reported, and the host is then partial, so nothing is retired
+    on its account. That covers:
+    - a reading cut short, or an unanswered path;
+    - a file name holding a line break or a tab;
+    - no list of listening sockets;
+    - a scan identity other than root.
+  - A listener whose program path now names a different file (a replaced or bind-mounted
+    program) is reported too.
+
+  On Debian and Ubuntu, whose package database records no file modes, posture reads them from the
+  installed version's package file:
+  - It fetches that file over HTTPS from the distribution's archives, or from the ones you
+    configure, never from an address a host gives.
+  - It reads the file only once its SHA-256 (from the host's apt lists) or the checksums dpkg
+    recorded at install match. The package file must also name the same package, version and
+    architecture.
+  - It keeps only the modes, per package build, in the posture home. A host is judged by a kept
+    reading only when its own facts match it.
+  - It also counts what the package's install script and dpkg's override record set.
+
+  Settings: `data_sources.package_downloads` (default true), and `data_sources.package_archives`
+  (HTTPS roots tried first, such as an internal mirror). Plus host hardening checks.
 - `config`: OpenSCAP on Linux; HardeningKitty's Microsoft baselines or CIS lists on Windows.
+  - **Profile:** posture evaluates the first profile in `benchmarks.profiles` that the content
+    offers. The default is CIS Level 2 Server (`cis_level2_server` on Debian and Ubuntu, `cis` on
+    the Red Hat family, SUSE and Amazon Linux), then Level 1, then `standard`.
+  - **Content:** the datastream for exactly the host's distribution and version. Posture uses the
+    first of these that exists:
+    1. its pinned SCAP Security Guide release, placed by onboarding in `/var/lib/crowdsentinel-ssg`;
+    2. the host's own `scap-security-guide` package;
+    3. its pinned release, sent for this scan only.
+  - **Sent content:** the copy goes into a private temporary folder, which is removed when the
+    evaluation ends. Install the release once with `crowdsentinel posture tools install
+    ssg-content`. It is checked against its published SHA-512 and read one datastream at a time.
+  - **Requirements:** the host needs the OpenSCAP scanner (`openscap-scanner`). Verdicts count in
+    full only when the evaluation runs as root.
 - `network`: nmap, only if the scope allows network scanning.
 - `kernel`: kernel-hardening-checker on the host's kernel configuration and settings.
 - `systemd`: `systemd-analyze security` for running services with little sandboxing.
@@ -479,10 +562,10 @@ moves it to the end of the ledger, and the ledger records what was skipped.
 
 MCP: `posture_webhooks_status`, `posture_webhooks_deliver` and `posture_webhook_test`.
 
-## Exercise triage
+## Triage first
 
-In a cyber exercise, assume the hosts are already compromised and look first at what an attacker
-changes first. The `triage` layer reads it in seconds per host, read-only, as the scan identity:
+When hosts may already be compromised, look first at what an attacker changes
+first. The `triage` layer reads it in seconds per host, read-only, as the scan identity:
 
 ```sh
 crowdsentinel posture scan all --layer triage --layer integrity   # first
@@ -493,10 +576,12 @@ crowdsentinel posture scan all --layer os_packages --layer config  # then the fu
 |---|---|---|
 | An account other than root with user id 0 | `triage.uid0_account` (critical) | integrity (IR lead) |
 | A key that may log in to a user id 0 account (one finding per key) | `triage.root_ssh_key` | integrity |
-| A sudo rule giving everything without a password to anyone but root | `triage.sudo_nopasswd_all` | integrity |
+| Any sudo rule that lets an account other than root run something as root, judged by what it allows (no list of programs), from sudo's own reading of its policy (`cvtsudoers`; where the host has none, posture's simpler reader, and nothing is retired): high when no password is asked, when it is for every account, or for a service account (system user id, or a shell that cannot log in); otherwise inventory | `triage.sudo_root_rule` (high, or info) | integrity, or triage |
+| An account that is an admin only through its primary group (the group's member list does not show it), or a service account in an admin group. Admin groups are the ones the sudo rules themselves name. | `triage.admin_primary_group`, `triage.service_account_admin` | integrity |
+| sudo made to read a file outside its own folder, or its password check turned off | `triage.sudo_include`, `triage.sudo_no_authenticate` | integrity |
 | A cron line that downloads and runs code, or runs from /tmp, /var/tmp, /dev/shm | `triage.cron_fetch_and_run`, `triage.cron_temp_path` | integrity |
 | A file capability with root powers (setuid, sys_admin, dac_override, ...) | `triage.risky_capability` | integrity |
-| Every other authorized key, member of sudo/wheel/admin/docker/lxd/disk, listening socket | `triage.ssh_key`, `triage.admin_group_member`, `triage.listening` | triage |
+| Every other authorized key, admin (members of the groups the sudo rules name, and of docker/lxd/disk), listening socket | `triage.ssh_key`, `triage.admin_account`, `triage.listening` | triage |
 | sshd allowing root logins, password logins or empty passwords | `triage.sshd_*` | hardening |
 
 Because everything that is there now is a finding, anything new shows as `new` on the next scan,
@@ -546,7 +631,7 @@ when the collector found no `/etc/ssh/sshd_config`.
 
 ## Several teams on one controller
 
-For exercises and shared controllers, each team (tenant) works in its own posture home, under
+On a shared controller, each team (tenant) works in its own posture home, under
 the controller's: `<posture home>/tenants/<name>`.
 
 ```sh
@@ -846,10 +931,19 @@ What the script does, as root, on each host that needs it:
 - **Accounts:** creates the scan and patch accounts if missing, with no password (`*`), so only
   key logins work. Each gets exactly one authorized key, with `restrict`; the patch key may also
   be limited to `patch_key_from`.
+- **Benchmark content:** where the host lacks it, the script installs the OpenSCAP scanner
+  (`openscap-scanner`) from the host's own repositories. A failed install is reported but does not
+  stop onboarding. It also places posture's pinned SCAP Security Guide datastream for exactly the
+  host's distribution and version at `/var/lib/crowdsentinel-ssg`:
+  - The plan names the file and its SHA-256, and the script checks it on the host before
+    installing it.
+  - The file and its folders must be root's own; posture never writes through a link.
+  - Install the release once on the controller: `crowdsentinel posture tools install ssg-content`.
 - **Scan account's sudo rule:** `/etc/sudoers.d/crowdsentinel-scan` lets it run exactly the
   OpenSCAP evaluation posture runs, `oscap xccdf eval --progress --profile <profile>
-  <datastream>`, for the configured profiles and the host's own SCAP Security Guide content, and
-  nothing else.
+  <datastream>`, and nothing else. It covers the configured profiles, and both the host's own and
+  the placed SCAP Security Guide content. With the placed content, an unprivileged scan account's
+  benchmark verdicts count in full.
 - **Patch account's sudo rule:** `/etc/sudoers.d/crowdsentinel-patch` lets it run anything as
   root without a password. Ansible's privilege escalation needs that, so the patch key is the
   guard. Keep it on the controller only, and limit it with `patch_key_from`.

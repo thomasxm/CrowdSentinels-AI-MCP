@@ -51,14 +51,14 @@ def _controller() -> tuple[str, list[str]]:
     tool = shutil.which("ip")
     if tool:
         try:
-            done = subprocess.run([tool, "-j", "addr", "show"], capture_output=True, text=True, timeout=10, check=False)  # noqa: S603
+            done = subprocess.run([tool, "-j", "addr", "show"], capture_output=True, text=True, timeout=10, check=False)
             for link in json.loads(done.stdout or "[]"):
                 addresses.update(a.get("local", "") for a in link.get("addr_info", []))
         except (OSError, subprocess.TimeoutExpired, ValueError):
             pass
     if not addresses:
         try:
-            addresses = {info[4][0] for info in socket.getaddrinfo(socket.gethostname(), None)}
+            addresses = {str(info[4][0]) for info in socket.getaddrinfo(socket.gethostname(), None)}
         except OSError:
             addresses = set()
     kept = []

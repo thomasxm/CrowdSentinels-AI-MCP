@@ -44,16 +44,23 @@ def _without_scripts(shown: dict[str, Any]) -> dict[str, Any]:
     hosts = []
     for entry in shown["plan"]["hosts"]:
         script = entry.get("script")
-        if script:
-            entry = {**entry, "script": None, "script_lines": script.count("\n"),
-                     "script_note": "host-generated text, withheld here: review it on the controller"}  # fmt: skip
-        hosts.append(entry)
+        hosts.append({**entry, "script": None, "script_lines": script.count("\n"),
+                      "script_note": "host-generated text, withheld here: review it on the controller"}
+                     if script else entry)  # fmt: skip
     return {**shown, "plan": {**shown["plan"], "hosts": hosts}}
 
 
 def register_remediation_tools(mcp: FastMCP, ctx: ServiceContext) -> None:
+    _register_plan_tools(mcp, ctx)
+    _register_apply_tools(mcp, ctx)
+    _register_approval_tools(mcp, ctx)
+
+
+def _register_plan_tools(mcp: FastMCP, ctx: ServiceContext) -> None:
+    """Making plans and reading them."""
+
     @mcp.tool(name="remediate_plan", annotations=LOCAL_STATE, tags=TAGS)
-    def remediate_plan(
+    def remediate_plan(  # noqa: PLR0913 - an MCP tool: its parameters are the tool's input schema
         selector: str,
         confirm_all: bool = False,
         kev_only: bool = False,
@@ -118,6 +125,10 @@ def register_remediation_tools(mcp: FastMCP, ctx: ServiceContext) -> None:
 
         return _guarded(read)
 
+
+def _register_apply_tools(mcp: FastMCP, ctx: ServiceContext) -> None:
+    """Running an approved plan, checking it and planning its rollback (each a job)."""
+
     @mcp.tool(name="remediate_apply", annotations=HOST_CHANGE, tags=TAGS)
     def remediate_apply(plan_id: str) -> dict[str, Any]:
         """Apply a plan a person has approved: installs exactly its package versions on its hosts,
@@ -143,6 +154,10 @@ def register_remediation_tools(mcp: FastMCP, ctx: ServiceContext) -> None:
         result is a new plan of kind `rollback`; like any plan, a person must approve it
         (`remediate_approval_request`) before `remediate_apply` can run it. Runs as a job."""
         return _guarded(lambda: jobs.queue_remediation(ctx, "remediate_rollback", mcp_actor(), plan_id=plan_id))
+
+
+def _register_approval_tools(mcp: FastMCP, ctx: ServiceContext) -> None:
+    """Asking a person to approve, recording a verified approval, ITSM tickets and rejection."""
 
     @mcp.tool(name="remediate_approval_request", annotations=LOCAL_STATE, tags=TAGS)
     def remediate_approval_request(plan_id: str, sha256: str) -> dict[str, Any]:

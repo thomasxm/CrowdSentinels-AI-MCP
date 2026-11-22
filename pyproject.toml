@@ -258,3 +258,21 @@ indent-style = "space"
 targets = ["src"]
 exclude_dirs = ["tests", "detection-rules", ".venv"]
 skips = ["B101"]  # assert used in non-test code (acceptable for CLI tool)
+
+# mypy — the posture package's types (pre-commit: mypy-posture)
+[tool.mypy]
+python_version = "3.10"
+files = ["src/posture"]
+ignore_missing_imports = true
+follow_imports = "silent"
+check_untyped_defs = true
+no_implicit_optional = true
+strict_equality = true
+warn_redundant_casts = true
+warn_unused_ignores = true
+
+# vulture — dead code in the posture package (pre-commit: vulture); 80%: unused imports and
+# variables and unreachable code, not functions other code finds by name (MCP tools, CLI handlers)
+[tool.vulture]
+paths = ["src/posture"]
+min_confidence = 80

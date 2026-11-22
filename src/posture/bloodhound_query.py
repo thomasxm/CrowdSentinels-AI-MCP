@@ -97,7 +97,7 @@ def _lex(text: str) -> list[Token]:
 
 def _calls(tokens: list[Token]) -> list[list[Token]]:
     """Every function call's name: the words or quoted names, joined by dots, right before a `(`."""
-    calls = []
+    calls: list[list[Token]] = []
     for at, token in enumerate(tokens):
         if token != ("punct", "(") or at == 0 or tokens[at - 1][0] not in ("word", "name"):
             continue
@@ -160,7 +160,7 @@ def _properties(raw: Any) -> dict[str, Any]:
 def shape(body: Any, properties: bool) -> dict[str, Any]:
     """{nodes, edges, truncated} from BloodHound's reply (`data`), graph data kept printable."""
     body = body if isinstance(body, dict) else {}
-    nodes, edges = [], []
+    nodes = []
     for key, node in (body.get("nodes") if isinstance(body.get("nodes"), dict) else {}).items():
         if not isinstance(node, dict):
             continue
@@ -168,10 +168,9 @@ def shape(body: Any, properties: bool) -> dict[str, Any]:
                 "label": _printable(node.get("label"), 200), "objectid": _printable(node.get("objectId"), 120),
                 "tier_zero": node.get("isTierZero") is True}  # fmt: skip
         nodes.append({**item, "properties": _properties(node.get("properties"))} if properties else item)
-    for edge in body.get("edges") if isinstance(body.get("edges"), list) else []:
-        if isinstance(edge, dict):
-            edges.append({"source": _printable(str(edge.get("source")), 40), "target": _printable(str(edge.get("target")), 40),
-                          "kind": _printable(edge.get("kind"), 60)})  # fmt: skip
+    edges = [{"source": _printable(str(edge.get("source")), 40), "target": _printable(str(edge.get("target")), 40),
+              "kind": _printable(edge.get("kind"), 60)}
+             for edge in (body.get("edges") if isinstance(body.get("edges"), list) else []) if isinstance(edge, dict)]  # fmt: skip
     truncated = False
     while nodes and len(json.dumps({"nodes": nodes, "edges": edges})) > MAX_RESULT_CHARS:
         truncated = True
@@ -182,7 +181,8 @@ def shape(body: Any, properties: bool) -> dict[str, Any]:
 def _ask(ctx: ServiceContext, query: str, properties: bool, actor: str, what: str) -> dict[str, Any]:
     digest = hashlib.sha256(query.encode()).hexdigest()
     # "failed" until BloodHound has answered: an interruption is never ledgered as answered
-    started, outcome, result = time.monotonic(), "failed", {"nodes": [], "edges": [], "truncated": False}
+    started, outcome = time.monotonic(), "failed"
+    result: dict[str, Any] = {"nodes": [], "edges": [], "truncated": False}
     try:
         api = bloodhound.client(ctx, "read")
         try:

@@ -406,6 +406,7 @@ class TestSecondReviewFixes:
             "collect_os_packages.yml",
             "collect_integrity.yml",
             "collect_openscap.yml",
+            "collect_provenance.yml",
             "remediate_check.yml",
             "remediate_apply.yml",
             "collect_health.yml",

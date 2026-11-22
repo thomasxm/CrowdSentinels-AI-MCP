@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+from typing import Any
 
 from src.posture.config.models import ElasticsearchStoreConfig
 from src.posture.errors import StoreError
@@ -49,7 +50,7 @@ def _manual_body(
     config: ElasticsearchStoreConfig, assets: list[Asset], tenant: str, propagate: bool = False,
     indices: list[str] | None = None,
 ) -> bytes:  # fmt: skip
-    requests = [{"method": "PUT", "path": path(*a.api_path), "body": a.body} for a in assets]
+    requests: list[dict[str, Any]] = [{"method": "PUT", "path": path(*a.api_path), "body": a.body} for a in assets]
     if propagate or any(a.kind == "component_template" for a in assets):
         requests += [{"method": m, "path": p, "body": b} for m, p, b in mapping_propagation(config, indices or [])]
     content = {

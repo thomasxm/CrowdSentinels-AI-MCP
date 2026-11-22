@@ -162,7 +162,7 @@ class VulnDb:
 
     def refresh(self, run: Runner, tools: tuple[str, ...] = SCANNER_TOOLS) -> list[str]:
         """Download the latest databases (from the configured mirrors when set); what was refreshed."""
-        done = []
+        done: list[str] = []
         for tool in tools:
             ensure_private_dir(cache_dir(self.home, tool))
             with tempfile.TemporaryDirectory(prefix=f"posture-{tool}-") as scratch:

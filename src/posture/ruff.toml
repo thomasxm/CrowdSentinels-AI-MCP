@@ -1,0 +1,32 @@
+# Stricter lint for the posture package (it reads untrusted host data): the repository's rules
+# (pyproject.toml) plus complexity bounds, bug patterns and security rules. Ruff uses the closest
+# config, so this applies to src/posture/ only.
+extend = "../../pyproject.toml"
+
+[lint]
+extend-select = [
+    "C90",  # mccabe: functions too complex to review
+    "PLR0912", "PLR0913", "PLR0915",  # too many branches, arguments, statements
+    "PLR0124", "PLR1714",  # comparing a name with itself, repeated equality tests
+    "PLW",  # pylint warnings (a loop variable overwritten in its loop, ...)
+    "ARG",  # unused arguments
+    "BLE",  # blind `except Exception`
+    "S",  # bandit's rules, all severities
+    "PERF401", "PERF402",  # a loop that builds a list
+    "FURB",
+    "RUF005", "RUF009", "RUF010", "RUF012", "RUF013", "RUF015", "RUF019", "RUF021", "RUF022", "RUF028", "RUF100",
+    "TRY400",  # an error logged without its traceback
+]
+extend-ignore = [
+    "S101",  # assert: used for invariants
+    "S603", "S607",  # subprocess: posture runs its pinned tools (ansible, nmap ...) by design, never through a shell
+    "S404",  # importing subprocess
+]
+
+[lint.mccabe]
+max-complexity = 12
+
+[lint.pylint]
+max-args = 7
+max-branches = 12
+max-statements = 50

@@ -844,7 +844,7 @@ _RENDERERS: dict[str, dict[str, Renderer]] = {
         "summary": lambda d: _bundle_summary("build", d),
     },
     "bundle_sign": {"table": lambda d: _key_values(tuple(d.items())), "summary": lambda d: _bundle_summary("sign", d)},
-    "executor_sync": {"table": lambda d: _key_values(tuple(d.items())), "summary": lambda d: _executor_summary(d)},
+    "executor_sync": {"table": lambda d: _key_values(tuple(d.items())), "summary": _executor_summary},
     "handoff_import": {
         "table": lambda d: _key_values(tuple(d.items())),
         "summary": lambda d: (
@@ -885,7 +885,7 @@ _RENDERERS: dict[str, dict[str, Renderer]] = {
     },
     "export": {"table": lambda d: _key_values(tuple(d.items())), "summary": _export_summary},
     "segments_status": {"table": _segments_table, "summary": _segments_summary},
-    "executor_status": {"table": lambda d: _key_values(tuple(d.items())), "summary": lambda d: _executor_summary(d)},
+    "executor_status": {"table": lambda d: _key_values(tuple(d.items())), "summary": _executor_summary},
     "bundle_verify": {
         "table": lambda d: _key_values(tuple(d.items())),
         "summary": lambda d: _bundle_summary("verify", d),

@@ -58,7 +58,7 @@ RUNTIMES = {
 
 def _sha256(path: Path) -> str:
     digest = hashlib.sha256()
-    with open(path, "rb") as handle:  # noqa: PTH123
+    with open(path, "rb") as handle:
         for block in iter(lambda: handle.read(1 << 20), b""):
             digest.update(block)
     return digest.hexdigest()
@@ -150,7 +150,7 @@ def problem(root: Path, runtime: Runtime, store: Any) -> str | None:
 def _run(argv: list[str], what: str) -> None:
     env = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "PIP_DISABLE_PIP_VERSION_CHECK": "1"}
     try:
-        result = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=INSTALL_TIMEOUT, check=False)  # noqa: S603
+        result = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=INSTALL_TIMEOUT, check=False)
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise UpstreamRuntimeError(f"{what} failed: {type(exc).__name__}") from exc
     if result.returncode != 0:

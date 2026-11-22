@@ -22,6 +22,7 @@ a plan is never applied twice (re-plan instead).
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -273,8 +274,13 @@ def _batch_run(
 
         return windows_apply.batch(ctx, plan or {}, entries)
     if kind == "onboard":
-        extravars = {"posture_onboarding_script_sha256": {e["name"]: e["script_sha256"] for e in entries}}
-        return ONBOARD_PLAYBOOK, extravars, {f"{e['name']}.sh": e["script"].encode() for e in entries}
+        content = {e["name"]: e["benchmark"] for e in entries if e.get("benchmark")}
+        extravars: dict[str, Any] = {
+            "posture_onboarding_script_sha256": {e["name"]: e["script_sha256"] for e in entries},
+            "posture_onboarding_benchmark": {host: bench["name"] for host, bench in content.items()},
+        }
+        inputs = {f"{e['name']}.sh": e["script"].encode() for e in entries}
+        return ONBOARD_PLAYBOOK, extravars, inputs | _benchmark_inputs(ctx, list(content.values()))
     if kind != "config":
         return PLAYBOOK, _batch_extravars(entries, hosts, kind == "rollback", plan_id, snapshots), {}
     extravars = {
@@ -283,6 +289,24 @@ def _batch_run(
         "posture_remediate_timeout": APPLY_TIMEOUT,
     }
     return CONFIG_PLAYBOOK, extravars, {f"{e['name']}.sh": e["script"].encode() for e in entries}
+
+
+def _benchmark_inputs(ctx: Any, wanted: list[dict[str, Any]]) -> dict[str, bytes]:
+    """The approved plan's benchmark datastreams, from posture's pinned release, each exactly the
+    one approved (its SHA-256 in the plan; the host's script checks it again)."""
+    if not wanted:
+        return {}
+    from src.posture.benchmark import PACK
+    from src.posture.service import content_store
+
+    store = content_store(ctx)
+    found: dict[str, bytes] = {}
+    for bench in wanted:
+        data = found.get(bench["name"]) or store.member(PACK, bench["name"])
+        if hashlib.sha256(data).hexdigest() != bench["sha256"]:
+            raise PostureError(f"posture's pinned {bench['name']} is not the one the plan approved: make a new plan")
+        found[bench["name"]] = data
+    return found
 
 
 def _snapshots(

@@ -189,7 +189,7 @@ def _target_requirements(text: str, platform: str, python: str) -> str:
     target = {"python_version": python, "python_full_version": f"{python}.0", "sys_platform": "linux",
               "platform_system": "Linux", "os_name": "posix", "platform_machine": machine,
               "implementation_name": "cpython", "platform_python_implementation": "CPython"}  # fmt: skip
-    kept = []
+    kept: list[str] = []
     for line in text.replace("\\\n", " ").splitlines():
         requirement, _, hashes = line.partition(" --hash")
         spec, _, marker = requirement.partition(";")
@@ -214,11 +214,11 @@ def _wheels(root: Path, project: Path, requirements: Path, platform: str, python
                 "-d", str(root / "wheels")]  # fmt: skip
         for tag in WHEEL_PLATFORMS[platform]:
             argv += ["--platform", tag]
-        done = subprocess.run(argv, capture_output=True, text=True, timeout=3600, check=False)  # noqa: S603
+        done = subprocess.run(argv, capture_output=True, text=True, timeout=3600, check=False)
     if done.returncode != 0:
         raise BundleError(f"pip download failed: {(done.stderr or done.stdout).strip()[-400:]}")
     with tempfile.TemporaryDirectory(prefix="posture-wheel-") as out:  # uv build adds files besides the wheel
-        built = subprocess.run([uv, "build", "--wheel", "--out-dir", out, str(project)],  # noqa: S603
+        built = subprocess.run([uv, "build", "--wheel", "--out-dir", out, str(project)],
                                capture_output=True, text=True, timeout=1800, check=False)  # fmt: skip
         wheels = list(Path(out).glob("*.whl"))
         if built.returncode != 0 or len(wheels) != 1:
@@ -302,7 +302,7 @@ def build(ctx: Any, output: Path, platform: str = "linux-x86_64", python: str | 
 
 def _keygen(args: list[str], data: bytes | None = None) -> subprocess.CompletedProcess[bytes]:
     try:
-        return subprocess.run(["ssh-keygen", *args], input=data, capture_output=True, timeout=120, check=False)  # noqa: S603, S607
+        return subprocess.run(["ssh-keygen", *args], input=data, capture_output=True, timeout=120, check=False)
     except FileNotFoundError as exc:
         raise BundleError("ssh-keygen (OpenSSH) is needed to sign and verify bundles") from exc
     except subprocess.TimeoutExpired as exc:

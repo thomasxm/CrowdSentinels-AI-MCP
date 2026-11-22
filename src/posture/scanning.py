@@ -175,7 +175,7 @@ def _analyse_host(job: _Job, host: Host, rootfs: Path, analysis: _Analysis) -> N
         analysis.covered[tool].append((host.host_id, host.fqdn or host.name, apps.complete, applications.LAYER))
     stored.update({"applications": apps.sbom} if apps.sbom else {})
     problems += apps.notes
-    _store_inventory(job, host, found, complete, stored, exact, problems, apps)
+    problems += _store_inventory(job, host, found, complete, stored, exact, apps)
     status = "scanned" if len(counts) == len(job.scanners) and complete else ("partial" if counts else "failed")
     analysis.rows.append(
         {"host": host.name, "status": status, "detail": "; ".join(problems) or None, "findings": counts}
@@ -189,9 +189,9 @@ def _store_inventory(
     complete: bool,
     stored: dict[str, bytes],
     exact: dict[str, bool],
-    problems: list[str],
     apps: app_inventory.HostApps,
-) -> None:
+) -> list[str]:
+    """Keep the host's inventory for later matching; what went wrong doing that."""
     name = host.fqdn or host.name
     record = sboms.HostInventory(
         host.host_id, name, job.observed_at, job.run_id, found.os or "", found.packages, complete, exact=exact,
@@ -200,11 +200,13 @@ def _store_inventory(
     try:
         sboms.save(job.ctx.home, record, stored)
     except (OSError, sboms.SbomError) as exc:
-        problems.append(f"inventory not stored: {_reason(exc)}; the previous one is dropped")
+        problem = f"inventory not stored: {_reason(exc)}; the previous one is dropped"
         try:
             sboms.forget(job.ctx.home, host.host_id)  # never re-match an inventory this scan replaced
         except (OSError, sboms.SbomError) as again:
-            problems.append(f"previous inventory not dropped either: {_reason(again)}")
+            return [problem, f"previous inventory not dropped either: {_reason(again)}"]
+        return [problem]
+    return []
 
 
 def _reason(exc: BaseException) -> str:
@@ -272,7 +274,8 @@ def _ingest(
     actor: str,
     label: str = "posture scan",
 ) -> dict:
-    lock, ingested = active_lock(ctx), {}
+    lock = active_lock(ctx)
+    ingested: dict[str, dict[str, Any]] = {}
     observed_at = analysis.observed_at or ctx.now()
     for tool in scanners:
         for part, covered, observed in _parts(analysis, tool):
@@ -399,7 +402,7 @@ SCAN_LAYERS = (
     "ad",
     "bloodhound",
     "triage",
-)  # `triage` reports the integrity, triage and hardening layers (exercise mode); `integrity`, `kernel`, `systemd`, `binaries` and `lynis` report the hardening findings layer; `ad` the
+)  # `triage` reports the integrity, triage and hardening layers (fast triage); `integrity`, `kernel`, `systemd`, `binaries` and `lynis` report the hardening findings layer; `ad` the
 # active_directory layer, from Windows domain hosts; `bloodhound` collects the domain for BloodHound
 # CE (SharpHound, DCOnly) and uploads it: no findings of its own
 
@@ -546,7 +549,10 @@ def scan(
     posix = tuple(h for h in planned if not h.is_windows and not h.is_freebsd)
     if posix and "os_packages" in layers:  # Trivy/Grype match only POSIX hosts: refused before any is contacted
         _vulndb(ctx).require_fresh(run_command, ctx.now(), scanners)
-    runs, warnings, ingested, standing, lifecycle = [], [], {}, {}, {}
+    runs, warnings = [], []
+    ingested: dict[str, Any] = {}
+    standing: dict[str, Any] = {}
+    lifecycle: dict[str, Any] = {}
     for platform, hosts in (("windows", tuple(h for h in planned if h.is_windows)),
                             ("freebsd", tuple(h for h in planned if h.is_freebsd))):  # fmt: skip
         if not hosts:

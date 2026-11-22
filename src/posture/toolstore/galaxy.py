@@ -59,7 +59,7 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _listed_files(directory: Path, files_json: bytes) -> tuple[dict[str, str], str | None]:
+def _listed_files(files_json: bytes) -> tuple[dict[str, str], str | None]:
     """{relative path: sha256} from FILES.json, or a problem."""
     try:
         entries = json.loads(files_json)["files"]
@@ -112,7 +112,7 @@ def collection_problem(home: PostureHome, name: str, pinned: Collection) -> str 
         expected = json.loads(manifest)["file_manifest_file"]["chksum_sha256"]
         if hashlib.sha256(files_json).hexdigest() != expected:
             return "FILES.json was modified"
-        listed, problem = _listed_files(directory, files_json)
+        listed, problem = _listed_files(files_json)
         if problem:
             return problem
         for relative, digest in sorted(listed.items()):
@@ -173,14 +173,14 @@ def install(home: PostureHome, name: str, pinned: Collection, tarball: Path) -> 
     with tempfile.TemporaryDirectory(prefix="posture-galaxy-") as scratch:
         env = {
             **os.environ,
-            "ANSIBLE_LOCAL_TEMP": f"{scratch}/tmp",
+            "ANSIBLE_LOCAL_TEMP": f"{scratch}/tmp",  # noqa: S108  # inside the TemporaryDirectory above, not /tmp
             "ANSIBLE_GALAXY_CACHE_DIR": f"{scratch}/cache",
             **ansible_env(home),
             "ANSIBLE_COLLECTIONS_PATH": str(root),
             "PATH": path_with_posture_first(),
         }
         try:
-            completed = subprocess.run(  # noqa: S603 - fixed argv, no shell
+            completed = subprocess.run(  # fixed argv, no shell
                 argv, capture_output=True, text=True, timeout=INSTALL_TIMEOUT, check=False, env=env
             )
         except (OSError, subprocess.TimeoutExpired) as exc:

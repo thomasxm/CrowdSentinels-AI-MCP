@@ -47,7 +47,7 @@ def render_call(data: dict[str, Any], fmt: str, table: Any) -> str:
     if reply is None:
         return f"{head}:\n{_lines(data['untrusted'])}"
     findings = [f for f in reply["findings"] if isinstance(f, dict)]
-    findings.sort(key=lambda f: -(f.get("s") if isinstance(f.get("s"), int) else -1))
+    findings.sort(key=lambda f: -(s if isinstance(s := f.get("s"), int) else -1))
     complete = (
         "" if reply.get("complete") else " (more findings than one reply holds: narrow the scanners or severities)"
     )

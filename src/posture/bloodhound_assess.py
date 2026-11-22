@@ -175,7 +175,7 @@ def _held(api: bloodhound.Client, domain: str) -> str:
         raise PostureError(f"BloodHound holds more than one collected domain named {domain} (different SIDs): "
                            "clear the stale one's data in BloodHound before assessing")  # fmt: skip
     node = held[0]
-    props = node.get("properties") if isinstance(node.get("properties"), dict) else {}
+    props = given if isinstance(given := node.get("properties"), dict) else {}
     when = props.get("lastcollected") or node.get("lastSeen")
     return _text(str(when) if isinstance(when, (str, int, float)) and not isinstance(when, bool) else "unknown", 40)
 

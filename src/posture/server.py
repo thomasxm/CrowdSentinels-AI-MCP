@@ -15,6 +15,7 @@ import os
 import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
+from typing import Any
 
 from fastmcp import FastMCP
 from pydantic import ValidationError
@@ -55,7 +56,7 @@ INSTRUCTIONS = (
 
 
 def build_server(ctx: ServiceContext | None = None) -> FastMCP:
-    mcp = FastMCP(SERVER_NAME, instructions=INSTRUCTIONS)
+    mcp: FastMCP[Any] = FastMCP(SERVER_NAME, instructions=INSTRUCTIONS)
     lowlevel = getattr(mcp, "_mcp_server", None)  # FastMCP 2.8 takes no version argument
     if lowlevel is not None:
         lowlevel.version = __version__
@@ -191,7 +192,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     try:
         _run_http(build_server(ctx), ctx.home, args)
     except (ConfigError, AuthError) as exc:
-        logger.error("HTTP transport refused: %s", exc)
+        logger.error("HTTP transport refused: %s", exc)  # noqa: TRY400 - a refused configuration: the reason is the whole story
         print(f"{SERVER_NAME}: HTTP transport refused: {exc}", file=sys.stderr)
         raise SystemExit(EXIT_REFUSED) from None
 

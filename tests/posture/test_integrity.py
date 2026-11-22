@@ -317,6 +317,7 @@ class TestOrchestrator:
             "owners": _owners({"/usr/local/bin/sneaky": 1}),
             "verify": _out("", rc=0),
             "world_writable": _out(""),
+            "writable": _out(""),
             "repo_count": {**_out(), "msg": "0 0"},
             "repos": _slurped({}),
             "mac": _slurped({"/sys/module/apparmor/parameters/enabled": "Y"}),
@@ -396,8 +397,10 @@ class TestBatchedOwners:
         odd.write_text("x")
         out = subprocess.run(["/bin/sh", "-c", task["vars"]["script"], "posture-owners", "dpkg", "/usr/bin/dpkg",
                               str(odd), "--version"], capture_output=True, text=True, check=True).stdout  # fmt: skip
-        lines = [line.split("\t", 2) for line in out.splitlines()]
-        assert lines[0] == ["0", "0", "/usr/bin/dpkg"] and lines[1][0] == "1" and lines[1][2] == str(odd)
-        assert lines[2][2] == "--version" and lines[2][0] != "0", (
+        lines = [line.split("\t", 4) for line in out.splitlines() if line[:1].isdigit()]
+        assert [lines[0][i] for i in (0, 1, 3, 4)] == ["0", "0", "dpkg", "/usr/bin/dpkg"] and lines[0][2].isdigit()
+        assert lines[1][0] == "1" and lines[1][3] == "" and lines[1][4] == str(odd)
+        assert any(line.startswith("P\tdpkg\tdpkg\t") for line in out.splitlines()), "the owning package's version"
+        assert lines[2][4] == "--version" and lines[2][0] != "0", (
             "a path that looks like an option is looked up as a path"
         )

@@ -1,12 +1,12 @@
 ---
-# Exercise triage: what an attacker changes first, read-only, as the scan identity.
+# Triage: what an attacker changes first, read-only, as the scan identity.
 # Accounts and groups, authorized SSH keys, sudo rules, cron, sshd's settings, file capabilities
 # and the kernel's socket tables. Each file is printed as a header line carrying the marker
 # posture chose for this run (posture_collect_marker), then its content in base64 on one line:
 # no file content can look like a header. Links are followed (-L), as sshd, sudo and cron follow
 # them. What the scan identity may not read (root's home, sudoers) is reported, and the family is
 # partial.
-- name: Posture exercise triage (read-only)
+- name: Posture triage (read-only)
   hosts: all
   gather_facts: false
   pre_tasks:
@@ -47,6 +47,16 @@
     - name: "collect: sudo"
       ansible.builtin.command:
         argv: "{{ ['find', '-L', '/etc/sudoers', '/etc/sudoers.d', '-maxdepth', '1', '-type', 'f'] + posture_framed }}"
+      environment: {PATH: /usr/bin:/bin:/usr/sbin:/sbin, LC_ALL: C}
+      changed_when: false
+      failed_when: false
+
+    # sudo's own reading of its policy (includes followed, aliases expanded, its grammar exactly):
+    # what posture judges (scanners/privilege.py); the files above are read for includes and as a
+    # partial fallback on hosts without cvtsudoers
+    - name: "collect: sudo_policy"
+      ansible.builtin.command:
+        argv: [cvtsudoers, -f, json, -e, /etc/sudoers]
       environment: {PATH: /usr/bin:/bin:/usr/sbin:/sbin, LC_ALL: C}
       changed_when: false
       failed_when: false

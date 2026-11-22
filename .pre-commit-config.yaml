@@ -54,6 +54,34 @@ repos:
             \.trees/.*
           )$
 
+  # Posture reads untrusted host data: its own checks on top of the repository's
+  #   ruff uses src/posture/ruff.toml there (complexity, bug patterns, all bandit rules)
+  - repo: local
+    hooks:
+      # mypy — types (a None used as a value, a wrong type passed on), settings in pyproject.toml
+      - id: mypy-posture
+        name: mypy (posture types)
+        entry: uv run --with mypy==2.4.1 mypy
+        language: system
+        files: ^src/posture/.*\.py$
+        pass_filenames: false
+      # the shell posture runs on hosts lives inside playbooks, where shellcheck never looks
+      - id: shellcheck-posture-playbooks
+        name: shellcheck (posture playbook shell)
+        entry: uv run --no-project --with pyyaml python scripts/ci/check_posture_shell.py
+        language: system
+        files: ^(src/posture/ansible/playbooks/.*\.yml|scripts/ci/check_posture_shell\.py)$
+        pass_filenames: false
+
+  # vulture — dead code (unused imports, variables, unreachable code), settings in pyproject.toml
+  - repo: https://github.com/jendrikseipp/vulture
+    rev: v2.16
+    hooks:
+      - id: vulture
+        name: vulture (posture dead code)
+        files: ^src/posture/.*\.py$
+        pass_filenames: false
+
   # actionlint — GitHub Actions workflow linter
   - repo: https://github.com/rhysd/actionlint
     rev: v1.7.7

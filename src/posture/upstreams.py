@@ -254,7 +254,7 @@ def copy_verified(source: Path, target: Path, sha256: str) -> str:
 
 
 def _copy_hashing(reader: Any, target: Path, digest: Any) -> None:
-    with open(target, "xb") as writer:  # noqa: PTH123
+    with open(target, "xb") as writer:
         for block in iter(lambda: reader.read(1 << 20), b""):
             digest.update(block)
             writer.write(block)
@@ -502,7 +502,7 @@ def status(ctx: ServiceContext) -> list[dict[str, Any]]:
 
 def _file_sha256(path: Path) -> str:
     digest = hashlib.sha256()
-    with open(path, "rb") as handle:  # noqa: PTH123
+    with open(path, "rb") as handle:
         for block in iter(lambda: handle.read(1 << 20), b""):
             digest.update(block)
     return digest.hexdigest()

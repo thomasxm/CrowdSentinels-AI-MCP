@@ -175,7 +175,8 @@ def _small(path: Path, limit: int) -> bytes | None:
 def _accepted(observed: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[str]]:
     """The observations a findings batch accepts, capped; one invalid observation must not get the
     whole batch (every host's findings with it) refused."""
-    valid, invalid, size = [], 0, 0
+    valid: list[dict[str, Any]] = []
+    invalid, size = 0, 0
     for observation in observed:
         try:
             Observation.model_validate(observation)

@@ -134,5 +134,5 @@ class RemoveSystemUnitStep(Step):
             return (Change("remove", str(layout.system_unit), "not created by setup: left in place", manual=True),)
         return (Change("remove_unit", str(layout.system_unit), "stop, disable and delete"),)
 
-    def apply(self, ctx: SetupContext, changes: tuple[Change, ...]) -> None:
+    def apply(self, ctx: SetupContext, _changes: tuple[Change, ...]) -> None:
         remove_system_unit(Systemd(ctx, user=False), ctx.settings.layout.system_unit)

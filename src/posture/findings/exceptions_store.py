@@ -113,8 +113,8 @@ def _candidates(db: sqlite3.Connection, tenant: str, rules: tuple[dict, dict], f
             ).fetchall()
         return
     yield from db.execute(  # nosemgrep - fixed text, every value a parameter
-        f"SELECT {_COLUMNS} FROM findings WHERE tenant = ? AND state IN ({excepted})",
-        (tenant, *EXCEPTED_STATES),  # noqa: S608
+        f"SELECT {_COLUMNS} FROM findings WHERE tenant = ? AND state IN ({excepted})",  # noqa: S608
+        (tenant, *EXCEPTED_STATES),
     ).fetchall()
     for keys, column in ((sorted(rules[1]), "issue_id COLLATE NOCASE"), (sorted(rules[0]), "fingerprint")):
         for i in range(0, len(keys), _CHUNK):

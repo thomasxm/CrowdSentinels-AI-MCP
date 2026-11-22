@@ -115,10 +115,10 @@ def offered(bundle: Path, manifest: dict[str, Any]) -> list[tuple[str, datetime 
     """(item, build time) the bundle carries: `trivy`, `grype`, `feed:<name>`."""
     from src.posture.enrich.feeds import FEEDS
 
-    data = manifest.get("data") if isinstance(manifest.get("data"), dict) else {}
+    data = given if isinstance(given := manifest.get("data"), dict) else {}
     found = [(tool, _when((data.get("databases") or {}).get(tool))) for tool in SCANNERS
              if (bundle / DATA / f"{tool}.tar.gz").is_file()]  # fmt: skip
-    feeds = data.get("feeds") if isinstance(data.get("feeds"), dict) else {}
+    feeds = listed if isinstance(listed := data.get("feeds"), dict) else {}
     found += [(f"feed:{feed}", _when((feeds.get(feed) or {}).get("built"))) for feed in FEEDS
               if (bundle / DATA / "feeds" / f"{feed}.db").is_file()]  # fmt: skip
     return found
@@ -150,7 +150,7 @@ def _unpack_members(archive: Path, staging: Path, members: re.Pattern[str]) -> l
             source = tar.extractfile(info)
             if source is None:
                 raise BundleError(f"{archive.name}: {info.name} cannot be read")
-            with source, open(target, "xb") as out:  # noqa: PTH123 - exclusive create, never over a link
+            with source, open(target, "xb") as out:
                 shutil.copyfileobj(source, out, 1 << 20)
             names.append(info.name)
     return names

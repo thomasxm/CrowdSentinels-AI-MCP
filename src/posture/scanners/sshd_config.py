@@ -112,7 +112,8 @@ def _glob_tokens(part: str) -> list[tuple[str, Any]] | None:
     a set ("set", (negated, [(low, high)])) or ("byte", value). A `]` first in a set is a member,
     `a-z` a range unless `]` follows the `-`, `!` negates (`^` is a plain byte), a `[` with no
     closing `]` is a plain byte. None for a character class ([:alpha:]), not modelled here."""
-    raw, tokens, i = part.encode(), [], 0
+    raw, i = part.encode(), 0
+    tokens: list[tuple[str, Any]] = []
     if b"[:" in raw:
         return None
     while i < len(raw):
@@ -255,9 +256,10 @@ class SshdConfig:
                     self.gap(f"{_text(path, 80)} holds a line posture does not interpret (a control character, "
                              "or very long)")  # fmt: skip
                 return
-            scope = self.directive(path, parsed, depth, scope, never_all) if parsed else scope
-            if scope is None:
+            following = self.directive(path, parsed, depth, scope, never_all) if parsed else scope
+            if following is None:
                 return
+            scope = following
 
     def directive(self, path: str, parsed: Any, depth: int, scope: str, never_all: bool) -> str | None:
         key, args = parsed

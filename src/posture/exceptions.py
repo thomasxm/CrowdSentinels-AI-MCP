@@ -215,7 +215,7 @@ def _tenant(ctx: Any) -> str:
     return load_posture_config(ctx.home).config.tenant
 
 
-def request(ctx: Any, actor: str, *, kind: str, justification: str, owner: str, until: str, rules: list[dict],
+def request(ctx: Any, actor: str, *, kind: str, justification: str, owner: str, until: str, rules: list[dict],  # noqa: PLR0913 - the CLI and MCP request options, by keyword
             compensating: str = "", source: dict[str, Any] | None = None, attachment: bytes | None = None) -> dict:  # fmt: skip
     """Record a request (nothing changes until a person approves it). `source` and `attachment`:
     where the request came from (a VEX document, kept verbatim with it)."""
@@ -322,7 +322,7 @@ def approve(ctx: Any, exception_id: str, sha256: str, actor: str, key_file: Path
         approval_core(ctx, exception_id, sha256, actor, "signature")  # the request's own refusals first
         raise ExceptionError("remediation.approver_keys is set: approve with --key <your approver key>")
     core = approval_core(ctx, exception_id, sha256, actor, "signature" if keys else "terminal")
-    if keys:
+    if keys and key_file is not None:
         signature = approvals.sign(key_file, canonical(core))
         signer = approvals.signer_of(keys, signature, canonical(core))
         if signer is None:
@@ -440,7 +440,7 @@ def listing(ctx: Any) -> dict[str, Any]:
 
     store = FindingsStore(ctx.home.findings_db)
     counts = store.exception_counts(_tenant(ctx)) if store.exists() else {}
-    rows = []
+    rows: list[dict[str, Any]] = []
     for exception_id in exception_ids(ctx.home):
         try:
             current = status(ctx, exception_id)

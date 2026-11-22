@@ -33,25 +33,253 @@
       failed_when: false
       timeout: "{{ posture_collect_timeout | int }}"
 
+    # every regular file any account may write, outside the temporary folders: none should be
+    # (a package file the package installs read-only, or a system file such as the account list)
+    - name: "collect: writable"
+      ansible.builtin.command:
+        argv: [find, /, -xdev, "(", -path, /tmp, -o, -path, /var/tmp, -o, -path, /dev/shm, -o, -path, /proc,
+               -o, -path, /sys, -o, -path, /run, ")", -prune, -o, -type, f, -perm, "-0002",
+               "(", -name, "*\n*", -printf, "posture: a name with a line break\n", -o, -print, ")"]
+      register: posture_writable
+      changed_when: false
+      failed_when: false
+      timeout: "{{ posture_collect_timeout | int }}"
+
     - name: "collect: owners"
       vars:
-        found: "{{ (posture_suid.stdout_lines | select('match', '^/') | sort | list)[: posture_collect_max_paths | int] }}"
+        found: >-
+          {{ ((posture_suid.stdout_lines | select('match', '^/') | sort | list)[: posture_collect_max_paths | int]
+              + (posture_writable.stdout_lines | select('match', '^/') | sort | list)[: posture_collect_max_paths | int])
+             | unique | list }}
         # merged /usr: Debian's package database may record /bin/x for /usr/bin/x
         aliases: "{{ found | map('regex_replace', '^/usr/(bin|sbin|lib|lib32|lib64)/', '/\\1/') | list }}"
         dpkg: "{{ posture_pm.results[0].stat.exists }}"
         # one command on the host for every path (not one Ansible round trip each): each path is
-        # still looked up on its own and its exit code is the answer, printed as `rc<TAB>diversion<TAB>path`
+        # still looked up on its own and its exit code is the answer, printed as
+        # `rc<TAB>diversion<TAB>mode<TAB>packages<TAB>path` (the path last: it may hold tabs).
+        # dpkg records no file modes, so for the packages that own one of these files it then prints
+        # what the controller needs to read the package's own modes from its package file
+        # (scanners/package_truth.py): the distribution (O), the exact version (P), the package
+        # file's name and SHA-256 as the host's apt lists give them (F, H) and the package's
+        # recorded checksums (M), and dpkg's record of modes set by override (S: dpkg-statoverride,
+        # how packages give a file SUID or SGID at install). Package names are the host's: only plain
+        # names are used.
         script: |
           pm=$1; shift
+          if [ -L /bin ]; then printf 'Y\tmerged\n'; else printf 'Y\tsplit\n'; fi
+          all=
           for p in "$@"; do
             if [ "$pm" = dpkg ]; then out=$(dpkg-query -S -- "$p" 2>&1); rc=$?; else out=$(rpm -qf -- "$p" 2>&1); rc=$?; fi
             case "$out" in *diversion*) d=1 ;; *) d=0 ;; esac
-            printf '%s\t%s\t%s\n' "$rc" "$d" "$p"
+            if [ "$pm" = dpkg ]; then pk=$(printf '%s\n' "$out" | sed -n 's/^\([^ ].*\): \/.*/\1/p' | head -n 1); else pk=$(printf '%s\n' "$out" | head -n 1); fi
+            [ "$rc" = 0 ] || pk=
+            m=$(stat -c %a -- "$p" 2>/dev/null || echo -)
+            printf '%s\t%s\t%s\t%s\t%s\n' "$rc" "$d" "$m" "$pk" "$p"
+            all="$all,$pk"
           done
+          [ "$pm" = dpkg ] || exit 0
+          sed -n 's/^ID=//p' /etc/os-release 2>/dev/null | head -n 1 | sed 's/^/O\t/'
+          [ -r /var/lib/dpkg/statoverride ] && head -n 5000 /var/lib/dpkg/statoverride | sed 's/^/S\t/'
+          printf '%s\n' "$all" | tr ',' '\n' | tr -d ' ' | sort -u | head -n 200 | while read -r pkg; do
+            case "$pkg" in ''|-*|*[!a-z0-9+.:-]*) continue ;; esac
+            info=$(dpkg-query -W -f='${binary:Package}\t${Version}\t${Architecture}' "$pkg" 2>/dev/null) || continue
+            printf 'P\t%s\t%s\n' "$pkg" "$info"
+            name=${pkg%%:*}; ver=$(printf '%s' "$info" | cut -f2)
+            apt-cache show "$pkg=$ver" 2>/dev/null | sed -n "s/^Filename: /F\t$pkg\t/p; s/^SHA256: /H\t$pkg\t/p" | head -n 2
+            for f in /var/lib/dpkg/info/"$pkg".md5sums /var/lib/dpkg/info/"$name":*.md5sums; do
+              [ -r "$f" ] && head -n 20000 -- "$f" | sed "s/^/M\t$pkg\t/"
+            done
+          done
+          exit 0
       ansible.builtin.command:
         argv: "{{ ['/bin/sh', '-c', script, 'posture-owners', ('dpkg' if dpkg else 'rpm')] + ((found + aliases) | unique if dpkg else found) }}"
       environment:
         LC_ALL: C
+      when: posture_pm.results | selectattr('stat.exists') | list | length > 0
+      changed_when: false
+      failed_when: false
+      timeout: "{{ posture_collect_timeout | int }}"
+
+    # programs and libraries in system folders no package installed, worked out on the host so
+    # only that short list comes back: the package database's file lists (and dpkg's diverted
+    # originals) against what is there; merged /usr: /bin/x and /usr/bin/x are the same file
+    - name: "collect: unowned"
+      vars:
+        dpkg: "{{ posture_pm.results[0].stat.exists }}"
+        script: |
+          pm=$1
+          {
+            if [ "$pm" = dpkg ]; then
+              cat /var/lib/dpkg/info/*.list 2>/dev/null
+              dpkg-divert --list 2>/dev/null | sed -n 's/^.* to \(\/.*\) by .*$/\1/p; s/^local diversion of .* to \(\/.*\)$/\1/p'
+            else
+              rpm -qal 2>/dev/null
+            fi | sed 's/^/O\t/'
+            # a local diversion moved the package's file aside: whatever is at its old path is not the package's
+            [ "$pm" = dpkg ] && dpkg-divert --list 2>/dev/null | sed -n 's/^local diversion of \(\/.*\) to .*$/L\t\1/p'
+            find /usr/bin /usr/sbin /usr/lib /usr/lib32 /usr/lib64 /usr/libexec /usr/local/bin /usr/local/sbin \
+              /usr/local/lib /etc /bin /sbin /lib /lib64 -xdev -type f \
+              \( -perm -0100 -o -name '*.so' -o -name '*.so.[0-9]*' \) -print | sed 's/^/F\t/'
+          } | awk -F'\t' -v merged="$([ -L /bin ] && echo 1 || echo 0)" '{ p = $2; if (merged && p ~ /^\/(bin|sbin|lib|lib32|lib64)\//) p = "/usr" p }
+                          $1 == "O" { own[p] = 1; next }
+                          $1 == "L" { local[p] = 1; next }
+                          $1 == "F" && (!(p in own) || (p in local)) && !(p in seen) { seen[p] = 1; print p }' | head -n 2000
+      ansible.builtin.command:
+        argv: "{{ ['/bin/sh', '-c', script, 'posture-unowned', ('dpkg' if dpkg else 'rpm')] }}"
+      environment:
+        LC_ALL: C
+      when: posture_pm.results | selectattr('stat.exists') | list | length > 0
+      changed_when: false
+      failed_when: false
+      timeout: "{{ posture_collect_timeout | int }}"
+
+    # every file an autostart mechanism of the OS reads, and the listening sockets' programs
+    # (scanners/provenance.py). Only what is there is collected here: what those files name is
+    # worked out on the controller and looked up exactly (collect_provenance.yml). Every limit is
+    # said, never silent: N counts every file (E lines may stop short), Z gives each file's size
+    # (only the first MiB is sent), R names what the identity may not read, P says whether the
+    # socket list was read.
+    # Read-only.
+    - name: "collect: autorun"
+      vars:
+        script: |
+          printf 'I\t%s\n' "$(id -u)"
+          if [ -L /lib ]; then lib=; else lib=/lib; fi  # merged /usr: /lib is /usr/lib, read once
+          nl='
+          '; nl=${nl%"${nl#?}"}; tab=$(printf '\t')
+          # <mechanism><TAB><path> for each file or link in a folder (links are judged by what they point at);
+          # a folder the scan identity may not list, or one holding a name with a line break or a tab
+          # (which no line could carry whole), is said instead of read short
+          folder() {
+            m=$1; d=$2; depth=$3; shift 3
+            [ -e "$d" ] || return 0
+            if [ ! -r "$d" ] || [ ! -x "$d" ]; then printf 'unreadable\t%s\n' "$d"; return 0; fi
+            if [ -n "$(find "$d" -mindepth 1 -maxdepth "$depth" \( -name "*$nl*" -o -name "*$tab*" \) -print -quit 2>/dev/null)" ]
+            then printf 'oddname\t%s\n' "$d"; fi
+            find "$d" -mindepth 1 -maxdepth "$depth" ! -path '*.wants/*' ! -path '*.requires/*' ! -path '*.upholds/*' \
+              ! -name "*$nl*" ! -name "*$tab*" \( -type f -o -type l \) "$@" -print 2>/dev/null | sed "s/^/$m\t/"
+          }
+          each() { for f in "$@"; do if [ -e "$f" ] || [ -L "$f" ]; then printf '%s\t%s\n' "$m" "$f"; fi; done; }
+          entries() {
+            # systemd's unit folders as systemd itself lists them, in its order of precedence (the first
+            # unit of a name is the one it runs); its defaults where systemd-analyze is missing
+            units=$(systemd-analyze unit-paths 2>/dev/null | grep '^/')
+            [ -n "$units" ] || units="/etc/systemd/system.control /run/systemd/system.control /run/systemd/transient
+              /run/systemd/generator.early /etc/systemd/system /etc/systemd/system.attached /run/systemd/system
+              /run/systemd/system.attached /run/systemd/generator /usr/local/lib/systemd/system /usr/lib/systemd/system
+              $lib/systemd/system /run/systemd/generator.late"
+            read_dirs=" "
+            for d in $units /etc/systemd/user /usr/local/lib/systemd/user /usr/lib/systemd/user /root/.config/systemd/user; do
+              real=$(readlink -f -- "$d" 2>/dev/null) || real=$d
+              case "$read_dirs" in *" $real "*) continue ;; esac  # one folder under two names is read once
+              read_dirs="$read_dirs$real "
+              folder systemd "$d" 2 \( -name '*.service' -o -name '*.timer' -o -name '*.socket' -o -name '*.path' \
+                -o -name '*.mount' -o -name '*.conf' \)
+            done
+            m=cron; each /etc/crontab /etc/anacrontab
+            for d in /etc/cron.d /var/spool/cron/crontabs /var/spool/cron/tabs /var/spool/cron; do folder cron "$d" 1; done
+            # programs and scripts root runs (or a root shell reads) as they are
+            for d in /etc/cron.hourly /etc/cron.daily /etc/cron.weekly /etc/cron.monthly /etc/cron.yearly \
+                     /etc/update-motd.d /etc/init.d /etc/rc.d/init.d /etc/profile.d /etc/bash_completion.d \
+                     /etc/kernel/postinst.d /etc/kernel/postrm.d /etc/kernel/preinst.d /etc/kernel/prerm.d \
+                     /etc/kernel/install.d /usr/lib/kernel/install.d /etc/initramfs-tools/hooks \
+                     /usr/share/initramfs-tools/hooks \
+                     /etc/network/if-up.d /etc/network/if-down.d /etc/network/if-pre-up.d /etc/network/if-post-down.d \
+                     /etc/dhcp/dhclient-enter-hooks.d /etc/dhcp/dhclient-exit-hooks.d /etc/systemd/system-generators \
+                     /usr/local/lib/systemd/system-generators /usr/lib/systemd/system-generators \
+                     $lib/systemd/system-generators /etc/systemd/system-environment-generators \
+                     /usr/lib/systemd/system-environment-generators /etc/systemd/user-generators \
+                     /usr/local/lib/systemd/user-generators /usr/lib/systemd/user-generators \
+                     /usr/lib/systemd/system-shutdown $lib/systemd/system-shutdown /usr/lib/systemd/system-sleep \
+                     $lib/systemd/system-sleep; do
+              folder script "$d" 1
+            done
+            for d in /etc/NetworkManager/dispatcher.d /etc/networkd-dispatcher /etc/initramfs-tools/scripts; do
+              folder script "$d" 2
+            done
+            for d in /var/spool/cron/atjobs /var/spool/at; do folder atjob "$d" 1; done  # run as who queued them
+            m=script; each /etc/rc.local /etc/rc.d/rc.local /etc/profile /etc/bash.bashrc /etc/bashrc /etc/environment \
+              /root/.bashrc /root/.profile /root/.bash_profile /root/.bash_login /root/.bash_logout
+            [ -d /root ] && { [ -r /root ] && [ -x /root ] || printf 'unreadable\t/root\n'; }
+            folder pam /etc/pam.d 1; m=pam; each /etc/pam.conf
+            m=preload; each /etc/ld.so.preload
+            m=libpath; each /etc/ld.so.conf; folder libpath /etc/ld.so.conf.d 1
+            for d in /etc/udev/rules.d /run/udev/rules.d /usr/lib/udev/rules.d $lib/udev/rules.d; do folder udev "$d" 1; done
+            m=apt; each /etc/apt/apt.conf; folder apt /etc/apt/apt.conf.d 1
+            m=config; each /etc/nsswitch.conf /etc/inetd.conf /etc/xinetd.conf /etc/sysctl.conf /etc/logrotate.conf \
+              /etc/dpkg/dpkg.cfg /etc/security/pam_env.conf /etc/systemd/system.conf /etc/rsyslog.conf /etc/modules
+            for d in /etc/xinetd.d /etc/xdg/autostart /etc/sysctl.d /run/sysctl.d /usr/lib/sysctl.d $lib/sysctl.d \
+                     /etc/modprobe.d /run/modprobe.d /usr/lib/modprobe.d $lib/modprobe.d /etc/logrotate.d \
+                     /etc/dpkg/dpkg.cfg.d /etc/environment.d /usr/lib/environment.d /etc/systemd/system.conf.d \
+                     /usr/lib/systemd/system.conf.d /usr/share/dbus-1/system-services /etc/acpi/events \
+                     /etc/binfmt.d /run/binfmt.d /usr/lib/binfmt.d /etc/tmpfiles.d /run/tmpfiles.d /usr/lib/tmpfiles.d \
+                     /etc/rsyslog.d /etc/audit/plugins.d /etc/audisp/plugins.d /etc/polkit-1/rules.d \
+                     /usr/share/polkit-1/rules.d /etc/dnf/plugins/post-transaction-actions.d /etc/modules-load.d \
+                     /usr/lib/modules-load.d; do
+              folder config "$d" 1
+            done
+          }
+          list=$(entries | awk -F'\t' '!seen[$2]++')
+          printf 'N\t%s\n' "$(printf '%s\n' "$list" | grep -c /)"
+          # E<TAB>mechanism<TAB>content (base64 of the first MiB, one line)<TAB>path, and Z<TAB>size<TAB>path
+          # (the path last: a file cannot fake a line); 7 MiB of E lines at most, under the runner's 8 MiB
+          printf '%s\n' "$list" | while IFS="$tab" read -r mech path; do
+            case "$path" in /*) ;; *) continue ;; esac
+            if [ "$mech" = oddname ]; then printf 'W\t%s\n' "$path"; continue; fi
+            # a link to nothing: nothing to read now, but who made it and where its target would appear are judged
+            if [ -L "$path" ] && [ ! -e "$path" ]; then
+              t=$(readlink -- "$path" && printf x); t=${t%x}; t=${t%"$nl"}  # every byte of its target kept
+              printf 'G\t%s\t%s\n' "$(printf '%s' "$t" | base64 -w0)" "$path"; continue
+            fi
+            if [ "$mech" = unreadable ] || [ ! -r "$path" ]; then printf 'R\t%s\n' "$path"; continue; fi
+            printf 'Z\t%s\t%s\n' "$(stat -L -c %s -- "$path" 2>/dev/null || echo -)" "$path"
+            printf 'E\t%s\t%s\t%s\n' "$mech" "$(head -c 1048576 -- "$path" 2>/dev/null | base64 -w0)" "$path"
+          done | head -c 7340032
+          echo
+          # snaps: their read-only images snapd mounted from its own store (S<TAB>mount point), the
+          # second package manager's truth for the units and programs it installs
+          awk '{ split($0, half, " - "); split(half[2], f, " ") }
+               f[1] == "squashfs" && f[2] ~ /^\/var\/lib\/snapd\/snaps\// { print "S\t" $5 }' /proc/self/mountinfo 2>/dev/null
+          # listening sockets: P<TAB>ok, failed or missing (no list), then per process
+          # L<TAB>pid<TAB>port<TAB>unit (base64)<TAB>command line (base64 of its bytes, NUL between words; one
+          # byte more than 4 KiB read, to say a cut)<TAB>its program's device:inode<TAB>its folder (base64)<TAB>same
+          # or other mount namespace<TAB>program (base64). A socket is tied to its processes by its inode
+          # (/proc/<pid>/fd), never by a process name, which the process chooses; the inode shows whether the
+          # program's path still names the program it runs; every host-chosen string is base64
+          if command -v ss >/dev/null 2>&1; then
+            if sockets=$(ss -Htlnue 2>/dev/null); then printf 'P\tok\n'; else printf 'P\tfailed\n'; fi
+          else
+            sockets=; printf 'P\tmissing\n'
+          fi
+          {
+            printf '%s\n' "$sockets" | awk '
+              ($1 == "tcp" || $1 == "udp") && match($0, / ino:[0-9]+/) {
+                port = $5; sub(/.*:/, "", port); print "S\t" substr($0, RSTART + 5, RLENGTH - 5) "\t" port; next }
+              NF { print "B" }'
+            find /proc/[0-9]*/fd -mindepth 1 -maxdepth 1 -lname 'socket:*' -printf '%h\t%l\n' 2>/dev/null
+          } | awk -F'\t' '
+              $1 == "B" { bad = 1; next }
+              $1 == "S" { port[$2] = $3; next }
+              { ino = $2; gsub(/[^0-9]/, "", ino); pid = $1; gsub(/[^0-9]/, "", pid)
+                if ((ino in port) && !((pid "\t" port[ino]) in seen)) { seen[pid "\t" port[ino]]; print pid "\t" port[ino] } }
+              END { if (bad) print "B\t-" }' \
+            | while IFS="$tab" read -r pid port; do
+              if [ "$pid" = B ]; then printf 'T\tsocketlines\n'; continue; fi
+              exe=$(readlink "/proc/$pid/exe" 2>/dev/null && printf x); exe=${exe%x}; exe=${exe%"$nl"}
+              cwd=$(readlink "/proc/$pid/cwd" 2>/dev/null && printf x); cwd=${cwd%x}; cwd=${cwd%"$nl"}
+              unit=$(sed -n 's#^0::/.*/\([^/]*\)$#\1#p' "/proc/$pid/cgroup" 2>/dev/null | head -n 1)
+              cmd=$(head -c 4097 "/proc/$pid/cmdline" 2>/dev/null | base64 -w0)
+              inode=$(stat -L -c '%d:%i' "/proc/$pid/exe" 2>/dev/null || echo -)
+              if [ "$(readlink "/proc/$pid/ns/mnt" 2>/dev/null)" = "$(readlink /proc/self/ns/mnt)" ]; then ns=same; else ns=other; fi
+              printf 'L\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$pid" "$port" "$(printf '%s' "$unit" | base64 -w0)" "$cmd" \
+                "$inode" "$(printf '%s' "$cwd" | base64 -w0)" "$ns" "$(printf '%s' "$exe" | base64 -w0)"
+            done | awk 'NR <= 4000; END { if (NR > 4000) print "T\tlisteners" }'
+          exit 0
+      ansible.builtin.command:
+        argv: "{{ ['/bin/sh', '-c', script, 'posture-autorun'] }}"
+      environment:
+        LC_ALL: C
+        PATH: /usr/bin:/bin:/usr/sbin:/sbin
       when: posture_pm.results | selectattr('stat.exists') | list | length > 0
       changed_when: false
       failed_when: false

@@ -41,7 +41,7 @@ _TRUE, _FALSE = {"1", "true", "yes"}, {"0", "false", "no"}
 MAX_PATH = 1024
 
 
-def _rule(
+def _rule(  # noqa: PLR0913 - one finding's fields, given by every scanner (36 calls)
     host_id: str, layer: str, rule_id: str, name: str, severity: str, path: str, title: str, package: str
 ) -> dict[str, Any]:
     return {
@@ -70,16 +70,26 @@ def owned_paths(outputs: dict[str, Any], suid: list[str]) -> set[str]:
     """SUID paths a package owns: a lookup of the path (or, on dpkg, its merged-/usr alias)
     exited 0 and was not answered by a diversion."""
     owned_by = {path: rc == "0" and diverted == "0" for rc, diverted, path in _owner_lines(outputs)}
+    stdout = str((outputs.get("owners") or {}).get("stdout") or "")
+    # a lookup that predates the merged-/usr line keeps the old behaviour (alias on dpkg)
+    alias = "Y\tmerged" in stdout.splitlines() or "Y\t" not in stdout
     for item in (outputs.get("owners") or {}).get("results", []):  # an older collector: one result per path
         stdout = str(item.get("stdout") or "")
         owned_by[item.get("item")] = item.get("rc") == 0 and "diversion" not in stdout
-    return {p for p in suid if not _GLOB.search(p) and (owned_by.get(p) or owned_by.get(_alias(p)))}
+    return {p for p in suid if not _GLOB.search(p) and (owned_by.get(p) or (alias and owned_by.get(_alias(p))))}
+
+
+_OWNER5 = re.compile(r"^(\d{1,3})\t([01])\t(?:[0-7]{1,4}|-)\t[^\t]*\t(/.*)$")  # rc, diversion, mode, packages, path
 
 
 def _owner_lines(outputs: dict[str, Any]) -> list[tuple[str, str, str]]:
-    """The host-side loop's `rc<TAB>diversion<TAB>path` lines (a path may hold tabs: it is last)."""
+    """The host-side loop's `rc<TAB>diversion<TAB>mode<TAB>packages<TAB>path` lines (or an older
+    collector's `rc<TAB>diversion<TAB>path`); a path may hold tabs: it is last."""
     found = []
     for line in str((outputs.get("owners") or {}).get("stdout") or "").splitlines():
+        if match := _OWNER5.match(line):
+            found.append((match[1], match[2], match[3]))
+            continue
         parts = line.split("\t", 2)
         if len(parts) == 3 and parts[0].isdigit() and parts[1] in ("0", "1") and parts[2].startswith("/"):
             found.append((parts[0], parts[1], parts[2]))
@@ -313,7 +323,7 @@ def _owners_complete(outputs: dict[str, Any]) -> str | None:
     if owners is None:
         return None if not _suid_paths(outputs) else "did not run"
     results = owners.get("results", [])
-    if any(r.get("rc") not in {0, 1} or r.get("failed") and r.get("rc") is None for r in results):
+    if any(r.get("rc") not in {0, 1} or (r.get("failed") and r.get("rc") is None) for r in results):
         return "a lookup did not finish"
     if not results:  # the host-side loop: it ran to its end, and every path has its own answer
         if owners.get("rc") != 0 or owners.get("truncated") or _timed_out(owners):
@@ -335,7 +345,9 @@ def _verify_complete(outputs: dict[str, Any], held: set[str]) -> str | None:
         return "did not finish"
     if verify.get("rc") not in {0, 1}:
         return f"failed (exit {verify.get('rc')})"
-    unverifiable = {path for flags, path, _ in _verify_entries(outputs) if "?" in flags}
+    # the checksum (the third flag) could not be checked: dpkg prints `?` in every other position
+    # always (it checks checksums only), so a `?` there says nothing about this file
+    unverifiable = {path for flags, path, _ in _verify_entries(outputs) if len(flags) == 9 and flags[2] == "?"}
     hidden = sorted(held & unverifiable)
     return f"could not check held leads: {', '.join(hidden[:3])}" if hidden else None
 
@@ -351,7 +363,9 @@ def _repos_complete(outputs: dict[str, Any]) -> str | None:
 
 
 def _capped(found: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[str]]:
-    kept, over, per = [], [], {}
+    kept: list[dict[str, Any]] = []
+    over: list[str] = []
+    per: dict[str, int] = {}
     for finding in found:
         rule = finding["rule"]["id"]
         per[rule] = per.get(rule, 0) + 1

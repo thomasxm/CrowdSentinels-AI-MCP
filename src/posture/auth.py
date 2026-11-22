@@ -190,7 +190,7 @@ class PostureTokenVerifier(BearerAuthProvider):
         except (JoseError, ValueError):
             return None
         except (AuthError, PostureError, OSError) as exc:  # fail closed, and say why in the log
-            logger.error("token refused: %s", sanitise_field(str(exc)))
+            logger.error("token refused: %s", sanitise_field(str(exc)))  # noqa: TRY400 - the sanitised reason only: a traceback would log the raw text
             return None
         return AccessToken(
             token=token,
@@ -307,9 +307,9 @@ def auth_middleware(verifier: PostureTokenVerifier, required_scopes: tuple[str, 
 
 __all__ = [
     "AuthError",
+    "PostureTokenVerifier",
     "RequireToken",
     "auth_middleware",
-    "PostureTokenVerifier",
     "generate_signing_pair",
     "issue_token",
     "parse_ttl",

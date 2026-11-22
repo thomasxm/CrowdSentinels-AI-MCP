@@ -56,9 +56,9 @@ __all__ = [
     "check_access",
     "doctor",
     "findings_import",
-    "findings_sync",
     "findings_query",
     "findings_show",
+    "findings_sync",
     "holds_list",
     "inventory_resolve",
     "scope_import",
@@ -282,9 +282,9 @@ def inventory_resolve(ctx: ServiceContext, selector_text: str) -> dict[str, Any]
                 "route": segments.routes((a.host,), selection.config.segments).get(a.host.name),
             }
             for a in result.admitted
-        ],  # fmt: skip
+        ],
         "refused": _refused(result),
-    }
+    }  # fmt: skip
 
 
 def holds_list(ctx: ServiceContext) -> dict[str, Any]:
@@ -363,7 +363,7 @@ def _remote_executor(executor: Any, playbook: str, inputs: dict[str, bytes] | No
     return f"semaphore {executor.semaphore.url} project {executor.semaphore.project_id}"
 
 
-def _recorded_run(
+def _recorded_run(  # noqa: PLR0913 - the run helper about 20 layer modules call (positional and keyword)
     ctx: ServiceContext,
     selection: Selection,
     playbook: str,
@@ -789,7 +789,7 @@ def _store_sync(ctx: ServiceContext, actor: str, *, full: bool = False) -> dict[
             result = {**result, "activity": {"status": "failed", "errors": [str(exc)[:200]]}}
     except (PostureError, OSError) as exc:
         return {"status": "failed", "errors": [str(exc)], "hint": SYNC_RETRY_HINT}
-    except Exception as exc:  # noqa: BLE001 - an odd reply must never undo a completed local import
+    except Exception as exc:
         logger.exception("findings sync failed unexpectedly")
         return {"status": "failed", "errors": [f"unexpected {type(exc).__name__}"], "hint": SYNC_RETRY_HINT}
     if result["sent"]:
@@ -827,7 +827,7 @@ def _known(values: tuple[str, ...], allowed: tuple[str, ...], what: str) -> tupl
     return values
 
 
-def make_filters(
+def make_filters(  # noqa: PLR0913 - keyword-only: one parameter per Filters field (the CLI and MCP filters)
     *,
     hosts: tuple[str, ...] = (),
     layers: tuple[str, ...] = (),
@@ -865,7 +865,7 @@ def findings_query(ctx: ServiceContext, filters: Filters, wanted: Any = None) ->
     wanted = wanted or views.RiskFilters()
     store = FindingsStore(ctx.home.findings_db)
     if not store.exists():
-        empty = {"by_state": {}, "by_severity": {}}
+        empty: dict[str, dict[str, int]] = {"by_state": {}, "by_severity": {}}
         result = {
             "total": 0,
             "offset": filters.offset,

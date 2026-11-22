@@ -77,8 +77,8 @@ def _rows(content: bytes) -> list[dict[str, Any]]:
 
 def _issue(row: dict[str, Any], domain: str) -> tuple[str, str, str, str] | None:
     """(technique, object name, severity, issue text) for one usable row, else None."""
-    values = [row.get(c) for c in REQUIRED]
-    if None in row or not all(isinstance(v, str) for v in values):
+    values = [v for v in (row.get(c) for c in REQUIRED) if isinstance(v, str)]
+    if None in row or len(values) != len(REQUIRED):
         return None  # a short row (missing values) or an over-long one (DictReader's None key)
     forest, technique, name, issue, risk = (v.strip() for v in values)
     if forest.lower() != domain:

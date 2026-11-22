@@ -1,5 +1,5 @@
-"""The `triage` layer of `posture scan` (exercise mode): in seconds per host, read-only,
-what an attacker changes first. Run it first in an exercise (`posture scan all --layer triage
+"""The `triage` layer of `posture scan`: in seconds per host, read-only, what an attacker
+changes first. Run it first when hosts may be compromised (`posture scan all --layer triage
 --layer integrity`), then the full layers.
 
 collect_triage.yml (scan identity) reads accounts, groups, authorized SSH keys, sudo rules, cron,
@@ -27,7 +27,7 @@ import warnings
 from typing import Any
 
 from src.posture.inventory.models import Host
-from src.posture.scanners import triage
+from src.posture.scanners import privilege, triage
 from src.posture.service import PostureError, ServiceContext, _recorded_run, ingest_batch
 
 PLAYBOOK = "collect_triage.yml"
@@ -47,7 +47,8 @@ JUDGE_MEMORY = 512 * 1024 * 1024  # bytes the judgement may add to the process
 FAMILIES: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     "accounts": (("passwd", "group"), (triage.INTEGRITY, triage.TRIAGE)),
     "keys": (("keys",), (triage.INTEGRITY, triage.TRIAGE)),
-    "sudo": (("sudo",), (triage.INTEGRITY,)),
+    # every route to root (scanners/privilege.py): the rules, and the admin groups they name
+    "sudo": (("sudo", "sudo_policy", "passwd", "group"), (triage.INTEGRITY, triage.TRIAGE)),
     "cron": (("cron",), (triage.INTEGRITY,)),
     "caps": (("caps",), (triage.INTEGRITY,)),
     "sockets": (("sockets",), (triage.TRIAGE,)),
@@ -72,7 +73,7 @@ def _unsearched_homes(passwd: str) -> list[str]:
     homes = []
     for line in passwd.splitlines():
         parts = line.split(":")
-        if len(parts) >= 7 and parts[2] == "0" and parts[5] not in ("/root",):
+        if len(parts) >= 7 and parts[2] == "0" and parts[5] != "/root":
             home = parts[5]
             if home == "/" or not re.fullmatch(r"/\S*", home):
                 homes.append(triage._text(home, 80) or "(empty)")
@@ -86,47 +87,62 @@ def _reported_absent(outputs: dict[str, Any], name: str, path: str) -> bool:
     return any((match := _ABSENT.match(line.strip())) is not None and match[1] == path for line in stderr)
 
 
+def _output_gap(family: str, name: str, result: dict[str, Any], listed: dict[str, list], marker: str) -> str | None:
+    """Why the collector's `name` output leaves this family incomplete on this host, or None."""
+    if result.get("truncated"):
+        return f"{family}: output was cut"
+    stderr = [line for line in str(result.get("stderr") or "").splitlines() if line.strip()]
+    if family == "caps" and result.get("rc") not in (0, 1) and not result.get("stdout"):
+        return "caps: getcap is not available on the host"
+    if result.get("rc") not in ((0,) if name in ("passwd", "group") else (0, 1)):
+        return f"{family}: could not be read"
+    problems = [line for line in stderr if not _ABSENT.match(line)]
+    if problems:
+        why = "some files are not readable by the scan identity" if _DENIED.search(" ".join(problems)) else (
+            " ".join(problems[0].split())[:120])  # fmt: skip
+        return f"{family}: {why}"
+    if any(lines is None for _p, _u, _m, lines in listed.get(name, [])):
+        return f"{family}: some files could not be read"
+    if name in _FILE_SETS and triage.stray(str(result.get("stdout") or ""), marker):
+        return f"{family}: output that matches no file (a file name with a line break?)"
+    return None
+
+
+def _keys_gap(outputs: dict[str, Any], listed: dict[str, list], sshd: Any) -> str | None:
+    passwd = outputs.get("passwd") or {}
+    if passwd.get("rc") != 0 or passwd.get("truncated"):
+        return "keys: the account list was not complete"
+    skipped = _unsearched_homes(str(passwd.get("stdout") or ""))
+    if skipped:
+        return f"keys: the home of a user id 0 account was not searched ({skipped[0]})"
+    return triage.keys_gap(listed.get("sshd", []), sshd)
+
+
 def _gap(
     family: str, outputs: dict[str, Any], listed: dict[str, list], marker: str = "", sshd: Any = None
 ) -> str | None:
     """Why this family cannot claim complete coverage on this host, or None. Any error output
     (other than a listed path that does not exist) and any file that could not be read is a gap."""
     for name in FAMILIES[family][0]:
-        result = outputs.get(name) or {}
-        if result.get("truncated"):
-            return f"{family}: output was cut"
-        stderr = [line for line in str(result.get("stderr") or "").splitlines() if line.strip()]
-        if family == "caps" and result.get("rc") not in (0, 1) and not result.get("stdout"):
-            return "caps: getcap is not available on the host"
-        if result.get("rc") not in ((0,) if family == "accounts" else (0, 1)):
-            return f"{family}: could not be read"
-        problems = [line for line in stderr if not _ABSENT.match(line)]
-        if problems:
-            why = "some files are not readable by the scan identity" if _DENIED.search(" ".join(problems)) else (
-                " ".join(problems[0].split())[:120])  # fmt: skip
-            return f"{family}: {why}"
-        if any(lines is None for _p, _u, _m, lines in listed.get(name, [])):
-            return f"{family}: some files could not be read"
-        if name in _FILE_SETS and triage.stray(str(result.get("stdout") or ""), marker):
-            return f"{family}: output that matches no file (a file name with a line break?)"
+        gap = _output_gap(family, name, outputs.get(name) or {}, listed, marker)
+        if gap is not None:
+            return gap
     if family == "cron" and triage.overlong(listed.get("cron", [])):
         return "cron: a line too long to analyse"
     if family == "keys":
-        passwd = outputs.get("passwd") or {}
-        if passwd.get("rc") != 0 or passwd.get("truncated"):
-            return "keys: the account list was not complete"
-        skipped = _unsearched_homes(str(passwd.get("stdout") or ""))
-        if skipped:
-            return f"keys: the home of a user id 0 account was not searched ({skipped[0]})"
-        return triage.keys_gap(listed.get("sshd", []), sshd)
+        return _keys_gap(outputs, listed, sshd)
     if family == "sshd":
         gaps = triage.sshd_gaps(listed.get("sshd", []), sshd)
         return f"sshd: {gaps[0]}" if gaps else None
+    if family == "sudo":
+        text = {name: str((outputs.get(name) or {}).get("stdout") or "") for name in ("sudo_policy", "passwd", "group")}
+        why = privilege.partial(listed.get("sudo", []), text["sudo_policy"], text["passwd"], text["group"])
+        return f"sudo: {why}" if why else None
     return None
 
 
 def _judge(
-    host: Host, outputs: dict[str, Any], marker: str
+    host: Host, outputs: dict[str, Any], marker: str, own: dict[str, str] | None = None
 ) -> tuple[dict[str, Any], dict[str, tuple[list, str | None]]]:
     """(row, {family: (findings, gap or None)})."""
     text = {name: str((outputs.get(name) or {}).get("stdout") or "") for name in outputs}
@@ -136,16 +152,18 @@ def _judge(
     hid = host.host_id
     sshd = triage.read_sshd(listed["sshd"], etc_absent=_reported_absent(outputs, "sshd", "/etc/ssh/sshd_config"))
     sshd_partial = _gap("sshd", outputs, listed, marker, sshd) is not None  # no defaults on a partial read
-    found = {"accounts": triage.accounts(hid, text["passwd"], text.get("group", "")),
-             "keys": triage.keys(hid, listed["keys"], text["passwd"]), "sudo": triage.sudo(hid, listed["sudo"]),
+    found = {"accounts": triage.accounts(hid, text["passwd"]),
+             "keys": triage.keys(hid, listed["keys"], text["passwd"]),
+             "sudo": privilege.findings(hid, listed["sudo"], text["passwd"], text.get("group", ""), own, text.get("sudo_policy", "")),
              "cron": triage.cron(hid, listed["cron"]), "caps": triage.capabilities(hid, text.get("caps", "")),
              "sockets": triage.listening(hid, listed["sockets"]), "sshd": triage.sshd(hid, listed["sshd"], partial=sshd_partial, config=sshd)}  # fmt: skip
     families = {}
     for family, items in found.items():
         gap = _gap(family, outputs, listed, marker, sshd)
+        kept = items
         if len(items) > triage.MAX_ITEMS:
-            items, gap = triage.most_severe(items), gap or f"{family}: too many items, the most severe kept"
-        families[family] = (items, gap)
+            kept, gap = triage.most_severe(items), gap or f"{family}: too many items, the most severe kept"
+        families[family] = (kept, gap)
     every = [f for items, _ in families.values() for f in items]
     counts = {layer: sum(1 for f in every if f["layer"] == layer) for layer in LAYERS}
     gaps = [gap for _, gap in families.values() if gap]
@@ -192,13 +210,13 @@ def _budget(outputs: dict[str, Any]) -> float:
     return JUDGE_CPU_SECONDS + JUDGE_CPU_PER_MIB * largest / (1 << 20)
 
 
-def _judge_child(conn: Any, host: Host, outputs: dict[str, Any], marker: str, cpu: float) -> None:
+def _judge_child(conn: Any, host: Host, outputs: dict[str, Any], marker: str, cpu: float, own: Any = None) -> None:
     """In the forked child: no output of its own (a buffer copied from the parent is never
     flushed twice), its bounds, the judgement, then the result or the error's type sent back."""
-    sys.stdout = sys.stderr = open(os.devnull, "w")  # noqa: SIM115 - the child exits with os._exit
+    sys.stdout = sys.stderr = open(os.devnull, "w")
     try:
         _limit_child(JUDGE_MEMORY, math.ceil(cpu * 2))
-        result: tuple[str, Any] = ("ok", _judge(host, outputs, marker))
+        result: tuple[str, Any] = ("ok", _judge(host, outputs, marker, own))
     except BaseException as exc:  # noqa: BLE001 - MemoryError and the rest: the parent reports the type
         result = ("error", type(exc).__name__)
     try:
@@ -209,14 +227,14 @@ def _judge_child(conn: Any, host: Host, outputs: dict[str, Any], marker: str, cp
         conn.close()
 
 
-def _start_child(host: Host, outputs: dict[str, Any], marker: str, cpu: float) -> tuple[Any, Any]:
+def _start_child(host: Host, outputs: dict[str, Any], marker: str, cpu: float, own: Any = None) -> tuple[Any, Any]:
     """(the forked child judging this host, the end of the pipe its result arrives on)."""
     context = multiprocessing.get_context("fork")
     receive, send = context.Pipe(duplex=False)
     try:
         with warnings.catch_warnings():  # fork with threads (scan jobs have none): the child only reads strings
             warnings.simplefilter("ignore", DeprecationWarning)
-            child = context.Process(target=_judge_child, args=(send, host, outputs, marker, cpu), daemon=True)
+            child = context.Process(target=_judge_child, args=(send, host, outputs, marker, cpu, own), daemon=True)
             child.start()
     except BaseException:
         receive.close()
@@ -275,26 +293,26 @@ class _NoProcess(Exception):
 
 
 def _judge_guarded(
-    host: Host, outputs: dict[str, Any], marker: str
+    host: Host, outputs: dict[str, Any], marker: str, own: Any = None
 ) -> tuple[dict[str, Any], dict[str, tuple[list, str | None]]]:
     try:
-        return _judge(host, outputs, marker)
+        return _judge(host, outputs, marker, own)
     except Exception as exc:  # noqa: BLE001 - one host's output never stops the run
         return _unjudged(host, f"its files could not be read ({type(exc).__name__})")
 
 
 def _judge_bounded(
-    host: Host, outputs: dict[str, Any], marker: str
+    host: Host, outputs: dict[str, Any], marker: str, own: Any = None
 ) -> tuple[dict[str, Any], dict[str, tuple[list, str | None]]]:
     """_judge in a forked child, within _budget of processor time, JUDGE_MEMORY more memory and
     a wall limit. A host past a bound, or whose judgement fails, is failed (nothing it collected
     retires a finding) and the run goes on; _NoProcess when no process could be started. Where
     fork is missing, _judge runs here, guarded against errors only."""
     if "fork" not in multiprocessing.get_all_start_methods():
-        return _judge_guarded(host, outputs, marker)
+        return _judge_guarded(host, outputs, marker, own)
     cpu = _budget(outputs)
     try:
-        child, receive = _start_child(host, outputs, marker, cpu)
+        child, receive = _start_child(host, outputs, marker, cpu, own)
     except OSError as exc:  # no process or descriptor left on the controller
         raise _NoProcess(type(exc).__name__) from exc
     why, message = None, None
@@ -334,11 +352,21 @@ def _ingest(ctx: ServiceContext, run_id: str, family: str, findings: list, cover
         return {"status": "failed", "counts": {}, "warning": str(exc)}
 
 
+def _own_sudo_files(ctx: ServiceContext) -> dict[str, str]:
+    """Posture's own scan and patch accounts: rules for them that are exactly what onboarding
+    writes are named as posture's own (scanners/privilege.py); anything else is judged as any rule."""
+    from src.posture.config.loader import load_posture_config
+
+    settings = load_posture_config(ctx.home).config.onboarding
+    return {"scan": settings.scan_user, "patch": settings.patch_user}
+
+
 def scan_triage(
     ctx: ServiceContext, selection: Any, hosts: tuple[Host, ...], actor: str
 ) -> tuple[dict[str, Any], str | None, list[dict[str, Any]], dict[str, Any]]:
     """(run summary, warning, result rows, ingest summary) for the triage layer."""
     marker = secrets.token_hex(16)  # file headers carry it: a file cannot fake one
+    own = _own_sudo_files(ctx)
     outcome, warning = _recorded_run(ctx, selection, PLAYBOOK, hosts, actor, {"posture_collect_marker": marker})
     rows = [{**r.to_dict(), "layer": "triage"} for r in outcome.hosts if r.status != "ok"]
     if outcome.status == "scope_violation" or outcome.unexpected_hosts:
@@ -348,7 +376,7 @@ def scan_triage(
     for host in (h for h in hosts if h.name in {r.host for r in outcome.hosts if r.status == "ok"}):
         if no_process is None:
             try:
-                row, families = _judge_bounded(host, outcome.outputs.get(host.name, {}), marker)
+                row, families = _judge_bounded(host, outcome.outputs.get(host.name, {}), marker, own)
             except _NoProcess as exc:
                 no_process = str(exc)
         if no_process is not None:

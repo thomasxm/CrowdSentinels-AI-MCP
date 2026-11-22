@@ -585,6 +585,13 @@ class DataSourcesConfig(_Strict):
     # ones say more about the past than the host: scan it again
     sbom_max_age_days: int = Field(default=30, ge=1, le=365)
     feeds: FeedsConfig = Field(default_factory=FeedsConfig)
+    # dpkg hosts: the package files posture reads file modes from (src/posture/package_modes.py),
+    # fetched over HTTPS and kept only once verified; `package_archives` adds archive roots (an
+    # internal mirror) tried before the host's own and the distribution's
+    package_downloads: bool = True
+    package_archives: tuple[
+        Annotated[str, Field(pattern=r"^https://[A-Za-z0-9.-]{1,253}(:\d{1,5})?(/[A-Za-z0-9._~+/-]{0,400})?$")], ...
+    ] = ()
 
 
 _SCHEDULE = re.compile(r"off|daily|weekly|[A-Za-z0-9*:,./~ -]{1,64}")
@@ -766,8 +773,8 @@ class UpstreamConfig(_Strict):
                 raise ValueError("fleet_url: a host name of dot-separated labels (or an IP), a port up to 65535")
             if self.fleet_url and self.fleet_url.startswith("http://") and not _loopback_url(self.fleet_url):
                 raise ValueError("fleet_url: https, or http only to a loopback address (a lab Fleet)")
-        elif extra := [f for f in fleet_fields if getattr(self, f) is not None]:
-            raise ValueError(f"{', '.join(extra)}: only for preset fleet")
+        elif stray := [f for f in fleet_fields if getattr(self, f) is not None]:
+            raise ValueError(f"{', '.join(stray)}: only for preset fleet")
         if self.python_index is not None and self.preset != "cac":
             raise ValueError("python_index: only for preset cac")
         return self
@@ -778,8 +785,11 @@ class BenchmarkConfig(_Strict):
     preference, by the SCAP Security Guide's short id (`xccdf_org.ssgproject.content_profile_<id>`);
     the first one the host's content offers is evaluated. Windows: HardeningKitty's lists."""
 
+    # CIS Level 2 Server first, in both of the SSG's spellings (Debian and Ubuntu:
+    # cis_level2_server; the Red Hat family, SUSE and Amazon: cis), then Level 1, then the
+    # distribution's own baseline where there is no CIS profile
     profiles: tuple[Annotated[str, Field(pattern=r"^[a-z0-9_]{1,50}$")], ...] = Field(
-        default=("cis_server_l1", "cis_level1_server", "cis", "standard"), min_length=1
+        default=("cis_level2_server", "cis", "cis_level1_server", "cis_server_l1", "standard"), min_length=1
     )
     # Windows (src/posture/windows_config.py): HardeningKitty's Microsoft security baselines (`msft`)
     # or CIS benchmarks (`cis`); `windows_levels` picks the CIS rows (L1, L2, NG next-generation
@@ -1118,7 +1128,7 @@ def _segments_coherent(segments: tuple[Segment, ...]) -> tuple[Segment, ...]:
     nets = [(s.name, ipaddress.ip_network(n)) for s in segments for n in s.networks]
     for i, (first, a) in enumerate(nets):
         for second, b in nets[i + 1 :]:
-            if a.version == b.version and a.overlaps(b):  # type: ignore[arg-type]
+            if a.version == b.version and a.overlaps(b):
                 raise ValueError(f"segments {first!r} and {second!r} overlap ({a}, {b}): a host must have one route")
     suffixes = [(s.name, x) for s in segments for x in s.fqdn_suffixes]
     if len({x for _, x in suffixes}) != len(suffixes):

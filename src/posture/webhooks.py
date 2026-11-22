@@ -58,7 +58,7 @@ GROUPS: dict[str, frozenset[str]] = {
             "approval_signed",
             "approval_cancelled",
         }
-    ),  # fmt: skip
+    ),
     "rollouts": frozenset({"apply_started", "apply_ring_finished", "apply_finished", "rollout_stopped"}),
     "runs": frozenset(
         {
@@ -68,11 +68,11 @@ GROUPS: dict[str, frozenset[str]] = {
             "nuclei_scan_finished",
             "network_discovery_finished",
         }
-    ),  # fmt: skip
+    ),
     "scope": frozenset({"scope_imported"}),
     "holds": frozenset({"hold_ack_granted"}),
     "test": frozenset({"webhook_test"}),
-}
+}  # fmt: skip
 TEST_ACTION = "webhook_test"
 MAX_REPLY_BYTES = 64 << 10
 MAX_PER_DELIVERY = 200  # events one webhook sends per delivery round
@@ -91,7 +91,7 @@ class WebhookError(PostureError):
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
+    def redirect_request(self, *_args: Any, **_kwargs: Any) -> None:
         return None  # a receiver cannot send posture's events (and signature) elsewhere
 
 
@@ -156,7 +156,8 @@ def _findings(home: Any, tenant: str, changed: dict[str, list[str]], floor: str)
     """The changed findings at or above `floor`, identifiers only."""
     from src.posture.findings.store import FindingsStore
 
-    store, listed = FindingsStore(home.findings_db), []
+    store = FindingsStore(home.findings_db)
+    listed: list[dict[str, Any]] = []
     if not store.exists():
         return listed
     for transition in TRANSITIONS:

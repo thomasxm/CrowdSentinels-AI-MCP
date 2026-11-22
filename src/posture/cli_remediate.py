@@ -27,25 +27,7 @@ def register(commands: Any, output_parent: argparse.ArgumentParser) -> None:
     from src.posture.cli import _print_help
 
     remediate.set_defaults(func=_print_help(remediate))
-    plan = sub.add_parser(
-        "plan", parents=[output_parent], help="Plan package fixes for findings (check mode: nothing is installed)"
-    )
-    plan.add_argument("selector", help="all | group:<name> | host:<name> | handoff:<id> (an IR handoff's hosts)")
-    plan.add_argument(
-        "--layer",
-        choices=["os_packages", "os_patches", "config", "onboard"],
-        default="os_packages",
-        help="os_packages (package updates, default), config (fix failed OpenSCAP rules with the host's bash fixes) "
-        "or onboard (prepare targets: scan and patch accounts, keys, sudo rules; as posture_onboard_user)",
-    )
-    plan.add_argument("--kev", action="store_true", help="only findings in CISA KEV")
-    plan.add_argument("--decision", action="append", default=[], metavar="SSVC", help="act | attend | track* | track")
-    plan.add_argument("--due-within", type=int, metavar="DAYS", help="only findings due within DAYS")
-    plan.add_argument("--severity", action="append", default=[], choices=SEVERITIES, help="(repeatable)")
-    plan.add_argument("--finding", action="append", default=[], metavar="FINGERPRINT", help="(repeatable; >= 12 chars)")
-    plan.add_argument("--ack-hold", action="append", default=[], metavar="INVESTIGATION_ID", help="as for check-access")
-    plan.add_argument("--hold-grant", metavar="GRANT_ID", help="as for check-access")
-    plan.set_defaults(func=_cmd_plan)
+    _register_plan(sub, output_parent)
     listing = sub.add_parser("list", parents=[output_parent], help="Stored plans and their approval state")
     listing.set_defaults(func=_cmd_list)
     show = sub.add_parser("show", parents=[output_parent], help="One plan in full, with its SHA-256")
@@ -98,6 +80,28 @@ def register(commands: Any, output_parent: argparse.ArgumentParser) -> None:
     rollback.set_defaults(func=_cmd_rollback)
 
 
+def _register_plan(sub: Any, output_parent: argparse.ArgumentParser) -> None:
+    plan = sub.add_parser(
+        "plan", parents=[output_parent], help="Plan package fixes for findings (check mode: nothing is installed)"
+    )
+    plan.add_argument("selector", help="all | group:<name> | host:<name> | handoff:<id> (an IR handoff's hosts)")
+    plan.add_argument(
+        "--layer",
+        choices=["os_packages", "os_patches", "config", "onboard"],
+        default="os_packages",
+        help="os_packages (package updates, default), config (fix failed OpenSCAP rules with the host's bash fixes) "
+        "or onboard (prepare targets: scan and patch accounts, keys, sudo rules; as posture_onboard_user)",
+    )
+    plan.add_argument("--kev", action="store_true", help="only findings in CISA KEV")
+    plan.add_argument("--decision", action="append", default=[], metavar="SSVC", help="act | attend | track* | track")
+    plan.add_argument("--due-within", type=int, metavar="DAYS", help="only findings due within DAYS")
+    plan.add_argument("--severity", action="append", default=[], choices=SEVERITIES, help="(repeatable)")
+    plan.add_argument("--finding", action="append", default=[], metavar="FINGERPRINT", help="(repeatable; >= 12 chars)")
+    plan.add_argument("--ack-hold", action="append", default=[], metavar="INVESTIGATION_ID", help="as for check-access")
+    plan.add_argument("--hold-grant", metavar="GRANT_ID", help="as for check-access")
+    plan.set_defaults(func=_cmd_plan)
+
+
 def _criteria(args: argparse.Namespace) -> Any:
     from src.posture.errors import PostureError
     from src.posture.remediation.planner import Criteria
@@ -137,7 +141,7 @@ def _has_ready_host(data: dict[str, Any]) -> bool:
 def _cmd_list(args: argparse.Namespace) -> int:
     from src.posture.cli import _run
 
-    return _run(args, "remediate_list", lambda _svc, ctx: _commands().list_plans(ctx), lambda data: True)
+    return _run(args, "remediate_list", lambda _svc, ctx: _commands().list_plans(ctx), lambda _data: True)
 
 
 def numbered(script: str) -> str:
@@ -183,7 +187,7 @@ def _cmd_show(args: argparse.Namespace) -> int:
         return _cmd_show_script(args)
     from src.posture.cli import _run
 
-    return _run(args, "remediate_show", lambda _svc, ctx: _commands().show(ctx, args.plan_id), lambda data: True)
+    return _run(args, "remediate_show", lambda _svc, ctx: _commands().show(ctx, args.plan_id), lambda _data: True)
 
 
 def _confirm_at_terminal(plan_id: str, sha256: str) -> None:

@@ -121,7 +121,7 @@ def _write(fmt: str, documents: Iterable[dict[str, Any]], meta: dict[str, Any], 
             sink.write(_line(ocsf_event(document, meta["tenant"], meta["version"])))
         elif fmt == "csv":
             sink.write(_csv_line(_csv_row(document)))
-        else:
+        elif report is not None:  # html
             report.add(document)
     if report is not None:
         sink.write(report.html().encode("utf-8"))
@@ -191,7 +191,7 @@ def _place(temp: Path, path: Path, force: bool) -> None:
     temp.unlink()
 
 
-def export(ctx: Any, actor: str, fmt: str, filters: Filters, wanted: Any, *, target: Path | None = None,
+def export(ctx: Any, actor: str, fmt: str, filters: Filters, wanted: Any, *, target: Path | None = None,  # noqa: PLR0913 - the CLI's --file, --force and stdout
            stream: BinaryIO | None = None, force: bool = False) -> dict[str, Any]:  # fmt: skip
     """Write the export to `stream` (standard output) or to a file: `target`, else
     `<home>/exports/findings-<time>.<ext>` (0600). Findings are read, enriched and written a

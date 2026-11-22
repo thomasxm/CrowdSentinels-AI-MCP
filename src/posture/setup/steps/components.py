@@ -28,7 +28,7 @@ class ToolStoreStep(Step):
     def _lock(self, ctx: SetupContext) -> Lockfile:
         return ctx.active_lock
 
-    def skip_reason(self, ctx: SetupContext) -> str | None:
+    def skip_reason(self, _ctx: SetupContext) -> str | None:
         if platform.system() != "Linux":
             return "pinned tools are Linux binaries (other controllers are for development only)"
         try:
@@ -118,7 +118,7 @@ class SecretsStep(Step):
                 changes.append(Change("chmod", str(path), f"{oct(mode)} -> {oct(want)} (readable by others)"))
         return tuple(changes)
 
-    def apply(self, ctx: SetupContext, changes: tuple[Change, ...]) -> None:
+    def apply(self, _ctx: SetupContext, changes: tuple[Change, ...]) -> None:
         for change in changes:
             path = Path(change.target)
             chmod_nofollow(path, PRIVATE_DIR if path.is_dir() else PRIVATE_FILE)
