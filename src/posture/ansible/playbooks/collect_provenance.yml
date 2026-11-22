@@ -6,9 +6,9 @@
 # The request list arrives on stdin (posture_collect_lookup: this host's file in the run's
 # inputs), one per line: `P <path>` (that path) or `L <folder>` (the libraries in a folder the
 # loader searches). Each is answered by its line number, so a path never has to be parsed back:
-#   C<TAB>n<TAB>owner<TAB>mode<TAB>uid<TAB>gid<TAB>kind<TAB>real path   (owner: O a package's,
+#   C<TAB>n<TAB>owner<TAB>mode<TAB>uid<TAB>gid<TAB>kind<TAB>device:inode<TAB>real path (last; owner: O a package's,
 #       U no package's, L moved aside by a local dpkg diversion: what is here is not the package's;
-#       kind: x executable, s script (#!), e ELF, d folder, - other)
+#       kind: x executable, s script (#!), e ELF, d folder, c a device, - other)
 #   M<TAB>n   (not there)          X<TAB>n   (there, but it cannot be read)
 #   D<TAB>n<TAB>owner<TAB>shadows<TAB>mode<TAB>uid<TAB>gid<TAB>library   (shadows: 1 when a
 #       library of that name is in a folder the loader trusts, so this one is loaded instead)
@@ -36,15 +36,16 @@
           pm=$1
           merged=0; [ -L /bin ] && merged=1
           tab=$(printf '\t')
-          answer() {  # <n> <path>: the lookup line awk adds the owner to
+          answer() {  # <n> <path>: the lookup line awk adds the owner to (the real path last: it may hold tabs)
             p=$2
             if [ ! -e "$p" ]; then printf '=M\t%s\n' "$1"; return; fi
-            st=$(stat -L -c '%a %u %g %F' -- "$p" 2>/dev/null) || { printf '=X\t%s\n' "$1"; return; }
+            st=$(stat -L -c '%a %u %g %d:%i %F' -- "$p" 2>/dev/null) || { printf '=X\t%s\n' "$1"; return; }
             real=$(readlink -f -- "$p" 2>/dev/null) || real=$p
             set -- "$1" $st
             kind=-
-            case "$5 $6" in
+            case "$6 $7" in
               directory*) kind=d ;;
+              character*|block*) kind=c ;;
               regular*)
                 if [ $((0$2 & 0111)) -ne 0 ]; then kind=x
                 else
@@ -53,25 +54,28 @@
                   esac
                 fi ;;
             esac
-            printf 'C\t%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" "$kind" "$real"
+            printf 'C\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" "$kind" "$5" "$real"
           }
           libraries() {  # <n> <folder>: its libraries, and whether one shadows a trusted folder's
             n=$1; d=$2
             [ -d "$d" ] || { printf '=M\t%s\n' "$n"; return; }
+            # the cut counts every name found, listed or not (a link that leads nowhere uses a place too)
             find "$d" -mindepth 1 -maxdepth 1 \( -type f -o -type l \) \( -name '*.so' -o -name '*.so.*' \) -print 2>/dev/null \
-              | head -n 2001 | while IFS= read -r f; do
+              | awk -v n="$n" 'NR <= 2000; END { if (NR > 2000) print "=T\t" n }' | while IFS= read -r f; do
+                  case "$f" in "=T$tab"*) printf '%s\n' "$f"; continue ;; esac
                   name=${f##*/}; shadows=0; mine=$(readlink -f -- "$f")
                   for t in /lib /usr/lib /lib64 /usr/lib64 /lib/*-linux-gnu* /usr/lib/*-linux-gnu*; do
                     if [ -e "$t/$name" ] && [ "$(readlink -f -- "$t/$name")" != "$mine" ]; then shadows=1; fi
                   done
-                  st=$(stat -L -c '%a %u %g' -- "$f" 2>/dev/null) || continue
+                  st=$(stat -L -c '%a %u %g' -- "$f" 2>/dev/null) || st='- - -'
                   printf 'F\t%s\t%s\t%s\t%s\n' "$n" "$shadows" "$st" "$mine"
-                done | awk -v n="$n" 'NR <= 2000; END { if (NR > 2000) print "=T\t" n }'
+                done
             printf '=K\t%s\n' "$n"
           }
           {
             n=0
             while IFS= read -r line; do
+              [ -n "$line" ] || continue  # the end of the list: not a request
               n=$((n + 1))
               case "$line" in
                 "P "/*) answer "$n" "${line#P }" ;;
@@ -82,6 +86,7 @@
             printf '=Q\t%s\n' "$n"
           } | awk -F"$tab" -v pm="$pm" -v merged="$merged" '
             function usr(p) { return (merged && p ~ /^\/(bin|sbin|lib|lib32|lib64)\//) ? "/usr" p : p }
+            function rest(line, skip,   i) { for (i = 0; i < skip; i++) line = substr(line, index(line, "\t") + 1); return line }
             BEGIN {
               if (pm == "dpkg") {
                 cmd = "cat /var/lib/dpkg/info/*.list 2>/dev/null"
@@ -104,14 +109,17 @@
               }
             }
             /^=/ { print substr($0, 2); next }
-            $1 == "C" { o = ($7 in own) ? own[$7] : "U"; printf "C\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", $2, o, $3, $4, $5, $6, $7; next }
+            $1 == "C" {
+              real = rest($0, 7); o = (real in own) ? own[real] : "U"
+              printf "C\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", $2, o, $3, $4, $5, $6, $7, real; next
+            }
             $1 == "F" {
-              split($4, s, " "); o = ($5 in own) ? own[$5] : "U"
-              printf "D\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", $2, o, $3, s[1], s[2], s[3], $5
+              real = rest($0, 4); split($4, s, " "); o = (real in own) ? own[real] : "U"
+              printf "D\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", $2, o, $3, s[1], s[2], s[3], real
             }'
       ansible.builtin.command:
         argv: "{{ ['/bin/sh', '-c', script, 'posture-lookup', ('dpkg' if posture_dpkg.stat.exists else 'rpm')] }}"
-        stdin: "{{ lookup('ansible.builtin.file', posture_run_dir ~ '/inputs/' ~ posture_collect_lookup[inventory_hostname]) }}"
+        stdin: "{{ lookup('ansible.builtin.file', posture_run_dir ~ '/inputs/' ~ posture_collect_lookup[inventory_hostname], rstrip=False) }}"
       environment:
         LC_ALL: C
         PATH: /usr/bin:/bin:/usr/sbin:/sbin

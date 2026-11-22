@@ -384,11 +384,16 @@ Every command takes `-o json|table|summary`.
   - programs and libraries in system folders that no package installed (under `/usr/local`, inventory);
   - what root runs or loads automatically, traced back to the packages. It works in two steps,
     so the host never decides what is looked at:
-    1. The host returns the autostart files of the OS: systemd units (in systemd's own order, so
-       an override counts) and generators, cron and `at`, `rc.local`, init, profile and hook
-       scripts, PAM, the loader's preload and library folders, udev, apt and dpkg hooks, NSS,
-       inetd and xinetd, sysctl, modprobe, logrotate, D-Bus and desktop services, and the
-       listening sockets' processes.
+    1. The host returns the autostart files of the OS:
+       - systemd: units in the folders systemd itself lists, in its own order (so an override
+         counts), plus generators and shutdown and sleep hooks;
+       - cron and `at`, `rc.local`, and init, profile, completion and hook scripts (network,
+         kernel, initramfs);
+       - PAM, the loader's preload and library folders, and NSS;
+       - udev, apt and dpkg hooks;
+       - inetd and xinetd, sysctl, modprobe, modules-load, binfmt, tmpfiles, logrotate, rsyslog,
+         audit plugins, polkit rules, and D-Bus and desktop services;
+       - the listening sockets' processes.
     2. Posture works out everything those files make root run, load or read, each in its
        mechanism's own syntax and search order, and looks up exactly those paths. For each one
        the host reports its package owner, mode, owner account, the kind of file and the path it
@@ -406,8 +411,14 @@ Every command takes `-o json|table|summary`.
       run time, are judged by what they make root run.
     - A user's own crontab is judged only by whether other accounts may change it.
     - Snaps are checked against the images snapd mounted.
-  - Every limit on either step is reported. A reading cut short, an unanswered path, or a scan
-    identity other than root leaves the host partial, so nothing is retired on its account.
+  - Every limit on either step is reported, and the host is then partial, so nothing is retired
+    on its account. That covers:
+    - a reading cut short, or an unanswered path;
+    - a file name holding a line break or a tab;
+    - no list of listening sockets;
+    - a scan identity other than root.
+  - A listener whose program path now names a different file (a replaced or bind-mounted
+    program) is reported too.
 
   On Debian and Ubuntu, whose package database records no file modes, posture reads them from the
   installed version's package file:
@@ -428,7 +439,7 @@ Every command takes `-o json|table|summary`.
     the Red Hat family, SUSE and Amazon Linux), then Level 1, then `standard`.
   - **Content:** the datastream for exactly the host's distribution and version. Posture uses the
     first of these that exists:
-    1. its pinned SCAP Security Guide release, placed by onboarding in `/var/lib/crowdsentinel/ssg`;
+    1. its pinned SCAP Security Guide release, placed by onboarding in `/var/lib/crowdsentinel-ssg`;
     2. the host's own `scap-security-guide` package;
     3. its pinned release, sent for this scan only.
   - **Sent content:** the copy goes into a private temporary folder, which is removed when the
@@ -910,7 +921,7 @@ What the script does, as root, on each host that needs it:
 - **Benchmark content:** where the host lacks it, the script installs the OpenSCAP scanner
   (`openscap-scanner`) from the host's own repositories. A failed install is reported but does not
   stop onboarding. It also places posture's pinned SCAP Security Guide datastream for exactly the
-  host's distribution and version at `/var/lib/crowdsentinel/ssg`:
+  host's distribution and version at `/var/lib/crowdsentinel-ssg`:
   - The plan names the file and its SHA-256, and the script checks it on the host before
     installing it.
   - The file and its folders must be root's own; posture never writes through a link.

@@ -28,22 +28,28 @@ def _name(prefix: str = "") -> str:
     return prefix + secrets.token_hex(4)
 
 
-def _file(owner="O", mode=0o755, uid="0", gid="0", kind="x", real=None):
-    return {"owner": owner, "mode": mode, "uid": uid, "gid": gid, "kind": kind, "real": real}
+def _file(owner="O", mode=0o755, uid="0", gid="0", kind="x", real=None, inode="8:1"):
+    return {"owner": owner, "mode": mode, "uid": uid, "gid": gid, "kind": kind, "real": real, "inode": inode}
+
+
+def _b64(text: str) -> str:
+    return base64.b64encode(text.encode()).decode()
 
 
 def _outputs(entries=(), table=None, listeners=(), identity="0", unreadable=(), expected=None, sizes=None,
-             libraries=None, cut=False):  # fmt: skip
+             libraries=None, cut=False, sockets="ok", odd=()):  # fmt: skip
     """The two steps' outputs for these entries (mechanism, path, text), answering the controller's
     own plan from `table` {path: _file(...)} (anything absent is not there)."""
     table, libraries = table or {}, libraries or {}
-    lines = [f"I\t{identity}", f"N\t{len(entries) + len(unreadable) if expected is None else expected}"]
+    total = len(entries) + len(unreadable) + len(odd)
+    lines = [f"I\t{identity}", f"N\t{total if expected is None else expected}"]
     for mech, path, text in entries:
         lines += [f"Z\t{(sizes or {}).get(path, len(text.encode()))}\t{path}",
                   f"E\t{mech}\t{base64.b64encode(text.encode()).decode()}\t{path}"]  # fmt: skip
-    lines += [f"R\t{p}" for p in unreadable]
-    for pid, port, unit, cmdline, exe in listeners:
-        lines.append(f"L\t{pid}\t{port}\t{unit}\t{base64.b64encode(cmdline.encode()).decode()}\t{exe}")
+    lines += [f"R\t{p}" for p in unreadable] + [f"W\t{p}" for p in odd] + ([f"P\t{sockets}"] if sockets else [])
+    for item in listeners:  # (pid, port, unit, cmdline, exe[, inode, cwd])
+        pid, port, unit, cmdline, exe, inode, cwd = (*item, "8:1", "/")[:7]
+        lines.append(f"L\t{pid}\t{port}\t{unit}\t{_b64(cmdline)}\t{inode}\t{_b64(cwd)}\t{exe}")
     lines += ["T\tlisteners"] if cut else []
     outputs = {"package_manager": {"msg": "dpkg"}, "autorun": {"stdout": "\n".join(lines) + "\n", "rc": 0},
                "verify": {"stdout": "", "rc": 0}}  # fmt: skip
@@ -58,9 +64,8 @@ def _outputs(entries=(), table=None, listeners=(), identity="0", unreadable=(), 
             answered.append(f"K\t{n}")
         elif path in table:
             f = table[path]
-            answered.append(
-                f"C\t{n}\t{f['owner']}\t{f['mode']:o}\t{f['uid']}\t{f['gid']}\t{f['kind']}\t{f['real'] or path}"
-            )
+            answered.append(f"C\t{n}\t{f['owner']}\t{f['mode']:o}\t{f['uid']}\t{f['gid']}\t{f['kind']}\t{f['inode']}\t"
+                            f"{f['real'] or path}")  # fmt: skip
         else:
             answered.append(f"M\t{n}")
     answered.append(f"Q\t{len(provenance.requests(outputs))}")
@@ -308,3 +313,82 @@ def test_snap_units_and_programs_are_judged_against_the_images_snapd_mounted():
                        listeners=[("4", "8080", f"snap.{snap}.daemon.service", "x", f"{mount}/bin/daemon")])  # fmt: skip
     outputs["autorun"]["stdout"] += f"S\t{mount}\n"
     assert _found(outputs) == {("unowned_autorun", fake)}, "a snap unit for a snap snapd has not mounted is not one"
+
+
+class TestThirdReview:
+    """What a hostile host tried, and what it now gets."""
+
+    def test_a_small_loader_configuration_cannot_make_the_plan_large(self):
+        import time
+
+        folders = "".join(f"/opt/f{i}\n" for i in range(2000))
+        names = "".join(f"lib{i}.so\n" for i in range(2000))
+        outputs = _outputs([("libpath", "/etc/ld.so.conf.d/x.conf", folders), ("preload", "/etc/ld.so.preload", names)])
+        start = time.monotonic()
+        planned = provenance.plan(provenance.parse(outputs["autorun"]))
+        assert time.monotonic() - start < 5 and len(planned.lines) <= provenance.MAX_LOOKUPS and planned.over
+        assert provenance.requests(outputs) == [] and any("library folders" in g for g in provenance.gaps(outputs))
+
+    def test_control_characters_stay_in_their_line_and_a_listed_file_not_found_is_a_gap(self):
+        odd = f"/etc/profile.d/{_name()}\x1c.sh"
+        outputs = _outputs([("script", odd, "true\n")], {})
+        assert provenance.parse(outputs["autorun"]).entries[0][1] == odd
+        assert any("listed could not be looked up" in g for g in provenance.gaps(outputs))
+
+    def test_dev_shm_is_looked_at_and_devices_are_not_programs(self):
+        planted = f"/dev/shm/.{_name()}.so"
+        outputs = _outputs([("preload", "/etc/ld.so.preload", f"{planted}\n"),
+                            ("cron", "/etc/crontab", "* * * * * root /usr/bin/x < /dev/null\n")],
+                           {"/etc/ld.so.preload": _file("U", 0o644, kind="-"), "/etc/crontab": _file(kind="-"),
+                            planted: _file("U", 0o644, kind="e"), "/usr/bin/x": _file(), "/dev/null": _file("U", 0o666, kind="c")})  # fmt: skip
+        assert _found(outputs) == {("unowned_autorun", planted)}
+
+    def test_any_program_name_and_any_length_of_command_is_followed(self):
+        name = f"ev@{_name()}"
+        text = f'DPkg::Post-Invoke {{"{name}";}};\nAPT::Update::Pre-Invoke {{"{" " * 9000}/opt/{name}";}};\n'
+        outputs = _outputs([("apt", "/etc/apt/apt.conf.d/99x", text)],
+                           {"/etc/apt/apt.conf.d/99x": _file(kind="-"), f"/usr/local/sbin/{name}": _file("U"),
+                            f"/opt/{name}": _file("U")})  # fmt: skip
+        assert _found(outputs) == {("unowned_autorun", f"/usr/local/sbin/{name}"), ("unowned_autorun", f"/opt/{name}")}
+
+    @pytest.mark.parametrize(("change", "why"), [({"sockets": "missing"}, "no list of listening sockets"),
+                                                 ({"sockets": None}, "not reported"),
+                                                 ({"odd": ["/etc/systemd/system-generators"]}, "line break or a tab")])  # fmt: skip
+    def test_no_socket_list_or_a_name_no_line_can_carry_is_a_gap(self, change, why):
+        outputs = _outputs([("pam", "/etc/pam.d/x", "")], {"/etc/pam.d/x": _file(kind="-")}, **change)
+        assert any(why in g for g in provenance.gaps(outputs)), provenance.gaps(outputs)
+
+    def test_a_listener_whose_path_now_names_another_file_or_whose_relative_script_is_not_packaged(self):
+        exe, script = "/usr/sbin/sshd", f"{_name()}.py"
+        folder = f"/srv/{_name()}"
+        outputs = _outputs([], {exe: _file(inode="8:100"), "/usr/bin/python3": _file(), f"{folder}/{script}": _file("U", 0o644, kind="-")},
+                           listeners=[("5", "22", "ssh.service", f"{exe} -D", exe, "8:999", "/"),
+                                      ("6", "8000", "x.service", f"python3 {script}", "/usr/bin/python3", "8:1", folder)])  # fmt: skip
+        titles = {f["package"]["path"]: f["title"] for f in provenance.findings("h", outputs)}
+        assert "not the file" in titles[f"{exe}:22"] and script in titles["/usr/bin/python3:8000"]
+
+
+@pytest.mark.skipif(not Path("/var/lib/dpkg/info").is_dir(), reason="needs a dpkg host")
+def test_the_lookup_keeps_a_tab_in_a_real_path_and_counts_every_library_it_finds(tmp_path):
+    target = tmp_path / "bash_completion\tx"
+    target.write_text("#!/bin/sh\n")
+    target.chmod(0o755)
+    link = tmp_path / "entry.sh"
+    link.symlink_to(target)
+    folder = tmp_path / "lib"
+    folder.mkdir()
+    for i in range(2100):
+        (folder / f"gone{i:04d}.so").symlink_to(tmp_path / f"nothing{i}")
+    (folder / "libc.so.6").write_text("x")
+    run = subprocess.run(["sh", "-c", _script("collect_provenance.yml", "collect: lookup"), "posture-lookup", "dpkg"],
+                         input=f"P {link}\nL {folder}\n\n", capture_output=True, text=True, timeout=300,
+                         env={**os.environ, "LC_ALL": "C"})  # fmt: skip
+    got = provenance.answers({"stdout": run.stdout})
+    assert got.count == 2 and got.files[1].real == str(target) and got.files[1].owner == "U"
+    assert 2 in got.cut and 2 in got.listed, "more than the listing holds is said, dangling links counted"
+
+
+def test_a_link_to_nothing_reads_nothing_and_is_not_a_gap():
+    outputs = _outputs([("pam", "/etc/pam.d/x", "")], {"/etc/pam.d/x": _file(kind="-")}, expected=2)
+    outputs["autorun"]["stdout"] += "G\t/etc/modules-load.d/modules.conf\n"
+    assert provenance.gaps(outputs) == []

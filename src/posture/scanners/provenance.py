@@ -19,8 +19,8 @@ comes from:
 - `persistence.hijackable_autorun` (high): any of those files, or a file or library folder root
   reads through them, that an account other than root may change;
 - `persistence.unowned_listener` (high): a listening socket served by a program no package
-  installed (or no longer on disk), by an interpreter running such a script, or started by a
-  unit no package installed.
+  installed (or no longer on disk, or not the file its path now names), by an interpreter
+  running such a script, or started by a unit no package installed.
 
 Configuration that package tools generate or people keep (PAM, the loader's and udev's, apt's,
 sysctl's, modprobe's, logrotate's, root's shell files) and anything systemd generates at run
@@ -43,6 +43,7 @@ from src.posture.scanners.triage import INTERPRETERS
 
 MAX_FINDINGS = 2000
 MAX_LOOKUPS = 20_000
+MAX_LOADER_FOLDERS = 64  # folders ld.so.conf names: each bare library name is looked for in every one
 MAX_ENTRY_BYTES = 1 << 20  # what the host sends of each file
 SELF_JUDGED = ("systemd", "script", "cron", "config")  # mechanisms whose files are themselves checked against packages
 _CONFIG_SELF = re.compile(r"^/etc/(?:xinetd\.d|xdg/autostart)/|^/usr/share/dbus-1/system-services/")
@@ -50,6 +51,19 @@ _SYSTEM_CRON = re.compile(r"^/etc/(?:crontab|anacrontab|cron\.d/.+)$")
 _SPOOL = re.compile(r"^/var/spool/cron/(?:crontabs/|tabs/)?([^/]+)$")
 _SNAP_MOUNT = re.compile(r"/snap/[a-z0-9][a-z0-9-]{0,39}(?:_[a-z0-9]{1,40})?/[A-Za-z0-9.]{1,20}")
 _SNAP_UNIT = re.compile(r"^/etc/systemd/system/snap[.-]([a-z0-9][a-z0-9-]{0,39})(?:_[a-z0-9]+)?[.-][^/]*$")
+_INODE = re.compile(r"[0-9]{1,20}:[0-9]{1,20}")
+
+
+def _lines(output: dict[str, Any] | None) -> list[str]:
+    """The host's lines, split at line feeds only: any other control character stays in its line."""
+    return str((output or {}).get("stdout") or "").split("\n")
+
+
+def _b64(text: str, limit: int) -> str | None:
+    try:
+        return base64.b64decode(text, validate=True)[:limit].decode("utf-8", "replace")
+    except (binascii.Error, ValueError):
+        return None
 
 
 @dataclass(frozen=True)
@@ -58,26 +72,41 @@ class Answer:
     mode: int
     uid: str
     gid: str
-    kind: str  # x executable, s script, e ELF, d folder, - other
+    kind: str  # x executable, s script, e ELF, d folder, c device, - other
     real: str
+    inode: str = "-"  # device:inode
+
+
+@dataclass(frozen=True)
+class Listener:
+    pid: str
+    port: str
+    unit: str
+    cmdline: str
+    inode: str  # device:inode of the program the process runs
+    cwd: str
+    exe: str
 
 
 @dataclass
 class Collected:
     entries: list[tuple[str, str, str]] = field(default_factory=list)  # (mechanism, path, text)
     sizes: dict[str, int] = field(default_factory=dict)
-    listeners: list[tuple[str, str, str, str, str]] = field(default_factory=list)  # (pid, port, unit, cmdline, exe)
+    listeners: list[Listener] = field(default_factory=list)
     identity: str | None = None
     expected: int | None = None
     broken: int = 0
     unreadable: list[str] = field(default_factory=list)
+    odd_names: list[str] = field(default_factory=list)  # folders holding a name with a line break or a tab
+    dangling: list[str] = field(default_factory=list)  # links to nothing (nothing there to read)
     cut_listeners: bool = False
+    sockets: str | None = None  # ok, or why there is no socket list
     snaps: list[str] = field(default_factory=list)  # mount points of the snap images snapd mounted
 
 
 def parse(output: dict[str, Any] | None) -> Collected:
     found = Collected()
-    for line in str((output or {}).get("stdout") or "").splitlines():
+    for line in _lines(output):
         kind, _, rest = line.partition("\t")
         if kind == "I":
             found.identity = rest.strip()[:12]
@@ -88,25 +117,25 @@ def parse(output: dict[str, Any] | None) -> Collected:
             found.sizes[path[:MAX_PATH]] = int(size) if size.isdigit() else -1
         elif kind == "E":
             parts = rest.split("\t", 2)
-            if len(parts) != 3 or not parts[2].startswith("/"):
-                found.broken += 1
-                continue
-            try:
-                text = base64.b64decode(parts[1], validate=True)[:MAX_ENTRY_BYTES].decode("utf-8", "replace")
-            except (binascii.Error, ValueError):
+            text = _b64(parts[1], MAX_ENTRY_BYTES) if len(parts) == 3 and parts[2].startswith("/") else None
+            if text is None:
                 found.broken += 1
                 continue
             found.entries.append((parts[0][:16], parts[2][:MAX_PATH], text))
         elif kind == "R":
             found.unreadable.append(rest[:MAX_PATH])
+        elif kind == "W":
+            found.odd_names.append(rest[:MAX_PATH])
+        elif kind == "G":
+            found.dangling.append(rest[:MAX_PATH])
+        elif kind == "P":
+            found.sockets = rest.strip()[:16]
         elif kind == "L":
-            parts = rest.split("\t", 4)
-            if len(parts) == 5 and parts[0].isdigit():
-                try:
-                    cmdline = base64.b64decode(parts[3], validate=True)[:4096].decode("utf-8", "replace")
-                except (binascii.Error, ValueError):
-                    cmdline = ""
-                found.listeners.append((parts[0], parts[1][:8], parts[2][:256], cmdline, parts[4][:MAX_PATH]))
+            parts = rest.split("\t", 6)
+            if len(parts) == 7 and parts[0].isdigit():
+                found.listeners.append(Listener(parts[0], parts[1][:8], parts[2][:256], _b64(parts[3], 4096) or "",
+                                                parts[4] if _INODE.fullmatch(parts[4]) else "-",
+                                                _b64(parts[5], MAX_PATH) or "", parts[6][:MAX_PATH]))  # fmt: skip
         elif kind == "T" and rest == "listeners":
             found.cut_listeners = True
         elif kind == "S" and _SNAP_MOUNT.fullmatch(rest):
@@ -114,38 +143,58 @@ def parse(output: dict[str, Any] | None) -> Collected:
     return found
 
 
-def _interpreted(cmdline: str) -> list[str]:
-    """The script an interpreter serving a socket runs (`python3 /srv/app.py`)."""
-    words = cmdline.split()
+def _interpreted(listener: Listener) -> list[str]:
+    """The script an interpreter serving a socket runs (`python3 /srv/app.py`, or `./app.py` in its folder)."""
+    words = listener.cmdline.split()
     if not words or not INTERPRETERS.fullmatch(words[0].rsplit("/", 1)[-1]):
         return []
-    return [w for w in words[1:] if w.startswith("/")][:1]
+    script = next((w for w in words[1:] if not w.startswith("-")), "")
+    if script.startswith("/"):
+        return [script]
+    return [f"{listener.cwd.rstrip('/')}/{script}"] if script and listener.cwd.startswith("/") else []
 
 
-def plan(collected: Collected) -> tuple[list[str], dict[str, int], list[tuple[str, str, str, refs.Ref]]]:
-    """(the host's request lines, {request: index}, [(mechanism, entry path, run-as, reference)]):
-    the same for the same collection, so the answers are read back by line number."""
+@dataclass
+class Plan:
+    lines: list[str]  # the host's requests, in order: answered by line number
+    index: dict[str, int]
+    wanted: list[tuple[str, str, refs.Ref]]  # (mechanism, entry path, reference)
+    over: str | None = None  # why the plan stopped short (then nothing is sent: the host is partial)
+
+
+def plan(collected: Collected) -> Plan:
+    """The same for the same collection, and bounded before it is built: a host cannot make it large."""
     loader = refs.folders(collected.entries)
-    lines: dict[str, int] = {}
+    found = Plan([], {}, [])
+    if len(loader) > MAX_LOADER_FOLDERS:
+        found.over, loader = (
+            "the loader is told about more library folders than posture follows",
+            loader[:MAX_LOADER_FOLDERS],
+        )
 
-    def ask(line: str) -> None:
-        if "\n" not in line and line not in lines:
-            lines[line] = len(lines) + 1
+    def ask(line: str) -> bool:
+        if line not in found.index:
+            if len(found.lines) >= MAX_LOOKUPS:
+                found.over = found.over or "more paths to look up than posture reads"
+                return False
+            found.index[line] = len(found.lines) + 1
+            found.lines.append(line)
+        return True
 
-    wanted = []
     for mechanism, path, text in collected.entries:
-        ask(f"P {path}")
+        if not ask(f"P {path}"):
+            return found
         for ref in refs.references(mechanism, path, text, loader):
-            wanted.append((mechanism, path, ref))
-            for candidate in ref.candidates:
-                ask(f"P {candidate}")
-            if ref.how == refs.FOLDER and not refs.trusted(ref.candidates[0]):
-                ask(f"L {ref.candidates[0]}")
-    for _pid, _port, _unit, cmdline, exe in collected.listeners:
-        for path in [exe, *_interpreted(cmdline)]:
-            if path.startswith("/") and not path.endswith(" (deleted)"):
-                ask(f"P {path}")
-    return list(lines), lines, wanted
+            found.wanted.append((mechanism, path, ref))
+            if not all(ask(f"P {c}") for c in ref.candidates):
+                return found
+            if ref.how == refs.FOLDER and not refs.trusted(ref.candidates[0]) and not ask(f"L {ref.candidates[0]}"):
+                return found
+    for listener in collected.listeners:
+        for path in [listener.exe, *_interpreted(listener)]:
+            if path.startswith("/") and not path.endswith(" (deleted)") and not ask(f"P {path}"):
+                return found
+    return found
 
 
 @dataclass
@@ -161,17 +210,18 @@ class Answers:
 
 def answers(output: dict[str, Any] | None) -> Answers:
     found = Answers()
-    for line in str((output or {}).get("stdout") or "").splitlines():
+    for line in _lines(output):
         parts = line.split("\t")
         kind, number = parts[0], parts[1] if len(parts) > 1 else ""
         if not number.isdigit():
             continue
         n = int(number)
-        if kind == "C" and len(parts) >= 8 and re.fullmatch(r"[0-7]{1,5}", parts[3]):
+        if kind == "C" and len(parts) >= 9 and re.fullmatch(r"[0-7]{1,5}", parts[3]):
             found.files[n] = Answer(parts[2][:1], int(parts[3], 8), parts[4][:12], parts[5][:12], parts[6][:1],
-                                    "\t".join(parts[7:])[:MAX_PATH])  # fmt: skip
-        elif kind == "D" and len(parts) >= 8 and re.fullmatch(r"[0-7]{1,5}", parts[4]):
-            library = Answer(parts[2][:1], int(parts[4], 8), parts[5][:12], parts[6][:12], "e", "\t".join(parts[7:]))
+                                    "\t".join(parts[8:])[:MAX_PATH], parts[7] if _INODE.fullmatch(parts[7]) else "-")  # fmt: skip
+        elif kind == "D" and len(parts) >= 8:
+            mode = int(parts[4], 8) if re.fullmatch(r"[0-7]{1,5}", parts[4]) else 0
+            library = Answer(parts[2][:1], mode, parts[5][:12], parts[6][:12], "e", "\t".join(parts[7:])[:MAX_PATH])
             found.libraries.setdefault(n, []).append((library.real, parts[3] == "1", library))
         elif kind == "M":
             found.missing.add(n)
@@ -238,7 +288,7 @@ def _not_packaged(info: Answer, changed: set[str]) -> str | None:
 
 
 class _Judge:
-    def __init__(self, host_id: str, collected: Collected, got: Answers, index: dict[str, int], changed: set[str]):
+    def __init__(self, host_id: str, collected: Collected, got: Answers, index: dict[str, int], changed: set[str]):  # noqa: PLR0913
         self.host_id, self.collected, self.got, self.index, self.changed = host_id, collected, got, index, changed
         self.found: list[dict[str, Any]] = []
         self.seen: set[tuple[str, str]] = set()
@@ -293,8 +343,8 @@ class _Judge:
 
     def reference(self, mechanism: str, path: str, ref: refs.Ref) -> None:
         info = self.resolved(ref)
-        if info is None or info.kind == "d" and ref.how != refs.FOLDER:
-            return
+        if info is None or info.kind == "c" or (info.kind == "d" and ref.how != refs.FOLDER):
+            return  # not there, a device, or a folder where a file is meant
         own = self.answer(path)
         run_as = _run_as(mechanism, path, own)
         if ref.how == refs.FOLDER:
@@ -326,36 +376,56 @@ class _Judge:
         for mechanism, path, _text in self.collected.entries:  # systemd's order: the first of a name is the one it runs
             if mechanism == "systemd":
                 units.setdefault(path.rsplit("/", 1)[-1], path)
-        for _pid, port, unit, cmdline, exe in self.collected.listeners:
+        for listener in self.collected.listeners:
+            exe, unit, port = listener.exe, listener.unit, listener.port
             info = self.answer(exe) if exe.startswith("/") else None
-            script = next((a for a in map(self.answer, _interpreted(cmdline)) if a is not None), None)
-            unit_info = self.answer(units.get(unit, ""))
+            script = next((a for a in map(self.answer, _interpreted(listener)) if a is not None), None)
+            unit_path = units.get(unit, "")
+            unit_info = self.answer(unit_path)
+            swapped = info is not None and "-" not in (info.inode, listener.inode) and info.inode != listener.inode
             why = ("its program is no longer on disk" if exe.endswith(" (deleted)") or exe.startswith("/memfd:")
+                   else f"the program it runs is not the file {exe} names now" if swapped
                    else f"its program {exe}, {w}" if info and (w := self.packaged_why(info))
                    else f"its script {script.real}, {w}" if script and (w := self.packaged_why(script))
                    else f"its unit {unit}, which no package installed" if unit_info and unit_info.owner != "O"
-                   and not units.get(unit, "").startswith("/run/") and not self.snap_unit(units.get(unit, ""))
+                   and not unit_path.startswith("/run/") and not self.snap_unit(unit_path)
                    else None)  # fmt: skip
             if why:
                 self.add("persistence.unowned_listener", f"{exe or unit}:{port}", f"port {port} is served by "
                          f"{exe or '?'} ({unit or 'no unit'}): {why}")  # fmt: skip
 
 
-def findings(host_id: str, outputs: dict[str, Any]) -> list[dict[str, Any]]:
-    collected = parse(outputs.get("autorun"))
-    _lines, index, wanted = plan(collected)
-    judge = _Judge(host_id, collected, answers(outputs.get("lookup")), index, _changed(outputs))
+def judge(host_id: str, outputs: dict[str, Any]) -> tuple[list[dict[str, Any]], list[str]]:
+    """(findings, gaps) for one host, from one reading of both steps."""
+    output = outputs.get("autorun")
+    if output is None:
+        manager = str((outputs.get("package_manager") or {}).get("msg") or "").strip()
+        return [], ["autorun: did not report"] if manager in ("dpkg", "rpm") else []
+    collected = parse(output)
+    planned = plan(collected)
+    got = answers(outputs.get("lookup"))
+    judge_ = _Judge(host_id, collected, got, planned.index, _changed(outputs))
     for mechanism, path, _text in collected.entries:
-        judge.entry(mechanism, path)
-    for mechanism, path, ref in wanted:
-        judge.reference(mechanism, path, ref)
-    judge.listeners()
-    return judge.found
+        judge_.entry(mechanism, path)
+    for mechanism, path, ref in planned.wanted:
+        judge_.reference(mechanism, path, ref)
+    judge_.listeners()
+    found = _collection_gaps(output, collected) + _lookup_gaps(outputs, collected, planned, got)
+    return judge_.found, found + (["autorun: more findings than posture reports"] if judge_.overflow else [])
+
+
+def findings(host_id: str, outputs: dict[str, Any]) -> list[dict[str, Any]]:
+    return judge(host_id, outputs)[0]
+
+
+def gaps(outputs: dict[str, Any]) -> list[str]:
+    return judge("h", outputs)[1]
 
 
 def requests(outputs: dict[str, Any]) -> list[str]:
-    """The lookups this host's collection needs (empty when there is nothing to look up)."""
-    return plan(parse(outputs.get("autorun")))[0]
+    """The lookups this host's collection needs; none when the plan stopped short (the host is partial)."""
+    planned = plan(parse(outputs.get("autorun")))
+    return [] if planned.over else planned.lines
 
 
 def _collection_gaps(output: dict[str, Any], collected: Collected) -> list[str]:
@@ -366,40 +436,41 @@ def _collection_gaps(output: dict[str, Any], collected: Collected) -> list[str]:
         found.append("autorun: only root sees every autostart file and listening process")
     if collected.unreadable:
         found.append(f"autorun: {len(collected.unreadable)} autostart files or folders are not readable")
+    if collected.odd_names:
+        found.append(f"autorun: {len(collected.odd_names)} autostart folders hold a name with a line break or a tab")
     if (
         collected.expected is None
         or collected.broken
-        or len(collected.entries) + len(collected.unreadable) < collected.expected
+        or len(collected.entries) + len(collected.unreadable) + len(collected.odd_names) + len(collected.dangling)
+        < collected.expected
     ):
         found.append("autorun: not every autostart file came back whole")
     if any(size < 0 or size > MAX_ENTRY_BYTES for size in collected.sizes.values()):
         found.append("autorun: an autostart file is larger than posture reads")
+    if collected.sockets != "ok":
+        found.append(f"autorun: no list of listening sockets ({collected.sockets or 'not reported'})")
     if collected.cut_listeners:
         found.append("autorun: more listening processes than posture reads")
     return found
 
 
-def gaps(outputs: dict[str, Any]) -> list[str]:
-    output = outputs.get("autorun")
-    if output is None:
-        manager = str((outputs.get("package_manager") or {}).get("msg") or "").strip()
-        return ["autorun: did not report"] if manager in ("dpkg", "rpm") else []
-    collected = parse(output)
-    found = _collection_gaps(output, collected)
-    lines, _index, _wanted = plan(collected)
-    if len(lines) > MAX_LOOKUPS:
-        return [*found, "autorun: more paths to look up than posture reads"]
+def _lookup_gaps(outputs: dict[str, Any], collected: Collected, planned: Plan, got: Answers) -> list[str]:
+    if planned.over:
+        return [f"autorun: {planned.over}"]
     lookup = outputs.get("lookup")
-    if lines and lookup is None:
-        return [*found, "autorun: the lookup did not run"]
+    if planned.lines and lookup is None:
+        return ["autorun: the lookup did not run"]
     if lookup is not None and (lookup.get("truncated") or lookup.get("rc") not in (0, None)):
-        return [*found, "autorun: the lookup did not finish"]
-    got = answers(lookup)
-    answered = set(got.files) | got.missing | got.listed
-    numbers = set(range(1, len(lines) + 1))
-    if lines and (got.count != len(lines) or numbers - answered - got.unreadable):
+        return ["autorun: the lookup did not finish"]
+    found = []
+    numbers = set(range(1, len(planned.lines) + 1))
+    if planned.lines and (
+        got.count != len(planned.lines) or numbers - set(got.files) - got.missing - got.listed - got.unreadable
+    ):
         found.append("autorun: not every path was looked up")
     if got.unreadable & numbers or got.cut:
         found.append("autorun: some paths or library folders could not be read whole")
-    judge_overflow = len(findings("h", outputs)) >= MAX_FINDINGS
-    return [*found, *(["autorun: more findings than posture reports"] if judge_overflow else [])]
+    listed = {planned.index.get(f"P {path}") for _m, path, _t in collected.entries}
+    if listed & (got.missing | got.unreadable):
+        found.append("autorun: an autostart file the host listed could not be looked up")
+    return found

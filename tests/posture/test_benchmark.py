@@ -295,7 +295,7 @@ def test_the_playbook_writes_only_a_copy_it_removes_and_uses_only_the_exact_sudo
     assert modules == {
         "ansible.builtin.setup", "ansible.builtin.set_fact", "ansible.builtin.stat", "ansible.builtin.debug",
         "ansible.builtin.command", "ansible.builtin.fetch", "ansible.builtin.tempfile", "ansible.builtin.copy",
-        "ansible.builtin.file",
+        "ansible.builtin.file", "ansible.builtin.find",
     }  # fmt: skip
     assert "become" not in yaml.safe_dump(play).replace("never privilege", "") and "--results" not in text
     # the one thing written: posture's copy, in a private temporary folder, removed whatever happens
@@ -320,7 +320,7 @@ def test_the_playbook_writes_only_a_copy_it_removes_and_uses_only_the_exact_sudo
 
     pattern = evaluate["vars"]["posture_ds_pattern"].strip()
     assert evaluate["when"][0] == "posture_datastream.msg.split(' ')[0] is match(posture_ds_pattern)"
-    for path in (DS_PATH, "/var/lib/crowdsentinel/ssg/ssg-ubuntu2404-ds.xml",
+    for path in (DS_PATH, "/var/lib/crowdsentinel-ssg/ssg-ubuntu2404-ds.xml",
                  "/tmp/posture-benchmark.k2j_9x/ssg-ubuntu2404-ds.xml", "/tmp/../etc/posture-benchmark.x/ssg-a-ds.xml",
                  "/etc/ssg-a-ds.xml", f"{DS_PATH}/../x-ds.xml"):  # fmt: skip
         assert bool(re.fullmatch(pattern.strip("^$"), path)) == bool(layer.DATASTREAM_PATH.fullmatch(path)), path
@@ -427,7 +427,7 @@ class TestContentSent:
         assert ingested == {}
 
     @pytest.mark.parametrize(("members", "error", "why"), [
-        ({"ssg-debian12-ds.xml": b"<x/>"}, None, "has none of ssg-ubuntu2404-ds.xml"),
+        ({"ssg-debian12-ds.xml": b"<x/>"}, None, "has no ssg-ubuntu2404-ds.xml"),
         (None, "ssg-content 0.1.82 is not installed (`posture tools install ssg-content`)", "posture tools install"),
     ])  # fmt: skip
     def test_without_a_matching_pinned_datastream_the_host_says_why_and_is_not_run_again(
@@ -455,3 +455,32 @@ class TestContentSent:
         ]
         assert layer.names("Ubuntu|24|24.04/../../x") == ["ssg-ubuntu2404-ds.xml"] and layer.names("") == []
         assert "posture onboard plan" in layer._sudoers(PROFILE, self.SENT_PATH)
+
+
+def test_only_posture_own_stale_copies_are_removed():
+    from src.posture.executors.runner import PLAYBOOK_DIR
+
+    tasks = {
+        t["name"]: t for t in _flat(yaml.safe_load((PLAYBOOK_DIR / "collect_openscap.yml").read_text())[0]["tasks"])
+    }
+    found = tasks["Copies of posture's content an earlier run could not remove (stopped by its time limit)"]
+    assert (
+        found["ansible.builtin.find"]["patterns"] == ["posture-benchmark.*"]
+        and found["ansible.builtin.find"]["age"] == "2h"
+    )
+    removed = tasks["Remove them (only posture's own temporary folders, by name and age)"]
+    assert "selectattr('uid', 'equalto'" in removed["loop"], "only the scan identity's own folders"
+
+
+class TestSecondRunNotes:
+    def test_a_host_whose_datastream_cannot_be_sent_says_why_even_when_others_were_sent(
+        self, configured_home, monkeypatch
+    ):
+        sent = TestContentSent()
+        sent._store(monkeypatch, {"ssg-ubuntu2404-ds.xml": DATASTREAM.encode()})
+        ok = _outputs(uid="uid=0", sudo_rc=None, datastream=_out(msg=f"{sent.SENT_PATH} {SHA} {len(DATASTREAM)}"))
+        _, calls, rows, _ = sent._run(
+            monkeypatch, {"h1": sent._lacking(), "h2": sent._lacking("Debian|12|12.7")}, {"h1": ok}
+        )
+        assert [c["hosts"] for c in calls][1] == ["h1"] and "has no ssg-debian12-ds.xml" in rows["h2"]["detail"]
+        assert "content sent in run" in rows["h1"]["detail"]

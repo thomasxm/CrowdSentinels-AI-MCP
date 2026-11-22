@@ -1,7 +1,7 @@
 ---
 # OpenSCAP benchmark evaluation, with the OpenSCAP scanner the host has (openscap-scanner).
 # Content, for exactly this distribution and version, the first that exists: posture's pinned SCAP
-# Security Guide placed by onboarding (/var/lib/crowdsentinel/ssg), the host's own package
+# Security Guide placed by onboarding (/var/lib/crowdsentinel-ssg), the host's own package
 # (/usr/share/xml/scap/ssg/content), or posture's pinned copy sent for this scan only
 # (`posture_collect_oscap_sent`: the run's inputs), into a private temporary directory removed when
 # the evaluation ends, whatever happens. The first profile from posture's preference list the
@@ -48,7 +48,7 @@
         get_mime: false
         get_attributes: false
       loop: >-
-        {{ (posture_ds_names | map('regex_replace', '^', '/var/lib/crowdsentinel/ssg/') | list)
+        {{ (posture_ds_names | map('regex_replace', '^', '/var/lib/crowdsentinel-ssg/') | list)
            + (posture_ds_names | map('regex_replace', '^', '/usr/share/xml/scap/ssg/content/') | list) }}
       register: posture_ds
 
@@ -61,6 +61,23 @@
     - name: "collect: scanner"
       ansible.builtin.debug:
         msg: "{{ 'present' if (posture_oscap.stat.executable | default(false)) else 'missing' }}"
+
+    - name: Copies of posture's content an earlier run could not remove (stopped by its time limit)
+      ansible.builtin.find:
+        paths: "{{ ([ansible_facts['env']['TMPDIR']] if ansible_facts['env']['TMPDIR'] is defined else []) + ['/tmp', '/var/tmp'] }}"
+        patterns: ["posture-benchmark.*"]
+        file_type: directory
+        age: 2h
+        recurse: false
+      register: posture_stale
+
+    - name: Remove them (only posture's own temporary folders, by name and age)
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        state: absent
+      loop: "{{ posture_stale.files | default([]) | selectattr('uid', 'equalto', ansible_facts['user_uid'] | int) | list }}"
+      loop_control:
+        label: "{{ item.path }}"
 
     - name: "collect: uid"
       ansible.builtin.debug:
@@ -109,7 +126,7 @@
             - posture_oscap.stat.executable | default(false)
           vars:
             posture_ds_pattern: >-
-              ^(/usr/share/xml/scap/ssg/content|/var/lib/crowdsentinel/ssg|(/[A-Za-z0-9_][A-Za-z0-9._-]{0,63}){1,8}/posture-benchmark[.][A-Za-z0-9_]{1,32})/ssg-[a-z0-9]{1,40}-ds[.]xml$
+              ^(/usr/share/xml/scap/ssg/content|/var/lib/crowdsentinel-ssg|(/[A-Za-z0-9_][A-Za-z0-9._-]{0,63}){1,8}/posture-benchmark[.][A-Za-z0-9_]{1,32})/ssg-[a-z0-9]{1,40}-ds[.]xml$
             posture_ds_path: "{{ posture_datastream.msg.split(' ')[0] }}"
             posture_ds_sha256: "{{ posture_datastream.msg.split(' ')[1] }}"
             posture_ds_size: "{{ posture_datastream.msg.split(' ')[2] | int }}"

@@ -260,7 +260,7 @@ class TestBenchmarkContent:
     """Onboarding installs the OpenSCAP scanner and places posture's pinned datastream for exactly
     the host's platform, root-owned, checked on the host, with the exact sudo rule for it."""
 
-    BENCH = {"name": "ssg-debian12-ds.xml", "path": "/var/lib/crowdsentinel/ssg/ssg-debian12-ds.xml",
+    BENCH = {"name": "ssg-debian12-ds.xml", "path": "/var/lib/crowdsentinel-ssg/ssg-debian12-ds.xml",
              "sha256": "ab" * 32, "version": "0.1.82"}  # fmt: skip
 
     def test_the_plan_names_the_install_the_content_and_its_sudo_rule(self, config):
@@ -291,7 +291,7 @@ class TestBenchmarkContent:
 
     def test_the_placed_content_goes_only_into_roots_own_folders(self, tmp_path):
         part = onboarding.SCRIPT_CONTENT.format(
-            name="ssg-x-ds.xml", sha256="0" * 64, folder="/var/lib/crowdsentinel/ssg"
+            name="ssg-x-ds.xml", sha256="0" * 64, folder="/var/lib/crowdsentinel-ssg"
         )
         assert '[ -L "$d" ]' in part and 'stat -c %u "$d")" != 0' in part and "posture-new" in part
         (tmp_path / "ssg-x-ds.xml").write_text("other")
@@ -314,3 +314,40 @@ class TestBenchmarkContent:
         assert extravars["posture_onboarding_benchmark"] == {"h1": bench["name"]} and inputs[bench["name"]] == data
         with pytest.raises(apply.PostureError, match="not the one the plan approved"):
             apply._batch_run([{**entry, "benchmark": {**bench, "sha256": "0" * 64}}], {}, "onboard")
+
+
+def test_the_pinned_release_is_read_once_per_platform(monkeypatch):
+    reads = []
+
+    class Store:
+        def member(self, pack, name):
+            reads.append(name)
+            return b"<ds/>"
+
+        def version(self, pack):
+            return "0.1.82"
+
+    monkeypatch.setattr("src.posture.service.content_store", lambda ctx: Store())
+    cache: dict = {}
+    for _host in range(5):
+        bench, why = onboarding.benchmark_for(None, "Ubuntu|24|24.04", cache)
+    assert reads == ["ssg-ubuntu2404-ds.xml"] and bench["path"] == f"{onboarding.PLACED_DIR}/ssg-ubuntu2404-ds.xml"
+    assert not onboarding.PLACED_DIR.startswith("/var/lib/crowdsentinel/"), "never the controller's own home"
+
+
+def test_a_folder_or_link_at_the_datastreams_name_is_refused(tmp_path):
+    import hashlib
+
+    data = b"<ds/>"
+    (tmp_path / "ssg-x-ds.xml").write_bytes(data)
+    folder = tmp_path / "placed"
+    (folder / "ssg-x-ds.xml").mkdir(parents=True)
+    part = onboarding.SCRIPT_CONTENT.format(name="ssg-x-ds.xml", sha256=hashlib.sha256(data).hexdigest(), folder=folder)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for name, body in {"stat": "echo 0", "install": "exit 0"}.items():  # root's own folder, as the host would say
+        (bin_dir / name).write_text(f"#!/bin/sh\n{body}\n")
+        (bin_dir / name).chmod(0o755)
+    ran = subprocess.run(["bash", "-c", "set -euo pipefail\n" + part], cwd=tmp_path, capture_output=True, text=True,
+                         env={"PATH": f"{bin_dir}:/usr/bin:/bin"})  # fmt: skip
+    assert ran.returncode == 3 and "not a plain file" in ran.stderr

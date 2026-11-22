@@ -55,7 +55,7 @@
               [ -x "$p" ] && echo "python $p $("$p" -c 'import sys; print("%d.%d" % sys.version_info[:2])')"
             done
             for d in /usr/share/xml/scap/ssg/content/ssg-*-ds.xml; do [ -f "$d" ] && echo "datastream $d"; done
-            for d in /var/lib/crowdsentinel/ssg/ssg-*-ds.xml; do
+            for d in /var/lib/crowdsentinel-ssg/ssg-*-ds.xml; do
               [ -f "$d" ] && echo "placed $d $(sha256sum < "$d" | cut -c1-64)"
             done
             [ -x /usr/bin/oscap ] && echo "oscap yes" || echo "oscap no"

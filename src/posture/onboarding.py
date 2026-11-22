@@ -12,7 +12,7 @@ host, the exact script that would run as root and what it changes:
   to `onboarding.patch_key_from` when set);
 - benchmark content: the OpenSCAP scanner (`openscap-scanner`, from the host's own repositories)
   where it is missing, and posture's pinned SCAP Security Guide datastream for exactly the host's
-  distribution and version, placed root-owned at /var/lib/crowdsentinel/ssg (its SHA-256, in the
+  distribution and version, placed root-owned at /var/lib/crowdsentinel-ssg (its SHA-256, in the
   plan, checked on the host before it is installed);
 - `/etc/sudoers.d/crowdsentinel-scan`: the scan account may run exactly the OpenSCAP evaluation
   posture runs (`oscap xccdf eval --progress --profile <profile> <datastream>`, for the configured
@@ -50,8 +50,9 @@ PUBLIC_KEY = re.compile(
     r"sk-ecdsa-sha2-nistp256@openssh\.com) (?P<blob>[A-Za-z0-9+/]{40,}={0,2})(?: (?P<comment>[A-Za-z0-9@._+-]{1,100}))?"
 )
 DATASTREAM = re.compile(r"/usr/share/xml/scap/ssg/content/ssg-[a-z0-9.-]{1,40}-ds\.xml")
-PLACED = re.compile(r"/var/lib/crowdsentinel/ssg/ssg-[a-z0-9]{1,40}-ds\.xml")
-PLACED_DIR = "/var/lib/crowdsentinel/ssg"
+# its own folder, never the controller's home (/var/lib/crowdsentinel on a controller in system mode)
+PLACED = re.compile(r"/var/lib/crowdsentinel-ssg/ssg-[a-z0-9]{1,40}-ds\.xml")
+PLACED_DIR = "/var/lib/crowdsentinel-ssg"
 PLATFORM = re.compile(r"[A-Za-z0-9]{1,40}\|[0-9]{0,8}\|[0-9.]{0,16}")
 PYTHON_MIN = (3, 8)
 SYSTEM_UID_MAX = 999  # existing accounts at or below this are system accounts: never taken over
@@ -137,24 +138,33 @@ def facts(stdout: str) -> dict[str, Any]:
     return found
 
 
-def benchmark_for(ctx: ServiceContext, platform: str) -> tuple[dict[str, Any] | None, str | None]:
+def benchmark_for(
+    ctx: ServiceContext, platform: str, cache: dict[str, Any] | None = None
+) -> tuple[dict[str, Any] | None, str | None]:
     """({name, path, sha256, version} of posture's pinned datastream for exactly this platform, or
-    None; why not, when there is none)."""
+    None; why not, when there is none). `cache`: one reading per platform across a plan's hosts
+    (each reading hashes the whole pinned release)."""
     from src.posture.benchmark import PACK, names
     from src.posture.service import content_store
 
+    if cache is not None and platform in cache:
+        return cache[platform]
     wanted = names(platform)[:1]
     if not wanted:
-        return None, f"posture has no SCAP Security Guide mapping for {platform or 'this platform'}"
-    try:
-        store = content_store(ctx)
-        if wanted[0] not in store.member_names(PACK):
-            return None, f"posture's pinned SCAP Security Guide ({store.version(PACK)}) has no {wanted[0]}"
-        data = store.member(PACK, wanted[0])
-        return {"name": wanted[0], "path": f"{PLACED_DIR}/{wanted[0]}", "sha256": hashlib.sha256(data).hexdigest(),
-                "version": store.version(PACK)}, None  # fmt: skip
-    except PostureError as exc:
-        return None, f"posture's pinned SCAP Security Guide cannot be placed: {exc}"
+        found: tuple[dict[str, Any] | None, str | None] = (
+            None, f"posture has no SCAP Security Guide mapping for {platform or 'this platform'}")  # fmt: skip
+    else:
+        try:
+            store = content_store(ctx)
+            data = store.member(PACK, wanted[0])  # one verified read; a member it lacks is an error naming it
+            found = ({"name": wanted[0], "path": f"{PLACED_DIR}/{wanted[0]}", "sha256": hashlib.sha256(data).hexdigest(),
+                      "version": store.version(PACK)}, None)  # fmt: skip
+        except PostureError as exc:
+            why = "has no" if "has no member" in str(exc) else "cannot be placed:"
+            found = (None, f"posture's pinned SCAP Security Guide {why} {wanted[0] if why == 'has no' else exc}")
+    if cache is not None:
+        cache[platform] = found
+    return found
 
 
 def _sha(text: str) -> str:
@@ -257,14 +267,16 @@ fi
 SCRIPT_CONTENT = """
 # posture's pinned SCAP Security Guide datastream, as approved: checked before it is installed
 [ "$(sha256sum < ./{name} | cut -c1-64)" = "{sha256}" ] || {{ echo "posture: the benchmark content is not the approved one; not placed" >&2; exit 3; }}
-for d in /var/lib/crowdsentinel {folder}; do  # root's own folders, never a link or another account's
-  if [ -L "$d" ] || {{ [ -e "$d" ] && [ "$(stat -c %u "$d")" != 0 ]; }}; then
-    echo "posture: $d is not a folder of root's own; the benchmark content is not placed" >&2; exit 3
-  fi
-  install -d -m 0755 -o root -g root "$d"
-done
-install -m 0644 -o root -g root ./{name} {folder}/.{name}.posture-new
-mv -f {folder}/.{name}.posture-new {folder}/{name}
+d={folder}  # root's own folder, never a link or another account's
+if [ -L "$d" ] || {{ [ -e "$d" ] && {{ [ ! -d "$d" ] || [ "$(stat -c %u "$d")" != 0 ]; }}; }}; then
+  echo "posture: $d is not a folder of root's own; the benchmark content is not placed" >&2; exit 3
+fi
+install -d -m 0755 -o root -g root "$d"
+if [ -L "$d/{name}" ] || {{ [ -e "$d/{name}" ] && [ ! -f "$d/{name}" ]; }}; then
+  echo "posture: $d/{name} is not a plain file; the benchmark content is not placed" >&2; exit 3
+fi
+install -m 0644 -o root -g root ./{name} "$d/.{name}.posture-new"
+mv -fT "$d/.{name}.posture-new" "$d/{name}"
 """
 
 SCRIPT_CA = """
@@ -346,13 +358,13 @@ def _warnings(want: dict[str, Any], seen: dict[str, Any], why_no_bench: str | No
 
 
 def _entry(ctx: ServiceContext, plan_id: str, host: Host, outputs: dict[str, Any], status: str,
-           want: dict[str, Any]) -> dict[str, Any]:  # fmt: skip
+           want: dict[str, Any], cache: dict[str, Any] | None = None) -> dict[str, Any]:  # fmt: skip
     base = {"name": host.name, "host_id": host.host_id, "connect_target": host.connect_target}
     state = outputs.get("state") or {}
     if status != "ok" or state.get("rc") != 0:
         return {**base, "status": "failed", "apply": [], "reasons": [f"the check did not run ({status})"]}
     seen = facts(str(state.get("stdout") or ""))
-    bench, why_no_bench = benchmark_for(ctx, seen.get("platform", ""))
+    bench, why_no_bench = benchmark_for(ctx, seen.get("platform", ""), cache)
     if not seen.get("visudo"):
         return {**base, "status": "refused", "apply": [],
                 "reasons": ["visudo is not installed: sudoers rules cannot be checked"]}  # fmt: skip
@@ -397,8 +409,9 @@ def make_plan(ctx: ServiceContext, selector: str, actor: str) -> dict[str, Any]:
     plan_id = f"plan-{run.run_id}"
     statuses = {r.host: r.status for r in run.hosts}
     trusted = not run.unexpected_hosts and run.status != "scope_violation"
+    cache: dict[str, Any] = {}  # one reading of the pinned release per platform
     entries = [_entry(ctx, plan_id, h, run.outputs.get(h.name, {}),
-                      statuses.get(h.name, "missing") if trusted else "not trusted", want) for h in hosts]  # fmt: skip
+                      statuses.get(h.name, "missing") if trusted else "not trusted", want, cache) for h in hosts]  # fmt: skip
     now, policy = ctx.now(), config.remediation
     plan = {
         "plan_version": 1, "plan_id": plan_id, "kind": "onboard", "created_at": now.isoformat(), "created_by": actor,

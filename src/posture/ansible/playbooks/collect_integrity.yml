@@ -144,38 +144,54 @@
         script: |
           printf 'I\t%s\n' "$(id -u)"
           if [ -L /lib ]; then lib=; else lib=/lib; fi  # merged /usr: /lib is /usr/lib, read once
+          nl='
+          '; nl=${nl%"${nl#?}"}; tab=$(printf '\t')
           # <mechanism><TAB><path> for each file or link in a folder (links are judged by what they point at);
-          # a folder the scan identity may not list is said
+          # a folder the scan identity may not list, or one holding a name with a line break or a tab
+          # (which no line could carry whole), is said instead of read short
           folder() {
             m=$1; d=$2; depth=$3; shift 3
             [ -e "$d" ] || return 0
             if [ ! -r "$d" ] || [ ! -x "$d" ]; then printf 'unreadable\t%s\n' "$d"; return 0; fi
+            if [ -n "$(find "$d" -mindepth 1 -maxdepth "$depth" \( -name "*$nl*" -o -name "*$tab*" \) -print -quit 2>/dev/null)" ]
+            then printf 'oddname\t%s\n' "$d"; fi
             find "$d" -mindepth 1 -maxdepth "$depth" ! -path '*.wants/*' ! -path '*.requires/*' ! -path '*.upholds/*' \
-              \( -type f -o -type l \) "$@" -print 2>/dev/null | sed "s/^/$m\t/"
+              ! -name "*$nl*" ! -name "*$tab*" \( -type f -o -type l \) "$@" -print 2>/dev/null | sed "s/^/$m\t/"
           }
           each() { for f in "$@"; do if [ -e "$f" ] || [ -L "$f" ]; then printf '%s\t%s\n' "$m" "$f"; fi; done; }
           entries() {
-            # systemd, in its own order of precedence: the first unit of a name is the one it runs
-            for d in /etc/systemd/system /run/systemd/transient /run/systemd/generator.early /run/systemd/system \
-                     /run/systemd/generator /usr/local/lib/systemd/system /usr/lib/systemd/system $lib/systemd/system \
-                     /run/systemd/generator.late /etc/systemd/user /usr/lib/systemd/user /root/.config/systemd/user; do
+            # systemd's unit folders as systemd itself lists them, in its order of precedence (the first
+            # unit of a name is the one it runs); its defaults where systemd-analyze is missing
+            units=$(systemd-analyze unit-paths 2>/dev/null | grep '^/')
+            [ -n "$units" ] || units="/etc/systemd/system.control /run/systemd/system.control /run/systemd/transient
+              /run/systemd/generator.early /etc/systemd/system /etc/systemd/system.attached /run/systemd/system
+              /run/systemd/system.attached /run/systemd/generator /usr/local/lib/systemd/system /usr/lib/systemd/system
+              $lib/systemd/system /run/systemd/generator.late"
+            for d in $units /etc/systemd/user /usr/local/lib/systemd/user /usr/lib/systemd/user /root/.config/systemd/user; do
               folder systemd "$d" 2 \( -name '*.service' -o -name '*.timer' -o -name '*.socket' -o -name '*.path' \
                 -o -name '*.mount' -o -name '*.conf' \)
             done
             m=cron; each /etc/crontab /etc/anacrontab
             for d in /etc/cron.d /var/spool/cron/crontabs /var/spool/cron/tabs /var/spool/cron; do folder cron "$d" 1; done
-            # programs and scripts root runs as they are
+            # programs and scripts root runs (or a root shell reads) as they are
             for d in /etc/cron.hourly /etc/cron.daily /etc/cron.weekly /etc/cron.monthly /etc/cron.yearly \
-                     /etc/update-motd.d /etc/init.d /etc/rc.d/init.d /etc/profile.d \
+                     /etc/update-motd.d /etc/init.d /etc/rc.d/init.d /etc/profile.d /etc/bash_completion.d \
                      /etc/kernel/postinst.d /etc/kernel/postrm.d /etc/kernel/preinst.d /etc/kernel/prerm.d \
+                     /etc/kernel/install.d /usr/lib/kernel/install.d /etc/initramfs-tools/hooks \
+                     /usr/share/initramfs-tools/hooks \
                      /etc/network/if-up.d /etc/network/if-down.d /etc/network/if-pre-up.d /etc/network/if-post-down.d \
                      /etc/dhcp/dhclient-enter-hooks.d /etc/dhcp/dhclient-exit-hooks.d /etc/systemd/system-generators \
                      /usr/local/lib/systemd/system-generators /usr/lib/systemd/system-generators \
                      $lib/systemd/system-generators /etc/systemd/system-environment-generators \
-                     /usr/lib/systemd/system-environment-generators; do
+                     /usr/lib/systemd/system-environment-generators /etc/systemd/user-generators \
+                     /usr/local/lib/systemd/user-generators /usr/lib/systemd/user-generators \
+                     /usr/lib/systemd/system-shutdown $lib/systemd/system-shutdown /usr/lib/systemd/system-sleep \
+                     $lib/systemd/system-sleep; do
               folder script "$d" 1
             done
-            for d in /etc/NetworkManager/dispatcher.d /etc/networkd-dispatcher; do folder script "$d" 2; done
+            for d in /etc/NetworkManager/dispatcher.d /etc/networkd-dispatcher /etc/initramfs-tools/scripts; do
+              folder script "$d" 2
+            done
             for d in /var/spool/cron/atjobs /var/spool/at; do folder atjob "$d" 1; done  # run as who queued them
             m=script; each /etc/rc.local /etc/rc.d/rc.local /etc/profile /etc/bash.bashrc /etc/bashrc /etc/environment \
               /root/.bashrc /root/.profile /root/.bash_profile /root/.bash_login /root/.bash_logout
@@ -186,11 +202,15 @@
             for d in /etc/udev/rules.d /run/udev/rules.d /usr/lib/udev/rules.d $lib/udev/rules.d; do folder udev "$d" 1; done
             m=apt; each /etc/apt/apt.conf; folder apt /etc/apt/apt.conf.d 1
             m=config; each /etc/nsswitch.conf /etc/inetd.conf /etc/xinetd.conf /etc/sysctl.conf /etc/logrotate.conf \
-              /etc/dpkg/dpkg.cfg /etc/security/pam_env.conf /etc/systemd/system.conf
+              /etc/dpkg/dpkg.cfg /etc/security/pam_env.conf /etc/systemd/system.conf /etc/rsyslog.conf /etc/modules
             for d in /etc/xinetd.d /etc/xdg/autostart /etc/sysctl.d /run/sysctl.d /usr/lib/sysctl.d $lib/sysctl.d \
                      /etc/modprobe.d /run/modprobe.d /usr/lib/modprobe.d $lib/modprobe.d /etc/logrotate.d \
                      /etc/dpkg/dpkg.cfg.d /etc/environment.d /usr/lib/environment.d /etc/systemd/system.conf.d \
-                     /usr/lib/systemd/system.conf.d /usr/share/dbus-1/system-services /etc/acpi/events; do
+                     /usr/lib/systemd/system.conf.d /usr/share/dbus-1/system-services /etc/acpi/events \
+                     /etc/binfmt.d /run/binfmt.d /usr/lib/binfmt.d /etc/tmpfiles.d /run/tmpfiles.d /usr/lib/tmpfiles.d \
+                     /etc/rsyslog.d /etc/audit/plugins.d /etc/audisp/plugins.d /etc/polkit-1/rules.d \
+                     /usr/share/polkit-1/rules.d /etc/dnf/plugins/post-transaction-actions.d /etc/modules-load.d \
+                     /usr/lib/modules-load.d; do
               folder config "$d" 1
             done
           }
@@ -198,8 +218,10 @@
           printf 'N\t%s\n' "$(printf '%s\n' "$list" | grep -c /)"
           # E<TAB>mechanism<TAB>content (base64 of the first MiB, one line)<TAB>path, and Z<TAB>size<TAB>path
           # (the path last: a file cannot fake a line); 7 MiB of E lines at most, under the runner's 8 MiB
-          printf '%s\n' "$list" | while IFS="$(printf '\t')" read -r mech path; do
+          printf '%s\n' "$list" | while IFS="$tab" read -r mech path; do
             case "$path" in /*) ;; *) continue ;; esac
+            if [ "$mech" = oddname ]; then printf 'W\t%s\n' "$path"; continue; fi
+            if [ -L "$path" ] && [ ! -e "$path" ]; then printf 'G\t%s\n' "$path"; continue; fi  # a link to nothing: nothing read
             if [ "$mech" = unreadable ] || [ ! -r "$path" ]; then printf 'R\t%s\n' "$path"; continue; fi
             printf 'Z\t%s\t%s\n' "$(stat -L -c %s -- "$path" 2>/dev/null || echo -)" "$path"
             printf 'E\t%s\t%s\t%s\n' "$mech" "$(head -c 1048576 -- "$path" 2>/dev/null | base64 -w0)" "$path"
@@ -209,17 +231,23 @@
           # second package manager's truth for the units and programs it installs
           awk '{ split($0, half, " - "); split(half[2], f, " ") }
                f[1] == "squashfs" && f[2] ~ /^\/var\/lib\/snapd\/snaps\// { print "S\t" $5 }' /proc/self/mountinfo 2>/dev/null
-          # listening sockets and their processes: P<TAB>how many socket lines, then
-          # L<TAB>pid<TAB>port<TAB>unit<TAB>command line (base64)<TAB>program (last)
-          sockets=$(ss -Htlnup 2>/dev/null)
-          printf 'P\t%s\n' "$(printf '%s\n' "$sockets" | grep -c .)"
+          # listening sockets: P<TAB>ok (or why there is no list), then per process
+          # L<TAB>pid<TAB>port<TAB>unit<TAB>command line (base64)<TAB>its program's device:inode<TAB>its folder
+          # (base64)<TAB>program (last): the inode shows whether the path still names the program it runs
+          if command -v ss >/dev/null 2>&1; then
+            if sockets=$(ss -Htlnup 2>/dev/null); then printf 'P\tok\n'; else printf 'P\tfailed\n'; fi
+          else
+            sockets=; printf 'P\tmissing\n'
+          fi
           printf '%s\n' "$sockets" | while read -r _netid _state _rq _sq local _peer users; do
             port=${local##*:}
             for pid in $(printf '%s\n' "$users" | grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u); do
               exe=$(readlink "/proc/$pid/exe" 2>/dev/null)
               unit=$(sed -n 's#^0::/.*/\([^/]*\)$#\1#p' "/proc/$pid/cgroup" 2>/dev/null | head -n 1)
               cmd=$(head -c 4096 "/proc/$pid/cmdline" 2>/dev/null | tr '\0' ' ' | base64 -w0)
-              printf 'L\t%s\t%s\t%s\t%s\t%s\n' "$pid" "$port" "$unit" "$cmd" "$exe"
+              inode=$(stat -L -c '%d:%i' "/proc/$pid/exe" 2>/dev/null || echo -)
+              cwd=$(readlink "/proc/$pid/cwd" 2>/dev/null | base64 -w0)
+              printf 'L\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$pid" "$port" "$unit" "$cmd" "$inode" "$cwd" "$exe"
             done
           done | awk 'NR <= 4000; END { if (NR > 4000) print "T\tlisteners" }'
           exit 0

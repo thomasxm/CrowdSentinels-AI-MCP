@@ -36,7 +36,7 @@ UDEV_DIRS = ("/usr/lib/udev", "/lib/udev")
 # root's shell start files: shell code like any other, but people keep them (judged by what they run)
 SHELL_FILES = ("/etc/profile", "/etc/bash.bashrc", "/etc/bashrc", "/etc/environment", "/root/.bashrc",
                "/root/.profile", "/root/.bash_profile", "/root/.bash_login", "/root/.bash_logout")  # fmt: skip
-NOT_FILES = ("/dev/", "/proc/", "/sys/")
+NOT_FILES = ("/proc/", "/sys/")  # kernel views, nothing planted there; /dev holds tmpfs folders (/dev/shm)
 MAX_TEXT = 1 << 20
 _EXEC = re.compile(r"^\s*Exec[A-Za-z]*\s*=\s*(.*)$")
 _ENV_FILE = re.compile(r"^\s*EnvironmentFile\s*=\s*-?(\S+)")
@@ -59,8 +59,39 @@ def _abs(word: str) -> str | None:
     return None if not word.startswith("/") or word.startswith(NOT_FILES) or "\n" in word else word.rstrip("/") or "/"
 
 
+# the shell's own words: never a program to look for
+_SHELL_WORDS = frozenset(
+    [
+        "if",
+        "then",
+        "else",
+        "elif",
+        "fi",
+        "for",
+        "while",
+        "until",
+        "do",
+        "done",
+        "case",
+        "esac",
+        "in",
+        "function",
+        "select",
+        "time",
+        "{",
+        "}",
+        "!",
+        "[[",
+        "]]",
+    ]
+)
+
+
 def _bare(word: str) -> bool:
-    return bool(re.fullmatch(r"[A-Za-z0-9._+-]{1,255}", word)) and word not in (".", "..")
+    """A command name searched for in PATH: any word without a slash, a quote, an expansion or a
+    control character (the host looks up whatever it is, safely)."""
+    return (0 < len(word) <= 255 and word not in (".", "..") and word not in _SHELL_WORDS
+            and not re.search(r"[/\s'\"`$\\]|[\x00-\x1f\x7f]", word))  # fmt: skip
 
 
 def _found(word: str, dirs: tuple[str, ...], how: str = RUN) -> list[Ref]:
@@ -77,7 +108,7 @@ def shell(command: str, dirs: tuple[str, ...] = PATH_DIRS, depth: int = 0) -> li
     found: list[Ref] = []
     segment: list[str] = []
     cwd = None
-    for token in [*_tokens(command[:8192]), ";"]:
+    for token in [*_tokens(command[:MAX_TEXT]), ";"]:
         if token not in (";", "&&", "||", "|", "&", "(", ")", ";;", "\n"):
             segment.append(token)
             continue

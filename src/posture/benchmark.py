@@ -47,7 +47,7 @@ OSCAP = "/usr/bin/oscap"
 COLLECT_TIMEOUT = 480  # under the run's idle timeout (600 s); `timeout` on the host stops oscap 60 s sooner
 INDEX_VERSION = 1  # part of the cache key: a parser change re-indexes
 HOST_CONTENT = "/usr/share/xml/scap/ssg/content"  # the distribution's scap-security-guide package
-PLACED_CONTENT = "/var/lib/crowdsentinel/ssg"  # posture's pinned release, placed by onboarding
+PLACED_CONTENT = "/var/lib/crowdsentinel-ssg"  # posture's pinned release, placed by onboarding
 PACK = "ssg-content"  # the lockfile's pinned SSG release
 # a copy sent for one scan: the host's temporary folder (no `.` or `..` part), then Ansible's tempfile name
 _TEMP = r"(?:/[A-Za-z0-9_][A-Za-z0-9._-]{0,63}){1,8}/posture-benchmark\.[A-Za-z0-9_]{1,32}"
@@ -245,30 +245,35 @@ def _ingest(ctx: ServiceContext, run_id: str, analyses: list[dict[str, Any]], ac
     return ingested
 
 
-def _stage(ctx: ServiceContext, wanted: set[str], folder: Path) -> tuple[dict[str, Path], dict[str, str], str | None]:
-    """({name: file} to send, {name: SHA-256}, why nothing can be sent) for the datastreams wanted,
-    each written once from the verified release and indexed from those same bytes."""
+def _stage(
+    ctx: ServiceContext, wanted: set[str], folder: Path
+) -> tuple[dict[str, Path], dict[str, str], dict[str, str]]:
+    """({name: file} to send, {name: SHA-256}, {name: why it cannot be sent}) for the datastreams
+    wanted, each written once from the verified release and indexed from those same bytes."""
     try:
         store = content_store(ctx)
         offered = set(store.member_names(PACK))
         version = store.version(PACK)
     except PostureError as exc:
-        return {}, {}, f"posture's pinned content cannot be used: {exc}"
-    files, digests = {}, {}
-    for name in sorted(wanted & offered):
+        return {}, {}, dict.fromkeys(wanted, f"posture's pinned content cannot be used: {exc}")
+    files, digests, why = {}, {}, {}
+    for name in sorted(wanted):
+        if name not in offered:
+            why[name] = f"posture's pinned SCAP Security Guide ({version}) has no {name}"
+            continue
         try:
             data = store.member(PACK, name)
         except PostureError as exc:
-            return {}, {}, f"posture's pinned content cannot be used: {exc}"
+            why[name] = f"posture's pinned content cannot be used: {exc}"
+            continue
         if len(data) > benchmark.MAX_DATASTREAM_BYTES:
+            why[name] = f"{name} in posture's pinned SCAP Security Guide is larger than posture sends"
             continue
         files[name], digests[name] = folder / name, hashlib.sha256(data).hexdigest()
         files[name].write_bytes(data)
         files[name].chmod(0o600)
         _index(ctx, digests[name], files[name])  # cached by its SHA-256: the host need not send it back
-    missing = wanted - set(files)
-    return files, digests, (f"posture's pinned SCAP Security Guide ({version}) has none of {', '.join(sorted(missing))}"
-                            if missing and not files else None)  # fmt: skip
+    return files, digests, why
 
 
 def _extravars(ctx: ServiceContext, sent: list[str]) -> dict[str, Any]:
@@ -310,18 +315,21 @@ def scan_benchmark(
     run finds without content are run once more with posture's pinned content sent."""
     outcome, warning, rows, analyses = _evaluated(ctx, selection, hosts, actor, {}, {})
     lacking = [a for a in analyses if NO_CONTENT in str(a["row"]["detail"]) and names(a["platform"])]
-    if lacking and not warning:
+    if lacking and outcome.status != "scope_violation" and not outcome.unexpected_hosts:
         with tempfile.TemporaryDirectory(prefix="posture-benchmark-") as scratch:
             folder = ensure_private_dir(Path(scratch) / "send")
-            files, digests, why = _stage(ctx, {n for a in lacking for n in names(a["platform"])[:1]}, folder)
-            again = tuple(a["host"] for a in lacking if set(names(a["platform"])[:1]) & set(files))
+            files, digests, why = _stage(ctx, {names(a["platform"])[0] for a in lacking}, folder)
+            again = tuple(a["host"] for a in lacking if names(a["platform"])[0] in files)
             if again:
-                _second, warning, more_rows, redone = _evaluated(ctx, selection, again, actor, files, digests)
+                second, warned, more_rows, redone = _evaluated(ctx, selection, again, actor, files, digests)
+                warning = "; ".join(filter(None, [warning, warned])) or None
                 done, gone = {a["host"].name: a for a in redone}, {r["host"] for r in more_rows}
                 analyses = [done.get(a["host"].name, a) for a in analyses if a["host"].name not in gone]
-                rows += more_rows
-            if why:
-                analyses = [_with_note(a, why) if a in lacking else a for a in analyses]
+                rows += [{**r, "detail": f"{r.get('detail') or ''} (run {second.run_id})".strip()} for r in more_rows]
+                analyses = [_with_note(a, f"content sent in run {second.run_id}") if a["host"].name in done else a
+                            for a in analyses]  # fmt: skip
+            analyses = [_with_note(a, why[names(a["platform"])[0]]) if a in lacking and names(a["platform"])[0] in why
+                        else a for a in analyses]  # fmt: skip
     rows += [a["row"] for a in analyses]
     return outcome.summary(), warning, rows, _ingest(ctx, outcome.run_id, analyses, actor)
 

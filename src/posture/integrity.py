@@ -80,7 +80,10 @@ def _lookups(
     if not wanted:
         return {}, warning
     files = {name: f"lookup-{n}.txt" for n, name in enumerate(sorted(wanted))}
-    inputs = {files[name]: ("\n".join(lines) + "\n").encode() for name, lines in wanted.items()}
+    # surrogateescape: a name the host sent in another encoding goes back as the same bytes
+    inputs = {
+        files[name]: ("\n".join(lines) + "\n").encode("utf-8", "surrogateescape") for name, lines in wanted.items()
+    }
     extravars = {"posture_collect_timeout": COLLECT_TIMEOUT, "posture_collect_lookup": files}
     chosen = tuple(h for h in hosts if h.name in wanted)
     run, second = _recorded_run(ctx, selection, LOOKUP_PLAYBOOK, chosen, actor, extravars, inputs=inputs)
@@ -126,8 +129,9 @@ def scan_integrity(
         outputs = {**outcome.outputs.get(host.name, {}), **looked_up.get(host.name, {})}
         found, missing = integrity.observations(host.host_id, outputs, _held(ctx, host))
         references, notes = _references(ctx, outputs)
-        found += package_truth.findings(host.host_id, outputs, references) + provenance.findings(host.host_id, outputs)
-        missing += package_truth.gaps(outputs) + provenance.gaps(outputs)
+        autostart, autostart_gaps = provenance.judge(host.host_id, outputs)
+        found += package_truth.findings(host.host_id, outputs, references) + autostart
+        missing += package_truth.gaps(outputs) + autostart_gaps
         findings += found
         coverage += [
             {"host_id": host.host_id, "host_name": host.fqdn or host.name, "layer": layer, "complete": not missing}
