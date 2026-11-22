@@ -17,7 +17,7 @@ import re
 from dataclasses import dataclass, field
 
 MAX_CODE_FILES = 8  # files of code one command line names (its script and options like `node -r`)
-SHELLS = re.compile(r"(?:ba|da|z|k|c|tc|mk)?sh")
+SHELLS = re.compile(r"(?:ba|da|z|k|c|tc|mk|a|rba|rk)?sh")  # rbash and rksh are bash and ksh; busybox ash
 
 
 @dataclass(frozen=True)

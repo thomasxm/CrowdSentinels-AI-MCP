@@ -22,7 +22,7 @@ import re
 import shlex
 from dataclasses import dataclass
 
-from src.posture.scanners import shell_read, systemd_read
+from src.posture.scanners import interpreted, shell_read, systemd_read
 from src.posture.scanners.provenance_paths import (  # the names other modules use through this one
     BUDGET,
     CRON_PATH,
@@ -48,12 +48,14 @@ from src.posture.scanners.provenance_paths import (  # the names other modules u
     _found,
     _ref,
 )
-from src.posture.scanners.provenance_shell import commands_run, entry_budget, note, shell
-from src.posture.scanners.triage import _command, _cron_kind
+from src.posture.scanners.provenance_shell import commands_run, note, shell
+from src.posture.scanners.provenance_state import entry_budget
+from src.posture.scanners.triage import _command, _cron_kind, _program
 
 __all__ = ["BUDGET", "FOLDER", "MAX_CANDIDATE", "MAX_DIRS", "NAMED", "PATH_DIRS", "READ", "RUN", "SHELL_FILES", "SOURCED",
            "UNTRACED", "Budget", "Over", "Ref", "commands_run", "folders", "references", "shell", "trusted"]  # fmt: skip
 
+_ENVIRONMENT = re.compile(r"^\s*Environment\s*=\s*(.*)$")
 _EXEC = re.compile(r"^\s*Exec[A-Za-z]*\s*=\s*(.*)$")
 _ENV_FILE = re.compile(r"^\s*EnvironmentFile\s*=\s*-?(\S+)")
 _LOADER_VAR = re.compile(r"\bLD_(?:PRELOAD|LIBRARY_PATH|AUDIT)\s*=\s*[\"']?([^\"'\s;]+)")
@@ -77,11 +79,27 @@ def _exec(value: str) -> list[Ref]:
     found = []
     for words, filled in commands:
         prefix = words[0][: len(words[0]) - len(words[0].lstrip("@-:+!|"))]
-        argv = [words[0][len(prefix) :], *words[2 if "@" in prefix else 1 :]]
+        skip = 2 if "@" in prefix else 1
+        argv, marks = [words[0][len(prefix) :], *words[skip:]], [filled[0], *filled[skip:]]
         found += shell(shlex.join(argv)) if argv[0] else []
-        found += [note(f"it runs {shlex.join(argv)[:100]!r}, which systemd fills in from the environment or "
-                       "the unit's name")] if filled else []  # fmt: skip
+        if _fills_what_runs(argv, marks):
+            found.append(note(f"it runs {shlex.join(argv)[:100]!r}, which systemd fills in from the environment "
+                              "or the unit's name"))  # fmt: skip
     return found
+
+
+def _fills_what_runs(argv: list[str], marks: list[bool]) -> bool:
+    """Whether systemd fills in what runs: the program after any launchers (`env ${PROG}`), a path
+    it is given, or a shell's command string; a mere argument ($MAINPID) is not."""
+    program = _program(argv, keywords=False)
+    first = len(argv) - len(program)
+    if program and marks[first]:
+        return True
+    if any(mark and word.startswith("/") for word, mark in zip(argv, marks)):
+        return True
+    if program and interpreted.is_shell(program[0]):
+        return any(marks[first + 1 :])
+    return not program and any(marks)
 
 
 def _systemd(text: str) -> list[Ref]:
@@ -91,8 +109,23 @@ def _systemd(text: str) -> list[Ref]:
             found += _exec(match[1])
         if match := _ENV_FILE.match(line):
             found += _found(match[1], (), READ)
+        if match := _ENVIRONMENT.match(line):
+            for words, _filled in systemd_read.exec_commands(match[1]) or []:
+                found += [r for word in words for r in _startup_file(word, None)]
         found += _loader_vars(line)
     return found
+
+
+def _startup_file(assignment: str, home: str | None) -> list[Ref]:
+    """A shell's start file an environment line names (BASH_ENV, ENV): read in by every bash (or
+    sh) started with it; a relative one is in the home folder (`home`: None when not known)."""
+    name, eq, value = assignment.partition("=")
+    if not eq or name not in ("BASH_ENV", "ENV") or not value:
+        return []
+    if value.startswith("/"):
+        return [_ref(SOURCED, p) for p in [_abs(value)] if p]
+    return [_ref(SOURCED, f"{home}/{value.removeprefix('./')}")] if home else [
+        note(f"{name} names {value[:100]!r}, relative to a home folder posture does not know")]  # fmt: skip
 
 
 def _loader_vars(line: str, dirs: tuple[str, ...] = TRUSTED_LIB_DIRS) -> list[Ref]:
@@ -107,6 +140,8 @@ def _loader_vars(line: str, dirs: tuple[str, ...] = TRUSTED_LIB_DIRS) -> list[Re
 def _cron(path: str, text: str) -> list[Ref]:
     kind, found, dialects = _cron_kind(path), list[Ref](), shell_read.dialects("/bin/sh")
     dirs: tuple[str, ...] = CRON_PATH
+    spool = re.match(r"^/var/spool/cron/(?:crontabs/|tabs/)?([^/]+)$", path)
+    home = "/root" if spool is None or spool[1] == "root" else None  # cron runs jobs in their account's home
     for line in text.splitlines():
         stripped = line.strip()
         if not stripped or stripped.startswith("#"):
@@ -116,9 +151,12 @@ def _cron(path: str, text: str) -> list[Ref]:
             continue
         if match := re.match(r"^SHELL\s*=\s*[\"']?([^\"'\s]*)", stripped):
             dialects = shell_read.dialects(match[1])  # the shell cron runs its commands with
+            found += _found(match[1] if match[1].startswith("/") else f"{home}/{match[1]}", ()) if match[1] else []
             continue
         if re.match(r"^[A-Za-z_][A-Za-z0-9_]*\s*=", stripped):
-            found += _loader_vars(stripped)
+            found += _loader_vars(stripped) + _startup_file(
+                re.sub(r"\s*=\s*[\"']?", "=", stripped, count=1).rstrip("\"'"), home
+            )
             continue
         command, stdin = _cron_input(_command(stripped, kind))
         found += shell(command, dirs, dialects=dialects, stdin=stdin)

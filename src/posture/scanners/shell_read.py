@@ -532,8 +532,9 @@ class _Parser:
             self.words = [word]
             self._end()
             return
-        if self.cond:
+        if self.cond:  # its words are no commands, but kept (a subscript in them may run code)
             self.cond = not (word.plain and word.text == "]]")
+            self.words.append(word)
         elif self.cases and self.cases[-1] != "body":
             self._case_word(word)
         elif self.header:
@@ -560,6 +561,8 @@ class _Parser:
                 self.cases.pop()
             self.start = False
             return True
+        if text == "[[" and self.bash:
+            self.words.append(Word("[["))
         if text in ("case", "for") or (self.bash and text in ("select", "[[", "function")):
             self.cases += ["subject"] if text == "case" else []
             self.header = text in ("for", "select")

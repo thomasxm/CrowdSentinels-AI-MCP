@@ -575,3 +575,59 @@ class TestNinthReview:
     def test_systemd_fills_in_what_runs_said_and_a_mere_argument_not(self, line, said):
         found = refs.references("systemd", "/etc/systemd/system/x.service", f"[Service]\n{line}\n", ())
         assert any(r.how == refs.UNTRACED for r in found) == said
+
+
+class TestTenthReview:
+    @staticmethod
+    def _refs(mechanism: str, path: str, text: str) -> list:
+        return refs.references(mechanism, path, text, ())
+
+    def _runs(self, mechanism: str, path: str, text: str) -> set[str]:
+        return {c for r in self._refs(mechanism, path, text) if r.how in (refs.RUN, refs.SOURCED) for c in r.candidates}
+
+    def _said(self, mechanism: str, path: str, text: str) -> bool:
+        return any(r.how == refs.UNTRACED for r in self._refs(mechanism, path, text))
+
+    def test_every_value_a_variable_holds_is_followed(self):
+        assert {"/var/tmp/x", "/usr/lib/foo/x"} <= self._runs(
+            "script", "/root/.bashrc", 'd=/usr/lib/foo; d=/var/tmp\n. "$d/x"\n'
+        )
+
+    def test_a_commands_own_path_finds_its_program(self):
+        assert "/var/tmp/logger" in self._runs("script", "/etc/init.d/x", "PATH=/var/tmp logger\n")
+        assert "/var/tmp/logger" in self._runs("systemd", "/etc/systemd/system/x.service",
+                                               "[Service]\nExecStart=/usr/bin/env PATH=/var/tmp logger\n")  # fmt: skip
+        assert self._said("script", "/root/.bashrc", "PATH=.:/usr/bin\nlogger\n")
+        assert self._said("script", "/root/.bashrc", "read PATH </etc/p\nlogger\n")
+        assert self._said("script", "/root/.bashrc", "eval PATH=/tmp\nlogger\n")
+        assert not self._said("script", "/root/.bashrc", ". /etc/bash.bashrc\nlogger\n"), (
+            "a file read in is judged itself"
+        )
+
+    def test_every_folder_a_script_may_be_in_is_followed(self):
+        assert {"/a/evil", "/b/evil"} <= self._runs("script", "/etc/init.d/x", "cd /a\n(cd /b)\n./evil\n")
+        assert "/var/tmp/evil" in self._runs("script", "/etc/init.d/x", "cd /opt\nenv -C /var/tmp ./evil\n")
+
+    def test_a_path_through_a_processs_own_root_is_the_path(self):
+        assert "/var/tmp/evil" in self._runs("script", "/etc/init.d/x", "/proc/self/root/var/tmp/evil\n")
+        assert "/var/tmp/evil" in self._runs("script", "/etc/init.d/x", "exec 3</var/tmp/evil\n/dev/fd/3\n")
+        assert self._said("script", "/root/.bashrc", "/proc/1/environ\n")
+
+    def test_a_glob_in_a_folders_name_is_said(self):
+        assert self._said("cron", "/var/spool/cron/crontabs/root", "* * * * * /[t]mp/evil\n")
+
+    def test_shell_start_files_named_in_cron_and_unit_environments_are_read_in(self):
+        crontab = "SHELL=/bin/bash\nBASH_ENV=/var/tmp/x\n* * * * * true\n"
+        assert {"/var/tmp/x", "/bin/bash"} <= self._runs("cron", "/var/spool/cron/crontabs/root", crontab)
+        assert "/root/.x" in self._runs("cron", "/etc/crontab", "BASH_ENV=.x\n* * * * * root true\n")
+        unit = "[Service]\nEnvironment=BASH_ENV=/var/tmp/y\nExecStart=/bin/bash -c true\n"
+        assert "/var/tmp/y" in self._runs("systemd", "/etc/systemd/system/x.service", unit)
+
+    @pytest.mark.parametrize("line", ["/usr/bin/env ${PROG}", "/usr/bin/nice $PROG", "/usr/bin/timeout 5 ${PROG}",
+                                      "/bin/sh -c %I"])  # fmt: skip
+    def test_what_systemd_fills_into_a_launchers_program_is_said(self, line):
+        assert self._said("systemd", "/etc/systemd/system/x.service", f"[Service]\nExecStart={line}\n")
+
+    def test_loader_variables_a_command_sets_are_followed(self):
+        assert "/var/tmp/x.so" in self._runs("script", "/etc/init.d/x", "d=/var/tmp\nLD_PRELOAD=$d/x.so prog\n")
+        assert self._said("script", "/root/.bashrc", "LD_LIBRARY_PATH=. prog\n")

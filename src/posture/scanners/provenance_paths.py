@@ -95,7 +95,10 @@ def _abs(word: str) -> str | None:
 
 
 # the shell's own words: never a program to look for
-_SHELL_WORDS = SHELL_WORDS | {"case", "esac", "in", "function", "select", "[[", "]]"}
+_SHELL_WORDS = SHELL_WORDS | {"case", "esac", "in", "function", "select", "[[", "]]",
+                              # POSIX special builtins: found before any PATH search, never a program there
+                              ":", "break", "continue", "eval", "exec", "exit", "export", "readonly", "return", "set",
+                              "shift", "times", "trap", "unset"}  # fmt: skip
 
 
 def _bare(word: str) -> bool:

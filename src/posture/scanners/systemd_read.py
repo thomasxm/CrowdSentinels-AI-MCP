@@ -125,12 +125,12 @@ def read(line: str) -> tuple[str, str, str, bool] | None:
     return fields[0], path[0], value[0], path[1] or value[1]
 
 
-def exec_commands(value: str) -> list[tuple[list[str], bool]] | None:
-    """The commands of an Exec= value, each as its words and whether systemd fills in what it runs
-    (its program, or a path it is given: `$NAME`, `${NAME}` from the environment, `%i` and the
-    unit's other specifiers), or None for one systemd refuses. `$$` is a `$`, `%%` a `%`."""
+def exec_commands(value: str) -> list[tuple[list[str], list[bool]]] | None:
+    """The commands of an Exec= value, each as its words and, for each word, whether systemd
+    fills some of it in (`$NAME`, `${NAME}` from the environment, `%i` and the unit's other
+    specifiers), or None for one systemd refuses. `$$` is a `$`, `%%` a `%`."""
     commands: list[list[str]] = [[]]
-    filled: list[bool] = [False]
+    filled: list[list[bool]] = [[]]
     at = 0
     while True:
         got = _tmpfiles_word(value, at, separators=True)
@@ -141,10 +141,9 @@ def exec_commands(value: str) -> list[tuple[list[str], bool]] | None:
             break
         if word == ";" and value[at - 2 : at - 1] != "\\":
             commands.append([])
-            filled.append(False)
+            filled.append([])
             continue
         plain = word.replace("$$", "").replace("%%", "")
-        program_or_path = not commands[-1] or plain.startswith("/")  # what runs, not a mere argument ($MAINPID)
-        filled[-1] = filled[-1] or (program_or_path and bool(re.search(r"\$[{A-Za-z_]|%[A-Za-z0-9]", plain)))
+        filled[-1].append(bool(re.search(r"\$[{A-Za-z_]|%[A-Za-z0-9]", plain)))
         commands[-1].append(word.replace("$$", "$").replace("%%", "%"))
     return [(c, f) for c, f in zip(commands, filled) if c]

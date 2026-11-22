@@ -1,4 +1,4 @@
-"""Exercise triage: what an attacker on a Linux host changes first, read in seconds.
+"""Triage: what an attacker on a Linux host changes first, read in seconds.
 
 Input: the outputs of collect_triage.yml (getent, find + base64 with a per-run marker, getcap, the
 kernel's socket tables). Every byte comes from a host that may be compromised: data, never
@@ -65,6 +65,11 @@ RUNNERS = {
     "builtin",
     "time",
     "flock",
+    "chrt",
+    "taskset",
+    "unshare",
+    "setpriv",
+    "watch",
 }
 FETCH = r"\b(?:curl|wget|fetch|lwp-download|GET)\b"
 FETCH_RUN = re.compile(
@@ -255,6 +260,10 @@ _RUNNER_ARGS = {"sudo": {"-u", "-g", "-C", "-h", "-p", "-r", "-t", "-U", "-D", "
                           "--arg-file", "--max-lines", "--max-chars"},
                 "env": {"-u", "-C", "-S", "--split-string", "--unset", "--chdir"},
                 "stdbuf": {"-i", "-o", "-e", "--input", "--output", "--error"}, "chroot": {"--userspec", "--groups"},
+                "unshare": {"-S", "-G", "-R", "-w", "--setuid", "--setgid", "--root", "--wd", "--map-user", "--map-group"},
+                "setpriv": {"--reuid", "--regid", "--ruid", "--rgid", "--euid", "--egid", "--groups", "--inh-caps",
+                            "--ambient-caps", "--bounding-set", "--securebits"},
+                "watch": {"-n", "--interval", "-d", "--differences"}, "chrt": {"-T", "-P", "-D"},
                 "flock": {"-w", "-E", "--wait", "--timeout", "--conflict-exit-code"}}  # fmt: skip
 _SU_SHORT_ARGS = "sgGwc"  # su's short options that take a value
 _SU_LONG = {"--shell": "s", "--group": "g", "--supp-group": "G", "--whitelist-environment": "w", "--command": "c",
@@ -292,8 +301,8 @@ def _walk(words: list[str], keywords: bool = True) -> tuple[list[str], list[str]
             elif name == "env" and option.startswith("-S") and len(option) > 2:  # -SCOMMAND
                 inner.append(option[2:])
             i += 2 if option in _RUNNER_ARGS.get(name, set()) else 1
-        if name in ("timeout", "chroot", "flock") and i < n:
-            i += 1  # the duration, the new root, the lock file
+        if name in ("timeout", "chroot", "flock", "chrt", "taskset") and i < n:
+            i += 1  # the duration, the new root, the lock file, the priority, the CPU mask
         if name == "flock" and i < n and words[i] in ("-c", "--command"):  # flock FILE -c COMMAND
             inner += words[i + 1 : i + 2]
             return [], inner
@@ -359,6 +368,10 @@ def _inner(raw: list[str], *, substitutions: bool = True, interpreters: bool = T
         found.append(" ".join(words[1:]))
     elif name == "su":
         found += _su(words)[0]
+    elif name == "script":  # script [options] -c COMMAND (-c may be among other short options: -qc)
+        found += [words[k + 1] for k, word in enumerate(words[:-1])
+                  if word == "--command" or (word.startswith("-") and not word.startswith("--") and "c" in word)][:1]  # fmt: skip
+        found += [w.split("=", 1)[1] for w in words if w.startswith("--command=")][:1]
     elif name == "find":
         for k, word in enumerate(words):
             if word in ("-exec", "-execdir", "-ok", "-okdir"):
