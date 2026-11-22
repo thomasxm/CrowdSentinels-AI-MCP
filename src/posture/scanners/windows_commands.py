@@ -69,11 +69,24 @@ class _Found:
         return self._search
 
 
+_LOWERED: dict[int, tuple[dict[str, str], dict[str, str]]] = {}
+
+
+def _lowered(env: dict[str, str]) -> dict[str, str]:
+    """The environment by lower-case name, built once per environment (a host's is read once)."""
+    hit = _LOWERED.get(id(env))
+    if hit is None or hit[0] is not env:
+        if len(_LOWERED) > 64:
+            _LOWERED.clear()
+        hit = _LOWERED[id(env)] = (env, {k.lower(): v for k, v in env.items()})
+    return hit[1]
+
+
 def expand(text: str, env: dict[str, str]) -> str:
     """%NAME% replaced by the host's value of it (names are case-insensitive); an unknown one stays."""
     if "%" not in text:
         return text
-    lowered = {k.lower(): v for k, v in env.items()}
+    lowered = _lowered(env)
     return _ENV.sub(lambda m: lowered.get(m[1].lower(), m[0]), text)
 
 
@@ -230,7 +243,7 @@ def _powershell(args: list[str], found: _Found) -> None:
             found.notes.append("it runs an encoded PowerShell command, which posture does not read")
             return
         if _abbrev(arg, "-command", "-c"):
-            for script in re.findall(r"[A-Za-z]:\\[^'\";|&]+?\.ps1", " ".join(args[i + 1 :])):
+            for script in re.findall(r"[A-Za-z]:\\[^'\";|&]+?\.ps1", " ".join(args[i + 1 :]))[:MAX_FILES]:
                 _file(script, found)
             found.notes.append("it runs a PowerShell command given on its command line, which posture does not read")
             return
@@ -267,6 +280,9 @@ def _regsvr(args: list[str], found: _Found) -> None:
         if arg.lower().startswith("/i:") and _URL.match(arg[3:]):
             found.notes.append("regsvr32 runs a scriptlet from a URL, which posture does not read")
         elif arg and not arg.startswith(("/", "-")):
+            if len(found.files) >= MAX_FILES:
+                found.notes.append("it names more programs and files than posture follows")
+                return
             path = windows_path(arg, found.env)
             found.files.append((path,) if absolute(path) else _bare(path, found, ".dll"))
 

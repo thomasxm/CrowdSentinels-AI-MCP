@@ -387,6 +387,40 @@ class TestJudge:
         assert gaps == ["1 files with findings the scan identity may no longer read"]
         assert judge.judge("h", collected, answer, False)[1] == [], "nothing held there: an unreadable file is a note"
 
+    @pytest.mark.parametrize(
+        ("program", "template", "target"),
+        [("C:\\Windows\\System32\\wscript.exe", "wscript.exe //B C:\\ProgramData\\u\\evil.vbs", "C:\\ProgramData\\u\\evil.vbs"),
+         ("C:\\Windows\\System32\\rundll32.exe", '"rundll32.exe" C:\\ProgramData\\u\\evil.dll,Run',
+          "C:\\ProgramData\\u\\evil.dll"),
+         ("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+          "powershell.exe -File C:\\ProgramData\\u\\evil.ps1", "C:\\ProgramData\\u\\evil.ps1")],
+        ids=["wscript", "rundll32", "powershell"],
+    )  # fmt: skip
+    def test_a_wmi_consumers_template_is_the_command_line_of_its_executable(self, program, template, target):
+        """The re-review's case: the template's first word is argv[0], not the interpreter's argument."""
+        entry = we.Entry(m="wmi", k="root/subscription", n="X", c=template, tg=program)
+        files = [t.candidates for t in we.starts(entry, ENV).targets]
+        assert files[0] == (program,) and (target,) in files
+        assert ((target,) in [t.candidates for t in we.starts(we.Entry(m="wmi", k="r", n="X", c=template), ENV).targets]
+                or target.endswith(".dll")), "without ExecutablePath the template alone runs"  # fmt: skip
+
+    def test_regsvr32_and_command_scripts_keep_the_file_bound(self):
+        found = wc.runs("regsvr32 " + " ".join(f"C:\\x\\{i}.dll" for i in range(500)), ENV)
+        assert len(found.files) <= wc.MAX_FILES and any("more programs and files" in n for n in found.notes)
+
+    def test_an_unread_descriptor_keeps_its_findings_held(self):
+        entry = {"m": "run", "k": "K", "n": "x", "c": "C:\\Vendor\\svc.exe"}
+        collected = we.parse(_collection([entry]))
+        answer = judge.parse_files(json.dumps({"v": 1, "files": [
+            {"p": "C:\\Vendor\\svc.exe", "e": "f", "s": "Valid"}, {"p": "C:\\Vendor", "e": "d", "sd": SYS_DIR}]}), None)  # fmt: skip
+        _, gaps, _ = judge.judge("h", collected, answer, False, frozenset({"c:\\vendor\\svc.exe"}))
+        assert gaps == ["1 files with findings the scan identity may no longer read"]
+
+    def test_windows_own_environment_names_are_kept_past_the_bound(self):
+        env = {f"V{i}": "x" for i in range(5000)} | {"SystemRoot": "D:\\Win"}
+        collected = we.parse(_collection([], env=env))
+        assert collected.env["SystemRoot"] == "D:\\Win" and len(collected.env) == we.MAX_ENV + 1
+
     def test_bare_libraries_get_dll_and_verifier_dlls_are_a_list(self):
         assert wc.runs("rundll32.exe shell32,Control_RunDLL", ENV).files[1][0] == "C:\\Windows\\System32\\shell32.dll"
         entry = we.Entry(m="ifeo", k="K\\app.exe", n="VerifierDlls", lib="vrfa.dll  vrfb.dll")
@@ -438,7 +472,7 @@ class TestPlaybooks:
             "ansible.windows.win_powershell"]["script"]  # fmt: skip
         assert "[int]$type" not in script and "(Get-Value $key 'Type') -as [int]" in script, "a REG_SZ Type is skipped"
         assert "CORECLR_ENABLE_PROFILING" in script, ".NET Core's profilers have their own switch"
-        assert "if ($consumer.ExecutablePath)" in script, "a WMI consumer's ExecutablePath is what runs"
+        assert "tg = [string]$consumer.ExecutablePath" in script, "both fields as stored"
         assert "$state.taskcut = $true" in script
 
     def test_the_file_lookup_reads_local_drive_paths_only(self):

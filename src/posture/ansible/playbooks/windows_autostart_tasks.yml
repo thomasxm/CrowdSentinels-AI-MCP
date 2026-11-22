@@ -345,10 +345,9 @@
       # WMI event subscriptions (a consumer runs a command or a script when its filter fires)
       try {
           foreach ($consumer in @(Get-CimInstance -Namespace 'root/subscription' -ClassName 'CommandLineEventConsumer')) {
-              # ExecutablePath, when set, is the program that runs (the template is then its command line)
-              $command = [string]$consumer.CommandLineTemplate
-              if ($consumer.ExecutablePath) { $command = '"' + [string]$consumer.ExecutablePath + '" ' + $command }
-              Add-Entry 'wmi' 'root/subscription' ([string]$consumer.Name) $command $null $null $null
+              # both as stored: ExecutablePath, when set, is the program that runs, and the template its whole
+              # command line (its first word argv[0]); the controller reads them so
+              Add-Entry 'wmi' 'root/subscription' ([string]$consumer.Name) ([string]$consumer.CommandLineTemplate) $null $null @{ tg = [string]$consumer.ExecutablePath }
           }
           foreach ($consumer in @(Get-CimInstance -Namespace 'root/subscription' -ClassName 'ActiveScriptEventConsumer')) {
               Add-Entry 'wmi' 'root/subscription' ([string]$consumer.Name) $null $null $null @{ x = [string]$consumer.ScriptFileName; code = [bool]$consumer.ScriptText }

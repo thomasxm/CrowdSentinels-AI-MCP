@@ -18,7 +18,10 @@ from src.posture.scanners import windows_taskcache
 
 MAX_ENTRIES = 20000
 MAX_TEXT = 4096
-MAX_ENV = 1024  # environment names posture keeps
+MAX_ENV = 1024  # environment names posture keeps (and the folders Windows' own paths use, always)
+_KNOWN_ENV = {"systemroot", "windir", "systemdrive", "programfiles", "programfiles(x86)", "programw6432",
+              "commonprogramfiles", "commonprogramfiles(x86)", "commonprogramw6432", "programdata", "allusersprofile",
+              "public", "path"}  # fmt: skip
 MAX_BLOB = 90000  # characters of a cached task's actions (the collector sends at most 64 KiB, base64)
 _PROGRAMS = re.compile(r"(?i)\.(?:exe|com|scr|pif)$")
 _LIBRARIES = re.compile(r"(?i)\.(?:dll|ocx|cpl|sys|drv|ax|acm|tlb)$")
@@ -118,13 +121,15 @@ def parse(stdout: str) -> Collected:
     admins = [admins] if isinstance(admins, str) else admins
     raw_env = doc.get("env")
     env = raw_env if isinstance(raw_env, dict) else {}
+    known = {k: v for k, v in env.items() if str(k).lower() in _KNOWN_ENV}  # always kept, whatever the count
+    env = {**dict(list(env.items())[:MAX_ENV]), **known}
     return Collected(
         user=str(doc.get("user") or ""),
         elevated=doc.get("elevated") is True,
         user_sid=_text(doc.get("user_sid")),
         domain_sid=_text(doc.get("domain_sid")),
         admins=frozenset(str(a) for a in admins) if isinstance(admins, list) else None,
-        env={str(k): str(v)[:MAX_TEXT] for k, v in list(env.items())[:MAX_ENV] if v is not None},
+        env={str(k): str(v)[:MAX_TEXT] for k, v in env.items() if v is not None},
         entries=entries,
         cut=bool(doc.get("cut")) or len(raw_entries) > MAX_ENTRIES,
         unread=tuple(
@@ -256,12 +261,23 @@ def _script(entry: Entry, found: Starts, env: dict[str, str]) -> None:
         _command(f'"{entry.x}" {entry.a or ""}', found, env)
 
 
+def _after_first_word(command: str) -> str:
+    """A command line without its first word (argv[0], as CommandLineToArgvW reads it)."""
+    text = command.lstrip()
+    if text.startswith('"'):
+        end = text.find('"', 1)
+        return text[end + 1 :] if end > 0 else ""
+    return text.partition(" ")[2]
+
+
 def _wmi(entry: Entry, found: Starts, env: dict[str, str]) -> None:
     if entry.code:
         found.notes.append("it runs script code kept in the subscription, which posture does not read")
     if entry.x:
         found.targets.append(Target("script", (wc.windows_path(entry.x, env),)))
-    if entry.c:
+    if entry.tg:  # ExecutablePath runs, given the template as its command line: the template's first word is argv[0]
+        _command(f'"{entry.tg}" {_after_first_word(entry.c or "")}', found, env)
+    elif entry.c:
         _command(entry.c, found, env)
 
 

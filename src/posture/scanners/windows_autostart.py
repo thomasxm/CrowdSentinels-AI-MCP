@@ -231,6 +231,10 @@ class _Judge:
 
     def present(self, entry: we.Entry, label: str, target: we.Target, path: str, info: File) -> None:
         verb = _VERBS.get(target.kind, "runs")
+        if info.sd is None:
+            self.unread.add(path.lower())  # its descriptor was not read: who may change it is not known
+        if (above := self.files.get(parent(path).lower())) is None or above.kind == "x" or above.sd is None:
+            self.unread.add(parent(path).lower())  # nor who may add to its folder
         if who := self.writers(info, acl.FILE_WRITE, entry.o):
             self.add("persistence.hijackable_autorun", path, f"{label} {verb} {path}, which {_who(who)} may change",
                      entry.m)  # fmt: skip
