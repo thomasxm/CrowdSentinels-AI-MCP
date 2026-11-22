@@ -62,13 +62,13 @@ BY_NAME = {"ubuntu": "https://launchpad.net/ubuntu/+archive/primary/+files/{name
 _NAME = re.compile(r"[a-z0-9][a-z0-9+.-]{0,127}")
 _VERSION = re.compile(r"[0-9][A-Za-z0-9.+~:-]{0,127}")
 _ARCH = re.compile(r"[a-z0-9-]{1,32}")
-_POOL = re.compile(r"pool/[A-Za-z0-9._+/-]{1,400}\.deb")
+_POOL = re.compile(r"pool/(?!.*\.\.)[A-Za-z0-9._+/-]{1,400}\.deb")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _MD5 = re.compile(r"[0-9a-f]{32}")
 # what a package's own install script sets on a file: `chmod 2755 /usr/bin/x`, `chmod g+s /x`,
 # `dpkg-statoverride --update --add root group 4754 /x` (commented-out lines are not read)
-_SCRIPT_CHMOD = re.compile(r"\bchmod\s+(?:-[a-zA-Z]+\s+)*([0-7]{3,4}|[ugoa]*[+=][rwxXst]+)\s+(/[^\s;&|'\"]+)")
-_SCRIPT_OVERRIDE = re.compile(r"\bdpkg-statoverride\b[^\n]*?--add\s+\S+\s+\S+\s+([0-7]{3,4})\s+(/[^\s;&|'\"]+)")
+_SCRIPT_CHMOD = re.compile(r"\bchmod\s+(?:-[a-zA-Z]+\s+)*(0?[0-7]{3,4}|[ugoa]*[+=][rwxXst]+)\s+(/[^\s;&|'\"]+)")
+_SCRIPT_OVERRIDE = re.compile(r"\bdpkg-statoverride\b[^\n]*?--add\s+\S+\s+\S+\s+(0?[0-7]{3,4})\s+(/[^\s;&|'\"]+)")
 _ROOT_URL = re.compile(r"https://[A-Za-z0-9.-]{1,253}(?::\d{1,5})?(?:/[A-Za-z0-9._~+/-]{0,400})?")
 _READ_ERRORS = (PermissionError, OSError, EOFError, ValueError, tarfile.TarError, lzma.LZMAError, zlib.error,
                 subprocess.SubprocessError, UnicodeError, KeyError, IndexError)  # fmt: skip
@@ -231,15 +231,19 @@ def _extract(handle: IO[bytes], members: dict[str, tuple[int, int]], name: str, 
     return _decompressed(raw, name, scratch, limit)
 
 
+_SCOPES = {"u": (0o4000, 0o400, 0o200, 0o100), "g": (0o2000, 0o040, 0o020, 0o010), "o": (0, 0o004, 0o002, 0o001)}
+
+
 def _bits(mode: str) -> int:
-    """The set-id and write bits a chmod argument sets (numeric, or symbolic such as g+s)."""
+    """The bits a chmod argument may set (numeric: all of them; symbolic such as g+s or o+w)."""
     if mode.isdigit():
         return int(mode, 8)
     who, _, what = re.split(r"([+=])", mode, maxsplit=1)
     bits = 0
-    for scope in who or "a":
-        bits |= {"u": 0o4000, "g": 0o2000}.get(scope, 0o6000 if scope == "a" else 0) if "s" in what else 0
-        bits |= {"o": 0o002, "a": 0o002}.get(scope, 0) if "w" in what else 0
+    for scope in (who or "a").replace("a", "ugo"):
+        setid, read, write, execute = _SCOPES[scope]
+        bits |= (setid if "s" in what else 0) | (read if "r" in what else 0) | (write if "w" in what else 0)
+        bits |= execute if "x" in what or "X" in what else 0
     return bits
 
 
@@ -295,9 +299,9 @@ def read_modes(deb: Path, scratch: Path) -> tuple[dict[str, str], dict[str, int]
                 while chunk := extracted.read(1 << 20):
                     digest.update(chunk)
                 md5[path] = digest.hexdigest()
-    for path, bits in scripted.items():
+    for path, bits in scripted.items():  # what the scripts may set is the package's too (either state)
         if path in modes:
-            modes[path] |= bits & 0o6002
+            modes[path] |= bits & 0o7777
     return fields, modes, md5
 
 
@@ -318,9 +322,10 @@ def _same_package(fields: dict[str, str], facts: Facts) -> bool:
     )
 
 
-def _fetch_one(url: str, facts: Facts, flagged: set[str], scratch: Path, ca_bundle: str | None) -> Read:
+def _fetch_one(url: str, facts: Facts, flagged: set[str], scratch: Path, ca_bundle: str | None,
+               seconds: float = DOWNLOAD_SECONDS) -> Read:  # fmt: skip
     deb = scratch / "package.deb"
-    download(url, deb, max_bytes=MAX_PACKAGE_BYTES, timeout=DOWNLOAD_SECONDS, ca_bundle=ca_bundle)
+    download(url, deb, max_bytes=MAX_PACKAGE_BYTES, timeout=max(1, int(seconds)), ca_bundle=ca_bundle)
     sha256 = _sha256(deb)
     if facts.sha256 and sha256 != facts.sha256:  # checked before anything in it is read
         raise PackageError("not the installed package (its SHA-256 differs)")
@@ -347,7 +352,8 @@ def modes(home: PostureHome, facts: Facts, distro: str, archives: list[str], fla
             break
         with tempfile.TemporaryDirectory(prefix="posture-deb-") as scratch:
             try:
-                found = _fetch_one(url, facts, flagged, Path(scratch), ca_bundle)
+                left = DOWNLOAD_SECONDS if deadline is None else min(DOWNLOAD_SECONDS, deadline - time.monotonic())
+                found = _fetch_one(url, facts, flagged, Path(scratch), ca_bundle, left)
             except PackageError as exc:
                 reasons.append(str(exc))
                 continue

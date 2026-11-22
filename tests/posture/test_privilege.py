@@ -299,3 +299,14 @@ class TestSudoJsonShapes:
         policy = _json(*[{"User_List": users, "Cmnd_Specs": [_cmnd([{"username": "ALL"}], True)]}] * 3)
         assert len(privilege.findings("h", _sudo(), "", "", None, policy)) <= privilege.MAX_RULE_FINDINGS + 10
         assert privilege.partial(_sudo(), policy, "", "") is not None
+
+
+def test_the_flood_budget_and_the_partial_reading_count_the_same_accounts():
+    half = (privilege.MAX_RULE_FINDINGS - 10) // 2  # each rule under the per-rule account limit
+    rules = [{"User_List": [{"username": f"u{k}-{i}"} for i in range(half)],
+              "Cmnd_Specs": [_cmnd([{"username": "ALL"}], True)]} for k in range(2)]  # fmt: skip
+    defaults = [{"Options": [{"authenticate": False}], "Binding": [{"username": f"b{i}"}]} for i in range(200)]
+    policy = _json(*rules, {"User_List": [{"username": "attacker"}], "Cmnd_Specs": [_cmnd([{"username": "ALL"}], True)]},
+                   defaults=defaults)  # fmt: skip
+    names = {f["package"]["name"] for f in privilege.findings("h", _sudo(), "", "", None, policy)}
+    assert "attacker" in names and privilege.partial(_sudo(), policy, "", "") is None

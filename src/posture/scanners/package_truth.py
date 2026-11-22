@@ -32,6 +32,7 @@ _OWNER = re.compile(r"^(\d{1,3})\t([01])\t([0-7]{1,4}|-)\t([^\t]*)\t(/.*)$")
 _NOT_THERE = re.compile(r"^find: [‘'][^’']*[’']: No such file or directory$")
 _DENIED = re.compile(r"Permission denied")
 LOCAL = ("/usr/local/",)
+LINE_BREAK = "posture: a name with a line break"  # what collect: writable prints for one
 
 
 def merged(outputs: dict[str, Any]) -> bool:
@@ -198,6 +199,11 @@ def gaps(outputs: dict[str, Any]) -> list[str]:
         found.append("more files than posture reads")
     # SUID/SGID paths the lookup missed are integrity's own gap (scanners/integrity.py); writable ones are this one's
     known, alias = owners(outputs), merged(outputs)
-    if any(_owner(known, p, alias) is None for p in _writable(outputs)):
+    looked = [_owner(known, p, alias) for p in _writable(outputs)]
+    if any(entry is None for entry in looked):
         found.append("owners: more writable files than posture looks up")
+    elif any(entry[0] is None for entry in looked if entry):
+        found.append("owners: a writable file could not be looked up")
+    if LINE_BREAK in _lines(outputs.get("writable")):
+        found.append("writable: a file name holds a line break, so it cannot be judged")
     return found

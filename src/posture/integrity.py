@@ -21,6 +21,7 @@ from src.posture.service import PostureError, ServiceContext, _recorded_run, ing
 from src.version import __version__
 
 PLAYBOOK = "collect_integrity.yml"
+LOOKUP_PLAYBOOK = "collect_provenance.yml"  # the autostart check's second step: exactly the paths it needs
 SCANNER = "posture-integrity"
 COLLECT_TIMEOUT = 480  # seconds per command (find over a large root, rpm -Va); below the run's idle timeout
 LAYERS = (integrity.INTEGRITY, integrity.HARDENING)
@@ -69,6 +70,28 @@ def _references(ctx: ServiceContext, outputs: dict[str, Any]) -> tuple[dict[str,
     return found, package_modes.summary(errors)
 
 
+def _lookups(
+    ctx: ServiceContext, selection: Any, hosts: list[Host], outputs: dict[str, Any], actor: str, warning: str | None
+) -> tuple[dict[str, dict[str, Any]], str | None]:
+    """({host: {"lookup": output}}, warning): the second step of the autostart check, for every host
+    whose collection names paths to look up (each host's list goes as one of the run's inputs)."""
+    wanted = {h.name: provenance.requests(outputs.get(h.name, {})) for h in hosts}
+    wanted = {name: lines for name, lines in wanted.items() if 0 < len(lines) <= provenance.MAX_LOOKUPS}
+    if not wanted:
+        return {}, warning
+    files = {name: f"lookup-{n}.txt" for n, name in enumerate(sorted(wanted))}
+    inputs = {files[name]: ("\n".join(lines) + "\n").encode() for name, lines in wanted.items()}
+    extravars = {"posture_collect_timeout": COLLECT_TIMEOUT, "posture_collect_lookup": files}
+    chosen = tuple(h for h in hosts if h.name in wanted)
+    run, second = _recorded_run(ctx, selection, LOOKUP_PLAYBOOK, chosen, actor, extravars, inputs=inputs)
+    if run.status == "scope_violation" or run.unexpected_hosts:
+        return {}, "the lookup run touched hosts outside the selection: nothing it collected is used"
+    found = {
+        h.name: {"lookup": run.outputs[h.name]["lookup"]} for h in chosen if "lookup" in run.outputs.get(h.name, {})
+    }
+    return found, "; ".join(filter(None, [warning, second])) or None
+
+
 def _row(host: Host, found: list[dict[str, Any]], missing: list[str], notes: list[str] | None = None) -> dict[str, Any]:
     counts = {layer: sum(1 for f in found if f["layer"] == layer) for layer in LAYERS}
     detail = f"covered partially, nothing retired: {'; '.join(missing)}" if missing else None
@@ -93,11 +116,14 @@ def scan_integrity(
     if outcome.status == "scope_violation" or outcome.unexpected_hosts:
         return outcome.summary(), "the run touched hosts outside the selection: nothing it collected is used", rows, {}
     reached = {r.host for r in outcome.hosts if r.status == "ok"}
+    looked_up, warning = _lookups(
+        ctx, selection, [h for h in hosts if h.name in reached], outcome.outputs, actor, warning
+    )
     findings, coverage = [], []
     for host in hosts:
         if host.name not in reached:
             continue
-        outputs = outcome.outputs.get(host.name, {})
+        outputs = {**outcome.outputs.get(host.name, {}), **looked_up.get(host.name, {})}
         found, missing = integrity.observations(host.host_id, outputs, _held(ctx, host))
         references, notes = _references(ctx, outputs)
         found += package_truth.findings(host.host_id, outputs, references) + provenance.findings(host.host_id, outputs)

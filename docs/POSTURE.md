@@ -382,16 +382,32 @@ Every command takes `-o json|table|summary`.
   - package files made writable by every account, and files no package installed that every
     account may write;
   - programs and libraries in system folders that no package installed (under `/usr/local`, inventory);
-  - what root runs or loads automatically, traced back to the packages. Posture reads every
-    autostart place of the OS: systemd units (in systemd's own order, so an override counts), cron
-    and `at`, `rc.local`, init and profile scripts, PAM, the loader's preload and library paths,
-    udev, package-manager hooks, NSS and inetd. An entry no package installed, or a program,
-    script or library one of them makes root run or load that no package installed (or whose
-    content differs from its package), is `persistence.unowned_autorun`. Any of those another
-    account may change is `persistence.hijackable_autorun`. A listening port served by such a
-    program, or started by such a unit, is `persistence.unowned_listener`. Config files that
-    package tools generate (PAM's common files, nsswitch.conf) are judged by what they make root
-    run, not by who wrote them.
+  - what root runs or loads automatically, traced back to the packages. It works in two steps,
+    so the host never decides what is looked at:
+    1. The host returns the autostart files of the OS: systemd units (in systemd's own order, so
+       an override counts) and generators, cron and `at`, `rc.local`, init, profile and hook
+       scripts, PAM, the loader's preload and library folders, udev, apt and dpkg hooks, NSS,
+       inetd and xinetd, sysctl, modprobe, logrotate, D-Bus and desktop services, and the
+       listening sockets' processes.
+    2. Posture works out everything those files make root run, load or read, each in its
+       mechanism's own syntax and search order, and looks up exactly those paths. For each one
+       the host reports its package owner, mode, owner account, the kind of file and the path it
+       really is.
+  - What is reported:
+    - `persistence.unowned_autorun`: an entry no package installed, or a program, script or
+      library it makes root run or load that no package installed. The same applies when a local
+      dpkg diversion put the file in its package's place, or its content differs from its package.
+    - `persistence.hijackable_autorun`: any of those, or a library folder, that another account
+      may change.
+    - `persistence.unowned_listener`: a listening port served by such a program, or by one no
+      longer on disk, or started by such a unit.
+  - What is judged differently:
+    - Configuration that package tools generate or people keep, and units systemd generates at
+      run time, are judged by what they make root run.
+    - A user's own crontab is judged only by whether other accounts may change it.
+    - Snaps are checked against the images snapd mounted.
+  - Every limit on either step is reported. A reading cut short, an unanswered path, or a scan
+    identity other than root leaves the host partial, so nothing is retired on its account.
 
   On Debian and Ubuntu, whose package database records no file modes, posture reads them from the
   installed version's package file:

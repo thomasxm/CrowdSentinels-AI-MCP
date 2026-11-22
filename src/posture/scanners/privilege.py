@@ -478,12 +478,12 @@ def findings(host_id: str, listed: list[tuple[str, str, str, list[str] | None]],
     found += [_finding(host_id, _rule("triage.sudo_no_authenticate", "high",
                                       f"{_text(path, 80)} turns off sudo's password check: {_text(line, 120)}", INTEGRITY),
                        "Defaults", path) for path, line in sudoers.no_authenticate]  # fmt: skip
-    budget = MAX_RULE_FINDINGS
+    budget = MAX_RULE_FINDINGS  # accounts named by rules, the count partial() checks too
     for rule in sudoers.rules:
         for principal in rule.principals[:budget]:
             if (item := _rule_finding(host_id, rule, principal, accounts, own or {})) is not None:
                 found.append(item)
-        budget = MAX_RULE_FINDINGS - len(found)
+        budget -= len(rule.principals)
         if budget <= 0:
             break
     return found + _admins(host_id, sudoers, accounts, groups)

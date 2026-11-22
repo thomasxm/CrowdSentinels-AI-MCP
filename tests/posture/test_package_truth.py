@@ -355,7 +355,7 @@ def test_the_owner_lookup_reads_multi_arch_names_and_says_whether_usr_is_merged(
     assert f"0\t0\t{oct(target.stat().st_mode & 0o7777)[2:]}\tlibz9:amd64\t{target}" in out
 
 
-def test_the_unowned_list_counts_local_diversions_as_packaged(tmp_path):
+def test_the_unowned_list_counts_a_local_diversions_moved_original_as_packaged(tmp_path):
     import subprocess
 
     env = _stubs(tmp_path / "bin", cat="echo /usr/sbin/initctl",
@@ -363,7 +363,7 @@ def test_the_unowned_list_counts_local_diversions_as_packaged(tmp_path):
                  find='printf "%s\\n" /usr/sbin/initctl /usr/sbin/initctl.distrib /usr/sbin/planted')  # fmt: skip
     out = subprocess.run(["sh", "-c", _script("collect: unowned"), "posture-unowned", "dpkg"], env=env,
                          capture_output=True, text=True, check=True).stdout.split()  # fmt: skip
-    assert out == ["/usr/sbin/planted"]
+    assert out == ["/usr/sbin/initctl", "/usr/sbin/planted"], "the moved original is packaged; its replacement is not"
 
 
 def test_the_host_scripts_pass_host_data_only_as_checked_arguments():
@@ -371,3 +371,31 @@ def test_the_host_scripts_pass_host_data_only_as_checked_arguments():
     assert "case \"$pkg\" in ''|-*|*[!a-z0-9+.:-]*) continue" in owners, "only plain package names are used"
     assert owners.rstrip().endswith("exit 0") and "/var/lib/dpkg/statoverride" in owners
     assert "-name '*.so.[0-9]*'" in unowned and "head -n 2000" in unowned, "versioned libraries only; bounded"
+
+
+def test_the_unowned_list_counts_what_is_at_a_local_diversions_source_as_unpackaged(tmp_path):
+    import subprocess
+
+    env = _stubs(tmp_path / "bin", cat="echo /usr/sbin/sshd",
+                 dpkg_divert="echo 'local diversion of /usr/sbin/sshd to /usr/sbin/sshd.real'",
+                 find='printf "%s\\\\n" /usr/sbin/sshd /usr/sbin/sshd.real')  # fmt: skip
+    out = subprocess.run(["sh", "-c", _script("collect: unowned"), "posture-unowned", "dpkg"], env=env,
+                         capture_output=True, text=True, check=True).stdout.split()  # fmt: skip
+    assert out == ["/usr/sbin/sshd"], "the moved-aside original is the package's; what replaced it is not"
+
+
+def test_a_writable_name_with_a_line_break_or_a_failed_lookup_retires_nothing():
+    path, pkg = f"/usr/share/{_name()}", _name("pk")
+    judged = TestJudged()
+    outputs = judged._outputs(writable=[path], owners=[("0", "0", "-", pkg, path)])
+    assert any("could not be looked up" in g for g in package_truth.gaps(outputs))
+    outputs = judged._outputs(owners=[])
+    outputs["writable"] = {"stdout": f"{package_truth.LINE_BREAK}\n", "rc": 0}
+    assert any("line break" in g for g in package_truth.gaps(outputs))
+
+
+def test_a_mode_an_install_script_sets_numerically_is_the_packages(tmp_path):
+    path = f"/usr/bin/{_name()}"
+    deb = tmp_path / "p.deb"
+    deb.write_bytes(_deb({path: (0o700, b"x")}, postinst=f"chmod 04755 {path}\n"))
+    assert package_modes.read_modes(deb, tmp_path / "w")[1][path] == 0o4755
