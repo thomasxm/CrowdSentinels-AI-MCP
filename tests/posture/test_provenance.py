@@ -49,10 +49,14 @@ def _outputs(entries=(), table=None, listeners=(), identity="0", unreadable=(), 
                   f"E\t{mech}\t{base64.b64encode(text.encode()).decode()}\t{path}"]  # fmt: skip
     lines += [f"R\t{p}" for p in unreadable] + [f"W\t{p}" for p in odd] + ([f"P\t{sockets}"] if sockets else [])
     lines += [f"G\t{_b64(target)}\t{link}" for link, target in dangling.items()]
-    for item in listeners:  # (pid, port, unit, cmdline, exe[, inode, cwd, namespace])
+    for (
+        item
+    ) in listeners:  # (pid, port, unit, command line (words, or one string split at spaces), exe[, inode, cwd, ns])
         defaults = ("8:1", "/", "same")
         pid, port, unit, cmdline, exe, inode, cwd, ns = (*item, *defaults[len(item) - 5 :])
-        lines.append(f"L\t{pid}\t{port}\t{unit}\t{_b64(cmdline)}\t{inode}\t{_b64(cwd)}\t{ns}\t{_b64(exe)}")
+        words = cmdline.split(" ") if isinstance(cmdline, str) else list(cmdline)
+        argv = base64.b64encode(b"".join(w.encode() + b"\0" for w in words)).decode()
+        lines.append(f"L\t{pid}\t{port}\t{_b64(unit)}\t{argv}\t{inode}\t{_b64(cwd)}\t{ns}\t{_b64(exe)}")
     lines += ["T\tlisteners"] if cut else []
     outputs = {"package_manager": {"msg": "dpkg"}, "autorun": {"stdout": "\n".join(lines) + "\n", "rc": 0},
                "verify": {"stdout": "", "rc": 0}}  # fmt: skip
@@ -70,9 +74,19 @@ def _outputs(entries=(), table=None, listeners=(), identity="0", unreadable=(), 
             answered.append(f"C\t{n}\t{f['owner']}\t{f['mode']:o}\t{f['uid']}\t{f['gid']}\t{f['kind']}\t{f['inode']}\t"
                             f"{f['real'] or path}")  # fmt: skip
         else:
-            answered.append(f"M\t{n}")
+            answered.append(f"M\t{n}\t{_nearest(path, table)}")
     answered.append(f"Q\t{len(provenance.requests(outputs))}")
     return {**outputs, "lookup": {"stdout": "\n".join(answered) + "\n", "rc": 0}}
+
+
+def _nearest(path: str, table: dict) -> str:
+    """The lookup's answer for a path not there: the nearest folder of it in `table` (else /)."""
+    parent = path
+    while parent not in ("/", ""):
+        parent = os.path.dirname(parent)
+        if (info := table.get(parent)) and info["kind"] == "d":
+            return f"{info['mode']:o} {info['uid']} {info['gid']}\t{_b64(parent)}"
+    return f"755 0 0\t{_b64('/')}"
 
 
 def _found(outputs) -> set[tuple[str, str]]:
@@ -424,10 +438,15 @@ class TestFourthReview:
 
     def test_an_interpreters_script_is_the_first_argument_that_is_a_file(self):
         script = f"/dev/shm/{_name()}.py"
-        outputs = _outputs([], {"/usr/bin/python3": _file(), "/usr/share/perl5": _file(kind="d"), script: _file("U", 0o644, kind="-")},
-                           listeners=[("5", "9001", "x.service", f"python3 -W ignore -X utf8 {script}", "/usr/bin/python3", "8:1", "/root"),
-                                      ("6", "9002", "y.service", f"perl -I /usr/share/perl5 {script}", "/usr/bin/python3", "8:1", "/")])  # fmt: skip
-        assert {p for _r, p in _found(outputs)} == {"/usr/bin/python3:9001", "/usr/bin/python3:9002"}
+        table = {"/usr/bin/python3": _file(), "/usr/bin/perl": _file(), "/usr/share/perl5": _file(kind="d"),
+                 script: _file("U", 0o644, kind="-")}  # fmt: skip
+        outputs = _outputs([], table, listeners=[
+            ("5", "9001", "x.service", f"python3 -W ignore -X utf8 {script}", "/usr/bin/python3", "8:1", "/root"),
+            ("6", "9002", "y.service", f"perl -I /usr/share/perl5 {script}", "/usr/bin/perl", "8:1", "/")])  # fmt: skip
+        assert _found(outputs) == {
+            ("unowned_listener", "/usr/bin/python3:9001"),
+            ("unowned_listener", "/usr/bin/perl:9002"),
+        }
 
     def test_a_link_to_nothing_is_judged_by_who_made_it_and_who_may_create_its_target(self):
         link = f"/etc/cron.hourly/{_name()}"
@@ -435,13 +454,12 @@ class TestFourthReview:
                            dangling={link: "/tmp/.zz"})  # fmt: skip
         assert _found(outputs) == {("unowned_autorun", link), ("hijackable_autorun", link)}
 
-    def test_a_working_folder_with_a_line_feed_or_bytes_not_utf8_is_a_gap_not_a_shift(self):
+    def test_a_working_folder_with_a_line_feed_or_bytes_not_utf8_is_said_and_shifts_nothing(self):
         for cwd in ("/tmp/a\nP /home/u/.local/bin", "/tmp/\ufffd"):
             outputs = _outputs([], {"/usr/bin/python3": _file()},
                                listeners=[("5", "22", "x.service", "python3 uv", "/usr/bin/python3", "8:1", cwd)])  # fmt: skip
-            assert (
-                any("line feed or bytes" in g for g in provenance.gaps(outputs)) and provenance.requests(outputs) == []
-            )
+            assert provenance.requests(outputs) == ["P /usr/bin/python3"], "nothing of the folder is asked"
+            assert _found(outputs) == {("untraced_listener", "/usr/bin/python3:22")} and provenance.gaps(outputs) == []
 
     def test_a_listener_whose_program_is_nowhere_or_in_another_namespace(self):
         outputs = _outputs([], {}, listeners=[("5", "4444", "x.service", "x", "/opt/x"),

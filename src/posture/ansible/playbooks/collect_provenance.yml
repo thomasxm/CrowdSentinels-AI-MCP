@@ -9,10 +9,14 @@
 #   C<TAB>n<TAB>owner<TAB>mode<TAB>uid<TAB>gid<TAB>kind<TAB>device:inode<TAB>real path (last; owner: O a package's,
 #       U no package's, L moved aside by a local dpkg diversion: what is here is not the package's;
 #       kind: x executable, s script (#!), e ELF, d folder, c a device, - other)
-#   M<TAB>n   (not there)          X<TAB>n   (there, but it cannot be read)
+#   M<TAB>n<TAB>mode uid gid<TAB>folder (base64)   (not there; the nearest folder of it that is: whoever may
+#       change that folder may create it)      X<TAB>n   (there, but it cannot be read)
 #   D<TAB>n<TAB>owner<TAB>shadows<TAB>mode<TAB>uid<TAB>gid<TAB>library   (shadows: 1 when a
 #       library of that name is in a folder the loader trusts, so this one is loaded instead)
-#   K<TAB>n   (the folder was listed)    T<TAB>n   (it holds more libraries than are listed)
+#   H<TAB>n<TAB>mode uid gid<TAB>folder (base64)<TAB>link (base64)   (a library link in it that leads nowhere yet,
+#       and the nearest folder its target would be made in)
+#   K<TAB>n   (the folder was listed)    T<TAB>n   (it holds more libraries than are listed, or a name
+#       no line can carry whole)
 #   Q<TAB>count   (how many requests were read: the controller checks every one was answered)
 # Paths go to commands only as "$p" after `--`.
 - name: Posture autostart lookup (POSIX)
@@ -37,17 +41,32 @@
           merged=0; [ -L /bin ] && merged=1
           tab=$(printf '\t'); nl='
           '; nl=${nl%"${nl#?}"}
+          exact() {  # the path a link really is, every byte kept (a command substitution drops trailing line feeds)
+            exact=$(readlink -f -- "$1" 2>/dev/null && printf x) || return 1
+            exact=${exact%x}; exact=${exact%"$nl"}
+          }
+          nearest() {  # mode uid gid<TAB>folder (base64): the nearest folder of a path (links followed)
+            # that is there; whoever may change it may create the path
+            a=$(readlink -m -- "$1" 2>/dev/null && printf x) || a=${1}x
+            a=${a%x}; a=${a%"$nl"}
+            while [ ! -d "$a" ]; do
+              case "$a" in */*) a=${a%/*} ;; *) a= ;; esac
+              [ -n "$a" ] || a=/
+            done
+            printf '%s\t%s' "$(stat -L -c '%a %u %g' -- "$a" 2>/dev/null || echo '- - -')" "$(printf '%s' "$a" | base64 -w0)"
+          }
           answer() {  # <n> <path>: the lookup line awk adds the owner to (the real path last: it may hold tabs)
             p=$2
-            if [ ! -e "$p" ]; then printf '=M\t%s\n' "$1"; return; fi
+            if [ ! -e "$p" ]; then printf '=M\t%s\t%s\n' "$1" "$(nearest "$p")"; return; fi
             st=$(stat -L -c '%a %u %g %d:%i %F' -- "$p" 2>/dev/null) || { printf '=X\t%s\n' "$1"; return; }
-            real=$(readlink -f -- "$p" 2>/dev/null) || real=$p
+            exact "$p" || exact=$p
+            real=$exact
             case "$real" in *"$nl"*) printf '=X\t%s\n' "$1"; return ;; esac  # no line could carry it whole
             set -- "$1" $st
             kind=-
             case "$6 $7" in
               directory*) kind=d ;;
-              character*|block*|fifo|socket) kind=c ;;
+              character*|block*|fifo*|socket*) kind=c ;;
               regular*)
                 if [ $((0$2 & 0111)) -ne 0 ]; then kind=x
                 else
@@ -60,17 +79,28 @@
           }
           libraries() {  # <n> <folder>: its libraries, and whether one shadows a trusted folder's
             n=$1; d=$2
-            [ -d "$d" ] || { printf '=M\t%s\n' "$n"; return; }
+            [ -d "$d" ] || { printf '=M\t%s\t%s\n' "$n" "$(nearest "$d")"; return; }
+            # a name no line can carry whole: the folder is not read whole (T), never answered twice
+            if [ -n "$(find "$d" -mindepth 1 -maxdepth 1 -name "*$nl*" -print -quit 2>/dev/null)" ]; then
+              printf '=T\t%s\n' "$n"
+            fi
             # the cut counts every name found, listed or not (a link that leads nowhere uses a place too)
-            find "$d" -mindepth 1 -maxdepth 1 \( -type f -o -type l \) \( -name '*.so' -o -name '*.so.*' \) -print 2>/dev/null \
+            find "$d" -mindepth 1 -maxdepth 1 ! -name "*$nl*" \( -type f -o -type l \) \( -name '*.so' -o -name '*.so.*' \) \
+              -print 2>/dev/null \
               | awk -v n="$n" 'NR <= 2000; END { if (NR > 2000) print "=T\t" n }' | while IFS= read -r f; do
                   case "$f" in "=T$tab"*) printf '%s\n' "$f"; continue ;; esac
-                  name=${f##*/}; shadows=0; mine=$(readlink -f -- "$f")
-                  case "$mine" in *"$nl"*) printf '=X\t%s\n' "$n"; continue ;; esac
+                  name=${f##*/}; shadows=0
+                  if ! st=$(stat -L -c '%a %u %g' -- "$f" 2>/dev/null); then
+                    # a link to nothing loads nothing yet: the folder its target would be made in, and who may
+                    printf '=H\t%s\t%s\t%s\n' "$n" "$(nearest "$f")" "$(printf '%s' "$f" | base64 -w0)"
+                    continue
+                  fi
+                  exact "$f" || { printf '=T\t%s\n' "$n"; continue; }
+                  mine=$exact
+                  case "$mine" in *"$nl"*) printf '=T\t%s\n' "$n"; continue ;; esac
                   for t in /lib /usr/lib /lib64 /usr/lib64 /lib/*-linux-gnu* /usr/lib/*-linux-gnu*; do
                     if [ -e "$t/$name" ] && [ "$(readlink -f -- "$t/$name")" != "$mine" ]; then shadows=1; fi
                   done
-                  st=$(stat -L -c '%a %u %g' -- "$f" 2>/dev/null) || continue  # a link to nothing loads nothing
                   printf 'F\t%s\t%s\t%s\t%s\n' "$n" "$shadows" "$st" "$mine"
                 done
             printf '=K\t%s\n' "$n"

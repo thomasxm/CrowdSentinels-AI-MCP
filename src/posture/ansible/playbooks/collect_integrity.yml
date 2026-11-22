@@ -228,7 +228,8 @@
             if [ "$mech" = oddname ]; then printf 'W\t%s\n' "$path"; continue; fi
             # a link to nothing: nothing to read now, but who made it and where its target would appear are judged
             if [ -L "$path" ] && [ ! -e "$path" ]; then
-              printf 'G\t%s\t%s\n' "$(readlink -- "$path" | base64 -w0)" "$path"; continue
+              t=$(readlink -- "$path" && printf x); t=${t%x}; t=${t%"$nl"}  # every byte of its target kept
+              printf 'G\t%s\t%s\n' "$(printf '%s' "$t" | base64 -w0)" "$path"; continue
             fi
             if [ "$mech" = unreadable ] || [ ! -r "$path" ]; then printf 'R\t%s\n' "$path"; continue; fi
             printf 'Z\t%s\t%s\n' "$(stat -L -c %s -- "$path" 2>/dev/null || echo -)" "$path"
@@ -240,28 +241,39 @@
           awk '{ split($0, half, " - "); split(half[2], f, " ") }
                f[1] == "squashfs" && f[2] ~ /^\/var\/lib\/snapd\/snaps\// { print "S\t" $5 }' /proc/self/mountinfo 2>/dev/null
           # listening sockets: P<TAB>ok, failed or missing (no list), then per process
-          # L<TAB>pid<TAB>port<TAB>unit<TAB>command line (base64)<TAB>its program's device:inode<TAB>its folder
-          # (base64)<TAB>same or other mount namespace<TAB>program (base64): the inode shows whether the path
-          # still names the program it runs; every host-chosen string is base64, so none can fake a line
+          # L<TAB>pid<TAB>port<TAB>unit (base64)<TAB>command line (base64 of its bytes, NUL between words; one
+          # byte more than 4 KiB read, to say a cut)<TAB>its program's device:inode<TAB>its folder (base64)<TAB>same
+          # or other mount namespace<TAB>program (base64). A socket is tied to its processes by its inode
+          # (/proc/<pid>/fd), never by a process name, which the process chooses; the inode shows whether the
+          # program's path still names the program it runs; every host-chosen string is base64
           if command -v ss >/dev/null 2>&1; then
-            if sockets=$(ss -Htlnup 2>/dev/null); then printf 'P\tok\n'; else printf 'P\tfailed\n'; fi
+            if sockets=$(ss -Htlnue 2>/dev/null); then printf 'P\tok\n'; else printf 'P\tfailed\n'; fi
           else
             sockets=; printf 'P\tmissing\n'
           fi
-          printf '%s\n' "$sockets" | while read -r _netid _state _rq _sq local _peer users; do
-            port=${local##*:}
-            for pid in $(printf '%s\n' "$users" | grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u); do
-              exe=$(readlink "/proc/$pid/exe" 2>/dev/null)
+          {
+            printf '%s\n' "$sockets" | awk '
+              ($1 == "tcp" || $1 == "udp") && match($0, / ino:[0-9]+/) {
+                port = $5; sub(/.*:/, "", port); print "S\t" substr($0, RSTART + 5, RLENGTH - 5) "\t" port; next }
+              NF { print "B" }'
+            find /proc/[0-9]*/fd -mindepth 1 -maxdepth 1 -lname 'socket:*' -printf '%h\t%l\n' 2>/dev/null
+          } | awk -F'\t' '
+              $1 == "B" { bad = 1; next }
+              $1 == "S" { port[$2] = $3; next }
+              { ino = $2; gsub(/[^0-9]/, "", ino); pid = $1; gsub(/[^0-9]/, "", pid)
+                if ((ino in port) && !((pid "\t" port[ino]) in seen)) { seen[pid "\t" port[ino]]; print pid "\t" port[ino] } }
+              END { if (bad) print "B\t-" }' \
+            | while IFS="$tab" read -r pid port; do
+              if [ "$pid" = B ]; then printf 'T\tsocketlines\n'; continue; fi
+              exe=$(readlink "/proc/$pid/exe" 2>/dev/null && printf x); exe=${exe%x}; exe=${exe%"$nl"}
+              cwd=$(readlink "/proc/$pid/cwd" 2>/dev/null && printf x); cwd=${cwd%x}; cwd=${cwd%"$nl"}
               unit=$(sed -n 's#^0::/.*/\([^/]*\)$#\1#p' "/proc/$pid/cgroup" 2>/dev/null | head -n 1)
-              cmd=$(head -c 4096 "/proc/$pid/cmdline" 2>/dev/null | tr '\0' ' ' | base64 -w0)
+              cmd=$(head -c 4097 "/proc/$pid/cmdline" 2>/dev/null | base64 -w0)
               inode=$(stat -L -c '%d:%i' "/proc/$pid/exe" 2>/dev/null || echo -)
-              cwd=$(readlink "/proc/$pid/cwd" 2>/dev/null | base64 -w0)
               if [ "$(readlink "/proc/$pid/ns/mnt" 2>/dev/null)" = "$(readlink /proc/self/ns/mnt)" ]; then ns=same; else ns=other; fi
-              unit=$(printf '%s' "$unit" | tr -c 'A-Za-z0-9@._:-' '_')
-              printf 'L\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$pid" "$port" "$unit" "$cmd" "$inode" "$cwd" "$ns" \
-                "$(printf '%s' "$exe" | base64 -w0)"
-            done
-          done | awk 'NR <= 4000; END { if (NR > 4000) print "T\tlisteners" }'
+              printf 'L\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$pid" "$port" "$(printf '%s' "$unit" | base64 -w0)" "$cmd" \
+                "$inode" "$(printf '%s' "$cwd" | base64 -w0)" "$ns" "$(printf '%s' "$exe" | base64 -w0)"
+            done | awk 'NR <= 4000; END { if (NR > 4000) print "T\tlisteners" }'
           exit 0
       ansible.builtin.command:
         argv: "{{ ['/bin/sh', '-c', script, 'posture-autorun'] }}"

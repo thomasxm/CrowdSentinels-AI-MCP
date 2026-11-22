@@ -37,15 +37,18 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
+from src.posture.scanners import interpreted
 from src.posture.scanners import provenance_refs as refs
 from src.posture.scanners.integrity import INTEGRITY, MAX_PATH, _rule, _verify_entries
-from src.posture.scanners.triage import INTERPRETERS
 
 MAX_FINDINGS = 2000
 MAX_LOOKUPS = 20_000
 MAX_LOADER_FOLDERS = 64  # folders ld.so.conf names: each bare library name is looked for in every one
-MAX_SCRIPT_ARGS = 8  # an interpreter's arguments that may be its script
 MAX_ENTRY_BYTES = 1 << 20  # what the host sends of each file
+MAX_CMDLINE = 4096  # bytes of a process's command line the host sends (it reads one more, to say a cut)
+# Debian's systemd helper records every enablement link it makes (deb-systemd-helper(1)): a link it
+# made is the packaging's, also once the package that asked for it is removed and the link leads nowhere
+HELPER_STATE = "/var/lib/systemd/deb-systemd-helper-enabled"
 SELF_JUDGED = ("systemd", "script", "cron", "config")  # mechanisms whose files are themselves checked against packages
 _CONFIG_SELF = re.compile(r"^/etc/(?:xinetd\.d|xdg/autostart)/|^/usr/share/dbus-1/system-services/")
 _SYSTEM_CRON = re.compile(r"^/etc/(?:crontab|anacrontab|cron\.d/.+)$")
@@ -83,11 +86,24 @@ class Listener:
     pid: str
     port: str
     unit: str
-    cmdline: str
+    argv: tuple[str, ...]  # its command line, word by word (as the process keeps it)
     inode: str  # device:inode of the program the process runs
     cwd: str
     namespace: str  # same: the host's own mount namespace; other: a container's or a private one
     exe: str
+    cut: bool = False  # its command line is longer than the host sends
+
+
+def _argv(text: str) -> tuple[tuple[str, ...], bool]:
+    """A command line sent as base64 of its bytes (words end at NUL): (its words, whether it was cut)."""
+    try:
+        raw = base64.b64decode(text, validate=True)
+    except (binascii.Error, ValueError):
+        return (), False
+    words = raw[:MAX_CMDLINE].split(b"\0")
+    if words and words[-1] == b"":
+        words = words[:-1]
+    return tuple(w.decode("utf-8", "replace") for w in words), len(raw) > MAX_CMDLINE
 
 
 @dataclass
@@ -103,6 +119,7 @@ class Collected:
     dangling: dict[str, str] = field(default_factory=dict)  # link -> its target, which does not exist
     repeated: int = 0  # lines a whole reading has once (I, N, P) seen again: the output was tampered with
     cut_listeners: bool = False
+    socket_lines: bool = False  # the socket list holds a line posture cannot read
     sockets: str | None = None  # ok, or why there is no socket list
     snaps: list[str] = field(default_factory=list)  # mount points of the snap images snapd mounted
 
@@ -143,33 +160,62 @@ def parse(output: dict[str, Any] | None) -> Collected:
         elif kind == "L":
             parts = rest.split("\t")
             exe = _b64(parts[7], MAX_PATH) if len(parts) == 8 and parts[0].isdigit() else None
-            if exe is None or "\n" in exe:
+            if exe is None:
                 found.broken += 1
                 continue
-            found.listeners.append(Listener(parts[0], parts[1][:8], parts[2][:256], _b64(parts[3], 4096) or "",
+            argv, cut = _argv(parts[3])
+            found.listeners.append(Listener(parts[0], parts[1][:8], (_b64(parts[2], 256) or "").strip(), argv,
                                             parts[4] if _INODE.fullmatch(parts[4]) else "-",
-                                            _b64(parts[5], MAX_PATH) or "", parts[6][:8], exe))  # fmt: skip
+                                            _b64(parts[5], MAX_PATH) or "", parts[6][:8], exe, cut))  # fmt: skip
         elif kind == "T" and rest == "listeners":
             found.cut_listeners = True
+        elif kind == "T" and rest == "socketlines":
+            found.socket_lines = True
         elif kind == "S" and _SNAP_MOUNT.fullmatch(rest):
             found.snaps.append(rest)
     return found
 
 
-def _interpreted(listener: Listener) -> list[str]:
-    """Where the script an interpreter serving a socket may be: each of its first arguments that is
-    not an option, absolute or in the process's folder. The host says which exist; the first
-    regular file among them is the script (an option's value, `-W ignore`, names nothing)."""
-    words = listener.cmdline.split()
-    if not words or not INTERPRETERS.fullmatch(words[0].rsplit("/", 1)[-1]):
-        return []
-    found = []
-    for word in [w for w in words[1:] if not w.startswith("-")][:MAX_SCRIPT_ARGS]:
-        if word.startswith("/"):
-            found.append(word)
-        elif listener.cwd.startswith("/"):
-            found.append(f"{listener.cwd.rstrip('/')}/{word}")
-    return found
+def _nameable(path: str) -> bool:
+    """A path one request line can carry and the host can look up as it is."""
+    return path.startswith("/") and "\n" not in path and "\ufffd" not in path and len(path) <= refs.MAX_CANDIDATE
+
+
+@dataclass(frozen=True)
+class Code:
+    """What an interpreter serving a socket runs: each file of code its command line names, as the
+    paths to look up (a script looked for in PATH: every folder, in order), and why some code it
+    runs cannot be named, if so."""
+
+    files: tuple[tuple[str, tuple[str, ...]], ...]  # (word as given, candidate paths)
+    script: str | None
+    untraced: str | None
+
+
+def _code(listener: Listener) -> Code | None:
+    """The interpreter is the program the kernel runs (its exe), never the name the process gives itself."""
+    program = listener.exe if listener.exe.startswith("/") else (listener.argv[0] if listener.argv else "")
+    found = interpreted.code(list(listener.argv), program, listener.cut)
+    if found is None:
+        return None
+    files, why = [], found.untraced
+    folder = listener.cwd if _nameable(listener.cwd) else None
+    for word in found.files[: interpreted.MAX_CODE_FILES]:
+        if not word:
+            why = why or "its command line names no script"
+        elif found.searched and word == found.script and "/" not in word:
+            files.append((word, tuple(f"{d}/{word}" for d in refs.PATH_DIRS)))
+        elif word.startswith("/") or folder:
+            path = word if word.startswith("/") else posixpath.join(folder or "/", word)
+            if _nameable(path):
+                files.append((word, (path,)))
+            else:
+                why = why or f"it runs {word[:200]!r}, whose name posture cannot look up exactly"
+        else:
+            why = why or f"it runs {word[:200]!r} from a folder posture cannot name"
+    if len(found.files) > interpreted.MAX_CODE_FILES:
+        why = why or "its command line names more files of code than posture follows"
+    return Code(tuple(files), found.script, why)
 
 
 @dataclass
@@ -178,6 +224,7 @@ class Plan:
     index: dict[str, int]
     wanted: list[tuple[str, str, refs.Ref]]  # (mechanism, entry path, reference)
     over: str | None = None  # why the plan stopped short (then nothing is sent: the host is partial)
+    unnamed: int = 0  # referenced paths posture cannot name exactly: left out (the host is partial)
 
 
 def plan(collected: Collected) -> Plan:
@@ -189,36 +236,46 @@ def plan(collected: Collected) -> Plan:
         found.over = "the loader is told about more, or longer, library folders than posture follows"
         return found
 
-    def ask(line: str) -> None:
-        if "\n" in line or "\ufffd" in line:  # one request per line; a byte not UTF-8 cannot be named back
-            raise refs.Over("a referenced path holds a line feed or bytes posture cannot name exactly")
+    def ask(kind: str, path: str) -> None:
+        if not _nameable(path):  # one request per line; a byte not UTF-8 cannot be named back
+            found.unnamed += 1
+            return
+        line = f"{kind} {path}"
         if line not in found.index:
             if len(found.lines) >= MAX_LOOKUPS:
                 raise refs.Over("more paths to look up than posture reads")
             found.index[line] = len(found.lines) + 1
             found.lines.append(line)
 
-    token = refs.BUDGET.set(refs.Budget(MAX_LOOKUPS * 4))
+    budget = refs.Budget(MAX_LOOKUPS * 4)
+    token = refs.BUDGET.set(budget)
     try:
         for mechanism, path, text in collected.entries:
-            ask(f"P {path}")
+            ask("P", path)
             for ref in dict.fromkeys(refs.references(mechanism, path, text, loader)):
+                if not ref.candidates:
+                    continue
                 found.wanted.append((mechanism, path, ref))
                 for candidate in ref.candidates:
-                    ask(f"P {candidate}")
+                    ask("P", candidate)
                 if ref.how == refs.FOLDER and not refs.trusted(ref.candidates[0]):
-                    ask(f"L {ref.candidates[0]}")
+                    ask("L", ref.candidates[0])
         for link, target in collected.dangling.items():
-            ask(f"S {link}")  # the link itself (who made it), and where its target would be made
-            ask(f"P {posixpath.dirname(target) or '/'}")
+            ask("S", link)  # the link itself (who made it), and where its target would be made
+            ask("P", target)
+            if link.startswith("/etc/systemd/system/"):
+                ask("P", f"{HELPER_STATE}/{link.removeprefix('/etc/systemd/system/')}")
         for listener in collected.listeners:
-            for candidate in [listener.exe, *_interpreted(listener)]:
-                if candidate.startswith("/") and not candidate.endswith(" (deleted)"):
-                    ask(f"P {candidate}")
+            if listener.exe.startswith("/") and not listener.exe.endswith(" (deleted)") and "\n" not in listener.exe:
+                ask("P", listener.exe)  # a name with a line feed is no package's: judged as it is
+            for _word, candidates in code.files if (code := _code(listener)) else ():
+                for candidate in candidates:
+                    ask("P", candidate)
     except refs.Over as exc:
         found.over = str(exc)
     finally:
         refs.BUDGET.reset(token)
+    found.unnamed += budget.unnamed
     return found
 
 
@@ -232,6 +289,17 @@ class Answers:
     cut: set[int] = field(default_factory=set)
     count: int | None = None
     conflicts: set[int] = field(default_factory=set)  # numbers answered twice (0: the count itself)
+    nearest: dict[int, Answer] = field(default_factory=dict)  # a path not there: the nearest folder of it that is
+    leads_nowhere: dict[int, list[tuple[str, Answer]]] = field(default_factory=dict)  # library links to nothing
+
+
+def _folder(fields: list[str]) -> Answer | None:
+    """`mode uid gid` and a base64 folder (the lookup's M and H lines) as the folder's answer."""
+    stat = fields[0].split(" ") if fields else []
+    folder = _b64(fields[1], MAX_PATH) if len(fields) > 1 else None
+    if len(stat) != 3 or not re.fullmatch(r"[0-7]{1,5}", stat[0]) or not folder or not folder.startswith("/"):
+        return None
+    return Answer("-", int(stat[0], 8), stat[1][:12], stat[2][:12], "d", folder)
 
 
 def answers(output: dict[str, Any] | None) -> Answers:
@@ -257,6 +325,10 @@ def answers(output: dict[str, Any] | None) -> Answers:
             found.libraries.setdefault(n, []).append((library.real, parts[3] == "1", library))
         elif kind == "M":
             found.missing.add(n)
+            if (near := _folder(parts[2:4])) is not None:
+                found.nearest[n] = near
+        elif kind == "H" and len(parts) == 5 and (near := _folder(parts[2:4])) and (link := _b64(parts[4], MAX_PATH)):
+            found.leads_nowhere.setdefault(n, []).append((link, near))
         elif kind == "X":
             found.unreadable.add(n)
         elif kind == "K":
@@ -270,6 +342,7 @@ def answers(output: dict[str, Any] | None) -> Answers:
     for n in found.conflicts:
         found.files.pop(n, None)
         found.missing.discard(n)
+        found.nearest.pop(n, None)
     return found
 
 
@@ -309,13 +382,17 @@ def _self_judged(mechanism: str, path: str) -> bool:
     return mechanism == "systemd" or (mechanism == "config" and bool(_CONFIG_SELF.match(path)))
 
 
-def _finding(host_id: str, rule: str, path: str, title: str) -> dict[str, Any]:
-    names = {"persistence.unowned_autorun": "Autostart entry or program no package installed",
-             "persistence.hijackable_autorun": "Autostart file another account may change",
-             "persistence.unowned_listener": "Listening program or unit no package installed",
-             "persistence.namespaced_listener": "Listening program in another mount namespace"}  # fmt: skip
-    severity = "info" if rule == "persistence.namespaced_listener" else "high"
-    return _rule(host_id, INTEGRITY, rule, names[rule], severity, path, title[:300], "(not packaged)")
+_NAMES = {"persistence.unowned_autorun": "Autostart entry or program no package installed",
+          "persistence.hijackable_autorun": "Autostart file another account may change",
+          "persistence.unowned_listener": "Listening program or unit no package installed",
+          "persistence.namespaced_listener": "Listening program in another mount namespace",
+          "persistence.untraced_listener": "Listening interpreter whose code posture cannot name"}  # fmt: skip
+_INFO = ("persistence.namespaced_listener", "persistence.untraced_listener")
+
+
+def _finding(host_id: str, rule: str, path: str, title: str, severity: str | None = None) -> dict[str, Any]:
+    severity = severity or ("info" if rule in _INFO else "high")
+    return _rule(host_id, INTEGRITY, rule, _NAMES[rule], severity, path, title[:300], "(not packaged)")
 
 
 def _not_packaged(info: Answer, changed: set[str]) -> str | None:
@@ -347,14 +424,14 @@ class _Judge:
         match = _SNAP_UNIT.match(path)
         return bool(match and match[1] in self.snaps and "X-Snappy=yes" in self.texts.get(path, ""))
 
-    def add(self, rule: str, path: str, title: str) -> None:
+    def add(self, rule: str, path: str, title: str, severity: str | None = None) -> None:
         if (rule, path) in self.seen:
             return
         if len(self.found) >= MAX_FINDINGS:
             self.overflow = True
             return
         self.seen.add((rule, path))
-        self.found.append(_finding(self.host_id, rule, path, title))
+        self.found.append(_finding(self.host_id, rule, path, title, severity))
 
     def answer(self, path: str) -> Answer | None:
         return self.got.files.get(self.index.get(f"P {path}", -1))
@@ -381,11 +458,13 @@ class _Judge:
                      f"by another account (mode {own.mode:o}, owner {own.uid}:{own.gid})")  # fmt: skip
 
     def reference(self, mechanism: str, path: str, ref: refs.Ref) -> None:
+        own = self.answer(path)
+        run_as = _run_as(mechanism, path, own)
+        if ref.how != refs.NAMED:
+            self.creatable(path, ref, run_as)
         info = self.resolved(ref)
         if info is None or info.kind == "c" or (info.kind == "d" and ref.how != refs.FOLDER):
             return  # not there, a device, or a folder where a file is meant
-        own = self.answer(path)
-        run_as = _run_as(mechanism, path, own)
         if ref.how == refs.FOLDER:
             self.folder(path, ref.candidates[0], info)
             return
@@ -398,17 +477,36 @@ class _Judge:
             self.add("persistence.hijackable_autorun", info.real, f"{info.real} (run or read through {path}) may be "
                      f"changed by another account (mode {info.mode:o}, owner {info.uid}:{info.gid})")  # fmt: skip
 
+    def creatable(self, path: str, ref: refs.Ref, run_as: str | None) -> None:
+        """A path the mechanism would use that is not there yet, in a folder another account may
+        change: whoever creates it there is run (every candidate before the one that exists counts)."""
+        for candidate in ref.candidates:
+            n = self.index.get(f"P {candidate}", -1)
+            if n in self.got.files or n in self.got.unreadable:
+                return  # the one it uses: those after it are never reached
+            near = self.got.nearest.get(n)
+            if near is not None and run_as is not None and _others_may_change(near, None if run_as == "0" else run_as):
+                self.add("persistence.hijackable_autorun", near.real, f"{path} makes {_account(run_as)} use {candidate}, "
+                         f"which is not there: another account may create it in {near.real} (mode {near.mode:o}, "
+                         f"owner {near.uid}:{near.gid})")  # fmt: skip
+
     def folder(self, path: str, folder: str, info: Answer) -> None:
         if _others_may_change(info):
             self.add("persistence.hijackable_autorun", folder, f"{path} makes programs load libraries from {folder}, "
                      "which another account may change")  # fmt: skip
-        for library, shadows, lib in self.got.libraries.get(self.index.get(f"L {folder}", -1), []):
+        n = self.index.get(f"L {folder}", -1)
+        for library, shadows, lib in self.got.libraries.get(n, []):
             if shadows and lib.owner != "O":
                 self.add("persistence.unowned_autorun", library, f"{library}, which no package installed, is loaded "
                          f"instead of the system library of its name ({path} names {folder})")  # fmt: skip
             if _others_may_change(lib):
                 self.add("persistence.hijackable_autorun", library, f"{library} (loaded through {path}) may be "
                          f"changed by another account (mode {lib.mode:o}, owner {lib.uid}:{lib.gid})")  # fmt: skip
+        for link, near in self.got.leads_nowhere.get(n, []):
+            if _others_may_change(near):
+                self.add("persistence.hijackable_autorun", link, f"{link} (a library {path} makes programs load) "
+                         f"leads nowhere yet: another account may create what it points at in {near.real} (mode "
+                         f"{near.mode:o}, owner {near.uid}:{near.gid})")  # fmt: skip
 
     def listeners(self) -> None:
         units: dict[str, str] = {}
@@ -416,47 +514,89 @@ class _Judge:
             if mechanism == "systemd":
                 units.setdefault(path.rsplit("/", 1)[-1], path)
         for listener in self.collected.listeners:
-            exe, unit, port = listener.exe, listener.unit, listener.port
-            if listener.namespace != "same":  # its paths are another mount namespace's: shown, not judged by ours
-                self.add("persistence.namespaced_listener", f"{exe or unit}:{port}", f"port {port} is served by "
-                         f"{exe or '?'} ({unit or 'no unit'}) from another mount namespace (a container or a private "
-                         "mount): its program cannot be checked against this host's packages")  # fmt: skip
-                continue
-            info = self.answer(exe) if exe.startswith("/") else None
-            gone = exe.startswith("/") and self.index.get(f"P {exe}", -1) in self.got.missing
-            scripts = (self.answer(c) for c in _interpreted(listener))
-            script = next((a for a in scripts if a is not None and a.kind not in ("d", "c")), None)
-            unit_path = units.get(unit, "")
-            unit_info = self.answer(unit_path)
-            swapped = info is not None and "-" not in (info.inode, listener.inode) and info.inode != listener.inode
-            why = ("its program is no longer on disk" if exe.endswith(" (deleted)") or exe.startswith("/memfd:") or gone
-                   else f"the program it runs is not the file {exe} names now" if swapped
-                   else f"its program {exe}, {w}" if info and (w := self.packaged_why(info))
-                   else f"its script {script.real}, {w}" if script and (w := self.packaged_why(script))
-                   else f"its unit {unit}, which no package installed" if unit_info and unit_info.owner != "O"
-                   and not unit_path.startswith("/run/") and not self.snap_unit(unit_path)
-                   else None)  # fmt: skip
-            if why:
-                self.add("persistence.unowned_listener", f"{exe or unit}:{port}", f"port {port} is served by "
-                         f"{exe or '?'} ({unit or 'no unit'}): {why}")  # fmt: skip
+            self.listener(listener, units)
+
+    def listener(self, listener: Listener, units: dict[str, str]) -> None:
+        exe, unit, port = listener.exe, listener.unit, listener.port
+        where = f"{exe or unit}:{port}"
+        info = self.answer(exe) if exe.startswith("/") else None
+        ours = info is not None and "-" not in (info.inode, listener.inode) and info.inode == listener.inode
+        if listener.namespace != "same" and not ours:  # another root's file: not judged by this host's packages
+            self.add("persistence.namespaced_listener", where, f"port {port} is served by {exe or '?'} "
+                     f"({unit or 'no unit'}) from another mount namespace, whose program is not the file of that "
+                     "name here (a container): it cannot be checked against this host's packages")  # fmt: skip
+            return
+        why = self.program_why(listener, info) or self.code_why(listener)
+        unit_path = units.get(unit, "")
+        unit_info = self.answer(unit_path)
+        if why is None and unit_info and unit_info.owner != "O" and not unit_path.startswith("/run/"):
+            why = None if self.snap_unit(unit_path) else f"its unit {unit}, which no package installed"
+        if why:
+            self.add("persistence.unowned_listener", where, f"port {port} is served by {exe or '?'} "
+                     f"({unit or 'no unit'}): {why}")  # fmt: skip
+        elif (untraced := self.untraced(listener)) is not None:
+            self.add("persistence.untraced_listener", where, f"port {port} is served by {exe or '?'} "
+                     f"({unit or 'no unit'}): {untraced}")  # fmt: skip
+
+    def program_why(self, listener: Listener, info: Answer | None) -> str | None:
+        exe = listener.exe
+        gone = exe.startswith("/") and self.index.get(f"P {exe}", -1) in self.got.missing
+        if exe.endswith(" (deleted)") or exe.startswith("/memfd:") or gone:
+            return "its program is no longer on disk"
+        if "\n" in exe:
+            return "its program's name holds a line feed, which no package's file has"
+        if info is not None and "-" not in (info.inode, listener.inode) and info.inode != listener.inode:
+            return f"the program it runs is not the file {exe} names now"
+        return f"its program {exe}, {w}" if info and (w := self.packaged_why(info)) else None
+
+    def code_why(self, listener: Listener) -> str | None:
+        """An interpreter's script (or other code file) no package installed, or gone from where it was named."""
+        code = _code(listener)
+        for word, candidates in code.files if code else ():
+            found = next((a for a in map(self.answer, candidates) if a is not None), None)
+            if found is not None and found.kind not in ("d", "c") and (w := self.packaged_why(found)):
+                return f"it runs {found.real}, {w}"
+            gone = all(self.index.get(f"P {c}", -1) in self.got.missing for c in candidates)
+            if found is None and gone and word == code.script and word.startswith("/") and listener.namespace == "same":
+                return f"its script {word} is no longer on disk"
+        return None
+
+    def untraced(self, listener: Listener) -> str | None:
+        """Why an interpreter's code cannot be named from its command line, if so (shown, not judged)."""
+        code = _code(listener)
+        if code is None:
+            return None
+        if code.untraced:
+            return code.untraced
+        for word, candidates in code.files:
+            found = next((a for a in map(self.answer, candidates) if a is not None), None)
+            if word == code.script and (found is None or found.kind in ("d", "c")):
+                return f"its script {word[:200]!r} is not a file where its command line says (now)"
+        return None
 
     def dangling(self) -> None:
         """A link to nothing in an autostart folder: who made it, and who may create what it points at."""
         for link, target in self.collected.dangling.items():
             made = self.got.files.get(self.index.get(f"S {link}", -1))
-            folder = self.answer(posixpath.dirname(target) or "/")
-            if made is not None and made.owner != "O":
-                self.add("persistence.unowned_autorun", link, f"{link}, a link no package installed, points at "
-                         f"{target}, which does not exist yet")  # fmt: skip
-            if folder is not None and _others_may_change(folder):
+            near = self.got.nearest.get(self.index.get(f"P {target}", -1))
+            helper = self.answer(f"{HELPER_STATE}/{link.removeprefix('/etc/systemd/system/')}")
+            if made is not None and made.owner != "O" and not (link.startswith("/etc/systemd/system/") and helper):
+                self.add("persistence.unowned_autorun", link, f"{link}, a link no package made, points at {target}, "
+                         "which does not exist (it runs nothing now; whatever is put there will run)", "medium")  # fmt: skip
+            if near is not None and _others_may_change(near):
                 self.add("persistence.hijackable_autorun", link, f"{link} points at {target}, which does not exist: "
-                         f"another account may create it in {folder.real} (mode {folder.mode:o}, owner "
-                         f"{folder.uid}:{folder.gid})")  # fmt: skip
+                         f"another account may create it in {near.real} (mode {near.mode:o}, owner "
+                         f"{near.uid}:{near.gid})")  # fmt: skip
+
+
+def _account(run_as: str) -> str:
+    return "root" if run_as == "0" else f"account {run_as}"
 
 
 def judge(host_id: str, outputs: dict[str, Any], planned: Plan | None = None) -> tuple[list[dict[str, Any]], list[str]]:
-    """(findings, gaps) for one host, from one reading of both steps (`planned`: the plan its
-    lookup was sent with, so it is built once)."""
+    """(findings, gaps) for one host, from one reading of both steps. The plan is built again from
+    the same collection (it is the same: only its request lines are kept between the steps, so a
+    scan holds one host's plan at a time)."""
     output = outputs.get("autorun")
     if output is None:
         manager = str((outputs.get("package_manager") or {}).get("msg") or "").strip()
@@ -472,6 +612,8 @@ def judge(host_id: str, outputs: dict[str, Any], planned: Plan | None = None) ->
     judge_.listeners()
     judge_.dangling()
     found = _collection_gaps(output, collected) + _lookup_gaps(outputs, collected, planned, got)
+    if planned.unnamed:
+        found.append(f"autorun: {planned.unnamed} referenced paths have names posture cannot look up exactly")
     return judge_.found, found + (["autorun: more findings than posture reports"] if judge_.overflow else [])
 
 
@@ -518,6 +660,8 @@ def _collection_gaps(output: dict[str, Any], collected: Collected) -> list[str]:
         found.append(f"autorun: no list of listening sockets ({collected.sockets or 'not reported'})")
     if collected.cut_listeners:
         found.append("autorun: more listening processes than posture reads")
+    if collected.socket_lines:
+        found.append("autorun: the list of listening sockets holds lines posture cannot read")
     return found
 
 

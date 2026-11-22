@@ -15,6 +15,8 @@ Host data only: every text is the host's, every path a string to look up.
 
 from __future__ import annotations
 
+import base64
+import binascii
 import posixpath
 import re
 import shlex
@@ -47,6 +49,9 @@ _APT_HOOK = re.compile(r"(?:pre|post)-invoke(?:-success)?$|pre-install-pkgs$|::h
 _APT_TOKEN = re.compile(r'"((?:[^"\\]|\\.)*)"|([{};])|([^\s{};"]+)')
 _PATHS = re.compile(r"(?<![A-Za-z0-9_.~-])/[^\s'\"`;|&()<>,={}\[\]:*?$]+")
 _LOGROTATE = ("prerotate", "postrotate", "firstaction", "lastaction", "preremove")
+_TMPFILES_WRITE = re.compile(r"w[-+!~^=]*")  # tmpfiles.d's write, with any of its modifiers
+# kernel settings whose value is a program the kernel runs as root (core_pattern runs one only when piped)
+_PROGRAM_SETTINGS = ("/proc/sys/kernel/modprobe", "/proc/sys/kernel/hotplug", "/sys/kernel/uevent_helper")
 
 
 @dataclass(frozen=True)
@@ -56,6 +61,7 @@ class Ref:
 
 
 MAX_CANDIDATE = 1024  # characters in one path to look up
+MAX_DIRS = 64  # folders one search list (a crontab's PATH) may name
 
 
 class Over(Exception):
@@ -64,11 +70,14 @@ class Over(Exception):
 
 @dataclass
 class Budget:
-    """Candidate paths one host may cost, charged where every reference is made (`_ref`): the same
-    reference twice is built once and charged once, so repeating a word costs nothing."""
+    """Candidate paths one host may cost, charged where every reference is made (`_ref`), before
+    any is built: the same reference twice is built once and charged once, so repeating a word
+    costs nothing. A path posture cannot name whole (too long, or one of too many folders) is left
+    out and counted in `unnamed`: the host is then partial, and everything else is still judged."""
 
     left: int
     made: dict[tuple, Ref] = field(default_factory=dict)
+    unnamed: int = 0
 
 
 BUDGET: ContextVar[Budget | None] = ContextVar("provenance_budget", default=None)
@@ -79,13 +88,16 @@ def _ref(how: str, *paths: str, word: str = "", dirs: tuple[str, ...] = ()) -> R
     budget, key = BUDGET.get(), (how, paths, word, dirs)
     if budget is not None and key in budget.made:
         return budget.made[key]
-    candidates = paths or tuple(f"{d}/{word}" for d in dirs)
     if budget is not None:
-        if any(len(c) > MAX_CANDIDATE for c in candidates):
-            raise Over("a referenced path is longer than posture reads")
-        budget.left -= len(candidates)
+        budget.left -= min(len(paths) or len(dirs), MAX_DIRS)
         if budget.left < 0:
             raise Over("more paths to look up than posture reads")
+    if paths:
+        candidates = tuple(p for p in paths if len(p) <= MAX_CANDIDATE)
+    else:
+        candidates = tuple(f"{d}/{word}" for d in dirs[:MAX_DIRS] if len(d) + len(word) < MAX_CANDIDATE)
+    if budget is not None:
+        budget.unnamed += (len(paths) or len(dirs)) - len(candidates)
     ref = Ref(candidates, how)
     if budget is not None:
         budget.made[key] = ref
@@ -247,6 +259,25 @@ def _sections(text: str, starts: tuple[str, ...], end: str) -> list[str]:
     return found
 
 
+def _kernel_setting(kind: str, target: str, value: str) -> list[Ref]:
+    """What a kernel setting written at boot makes root run (sysctl.d, or a tmpfiles.d write; `~`
+    in its type means the argument is base64, tmpfiles.d(5)): a value piped to a program
+    (core_pattern), or the program a setting names (modprobe, hotplug, uevent_helper)."""
+    if not target.startswith(("/proc/sys/", "/sys/")):
+        return []
+    if "~" in kind:
+        try:
+            value = base64.b64decode(value.strip(), validate=True).decode("utf-8", "replace")
+        except (binascii.Error, ValueError):
+            return []
+    value = value.strip()
+    if value.startswith("|"):
+        return shell(value[1:])
+    if posixpath.normpath(target) in _PROGRAM_SETTINGS:
+        return [r for word in value.split()[:1] for r in _found(word, ())]
+    return []
+
+
 def _config(path: str, text: str, folders: tuple[str, ...]) -> list[Ref]:
     found = []
     name = path.rsplit("/", 1)[-1]
@@ -264,16 +295,15 @@ def _config(path: str, text: str, folders: tuple[str, ...]) -> list[Ref]:
             found += _found(words[2], ())
         elif re.match(r"^(?:Exec|action)\s*=", stripped):  # desktop and D-Bus services, acpi events
             found += shell(stripped.split("=", 1)[1])
-        elif "sysctl" in path and re.match(r"^kernel\.(?:core_pattern|modprobe)\s*=", stripped):
-            value = stripped.split("=", 1)[1].strip()
-            found += shell(value[1:]) if value.startswith("|") else _found(value, ())
+        elif "sysctl" in path and (setting := re.match(r"^-?([A-Za-z0-9_./-]+)\s*=\s*(.*)$", stripped)):
+            key = setting[1] if "/" in setting[1] else setting[1].replace(".", "/")  # sysctl.d(5): either separator
+            found += _kernel_setting("", f"/proc/sys/{key}", setting[2])
         elif "modprobe" in path and words and words[0] in ("install", "remove") and len(words) > 2:
             found += shell(" ".join(words[2:]))
         elif "post-transaction-actions" in path and stripped.count(":") >= 2:  # dnf: glob:state:command
             found += shell(stripped.split(":", 2)[2])
-        elif "tmpfiles" in path and len(words) >= 7 and words[0] in ("w", "w+") and words[1].startswith("/proc/sys/"):
-            value = stripped.split(None, 6)[6]  # a kernel setting written at boot (core_pattern, modprobe)
-            found += shell(value[1:]) if value.startswith("|") else _found(value, ())
+        elif "tmpfiles" in path and len(words) >= 7 and _TMPFILES_WRITE.fullmatch(words[0]):
+            found += _kernel_setting(words[0], words[1], stripped.split(None, 6)[6])
         elif "dpkg" in path and (
             hook := re.match(r"^(?:pre-invoke|post-invoke|status-logger)\s*[= ]\s*(.*)$", stripped)
         ):
