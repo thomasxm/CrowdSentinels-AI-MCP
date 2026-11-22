@@ -62,6 +62,7 @@ RUNNERS = {
     "busybox",
     "xargs",
     "command",
+    "builtin",
     "time",
     "flock",
 }
@@ -244,9 +245,16 @@ def _tokens(command: str) -> list[str]:
         return command.split()
 
 
-_RUNNER_ARGS = {"sudo": {"-u", "-g", "-C", "-h", "-p", "-r", "-t", "-U", "-D", "-R", "-T"},
-                "nice": {"-n"}, "ionice": {"-c", "-n", "-p"}, "timeout": {"-k", "-s"}, "xargs": {"-I", "-n", "-P", "-d", "-a"},
-                "env": {"-u", "-C", "-S", "--split-string", "--unset", "--chdir"}, "stdbuf": {"-i", "-o", "-e"},
+# each launcher's options that take their value as the next word (its own manual)
+_RUNNER_ARGS = {"sudo": {"-u", "-g", "-C", "-h", "-p", "-r", "-t", "-U", "-D", "-R", "-T", "--user", "--group",
+                         "--close-from", "--host", "--prompt", "--role", "--type", "--other-user", "--chdir",
+                         "--chroot", "--command-timeout"},
+                "nice": {"-n", "--adjustment"}, "ionice": {"-c", "-n", "-p", "--class", "--classdata"},
+                "timeout": {"-k", "-s", "--kill-after", "--signal"}, "exec": {"-a"},
+                "xargs": {"-I", "-n", "-P", "-d", "-a", "-L", "-s", "-E", "--max-args", "--max-procs", "--delimiter",
+                          "--arg-file", "--max-lines", "--max-chars"},
+                "env": {"-u", "-C", "-S", "--split-string", "--unset", "--chdir"},
+                "stdbuf": {"-i", "-o", "-e", "--input", "--output", "--error"}, "chroot": {"--userspec", "--groups"},
                 "flock": {"-w", "-E", "--wait", "--timeout", "--conflict-exit-code"}}  # fmt: skip
 _SU_SHORT_ARGS = "sgGwc"  # su's short options that take a value
 _SU_LONG = {"--shell": "s", "--group": "g", "--supp-group": "G", "--whitelist-environment": "w", "--command": "c",
@@ -259,15 +267,17 @@ MAX_LINE = (
 )
 
 
-def _walk(words: list[str]) -> tuple[list[str], list[str]]:
+def _walk(words: list[str], keywords: bool = True) -> tuple[list[str], list[str]]:
     """The words of a command from its program on (shell keywords, variable assignments and
     launchers with their options and arguments skipped), and the command strings launchers carry
-    (`env -S S`, `flock FILE -c S`). Walks by index: a million assignments cost one pass."""
+    (`env -S S`, `flock FILE -c S`). Walks by index: a million assignments cost one pass. A caller
+    that has removed the shell's reserved words itself (scanners/shell_read.py) turns `keywords` off:
+    then a quoted `'fi'` is a command named fi."""
     i, n, inner = 0, len(words), list[str]()
     while i < n:
         word = words[i]
         name = word.rsplit("/", 1)[-1]
-        if word in SHELL_WORDS or re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", word):
+        if (keywords and word in SHELL_WORDS) or re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", word):
             i += 1
             continue
         if name not in RUNNERS:
@@ -290,8 +300,8 @@ def _walk(words: list[str]) -> tuple[list[str], list[str]]:
     return [], inner
 
 
-def _program(words: list[str]) -> list[str]:
-    return _walk(words)[0]
+def _program(words: list[str], keywords: bool = True) -> list[str]:
+    return _walk(words, keywords)[0]
 
 
 def _su_option(words: list[str], i: int) -> tuple[str | None, str, int]:

@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 
 from src.posture.scanners import provenance_refs as refs
+from src.posture.scanners import systemd_read
 
 TMPFILES = shutil.which("systemd-tmpfiles")
 
@@ -51,7 +52,7 @@ def test_posture_reads_a_line_as_systemd_tmpfiles_writes_it(tmp_path, template):
     conf.write_text(line + "\n")
     _run(conf)
     wrote = target.read_text()
-    read = refs._tmpfiles(line)
+    read = systemd_read.read(line)
     if read is None:
         assert wrote == "", f"systemd wrote {wrote!r}, posture read no write"
         return
@@ -67,7 +68,7 @@ def test_a_specifier_of_its_table_is_kept_for_the_hosts_value(tmp_path):
     conf = tmp_path / "t.conf"
     conf.write_text(line + "\n")
     _run(conf)
-    read = refs._tmpfiles(line)
+    read = systemd_read.read(line)
     assert read is not None and read[2] == "|/opt/spec %u"
     assert target.read_text().startswith("|/opt/spec ") and "%" not in target.read_text()
 
@@ -79,7 +80,7 @@ def test_a_path_is_unescaped_as_systemd_does(tmp_path):
     conf = tmp_path / "t.conf"
     conf.write_text(line + "\n")
     _run(conf)
-    read = refs._tmpfiles(line)
+    read = systemd_read.read(line)
     assert read is not None and read[1] == f"{tmp_path}/outA"
     assert (tmp_path / "outA").read_text() == read[2] == "|/opt/x"
 
@@ -93,7 +94,7 @@ def test_a_base64_argument_is_decoded_as_systemd_does(tmp_path):
     conf = tmp_path / "t.conf"
     conf.write_text(line + "\n")
     _run(conf)
-    read = refs._tmpfiles(line)
+    read = systemd_read.read(line)
     assert read is not None and base64.b64decode(read[2]) == target.read_bytes() == b"|/opt/hidden %p"
 
 

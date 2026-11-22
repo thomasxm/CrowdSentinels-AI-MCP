@@ -71,8 +71,9 @@ def _outputs(entries=(), table=None, listeners=(), identity="0", unreadable=(), 
                 )
             answered.append(f"K\t{n}")
         elif kind == "R":
-            text = (texts or {}).get(path)
-            answered.append(f"R\t{n}\t0\t{_b64(text)}" if text is not None else f"X\t{n}")
+            text = (texts or {}).get(path)  # its text, or (text, True) for one longer than the lookup sends
+            body, cut = text if isinstance(text, tuple) else (text, False)
+            answered.append(f"R\t{n}\t{int(cut)}\t{_b64(body)}" if body is not None else f"X\t{n}")
         elif path in table and (kind != "S" or table[path]["kind"] == "l"):
             f = table[path]
             answered.append(f"C\t{n}\t{f['owner']}\t{f['mode']:o}\t{f['uid']}\t{f['gid']}\t{f['kind']}\t{f['inode']}\t"

@@ -21,8 +21,10 @@ is read once, character by character, with the shell's own rules:
 - reserved words count only where a command starts: a `case` subject and patterns, and a `for`
   list, are words, never commands.
 
-Bounds: the text is read once (linear time); substitutions nest at most MAX_NESTING deep, past
-which the rest of the text is not read and `Script.cut` says so.
+Bounds: the text is read once, and what turns out not to be arithmetic (`((` a subshell, `$((`
+a substitution) is read again only within one budget for the whole text (RETRIES times its
+length), past which `((` is read as two parentheses: what is inside is still read, as commands.
+Everything nests at most MAX_NESTING deep, past which the rest is not read and `Script.cut` says so.
 """
 
 from __future__ import annotations
@@ -33,6 +35,7 @@ from dataclasses import dataclass, field
 
 MAX_TEXT = 1 << 20
 MAX_NESTING = 32
+RETRIES = 4  # times its length a text's characters may be read again (an arithmetic guess that was wrong)
 
 _METACHARACTERS = frozenset(" \t\n;&|()<>")
 _PLAIN = re.compile(r"[^ \t\n'\"\\$`;&|()<>]+")
@@ -89,6 +92,13 @@ class Command:
 
 
 @dataclass
+class _Work:
+    """What one parse may read again, shared by every lexer of it."""
+
+    left: int
+
+
+@dataclass
 class Script:
     commands: list[Command] = field(default_factory=list)  # every simple command, substitutions' too
     cut: bool = False  # substitutions nest more deeply than posture reads: the rest was not read
@@ -105,15 +115,26 @@ def _starts_command(found: list[Token]) -> bool:
 class _Lexer:
     """One pass over a text: its tokens, and the token lists of every substitution in it."""
 
-    def __init__(self, text: str, bash: bool, depth: int = 0) -> None:
+    def __init__(self, text: str, bash: bool, depth: int = 0, work: _Work | None = None) -> None:
         self.text, self.at, self.depth, self.bash = text, 0, depth, bash
-        self.pending: list[tuple[Redirect, str, bool]] = []  # here-documents whose lines come next
+        self.work = work if work is not None else _Work(RETRIES * len(text) + 65536)
+        # here-documents whose lines come after the next line feed of the same nesting (one inside a
+        # `$(` opened on their line is that substitution's)
+        self.pending: list[tuple[Redirect, str, bool, int]] = []
         self.subs: list[list[Token]] = []
         self.cut = False
 
     def peek(self, offset: int = 0) -> str:
         at = self.at + offset
         return self.text[at] if at < len(self.text) else ""
+
+    def _deeper(self) -> bool:
+        """One more level of nesting; past MAX_NESTING the rest of the text is left unread."""
+        if self.depth >= MAX_NESTING:
+            self.cut, self.at = True, len(self.text)
+            return False
+        self.depth += 1
+        return True
 
     def tokens(self, closing: bool = False) -> list[Token]:
         """The tokens up to the end of the text, or (`closing`) to the `)` that ends a substitution."""
@@ -170,7 +191,7 @@ class _Lexer:
             redirect = Redirect(fd, op)
             if delimiter is not None:
                 redirect.expands = not any(q in self.text[start : self.at] for q in "'\"\\")
-                self.pending.append((redirect, delimiter.text, op == "<<-"))
+                self.pending.append((redirect, delimiter.text, op == "<<-", self.depth))
             return redirect
         if self.bash and self.peek() in ("<", ">") and self.peek(1) == "(":
             return Redirect(fd, op, self._process_substitution())
@@ -208,6 +229,8 @@ class _Lexer:
                 self._backtick(parts, quoted=False)
                 literal = False
         text = "".join(parts)
+        if text == "~" or (text.startswith("~/") and self.text[start] == "~"):  # the home folder: an expansion
+            return Word(text, literal=False, plain=False)
         return Word(text, literal, literal and self.text[start : self.at] == text)
 
     def _double(self, parts: list[str]) -> bool:
@@ -264,12 +287,9 @@ class _Lexer:
 
     def _substitution(self) -> None:
         """The script of a `$(...)` (or `<(...)`), read to its closing `)`."""
-        if self.depth >= MAX_NESTING:
-            self.cut, self.at = True, len(self.text)
-            return
-        self.depth += 1
-        self.subs.append(self.tokens(closing=True))
-        self.depth -= 1
+        if self._deeper():
+            self.subs.append(self.tokens(closing=True))
+            self.depth -= 1
 
     def _process_substitution(self) -> Word:
         start = self.at
@@ -300,7 +320,7 @@ class _Lexer:
         if self.depth >= MAX_NESTING:
             self.cut = True
             return
-        inner = _Lexer(text, self.bash, self.depth + 1)
+        inner = _Lexer(text, self.bash, self.depth + 1, self.work)
         if whole:
             self.subs.append(inner.tokens())
         else:
@@ -321,6 +341,11 @@ class _Lexer:
 
     def _braces(self, quoted: bool) -> None:
         """A ${...} expansion, read to its closing brace (its own substitutions found on the way)."""
+        if self._deeper():
+            self._brace_body(quoted)
+            self.depth -= 1
+
+    def _brace_body(self, quoted: bool) -> None:
         depth = 0
         while self.at < len(self.text):
             c = self.text[self.at]
@@ -346,7 +371,16 @@ class _Lexer:
 
     def _arithmetic(self, begin: int) -> bool:
         """Whether `((` (or `$((`) before `begin` is arithmetic, closed by `))`: then it is read, its
-        substitutions found. Otherwise nothing is read (it is a subshell, or a `$(` substitution)."""
+        substitutions found. Otherwise nothing is read (it is a subshell, or a `$(` substitution),
+        and what was read is charged to the text's budget: once it is spent, nothing is arithmetic."""
+        if self.work.left <= 0 or not self._deeper():
+            return False
+        try:
+            return self._arithmetic_body(begin)
+        finally:
+            self.depth -= 1
+
+    def _arithmetic_body(self, begin: int) -> bool:
         at, subs = self.at, len(self.subs)
         self.at, depth = begin, 0
         while self.at < len(self.text) and not self.cut:
@@ -365,6 +399,7 @@ class _Lexer:
                 self._backtick([], quoted=True)
             else:
                 self.at += 2 if c == "\\" else 1
+        self.work.left -= self.at - begin + 1
         self.at = at
         del self.subs[subs:]
         return False
@@ -372,12 +407,9 @@ class _Lexer:
     def _array(self) -> None:
         """An array's values (`a=(x y)`): words, never commands (their substitutions are found)."""
         self.at += 1
-        if self.depth >= MAX_NESTING:
-            self.cut, self.at = True, len(self.text)
-            return
-        self.depth += 1
-        self.tokens(closing=True)
-        self.depth -= 1
+        if self._deeper():
+            self.tokens(closing=True)
+            self.depth -= 1
 
     def _ansi_c(self) -> str:
         """A $'...' string's text, its C escapes decoded."""
@@ -403,11 +435,12 @@ class _Lexer:
 
     def _bodies(self) -> None:
         """The here-documents whose command line just ended: each one's lines, to its delimiter."""
-        for redirect, delimiter, tabs in self.pending:
+        due = [p for p in self.pending if p[3] == self.depth]
+        self.pending = [p for p in self.pending if p[3] != self.depth]
+        for redirect, delimiter, tabs, _depth in due:
             redirect.body = self._here(delimiter, tabs, redirect.expands)
             if redirect.expands and ("$" in redirect.body or "`" in redirect.body):
                 self._read_apart(redirect.body, whole=False)
-        self.pending = []
 
     def _here(self, delimiter: str, tabs: bool, expands: bool) -> str:
         """One here-document's lines, to its delimiter. With an unquoted delimiter a line ending in a
@@ -450,9 +483,12 @@ class _Parser:
         self.start = True  # where a command starts (a reserved word counts here only)
         self.cases: list[str] = []  # each `case` it is in: "subject", "in", "pattern" or "body"
         self.header = False  # in a `for` or `select` header: its words are no commands
+        self.listed: list[Word] = []  # that header's words: its variable takes each listed value
         self.cond = False  # inside [[ ... ]]
         self.named = False  # the next word names a function (`function name`)
         self.held: Word | None = None  # a word that may be a function's name (`name ( )`)
+        self.joining = False  # after | && ||: a line feed does not end the pipeline or list
+        self.after: str | None = None  # the reserved word just met whose next word is special (time, coproc)
         self.pipeline, self.piped = next(pipelines), False
 
     def run(self, tokens: list[Token]) -> list[Command]:
@@ -477,12 +513,23 @@ class _Parser:
             self._end()
 
     def _word(self, word: Word) -> None:
+        self.joining = False
+        after, self.after = self.after, None
+        if after == "time" and word.plain and word.text in ("-p", "--"):
+            return  # time's own option: the command follows
+        if after == "coproc":  # `coproc NAME { ...; }` or `coproc cmd`: the word is judged as a program either way
+            self.words = [word]
+            self._end()
+            return
         if self.cond:
             self.cond = not (word.plain and word.text == "]]")
         elif self.cases and self.cases[-1] != "body":
             self._case_word(word)
         elif self.header:
-            self.header = not (word.plain and word.text == "do")
+            if word.plain and word.text in ("do", "{"):  # bash: `for ((...)) { ...; }`
+                self._listed()
+            else:
+                self.listed.append(word)
             self.start = not self.header
         elif self.named:
             self.named = False
@@ -495,6 +542,7 @@ class _Parser:
     def _reserved(self, text: str) -> bool:
         """A reserved word where a command starts: what it does to what follows."""
         if text in _COMMAND_STARTS:
+            self.after = text if text in ("time", "coproc") else None
             return True
         if text in _CLOSERS or (text == "esac" and self.cases):
             if text == "esac":
@@ -522,8 +570,9 @@ class _Parser:
             self.start = False
 
     def _op(self, op: str) -> None:
-        if self.cond:
+        if self.cond or (op == "\n" and self.joining):
             return
+        self.joining = op in ("|", "|&", "&&", "||")
         if self.cases and self.cases[-1] != "body":
             if self.cases[-1] == "pattern" and op == ")":
                 self.cases[-1] = "body"
@@ -543,8 +592,17 @@ class _Parser:
             self.pipeline, self.piped = next(self.pipelines), False
         if op in PATTERN_ENDS and self.cases:
             self.cases[-1] = "pattern"
-        self.header = self.header and op not in (";", "\n")
+        if self.header and op in (";", "\n"):
+            self._listed()
         self.start = True
+
+    def _listed(self) -> None:
+        """The end of a `for NAME in WORDS` header: NAME takes each value, as `NAME=value` would set it."""
+        words, self.listed, self.header = self.listed, [], False
+        if len(words) > 2 and words[1].plain and words[1].text == "in" and words[0].plain:
+            for value in words[2:]:
+                self.commands.append(Command((Word(f"{words[0].text}={value.text}", value.literal, False),), (),
+                                             self.pipeline, False))  # fmt: skip
 
     def _end(self) -> None:
         if self.words or self.redirects:

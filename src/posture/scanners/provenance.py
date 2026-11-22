@@ -164,13 +164,16 @@ class _Planner:
             self.ask("P", candidate, own)
         if ref.how == refs.FOLDER and not refs.trusted(ref.candidates[0]):
             self.ask("L", ref.candidates[0], own)
-        line = f"R {ref.candidates[0]}"
-        if ref.how == refs.SOURCED and not own and line not in self.found.index:  # its text: does it only set variables
+        if ref.how != refs.SOURCED or own:
+            return
+        for candidate in ref.candidates:  # its text: does it only set variables (each place `.` may find it)
+            if f"R {candidate}" in self.found.index:
+                continue
             if self.texts <= 0:
                 self.found.unread += 1
                 return
             self.texts -= 1
-            self.ask("R", ref.candidates[0])
+            self.ask("R", candidate)
 
     def dangling(self, collected: Collected) -> None:
         for link, target in collected.dangling.items():
@@ -304,6 +307,7 @@ class _Judge:
         self.overflow = False
         self.snaps = {m.split("/")[2].split("_")[0] for m in collected.snaps}
         self.texts = {path: text for _m, path, text in collected.entries}
+        self.kinds = {path: mechanism for mechanism, path, _t in collected.entries}
         self.unnamed = 0  # files of code listeners run whose names posture cannot look up exactly
         self.present = set(got.files) | got.linefeed | got.unreadable  # request numbers of paths that are there
 
@@ -400,12 +404,15 @@ class _Judge:
         """A file root runs or loads that is not its package's. One the vendor's own unchanged script
         reads into its shell (`.`, `source`) is that script's settings: judged by what it does."""
         why = self.packaged_why(info)
-        if why is None:
-            return
+        if why is None or any(
+            p in self.kinds and not _self_judged(self.kinds[p], p) for p in (info.real, *ref.candidates)
+        ):
+            return  # its package's, or itself an entry judged by what it runs (root's .bashrc, read in by .profile)
         if not (ref.how == refs.SOURCED and own is not None and self.packaged_why(own) is None):
             self.add("persistence.unowned_autorun", info.real, f"{where} makes root run or load {info.real}, {why}")
             return
-        said = self.settings(ref.candidates[0], info)
+        used = next((c for c in ref.candidates if self.answer(c) == info), ref.candidates[0])
+        said = self.settings(used, info)
         if said is not None:
             self.add("persistence.unowned_autorun", info.real, f"{where}, its package's own script, reads "
                      f"{info.real} into root's shell: {info.real} {why}, and {said[0]}", said[1])  # fmt: skip
@@ -421,9 +428,9 @@ class _Judge:
         text, cut = got
         if programs := refs.commands_run(text):
             return f"it runs {', '.join(repr(p) for p in programs[:3])}", "medium" if edited else "high"
-        if edited:
-            return None
-        return ("it is too long for posture to read whole", "medium") if cut else ("it only sets variables", "info")
+        if cut:
+            return "it is too long for posture to read whole", "medium"
+        return None if edited else ("it only sets variables", "info")
 
     def untraced_code(self, mechanism: str, path: str, ref: refs.Ref, own: Answer | None, run_as: str | None) -> None:
         """Code root runs that posture cannot name, said for an entry that is not its package's own

@@ -21,9 +21,9 @@ import posixpath
 import re
 import shlex
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
-from src.posture.scanners import interpreted, shell_read
+from src.posture.scanners import interpreted, shell_read, systemd_read
 from src.posture.scanners.triage import SHELL_WORDS, _command, _cron_kind, _inner, _program
 
 # SOURCED: shell code a script reads into itself (`.`, `source`, `sh < file`): the vendor's design when
@@ -54,12 +54,15 @@ _APT_TOKEN = re.compile(r'"((?:[^"\\]|\\.)*)"|([{};])|([^\s{};"]+)')
 _PATHS = re.compile(r"(?<![A-Za-z0-9_.~-])/[^\s'\"`;|&()<>,={}\[\]:*?$]+")
 _LOGROTATE = ("prerotate", "postrotate", "firstaction", "lastaction", "preremove")
 _TMPFILES_WRITE = re.compile(r"[wfF][-+!~^=]*")  # tmpfiles.d's writes (w, f, F), with any of their modifiers
-_PARAMETER = re.compile(r"\$(?:(?P<name>[A-Za-z_]\w*)|\{(?P<braced>[A-Za-z_]\w*)(?::?[-=](?P<default>[^}]*))?\})")
+_PARAMETER = re.compile(
+    r"\$(?:(?P<name>[A-Za-z_]\w{0,63})|\{(?P<braced>[A-Za-z_]\w{0,63})(?::?[-=](?P<default>[^}$`]{0,256}))?\})"
+)
 _ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
 _DECLARE = frozenset({"export", "readonly", "declare", "typeset", "local"})
 MAX_DEPTH = 4  # command strings inside command strings (`sh -c "sh -c ..."`) posture follows
 MAX_VALUES = 8  # values of one variable posture keeps (a program written `$NAME` may be any of them)
 MAX_NAMES = 256  # variables of one script posture keeps the values of
+MAX_FED = 8  # texts piped into a command posture reads as its input (the last ones: those reach it)
 # kernel settings whose value is a program the kernel runs as root (core_pattern runs one only when piped)
 _PROGRAM_SETTINGS = ("/proc/sys/kernel/modprobe", "/proc/sys/kernel/hotplug", "/sys/kernel/uevent_helper")
 
@@ -119,7 +122,8 @@ def _abs(word: str) -> str | None:
     """An absolute path as written (a glob too: not there as written, it is judged by the folder it
     expands in, where whoever may create a match makes root run it)."""
     word = word.strip("'\"`")
-    if not word.startswith("/") or word.startswith(NOT_FILES) or "\n" in word:
+    normal = posixpath.normpath("/" + word.lstrip("/"))  # //proc and /x/../sys are the kernel's views too
+    if not word.startswith("/") or "\n" in word or f"{normal}/".startswith(NOT_FILES):
         return None
     return word.rstrip("/") or "/"
 
@@ -148,15 +152,28 @@ def _note(text: str) -> Ref:
     return Ref((), UNTRACED, text[:300])
 
 
+_FD_PATH = re.compile(r"/dev/stdin|/dev/fd/(\d{1,4})|/proc/self/fd/(\d{1,4})")  # a descriptor named as a file
+_UNKNOWABLE = re.compile(r"[$`]")
+
+
 @dataclass
 class _Shell:
-    """What a script has set so far, as it is read: its folder (`cd`) and its variables' values."""
+    """What a script has set so far, as it is read: its folder (`cd`), its variables' values, its
+    own PATH, and the texts it opened descriptors on for the rest of it (`exec 3<<EOF`)."""
 
+    base: tuple[str, ...]  # the folders bare names are found in until the script sets PATH
     cwd: str | None = None
-    values: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    values: dict[str, tuple[str, ...]] = field(default_factory=lambda: {"HOME": ("/root",)})  # root's own
+    path: tuple[str, ...] | None = None
+    fds: dict[str, tuple[str, ...]] = field(default_factory=dict)
+
+    @property
+    def dirs(self) -> tuple[str, ...]:
+        return self.path if self.path is not None else self.base
 
     def assign(self, words: tuple[shell_read.Word, ...]) -> None:
-        """A command that only sets variables (`NAME=value`, `export NAME=value`): their literal values."""
+        """A command that only sets variables (`NAME=value`, `export NAME=value`): each value it may
+        have (other variables in it replaced by theirs); PATH also sets where bare names are found."""
         rest = list(words)
         if rest and rest[0].plain and rest[0].text in _DECLARE:
             rest = [w for w in rest[1:] if _ASSIGNMENT.match(w.text)]
@@ -164,42 +181,60 @@ class _Shell:
             return
         for word in rest:
             name, _, value = word.text.partition("=")
-            known = self.values.get(name, ())
-            if (
-                word.literal
-                and value not in known
-                and len(known) < MAX_VALUES
-                and (known or len(self.values) < MAX_NAMES)
-            ):
-                self.values = {**self.values, name: (*known, value)}
+            for each in self.expand(shell_read.Word(value, word.literal, False)):
+                self._keep(name, each)
 
-    def programs(self, word: shell_read.Word) -> list[str]:
-        """The programs a command's first word may be: itself, or for `$NAME` / `${NAME:-default}`
-        every value the script gives NAME, and the default. A word any other expansion makes
-        (`$(cmd)`, `$DIR/x`) is a program posture cannot know: none (the expansion's own commands are
-        read where it is)."""
+    def _keep(self, name: str, value: str) -> None:
+        known = self.values.get(name, ())
+        if value not in known and len(known) < MAX_VALUES and (known or len(self.values) < MAX_NAMES):
+            self.values = {**self.values, name: (*known, value)}
+        if name == "PATH":
+            self.path = tuple(d for d in map(_abs, value.split(":")) if d)[:MAX_DIRS]
+
+    def _of(self, name: str) -> list[str]:
+        if name == "PATH":
+            return [":".join(self.dirs)]
+        return list(self.values.get(name, ()))
+
+    def expand(self, word: shell_read.Word) -> list[str]:
+        """The values a word may have: itself when nothing in it expands; with `$NAME`, `${NAME}`
+        and `${NAME:-default}` replaced by each value the script gives NAME (and the default); none
+        when anything else expands in it (a substitution, a positional parameter, an unset NAME)."""
         if word.literal:
             return [word.text]
-        match = _PARAMETER.fullmatch(word.text)
-        if match is None:
-            return []
-        values = list(self.values.get(match["name"] or match["braced"], ()))
-        if (default := match["default"]) and not re.search(r"[$`\\]", default):
-            values.append(default)
-        return list(dict.fromkeys(values))
+        text = "${HOME}" + word.text[1:] if word.text == "~" or word.text.startswith("~/") else word.text
+        found, at = [""], 0
+        for match in _PARAMETER.finditer(text):
+            values = self._of(match["name"] or match["braced"])
+            if (default := match["default"]) is not None and not _UNKNOWABLE.search(default):
+                values.append(default)
+            literal = text[at : match.start()]
+            if not values or _UNKNOWABLE.search(literal):
+                return []
+            found = [f"{f}{literal}{v}" for f in found for v in values][:MAX_VALUES]
+            at = match.end()
+        tail = text[at:]
+        return [] if _UNKNOWABLE.search(tail) else list(dict.fromkeys(f + tail for f in found))
+
+    def open_fds(self, command: shell_read.Command) -> None:
+        """`exec` with only redirections opens them for the rest of the script."""
+        if [w.text for w in command.words] == ["exec"]:
+            for fd in {r.fd or "0" for r in command.redirects}:
+                if texts := _redirected(command, fd, self):
+                    self.fds = {**self.fds, fd: tuple(texts)}
 
 
 @dataclass(frozen=True)
 class _At:
-    """Where a command is read: its pipeline's earlier commands, the script's state so far, the
-    folders bare names are found in, and how deep in command strings."""
+    """Where a command is read: the texts piped into it, the script's state so far, how deep in
+    command strings, and the dialect."""
 
     command: shell_read.Command
-    before: tuple[shell_read.Command, ...]
+    piped: list[str]  # the here-documents and here-strings of the commands before it in its pipeline (read only)
     state: _Shell
-    dirs: tuple[str, ...]
     depth: int
     bash: bool  # read as bash reads it (else as dash does)
+    unknown: frozenset[str] = frozenset()  # its words that are expansions posture cannot know
 
 
 def _inputs(command: shell_read.Command) -> list[str]:
@@ -208,17 +243,36 @@ def _inputs(command: shell_read.Command) -> list[str]:
             if r.op in ("<", "<>") and r.fd in ("", "0") and r.target is not None and r.target.literal]  # fmt: skip
 
 
-def _fed(at: _At) -> list[str]:
-    """The text a command reads as its standard input, when posture can know it: its here-document
-    or here-string, or those of the commands piped into it."""
-    sources = (at.command, *at.before) if at.command.piped else (at.command,)
+def _redirected(command: shell_read.Command, fd: str, state: _Shell, seen: tuple[str, ...] = ()) -> list[str]:
+    """The texts a command's own redirections give descriptor `fd`: a here-document or here-string
+    on it, or what is on the one duplicated onto it (`<&3`)."""
     found = []
-    for redirect in (r for c in sources for r in c.redirects if r.op in ("<<", "<<-", "<<<")):
-        if redirect.body is not None:
-            found.append(redirect.body)
-        elif redirect.target is not None:
-            found.append(redirect.target.text)
+    for r in command.redirects:
+        if (r.fd or "0") != fd:
+            continue
+        if r.op in ("<<", "<<-") and r.body is not None:
+            found.append(r.body)
+        elif r.op == "<<<" and r.target is not None:
+            found.append(r.target.text)
+        elif r.op == "<&" and r.target is not None and r.target.text.isdigit() and r.target.text not in (*seen, fd):
+            found += _redirected(command, r.target.text, state, (*seen, fd)) or state.fds.get(r.target.text, ())
     return found
+
+
+def _reads(at: _At, fd: str) -> list[str]:
+    """The texts a command reads on descriptor `fd`, when posture can know them: its own
+    redirections, then (standard input) what is piped into it, then what the script opened."""
+    own = _redirected(at.command, fd, at.state)
+    if own:
+        return own
+    if fd == "0" and at.command.piped:
+        return at.piped[-MAX_FED:]
+    return list(at.state.fds.get(fd, ()))
+
+
+def _fd_of(path: str) -> str | None:
+    match = _FD_PATH.fullmatch(path)
+    return None if match is None else (match[1] or match[2] or "0")
 
 
 def _folder(cwd: str | None, chdir: str | None) -> str | None:
@@ -228,44 +282,70 @@ def _folder(cwd: str | None, chdir: str | None) -> str | None:
     return cwd
 
 
+def _code_text(texts: list[str], program: str, where: str, at: _At) -> list[Ref]:
+    """Code an interpreter reads from a descriptor: a shell's text is read as a script; else said."""
+    name = program.rsplit("/", 1)[-1]
+    if texts and (program in (".", "source") or interpreted.is_shell(program)):
+        dialects = (at.bash,) if program in (".", "source") else shell_read.dialects(program)
+        return [r for text in texts for r in _inner_shell(text, at, dialects)]
+    return [_note(f"{name} reads its code from {'the file itself' if texts else where}, which posture cannot name")]
+
+
+def _code_file(word: str, code: interpreted.Code, folder: str | None, program: str, at: _At) -> list[Ref]:
+    """One file of code an interpreter is given: a path, a descriptor (/dev/stdin, /dev/fd/N), or a
+    name relative to a folder."""
+    if word in at.unknown:
+        return [_note(f"it runs code from {word[:100]!r}, a name posture cannot know")]
+    if (fd := _fd_of(word)) is not None:
+        return _code_text(_reads(at, fd), program, word, at)
+    if path := _abs(word) or (f"{folder}/{word}" if folder and word and not word.startswith("/") else None):
+        return [_ref(RUN, path)]
+    if word and not (code.searched and word == code.script):
+        return [_note(f"it runs {word[:100]!r}, relative to a folder posture does not know")]
+    return []
+
+
 def _interpreter(code: interpreted.Code, program: str, at: _At) -> list[Ref]:
     """The code an interpreter runs: its files (read with the interpreter's own options,
     scanners/interpreted.py), a file it reads as input, a shell's command string or the code it
-    reads from a here-document or a pipe, and what posture can only say."""
-    found: list[Ref] = []
+    reads from a here-document, a here-string, a descriptor or a pipe, and what posture can only say."""
     folder = _folder(at.state.cwd, code.chdir)
-    for word in code.files:
-        if path := _abs(word) or (f"{folder}/{word}" if folder and word and not word.startswith("/") else None):
-            found.append(_ref(RUN, path))
-        elif word and not (code.searched and word == code.script):
-            found.append(_note(f"it runs {word[:100]!r}, relative to a folder posture does not know"))
+    found = [r for word in code.files for r in _code_file(word, code, folder, program, at)]
     inputs = [p for p in map(_abs, _inputs(at.command)) if p]
     found += [_ref(SOURCED, p) for p in inputs]
-    shell_code = interpreted.is_shell(program)
-    if code.inline is not None and shell_code:
+    if code.inline is not None and interpreted.is_shell(program):
         found += _inner_shell(code.inline, at, shell_read.dialects(program))
     elif code.stdin:
-        found += [] if inputs else _stdin(program, shell_code, at)
+        found += [] if inputs else _code_text(_reads(at, "0"), program, "its standard input", at)
     elif code.untraced:
         found.append(_note(code.untraced))
     return found
-
-
-def _stdin(program: str, shell_code: bool, at: _At) -> list[Ref]:
-    """The code an interpreter reads from its standard input: a shell's here-document, here-string,
-    or one piped from the command before, read as a script; otherwise said."""
-    texts = _fed(at)
-    if texts and shell_code:
-        return [r for text in texts for r in _inner_shell(text, at, shell_read.dialects(program))]
-    where = "the file itself" if texts else "its standard input, which posture cannot name"
-    return [_note(f"{program.rsplit('/', 1)[-1]} reads its code from {where}")]
 
 
 def _inner_shell(text: str, at: _At, dialects: tuple[bool, ...] | None = None) -> list[Ref]:
     """A command string's commands, in the dialects of the shell given it (the script's own by default)."""
     if at.depth >= MAX_DEPTH:
         return [_note("its command strings nest more deeply than posture reads")]
-    return shell(text, at.dirs, at.depth + 1, dialects or (at.bash,))
+    return shell(text, at.state.dirs, at.depth + 1, dialects or (at.bash,), env=at.state)
+
+
+def _sourced(args: list[str], at: _At) -> list[Ref]:
+    """The file `.` or `source` reads into the shell: a path, a descriptor, a name relative to the
+    script's folder, or a bare name, which they look for in PATH."""
+    word = next((a for a in args if a != "--"), None)
+    if word is None:
+        return []
+    if word in at.unknown:
+        return [_note(f"it reads in {word[:100]!r}, a name posture cannot know")]
+    if (fd := _fd_of(word)) is not None:
+        return _code_text(_reads(at, fd), ".", word, at)
+    if path := _abs(word):
+        return [_ref(SOURCED, path)]
+    if "/" in word:
+        cwd = at.state.cwd
+        return [_ref(SOURCED, f"{cwd}/{word.removeprefix('./')}")] if cwd else [
+            _note(f"it reads in {word[:100]!r}, relative to a folder posture does not know")]  # fmt: skip
+    return [_ref(SOURCED, word=word, dirs=at.state.dirs)] if _bare(word) else []
 
 
 def _runs(program: str, words: list[str], at: _At) -> list[Ref]:
@@ -274,37 +354,68 @@ def _runs(program: str, words: list[str], at: _At) -> list[Ref]:
         at.state.cwd = _abs(words[1])
         return []
     if program in (".", "source"):
-        return [_ref(SOURCED, p) for p in [next(filter(None, map(_abs, words[1:])), None)] if p]
+        return _sourced(words[1:], at)
     if program.startswith(("./", "../")) or ("/" in program and not program.startswith("/")):
         cwd = at.state.cwd
         found = [_ref(RUN, f"{cwd}/{program.removeprefix('./')}")] if cwd else [
             _note(f"it runs {program[:100]!r}, relative to a folder posture does not know")]  # fmt: skip
     else:
-        found = _found(program, at.dirs)
+        found = _found(program, at.state.dirs)
     code = interpreted.code(words, program)
     return found + (_interpreter(code, program, at) if code is not None else [])
 
 
+def _kept(texts: list[str], at: _At) -> list[Ref]:
+    """Command strings the shell keeps to run later: a trap's action, an alias's value."""
+    name, rest = (texts[0], texts[1:]) if texts else ("", [])
+    strings = []
+    if name == "trap":
+        rest = rest[1:] if rest[:1] == ["--"] else rest
+        if len(rest) >= 2 and not rest[0].isdigit() and rest[0] not in ("-", "-p", "-l"):
+            strings.append(rest[0])
+    elif name == "alias":
+        strings += [w.split("=", 1)[1] for w in rest if "=" in w and not w.startswith("-")]
+    return [r for text in strings for r in _inner_shell(text, at)]
+
+
 def _simple(at: _At) -> list[Ref]:
-    """What one simple command runs: its program (or each a `$NAME` program may be), and the
-    command strings it carries (`eval S`, `su -c S`, `find -exec ...`, `env -S S`)."""
-    texts = [w.text for w in at.command.words]
-    at.state.assign(at.command.words)
-    found: list[Ref] = []
-    for inner in _inner(texts, substitutions=False, interpreters=False):
-        found += _inner_shell(inner, at)
-    words = _program(texts)
-    if not words:
+    """What one simple command runs: its program (or each value a `$NAME` program may have), the
+    command strings it carries (`eval S`, `su -c S`, `find -exec ...`, `env -S S`) or keeps (`trap`,
+    `alias`), and what posture cannot name."""
+    words = at.command.words
+    texts = [w.text for w in words]
+    at.state.assign(words)
+    at.state.open_fds(at.command)
+    found = [r for inner in _inner(texts, substitutions=False, interpreters=False) for r in _inner_shell(inner, at)]
+    found += _kept(texts, at)
+    program = _program(texts, keywords=False)
+    if not program:
         return found
-    first = at.command.words[len(texts) - len(words)]
-    for program in at.state.programs(first)[:MAX_VALUES]:
-        found += _runs(program, [program, *words[1:]], at)
+    first = len(texts) - len(program)
+    argv, unknown = [], set()
+    for word in words[first + 1 :]:
+        values = at.state.expand(word)
+        argv.append(values[0] if values else word.text)
+        unknown |= set() if values else {word.text}
+    at = replace(at, unknown=frozenset(unknown))
+    programs = at.state.expand(words[first])
+    if not programs:
+        return [
+            *found,
+            _note(
+                f"it runs {words[first].text[:100]!r}, a program posture cannot know (what an "
+                "expansion names or a command prints)"
+            ),
+        ]
+    for name in programs[:MAX_VALUES]:
+        found += _runs(name, [name, *argv], at)
     return found
 
 
 # the shell's own commands that only set or test things: a file of settings runs nothing else
 _SETS_ONLY = frozenset({":", "true", "false", "[", "test", "export", "readonly", "declare", "typeset", "local",
-                        "unset", "set", "shift", "return", "exit", "echo", "printf", "umask", "ulimit"})  # fmt: skip
+                        "unset", "set", "shift", "return", "exit", "echo", "printf", "umask", "ulimit", "shopt",
+                        "let", "[[", "]]", "hash", "type"})  # fmt: skip
 
 
 def commands_run(text: str) -> list[str]:
@@ -313,37 +424,76 @@ def commands_run(text: str) -> list[str]:
     found = []
     for bash in (False, True):
         for command in shell_read.parse(text, bash).commands:
-            words = _program([w.text for w in command.words])
+            words = _program([w.text for w in command.words], keywords=False)
             if words and words[0] not in _SETS_ONLY:
                 found.append(words[0][:60])
     return list(dict.fromkeys(found))
 
 
+def _printed(command: shell_read.Command) -> list[str]:
+    """What the shell's own `echo` or `printf` writes, as far as its words say: the text a shell
+    later in the pipeline reads as code (`echo cmd | sh`)."""
+    words = [w.text for w in command.words]
+    if not words or words[0] not in ("echo", "printf"):
+        return []
+    rest = words[1:]
+    while words[0] == "echo" and rest and re.fullmatch(r"-[neE]+", rest[0]):
+        rest = rest[1:]
+    return [" ".join(rest)] if rest else []
+
+
 def shell(
-    text: str, dirs: tuple[str, ...] = PATH_DIRS, depth: int = 0, dialects: tuple[bool, ...] = (False, True)
+    text: str,
+    dirs: tuple[str, ...] = PATH_DIRS,
+    depth: int = 0,
+    dialects: tuple[bool, ...] = (False, True),
+    stdin: str | None = None,
+    env: _Shell | None = None,
 ) -> list[Ref]:
     """What a shell command line, or a whole script, runs, read as the shell reads it
     (scanners/shell_read.py): every simple command's program, the files of code an interpreter (or
     `.`/`source`) is given, the code a shell reads from a command string, a here-document, a
-    here-string or a pipe, and every substitution's commands. `dialects`: bash's (True) and/or
-    dash's (False); by default both, as posture cannot know which shell runs it."""
+    here-string, a descriptor or a pipe, and every substitution's commands. `dialects`: bash's
+    (True) and/or dash's (False); by default both, as posture cannot know which shell runs it.
+    `stdin`: the text its commands read as standard input (cron's `%` lines). `env`: the script that
+    starts this shell, whose variables, PATH and folder it inherits (an at job's PATH reaches its body)."""
     found: list[Ref] = []
     for bash in dialects:
         script = shell_read.parse(text, bash)
         found += [_note("its commands nest more deeply than posture reads")] if script.cut else []
-        state, pipelines = _Shell(), dict[int, tuple[shell_read.Command, ...]]()
+        state = _Shell(dirs, fds={"0": (stdin,)} if stdin is not None else {})
+        if env is not None:
+            state = replace(state, cwd=env.cwd, values=env.values, path=env.path)
+        piped: dict[int, list[str]] = {}
         for command in script.commands:
-            before = pipelines.get(command.pipeline, ())
-            found += _simple(_At(command, before, state, dirs, depth, bash))
-            pipelines[command.pipeline] = (*before, command)
+            earlier = piped.setdefault(command.pipeline, [])
+            at = _At(command, earlier, state, depth, bash)
+            found += _simple(at)
+            # what flows on down the pipe: what it reads (the first reads the script's own input too), what it prints
+            earlier += (_redirected(command, "0", state) if command.piped else _reads(at, "0")) + _printed(command)
     return list(dict.fromkeys(found))
+
+
+def _exec(value: str) -> list[Ref]:
+    """An Exec= value's commands, read with systemd's own quoting (scanners/systemd_read.py), each
+    one's prefixes taken off (`@` gives argv[0] as the next word); a value systemd's rules refuse
+    here is read as shell instead, so nothing in it goes unread."""
+    commands = systemd_read.exec_commands(value.strip())
+    if commands is None:
+        return shell(re.sub(r"^[@\-:+!|]+", "", value.strip()))
+    found = []
+    for words in commands:
+        prefix = words[0][: len(words[0]) - len(words[0].lstrip("@-:+!|"))]
+        argv = [words[0][len(prefix) :], *words[2 if "@" in prefix else 1 :]]
+        found += shell(shlex.join(argv)) if argv[0] else []
+    return found
 
 
 def _systemd(text: str) -> list[Ref]:
     found = []
     for line in text.splitlines():
         if match := _EXEC.match(line):
-            found += shell(re.sub(r"^[@\-:+!|]+", "", match[1].strip()))
+            found += _exec(match[1])
         if match := _ENV_FILE.match(line):
             found += _found(match[1], (), READ)
         found += _loader_vars(line)
@@ -375,8 +525,28 @@ def _cron(path: str, text: str) -> list[Ref]:
         if re.match(r"^[A-Za-z_][A-Za-z0-9_]*\s*=", stripped):
             found += _loader_vars(stripped)
             continue
-        found += shell(_command(stripped, kind), dirs, dialects=dialects)
+        command, stdin = _cron_input(_command(stripped, kind))
+        found += shell(command, dirs, dialects=dialects, stdin=stdin)
     return found
+
+
+def _cron_input(line: str) -> tuple[str, str | None]:
+    """crontab(5): a command's first unescaped `%` ends it, and what follows is its standard input,
+    each further `%` a line feed; `\\%` is a `%`."""
+    parts: list[list[str]] = [[]]
+    i = 0
+    while i < len(line):
+        if line.startswith("\\%", i):
+            parts[-1].append("%")
+            i += 2
+            continue
+        if line[i] == "%":
+            parts.append([])
+        else:
+            parts[-1].append(line[i])
+        i += 1
+    texts = ["".join(part) for part in parts]
+    return texts[0], ("\n".join(texts[1:]) if len(texts) > 1 else None)
 
 
 def _pam(text: str) -> list[Ref]:
@@ -446,6 +616,7 @@ def _kernel_setting(kind: str, target: str, value: str) -> list[Ref]:
     """What a kernel setting written at boot makes root run (sysctl.d, or a tmpfiles.d write; `~`
     in its type means the argument is base64, tmpfiles.d(5)): a value piped to a program
     (core_pattern), or the program a setting names (modprobe, hotplug, uevent_helper)."""
+    target = posixpath.normpath("/" + target.lstrip("/"))  # systemd-tmpfiles takes //proc and /proc/./sys too
     if not target.startswith(("/proc/sys/", "/sys/")):
         return []
     if "~" in kind:
@@ -456,116 +627,9 @@ def _kernel_setting(kind: str, target: str, value: str) -> list[Ref]:
     value = value.strip()
     if value.startswith("|"):
         return shell(value[1:])
-    if posixpath.normpath(target) in _PROGRAM_SETTINGS:
+    if target in _PROGRAM_SETTINGS:
         return [r for word in value.split()[:1] for r in _found(word, ())]
     return []
-
-
-_C_ESCAPES = {"a": "\a", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t", "v": "\v", "\\": "\\", '"': '"',
-              "'": "'", "s": " "}  # fmt: skip
-_C_NUMBERS = re.compile(r"x([0-9A-Fa-f]{2})|u([0-9A-Fa-f]{4})|U([0-9A-Fa-f]{8})|([0-7]{3})")
-_TMPFILES_BLANKS = " \t\n\r"
-_TMPFILES_SPECIFIERS = frozenset("abBHlmovwWhCLStgGuUTV")  # tmpfiles.c's table: each expands to a host value
-_SPECIFIER_MAX = 4095  # PATH_MAX - 1: a longer expansion is refused (specifier_printf)
-
-
-def _specifiers(text: str) -> str | None:
-    """systemd's specifier_printf for tmpfiles.d: `%%` is `%`, a specifier of its table stays as
-    written (its value is the host's), a letter or digit not in it refuses the line (None)."""
-    out, at = [], 0
-    while (percent := text.find("%", at)) >= 0 and percent + 1 < len(text):
-        out.append(text[at:percent])
-        nxt = text[percent + 1]
-        if nxt.isascii() and nxt.isalnum() and nxt not in _TMPFILES_SPECIFIERS:
-            return None
-        out.append("%" if nxt == "%" else "%" + nxt)
-        at = percent + 2
-    found = "".join([*out, text[at:]])
-    return found if len(found) <= _SPECIFIER_MAX else None
-
-
-def _cunescape_one(text: str, at: int) -> tuple[str, int] | None:
-    """systemd's cunescape_one (src/basic/escape.c) of the escape after a backslash at `at - 1`:
-    (the character, where the text goes on), or None for an escape it refuses (NUL among them)."""
-    if text[at : at + 1] in _C_ESCAPES and at < len(text):
-        return _C_ESCAPES[text[at]], at + 1
-    match = _C_NUMBERS.match(text, at)
-    if match is None:
-        return None
-    value = int(match[1] or match[2] or match[3], 16) if match[4] is None else int(match[4], 8)
-    if value == 0 or value > (0xFF if match[1] or match[4] else 0x10FFFF) or 0xD800 <= value <= 0xDFFF:
-        return None
-    return chr(value), match.end()
-
-
-def _cunescape(text: str) -> str | None:
-    """systemd's cunescape: every escape decoded, or None when one is refused."""
-    out, at = [], 0
-    while (slash := text.find("\\", at)) >= 0:
-        out.append(text[at:slash])
-        got = _cunescape_one(text, slash + 1)
-        if got is None:
-            return None
-        out.append(got[0])
-        at = got[1]
-    return "".join([*out, text[at:]])
-
-
-def _tmpfiles_word(line: str, at: int) -> tuple[str | None, int] | None:
-    """systemd's extract_first_word with EXTRACT_UNQUOTE | EXTRACT_CUNESCAPE (src/basic/extract-word.c):
-    (the word or None at the end, where the line goes on after the blanks that follow), or None for a
-    line it refuses (an unclosed quote, a refused escape, a backslash at the end)."""
-    while at < len(line) and line[at] in _TMPFILES_BLANKS:
-        at += 1
-    if at >= len(line):
-        return None, at
-    word, quote = [], ""
-    while at < len(line) and (quote or line[at] not in _TMPFILES_BLANKS):
-        c = line[at]
-        if c == "\\":
-            got = _cunescape_one(line, at + 1)
-            if got is None:
-                return None
-            word.append(got[0])
-            at = got[1]
-            continue
-        if c == quote or (not quote and c in "'\""):
-            quote = "" if quote else c
-        else:
-            word.append(c)
-        at += 1
-    if quote:
-        return None
-    while at < len(line) and line[at] in _TMPFILES_BLANKS:
-        at += 1
-    return "".join(word), at
-
-
-def _tmpfiles(line: str) -> tuple[str, str, str] | None:
-    """(type, path, argument) of a tmpfiles.d line as systemd-tmpfiles reads it (tmpfiles.c,
-    parse_line): six fields with quotes removed and C escapes decoded, then the rest of the line,
-    which is the argument as written (quotes kept); unless the type has `~` (base64) its escapes are
-    decoded and its specifiers expanded (`%%` is `%`). None for a line it refuses or one with no argument."""
-    fields, at = [], 0
-    for _ in range(6):
-        got = _tmpfiles_word(line, at)
-        if got is None:
-            return None
-        word, at = got
-        if word is None:
-            break
-        fields.append(word)
-    argument = line[at:] if len(fields) == 6 else ""
-    if len(fields) < 2 or argument in ("", "-"):
-        return None
-    path = _specifiers(fields[1])
-    value: str | None = argument  # base64 (`~`): as written
-    if "~" not in fields[0]:
-        unescaped = _cunescape(argument)
-        value = _specifiers(unescaped) if unescaped is not None else None
-    if path is None or value is None:
-        return None
-    return fields[0], path, value
 
 
 def _service_line(path: str, stripped: str, words: list[str], folders: tuple[str, ...]) -> list[Ref] | None:
@@ -594,7 +658,7 @@ def _setting_line(path: str, stripped: str, words: list[str]) -> list[Ref]:
         return shell(" ".join(words[2:]))
     if "post-transaction-actions" in path and stripped.count(":") >= 2:  # dnf: glob:state:command
         return shell(stripped.split(":", 2)[2])
-    if "tmpfiles" in path and (fields := _tmpfiles(stripped)) and _TMPFILES_WRITE.fullmatch(fields[0]):
+    if "tmpfiles" in path and (fields := systemd_read.read(stripped)) and _TMPFILES_WRITE.fullmatch(fields[0]):
         return _kernel_setting(*fields)
     if "dpkg" in path and (hook := re.match(r"^(?:pre-invoke|post-invoke|status-logger)\s*[= ]\s*(.*)$", stripped)):
         return shell(hook[1])
@@ -630,7 +694,8 @@ def folders(entries: list[tuple[str, str, str]]) -> tuple[str, ...]:
 
 
 def _binary(text: str) -> bool:
-    return "\x00" in text[:4096]
+    """A program the kernel runs (ELF), not text: the shells skip a NUL byte in a script and read on."""
+    return text.startswith("\x7fELF")
 
 
 def _named(text: str) -> list[Ref]:
@@ -678,14 +743,15 @@ def _udev(entry: _Entry) -> list[Ref]:
 
 
 def _script_entry(entry: _Entry) -> list[Ref]:
-    dialects = shell_read.dialects(entry.program)
-    return shell(entry.text, dialects=dialects) + [r for line in entry.text.splitlines() for r in _loader_vars(line)]
+    """A script, read in both dialects: one a shell reads in (profile, bashrc) is read in that
+    shell's dialect, whatever its own `#!` line says."""
+    return shell(entry.text) + [r for line in entry.text.splitlines() for r in _loader_vars(line)]
 
 
 _MECHANISMS = {
     "systemd": lambda e: _systemd(e.text),
     "cron": lambda e: _cron(e.path, e.text),
-    "atjob": lambda e: shell(e.text, dialects=shell_read.dialects(e.program)),
+    "atjob": lambda e: shell(e.text),
     "pam": lambda e: _pam(e.text),
     "preload": _preload,
     "libpath": lambda e: [_ref(FOLDER, f) for f in folders([("libpath", e.path, e.text)])],
@@ -702,6 +768,7 @@ def references(mechanism: str, path: str, text: str, loader: tuple[str, ...]) ->
     text = text[:MAX_TEXT]
     if _binary(text):
         return []
+    text = text.replace("\x00", "")
     found, program = _shebang(text) if text.startswith("#!") else ([], None)
     reader = _MECHANISMS.get(mechanism)
     found += reader(_Entry(path, text, loader, program)) if reader else []

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -110,6 +111,37 @@ SCRIPTS = [
     ("f() {\ncat <<EOF\nn1\nEOF\nm1\n}\nf\n", False),
     ("m1 # n1 ; n2\n", False),
     ("if [ -n x ]; then\n  m1\nfi\n", False),
+    # the eighth review's: here-documents waiting across a substitution, given through a descriptor
+    ("cat <<'EOF'; x=$(\nm1\n)\nn1\nEOF\nm2\n", False),
+    ("cat >/dev/null <<'EOF'; : $(\nm1\n)\nEOF\n", False),
+    ("cat <<'EOF'; cat <(\nm1\n) >/dev/null\nn1\nEOF\nm2\n", True),
+    ("/bin/sh /dev/stdin <<EOF\nm1\nEOF\n", False),
+    ("/bin/sh /dev/fd/0 <<EOF\nm1\nEOF\n", False),
+    ("/bin/sh /proc/self/fd/0 <<EOF\nm1\nEOF\n", False),
+    (". /dev/stdin <<EOF\nm1\nEOF\n", False),
+    ("source /dev/stdin <<<m1\n", True),
+    ("exec 3<<EOF\nm1\nEOF\n/bin/sh <&3\n", False),
+    ("/bin/sh 3<<EOF /dev/fd/3\nm1\nEOF\n", False),
+    ("[[ a < b ]] <<EOF\nn1\nEOF\nm1\n", True),
+    ("echo ${x:-<<EOF}\nm1\n", False),
+    ("echo \"<<EOF\" '<<EOF' \\<<EOF\nm1\n", False),
+    ("cat <<EOF >/dev/null; cat <<EOF2 >/dev/null\nn1\nEOF\nn2\nEOF2\nm1\n", False),
+    ("cat <<EOF |\nm1\nEOF\n/bin/sh\n", False),
+    ("echo m1 |\n\n/bin/sh\n", False),
+    # what keeps a command to run later, names it through a variable, or launches it
+    ("trap 'm1' EXIT\nm2\n", False),
+    ("alias a=m1\na\nm2\n", False),
+    ("u=1; m${u}\n", False),
+    ("P=m; ${P}1\n", False),
+    ("time -p m1\n", True),
+    ("coproc C { m1; }\nwait\n", True),
+    ("for ((i=0; i<1; i++)) { m1; }\n", True),
+    ("builtin eval m1\n", True),
+    ("exec -a name m1\n", True),
+    ("nice --adjustment 5 m1\ntimeout --signal KILL 5 m2\nenv -u X m3\n", False),
+    ("echo before\n\x00\nm1\n", False),
+    ("for i in m1 m2; do $i; done\n", False),
+    ("for p in m; do ${p}1; done\n", False),
 ]
 
 
@@ -122,7 +154,8 @@ def _stubs(root: Path) -> dict[str, str]:
         program = stubs / name
         program.write_text('#!/bin/sh\necho "${0##*/}" >> "$LOG"\n')
         program.chmod(0o755)
-    (tools / "cat").symlink_to(shutil.which("cat") or "/bin/cat")
+    for tool in ("cat", "nice", "timeout", "env"):
+        (tools / tool).symlink_to(shutil.which(tool) or f"/usr/bin/{tool}")
     return {"PATH": f"{stubs}:{tools}", "LOG": str(root / "log"), "HOME": str(root)}
 
 
@@ -170,6 +203,30 @@ class TestBounds:
     def test_a_text_past_the_bound_is_cut(self, bash):
         assert shell_read.parse("m1\n" * (shell_read.MAX_TEXT // 3 + 1), bash).cut
 
+    @pytest.mark.parametrize(
+        "text",
+        ["$((" * 40, "(" * 20000, "((" * 10000 + ")", "${a:-" * 4000, '"${a:-' * 4000, "$((1+" * 4000, "a=(" * 8000,
+         "echo a | " * 20000 + "sh\n", "cat <<E |\nx\nE\n" * 20000, "x=${a:-" + "y" * 200000],
+        ids=["$((", "((", "(( )", "${", '"${', "$((1+", "a=(", "echo|", "<<|", "${long"],
+    )  # fmt: skip
+    def test_hostile_text_is_read_in_bounded_time_without_error(self, bash, text):
+        """The eighth review's cases: re-reading, nesting and expansion are bounded (no RecursionError)."""
+        start = time.process_time()
+        refs.shell(text, dialects=(bash,))
+        assert time.process_time() - start < 3, "linear in the text"
+
     def test_unclosed_quotes_and_substitutions_end_at_the_text_end(self, bash):
         for text in ("echo 'abc", 'echo "abc', "echo $(abc", "echo `abc", "echo ${abc", "cat <<EOF\nabc", "x=$((1"):
             shell_read.parse(text, bash)  # no error, no endless loop
+
+
+class TestDialects:
+    """A command string given to bash is read as bash, one given to dash as dash."""
+
+    def test_the_shell_given_a_command_string_picks_its_dialect(self):
+        def runs(command):
+            return {c for r in refs.shell(command, ("/s",)) for c in r.candidates}
+
+        assert "/s/m1" not in runs("bash -c '((m1))'"), "bash: arithmetic"
+        assert "/s/m1" in runs("dash -c '((m1))'"), "dash: two subshells"
+        assert "/s/m1" in runs("sh -c '((m1))'"), "sh may be either"

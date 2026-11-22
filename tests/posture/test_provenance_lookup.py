@@ -430,3 +430,105 @@ class TestSeventhReview:
         outputs = _outputs(many, {path: _file(kind="s") for _m, path, _t in many})
         assert sum(q.startswith("R ") for q in provenance.requests(outputs)) == provenance.MAX_SOURCED_TEXTS
         assert any("files root's shell reads in were not read" in g for g in provenance.gaps(outputs))
+
+
+class TestEighthReview:
+    """Where a command root runs could still hide, and what the lookup must never read."""
+
+    @staticmethod
+    def _runs(mechanism: str, path: str, text: str) -> set[str]:
+        found = refs.references(mechanism, path, text, ())
+        return {c for r in found if r.how in (refs.RUN, refs.SOURCED) for c in r.candidates}
+
+    @pytest.mark.parametrize("line", ["* * * * * /bin/sh%/opt/planted/run", "* * * * * /bin/sh -s%/opt/planted/run%",
+                                      "* * * * * cat | /bin/sh%echo x%/opt/planted/run"])  # fmt: skip
+    def test_crons_percent_input_is_what_the_command_reads(self, line):
+        assert "/opt/planted/run" in self._runs("cron", "/var/spool/cron/crontabs/root", line + "\n")
+        assert "/opt/x%y" in self._runs("cron", "/etc/cron.d/x", "* * * * * root /opt/x\\%y\n"), "\\% is a %"
+
+    @pytest.mark.parametrize("path", ["//proc/sys/kernel/core_pattern", "/proc/./sys/kernel/core_pattern",
+                                      "/proc/sys/../sys/kernel/core_pattern"])  # fmt: skip
+    def test_a_kernel_settings_path_is_taken_as_systemd_takes_it(self, path):
+        assert "/opt/evil" in self._runs("config", "/etc/tmpfiles.d/x.conf", f"w {path} - - - - |\\x2fopt\\x2fevil\n")
+
+    def test_a_settings_file_named_through_a_variable_is_the_one_read_in(self):
+        script, sourced = f"/etc/init.d/{_name()}", "/etc/default/earlyoom"
+        text = "#!/bin/sh\nNAME=earlyoom\nDAEMON=/usr/sbin/$NAME\n[ -r /etc/default/$NAME ] && . /etc/default/$NAME\n"
+        outputs = _outputs([("script", script, text)], {script: _file(kind="s"), sourced: _file("U", 0o644, kind="-")},
+                           texts={sourced: "OPTS=-v\n/opt/planted/run &\n"})  # fmt: skip
+        assert f"R {sourced}" in provenance.requests(outputs)
+        assert "/usr/sbin/earlyoom" in self._runs("script", script, text + "$DAEMON\n")
+        (finding,) = [f for f in provenance.findings("h", outputs) if f["package"]["path"] == sourced]
+        assert finding["rule"]["severity"] == "high" and "/opt/planted/run" in finding["title"]
+
+    def test_a_sourced_name_is_found_where_the_shell_finds_it(self):
+        assert "/opt/app/env" in self._runs("script", "/etc/init.d/x", "cd /opt/app\n. ./env\n")
+        assert "/usr/bin/functions" in self._runs("script", "/etc/init.d/x", ". functions\n")
+
+    def test_a_packages_changed_settings_file_too_long_to_read_whole_is_medium(self):
+        sourced, shipped = f"/etc/default/{_name()}", f"/etc/init.d/{_name()}"
+        outputs = _outputs([("script", shipped, f". {sourced}\n")],
+                           {shipped: _file(kind="s"), sourced: _file("O", 0o644, kind="-")},
+                           texts={sourced: ("A=1\n" * 4096, True)})  # fmt: skip
+        outputs = {**outputs, "verify": {"stdout": f"??5?????? c {sourced}\n", "rc": 0}}
+        found = [f for f in provenance.findings("h", outputs) if f["package"]["path"] == sourced]
+        assert [f["rule"]["severity"] for f in found] == ["medium"]
+
+    @pytest.mark.parametrize("command", ["$(printf /opt/x)", "/opt/pl${u}anted", "p=$(date); $p"])
+    def test_a_program_an_expansion_names_is_said_for_roots_own_entries(self, command):
+        crontab = "/var/spool/cron/crontabs/root"
+        outputs = _outputs([("cron", crontab, f"* * * * * {command}\n")], {crontab: _file("U", 0o600, kind="-")})
+        notes = [f for f in provenance.findings("h", outputs) if f["rule"]["id"].endswith("untraced_autorun")]
+        assert notes and "a program posture cannot know" in notes[0]["title"]
+
+    def test_the_scripts_own_path_is_where_its_bare_names_are_found(self):
+        job = "#!/bin/sh\n# atrun uid=0 gid=0\nPATH=/opt/bin:/usr/bin; export PATH\nplanted\n"
+        found = refs.references("atjob", "/var/spool/cron/atjobs/a1", job, ())
+        assert any(r.candidates[:1] == ("/opt/bin/planted",) for r in found)
+
+    def test_nul_bytes_do_not_hide_the_rest_of_a_script(self):
+        assert "/opt/planted/run" in self._runs("script", "/etc/init.d/x", "echo before\n\x00\n/opt/planted/run\n")
+        assert self._runs("script", "/etc/init.d/x", "\x7fELF\x02\x01/opt/planted/run\n") == set(), (
+            "a program is no text"
+        )
+
+    def test_systemd_exec_lines_are_read_with_systemds_own_quoting(self):
+        line = ("ExecStartPost=sh -c '[ -z \"$$(gpgconf --list-options gpg-agent | awk -F: \\'/^x:/{print$$10}\\')\" ]"
+                " || systemctl --user set-environment \"$$@\"' - \"X=%t/y\"\n")  # fmt: skip
+        found = self._runs("systemd", "/usr/lib/systemd/user/x.socket", f"[Socket]\n{line}")
+        assert "/usr/bin/gpgconf" in found and "/usr/bin/systemctl" in found
+
+    @pytest.mark.parametrize("path", ["//proc/kmsg", "/x/../sys/kernel/tracing/trace_pipe", "/proc/self/status"])
+    def test_the_kernels_views_are_never_asked_for(self, path):
+        assert not any(path in c for r in refs.references("script", "/etc/init.d/x", f". {path}\n{path}\n", ())
+                       for c in r.candidates)  # fmt: skip
+
+    @DPKG
+    def test_the_lookup_never_reads_a_kernel_view_whatever_a_path_leads_to(self, tmp_path):
+        link = tmp_path / "status"
+        link.symlink_to("/proc/self/status")
+        got = _lookup([f"R {link}", f"P {link}"], tmp_path)
+        assert 1 in got.missing and not got.texts, "no text from a kernel view"
+        assert got.files[2].kind == "-", "its kind is never read from it"
+
+    def test_a_for_lists_values_and_the_home_folder_are_what_is_read_in(self):
+        profile = "for i in /etc/profile.d/*.sh; do\n  if [ -r $i ]; then . $i; fi\ndone\n"
+        assert "/etc/profile.d/*.sh" in self._runs("script", "/etc/profile", profile)
+        assert "/root/.bashrc" in self._runs("script", "/root/.profile", ". ~/.bashrc\n")
+        assert "/root/.bashrc" in self._runs(
+            "script", "/root/.profile", '[ -f "$HOME/.bashrc" ] && . "$HOME/.bashrc"\n'
+        )
+        notes = [r for r in refs.references("script", "/etc/profile", profile, ()) if r.how == refs.UNTRACED]
+        assert not notes, "every name is known"
+
+    def test_a_shell_a_script_starts_inherits_its_path(self):
+        job = "#!/bin/sh\n# atrun uid=0 gid=0\nPATH=/opt/bin; export PATH\n${SHELL:-/bin/sh} <<'marcinDELIMITER'\nplanted\nmarcinDELIMITER\n"
+        found = refs.references("atjob", "/var/spool/cron/atjobs/a1", job, ())
+        assert any(r.candidates[:1] == ("/opt/bin/planted",) for r in found)
+
+    def test_a_file_that_is_itself_an_entry_judged_by_what_it_runs_is_judged_so_wherever_it_is_read_in(self):
+        profile, bashrc = "/root/.profile", "/root/.bashrc"
+        outputs = _outputs([("script", profile, ". ~/.bashrc\n"), ("script", bashrc, "/opt/planted/run\n")],
+                           {profile: _file("U", 0o644, kind="-"), bashrc: _file("U", 0o644, kind="-"),
+                            "/opt/planted/run": _file("U")})  # fmt: skip
+        assert _found(outputs) == {("unowned_autorun", "/opt/planted/run")}, "what .bashrc runs, not .bashrc itself"
