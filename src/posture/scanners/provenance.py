@@ -44,6 +44,7 @@ from src.posture.scanners.triage import INTERPRETERS
 MAX_FINDINGS = 2000
 MAX_LOOKUPS = 20_000
 MAX_LOADER_FOLDERS = 64  # folders ld.so.conf names: each bare library name is looked for in every one
+MAX_SCRIPT_ARGS = 8  # an interpreter's arguments that may be its script
 MAX_ENTRY_BYTES = 1 << 20  # what the host sends of each file
 SELF_JUDGED = ("systemd", "script", "cron", "config")  # mechanisms whose files are themselves checked against packages
 _CONFIG_SELF = re.compile(r"^/etc/(?:xinetd\.d|xdg/autostart)/|^/usr/share/dbus-1/system-services/")
@@ -85,6 +86,7 @@ class Listener:
     cmdline: str
     inode: str  # device:inode of the program the process runs
     cwd: str
+    namespace: str  # same: the host's own mount namespace; other: a container's or a private one
     exe: str
 
 
@@ -98,7 +100,8 @@ class Collected:
     broken: int = 0
     unreadable: list[str] = field(default_factory=list)
     odd_names: list[str] = field(default_factory=list)  # folders holding a name with a line break or a tab
-    dangling: list[str] = field(default_factory=list)  # links to nothing (nothing there to read)
+    dangling: dict[str, str] = field(default_factory=dict)  # link -> its target, which does not exist
+    repeated: int = 0  # lines a whole reading has once (I, N, P) seen again: the output was tampered with
     cut_listeners: bool = False
     sockets: str | None = None  # ok, or why there is no socket list
     snaps: list[str] = field(default_factory=list)  # mount points of the snap images snapd mounted
@@ -109,8 +112,10 @@ def parse(output: dict[str, Any] | None) -> Collected:
     for line in _lines(output):
         kind, _, rest = line.partition("\t")
         if kind == "I":
+            found.repeated += found.identity is not None
             found.identity = rest.strip()[:12]
         elif kind == "N" and rest.isdigit():
+            found.repeated += found.expected is not None
             found.expected = int(rest)
         elif kind == "Z":
             size, _, path = rest.partition("\t")
@@ -127,15 +132,23 @@ def parse(output: dict[str, Any] | None) -> Collected:
         elif kind == "W":
             found.odd_names.append(rest[:MAX_PATH])
         elif kind == "G":
-            found.dangling.append(rest[:MAX_PATH])
+            target, _, link = rest.partition("\t")
+            if link.startswith("/") and (text := _b64(target, MAX_PATH)) is not None:
+                found.dangling[link[:MAX_PATH]] = posixpath.join(posixpath.dirname(link), text.strip("\n"))
+            else:
+                found.broken += 1
         elif kind == "P":
+            found.repeated += found.sockets is not None
             found.sockets = rest.strip()[:16]
         elif kind == "L":
-            parts = rest.split("\t", 6)
-            if len(parts) == 7 and parts[0].isdigit():
-                found.listeners.append(Listener(parts[0], parts[1][:8], parts[2][:256], _b64(parts[3], 4096) or "",
-                                                parts[4] if _INODE.fullmatch(parts[4]) else "-",
-                                                _b64(parts[5], MAX_PATH) or "", parts[6][:MAX_PATH]))  # fmt: skip
+            parts = rest.split("\t")
+            exe = _b64(parts[7], MAX_PATH) if len(parts) == 8 and parts[0].isdigit() else None
+            if exe is None or "\n" in exe:
+                found.broken += 1
+                continue
+            found.listeners.append(Listener(parts[0], parts[1][:8], parts[2][:256], _b64(parts[3], 4096) or "",
+                                            parts[4] if _INODE.fullmatch(parts[4]) else "-",
+                                            _b64(parts[5], MAX_PATH) or "", parts[6][:8], exe))  # fmt: skip
         elif kind == "T" and rest == "listeners":
             found.cut_listeners = True
         elif kind == "S" and _SNAP_MOUNT.fullmatch(rest):
@@ -144,14 +157,19 @@ def parse(output: dict[str, Any] | None) -> Collected:
 
 
 def _interpreted(listener: Listener) -> list[str]:
-    """The script an interpreter serving a socket runs (`python3 /srv/app.py`, or `./app.py` in its folder)."""
+    """Where the script an interpreter serving a socket may be: each of its first arguments that is
+    not an option, absolute or in the process's folder. The host says which exist; the first
+    regular file among them is the script (an option's value, `-W ignore`, names nothing)."""
     words = listener.cmdline.split()
     if not words or not INTERPRETERS.fullmatch(words[0].rsplit("/", 1)[-1]):
         return []
-    script = next((w for w in words[1:] if not w.startswith("-")), "")
-    if script.startswith("/"):
-        return [script]
-    return [f"{listener.cwd.rstrip('/')}/{script}"] if script and listener.cwd.startswith("/") else []
+    found = []
+    for word in [w for w in words[1:] if not w.startswith("-")][:MAX_SCRIPT_ARGS]:
+        if word.startswith("/"):
+            found.append(word)
+        elif listener.cwd.startswith("/"):
+            found.append(f"{listener.cwd.rstrip('/')}/{word}")
+    return found
 
 
 @dataclass
@@ -163,37 +181,44 @@ class Plan:
 
 
 def plan(collected: Collected) -> Plan:
-    """The same for the same collection, and bounded before it is built: a host cannot make it large."""
+    """The same for the same collection, and bounded while it is built: every candidate path is
+    charged to one budget where it is made (provenance_refs._ref), so a host cannot make it large."""
     loader = refs.folders(collected.entries)
     found = Plan([], {}, [])
-    if len(loader) > MAX_LOADER_FOLDERS:
-        found.over, loader = (
-            "the loader is told about more library folders than posture follows",
-            loader[:MAX_LOADER_FOLDERS],
-        )
+    if len(loader) > MAX_LOADER_FOLDERS or any(len(f) > MAX_PATH for f in loader):
+        found.over = "the loader is told about more, or longer, library folders than posture follows"
+        return found
 
-    def ask(line: str) -> bool:
+    def ask(line: str) -> None:
+        if "\n" in line or "\ufffd" in line:  # one request per line; a byte not UTF-8 cannot be named back
+            raise refs.Over("a referenced path holds a line feed or bytes posture cannot name exactly")
         if line not in found.index:
             if len(found.lines) >= MAX_LOOKUPS:
-                found.over = found.over or "more paths to look up than posture reads"
-                return False
+                raise refs.Over("more paths to look up than posture reads")
             found.index[line] = len(found.lines) + 1
             found.lines.append(line)
-        return True
 
-    for mechanism, path, text in collected.entries:
-        if not ask(f"P {path}"):
-            return found
-        for ref in refs.references(mechanism, path, text, loader):
-            found.wanted.append((mechanism, path, ref))
-            if not all(ask(f"P {c}") for c in ref.candidates):
-                return found
-            if ref.how == refs.FOLDER and not refs.trusted(ref.candidates[0]) and not ask(f"L {ref.candidates[0]}"):
-                return found
-    for listener in collected.listeners:
-        for path in [listener.exe, *_interpreted(listener)]:
-            if path.startswith("/") and not path.endswith(" (deleted)") and not ask(f"P {path}"):
-                return found
+    token = refs.BUDGET.set(refs.Budget(MAX_LOOKUPS * 4))
+    try:
+        for mechanism, path, text in collected.entries:
+            ask(f"P {path}")
+            for ref in dict.fromkeys(refs.references(mechanism, path, text, loader)):
+                found.wanted.append((mechanism, path, ref))
+                for candidate in ref.candidates:
+                    ask(f"P {candidate}")
+                if ref.how == refs.FOLDER and not refs.trusted(ref.candidates[0]):
+                    ask(f"L {ref.candidates[0]}")
+        for link, target in collected.dangling.items():
+            ask(f"S {link}")  # the link itself (who made it), and where its target would be made
+            ask(f"P {posixpath.dirname(target) or '/'}")
+        for listener in collected.listeners:
+            for candidate in [listener.exe, *_interpreted(listener)]:
+                if candidate.startswith("/") and not candidate.endswith(" (deleted)"):
+                    ask(f"P {candidate}")
+    except refs.Over as exc:
+        found.over = str(exc)
+    finally:
+        refs.BUDGET.reset(token)
     return found
 
 
@@ -206,22 +231,29 @@ class Answers:
     libraries: dict[int, list[tuple[str, bool, Answer]]] = field(default_factory=dict)
     cut: set[int] = field(default_factory=set)
     count: int | None = None
+    conflicts: set[int] = field(default_factory=set)  # numbers answered twice (0: the count itself)
 
 
 def answers(output: dict[str, Any] | None) -> Answers:
+    """The lookup's answers by request number. A number answered twice (C, M, X or K) means the
+    output was tampered with: `conflicts` (a gap), and neither answer is used."""
     found = Answers()
+    once: dict[int, int] = {}
     for line in _lines(output):
         parts = line.split("\t")
         kind, number = parts[0], parts[1] if len(parts) > 1 else ""
         if not number.isdigit():
             continue
         n = int(number)
+        if kind in ("C", "M", "X", "K"):
+            once[n] = once.get(n, 0) + 1
         if kind == "C" and len(parts) >= 9 and re.fullmatch(r"[0-7]{1,5}", parts[3]):
             found.files[n] = Answer(parts[2][:1], int(parts[3], 8), parts[4][:12], parts[5][:12], parts[6][:1],
                                     "\t".join(parts[8:])[:MAX_PATH], parts[7] if _INODE.fullmatch(parts[7]) else "-")  # fmt: skip
-        elif kind == "D" and len(parts) >= 8:
-            mode = int(parts[4], 8) if re.fullmatch(r"[0-7]{1,5}", parts[4]) else 0
-            library = Answer(parts[2][:1], mode, parts[5][:12], parts[6][:12], "e", "\t".join(parts[7:])[:MAX_PATH])
+        elif kind == "D" and len(parts) >= 8 and re.fullmatch(r"[0-7]{1,5}", parts[4]):
+            library = Answer(
+                parts[2][:1], int(parts[4], 8), parts[5][:12], parts[6][:12], "e", "\t".join(parts[7:])[:MAX_PATH]
+            )
             found.libraries.setdefault(n, []).append((library.real, parts[3] == "1", library))
         elif kind == "M":
             found.missing.add(n)
@@ -232,7 +264,12 @@ def answers(output: dict[str, Any] | None) -> Answers:
         elif kind == "T":
             found.cut.add(n)
         elif kind == "Q":
+            found.conflicts |= {0} if found.count is not None else set()
             found.count = n
+    found.conflicts |= {n for n, seen in once.items() if seen > 1}
+    for n in found.conflicts:
+        found.files.pop(n, None)
+        found.missing.discard(n)
     return found
 
 
@@ -275,8 +312,10 @@ def _self_judged(mechanism: str, path: str) -> bool:
 def _finding(host_id: str, rule: str, path: str, title: str) -> dict[str, Any]:
     names = {"persistence.unowned_autorun": "Autostart entry or program no package installed",
              "persistence.hijackable_autorun": "Autostart file another account may change",
-             "persistence.unowned_listener": "Listening program or unit no package installed"}  # fmt: skip
-    return _rule(host_id, INTEGRITY, rule, names[rule], "high", path, title[:300], "(not packaged)")
+             "persistence.unowned_listener": "Listening program or unit no package installed",
+             "persistence.namespaced_listener": "Listening program in another mount namespace"}  # fmt: skip
+    severity = "info" if rule == "persistence.namespaced_listener" else "high"
+    return _rule(host_id, INTEGRITY, rule, names[rule], severity, path, title[:300], "(not packaged)")
 
 
 def _not_packaged(info: Answer, changed: set[str]) -> str | None:
@@ -378,12 +417,19 @@ class _Judge:
                 units.setdefault(path.rsplit("/", 1)[-1], path)
         for listener in self.collected.listeners:
             exe, unit, port = listener.exe, listener.unit, listener.port
+            if listener.namespace != "same":  # its paths are another mount namespace's: shown, not judged by ours
+                self.add("persistence.namespaced_listener", f"{exe or unit}:{port}", f"port {port} is served by "
+                         f"{exe or '?'} ({unit or 'no unit'}) from another mount namespace (a container or a private "
+                         "mount): its program cannot be checked against this host's packages")  # fmt: skip
+                continue
             info = self.answer(exe) if exe.startswith("/") else None
-            script = next((a for a in map(self.answer, _interpreted(listener)) if a is not None), None)
+            gone = exe.startswith("/") and self.index.get(f"P {exe}", -1) in self.got.missing
+            scripts = (self.answer(c) for c in _interpreted(listener))
+            script = next((a for a in scripts if a is not None and a.kind not in ("d", "c")), None)
             unit_path = units.get(unit, "")
             unit_info = self.answer(unit_path)
             swapped = info is not None and "-" not in (info.inode, listener.inode) and info.inode != listener.inode
-            why = ("its program is no longer on disk" if exe.endswith(" (deleted)") or exe.startswith("/memfd:")
+            why = ("its program is no longer on disk" if exe.endswith(" (deleted)") or exe.startswith("/memfd:") or gone
                    else f"the program it runs is not the file {exe} names now" if swapped
                    else f"its program {exe}, {w}" if info and (w := self.packaged_why(info))
                    else f"its script {script.real}, {w}" if script and (w := self.packaged_why(script))
@@ -394,15 +440,29 @@ class _Judge:
                 self.add("persistence.unowned_listener", f"{exe or unit}:{port}", f"port {port} is served by "
                          f"{exe or '?'} ({unit or 'no unit'}): {why}")  # fmt: skip
 
+    def dangling(self) -> None:
+        """A link to nothing in an autostart folder: who made it, and who may create what it points at."""
+        for link, target in self.collected.dangling.items():
+            made = self.got.files.get(self.index.get(f"S {link}", -1))
+            folder = self.answer(posixpath.dirname(target) or "/")
+            if made is not None and made.owner != "O":
+                self.add("persistence.unowned_autorun", link, f"{link}, a link no package installed, points at "
+                         f"{target}, which does not exist yet")  # fmt: skip
+            if folder is not None and _others_may_change(folder):
+                self.add("persistence.hijackable_autorun", link, f"{link} points at {target}, which does not exist: "
+                         f"another account may create it in {folder.real} (mode {folder.mode:o}, owner "
+                         f"{folder.uid}:{folder.gid})")  # fmt: skip
 
-def judge(host_id: str, outputs: dict[str, Any]) -> tuple[list[dict[str, Any]], list[str]]:
-    """(findings, gaps) for one host, from one reading of both steps."""
+
+def judge(host_id: str, outputs: dict[str, Any], planned: Plan | None = None) -> tuple[list[dict[str, Any]], list[str]]:
+    """(findings, gaps) for one host, from one reading of both steps (`planned`: the plan its
+    lookup was sent with, so it is built once)."""
     output = outputs.get("autorun")
     if output is None:
         manager = str((outputs.get("package_manager") or {}).get("msg") or "").strip()
         return [], ["autorun: did not report"] if manager in ("dpkg", "rpm") else []
     collected = parse(output)
-    planned = plan(collected)
+    planned = planned or plan(collected)
     got = answers(outputs.get("lookup"))
     judge_ = _Judge(host_id, collected, got, planned.index, _changed(outputs))
     for mechanism, path, _text in collected.entries:
@@ -410,6 +470,7 @@ def judge(host_id: str, outputs: dict[str, Any]) -> tuple[list[dict[str, Any]], 
     for mechanism, path, ref in planned.wanted:
         judge_.reference(mechanism, path, ref)
     judge_.listeners()
+    judge_.dangling()
     found = _collection_gaps(output, collected) + _lookup_gaps(outputs, collected, planned, got)
     return judge_.found, found + (["autorun: more findings than posture reports"] if judge_.overflow else [])
 
@@ -422,9 +483,13 @@ def gaps(outputs: dict[str, Any]) -> list[str]:
     return judge("h", outputs)[1]
 
 
-def requests(outputs: dict[str, Any]) -> list[str]:
+def plan_for(outputs: dict[str, Any]) -> Plan:
+    return plan(parse(outputs.get("autorun")))
+
+
+def requests(outputs: dict[str, Any], planned: Plan | None = None) -> list[str]:
     """The lookups this host's collection needs; none when the plan stopped short (the host is partial)."""
-    planned = plan(parse(outputs.get("autorun")))
+    planned = planned or plan_for(outputs)
     return [] if planned.over else planned.lines
 
 
@@ -447,6 +512,8 @@ def _collection_gaps(output: dict[str, Any], collected: Collected) -> list[str]:
         found.append("autorun: not every autostart file came back whole")
     if any(size < 0 or size > MAX_ENTRY_BYTES for size in collected.sizes.values()):
         found.append("autorun: an autostart file is larger than posture reads")
+    if collected.repeated:
+        found.append("autorun: the collection repeats a line it writes once: the output was tampered with")
     if collected.sockets != "ok":
         found.append(f"autorun: no list of listening sockets ({collected.sockets or 'not reported'})")
     if collected.cut_listeners:
@@ -468,6 +535,8 @@ def _lookup_gaps(outputs: dict[str, Any], collected: Collected, planned: Plan, g
         got.count != len(planned.lines) or numbers - set(got.files) - got.missing - got.listed - got.unreadable
     ):
         found.append("autorun: not every path was looked up")
+    if got.conflicts:
+        found.append("autorun: the lookup answered a path twice: the output was tampered with")
     if got.unreadable & numbers or got.cut:
         found.append("autorun: some paths or library folders could not be read whole")
     listed = {planned.index.get(f"P {path}") for _m, path, _t in collected.entries}

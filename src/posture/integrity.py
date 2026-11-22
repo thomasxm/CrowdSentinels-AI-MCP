@@ -71,11 +71,11 @@ def _references(ctx: ServiceContext, outputs: dict[str, Any]) -> tuple[dict[str,
 
 
 def _lookups(
-    ctx: ServiceContext, selection: Any, hosts: list[Host], outputs: dict[str, Any], actor: str, warning: str | None
+    ctx: ServiceContext, selection: Any, hosts: list[Host], plans: dict[str, Any], actor: str, warning: str | None
 ) -> tuple[dict[str, dict[str, Any]], str | None]:
     """({host: {"lookup": output}}, warning): the second step of the autostart check, for every host
     whose collection names paths to look up (each host's list goes as one of the run's inputs)."""
-    wanted = {h.name: provenance.requests(outputs.get(h.name, {})) for h in hosts}
+    wanted = {h.name: provenance.requests({}, plans[h.name]) for h in hosts}
     wanted = {name: lines for name, lines in wanted.items() if 0 < len(lines) <= provenance.MAX_LOOKUPS}
     if not wanted:
         return {}, warning
@@ -119,9 +119,8 @@ def scan_integrity(
     if outcome.status == "scope_violation" or outcome.unexpected_hosts:
         return outcome.summary(), "the run touched hosts outside the selection: nothing it collected is used", rows, {}
     reached = {r.host for r in outcome.hosts if r.status == "ok"}
-    looked_up, warning = _lookups(
-        ctx, selection, [h for h in hosts if h.name in reached], outcome.outputs, actor, warning
-    )
+    plans = {h.name: provenance.plan_for(outcome.outputs.get(h.name, {})) for h in hosts if h.name in reached}
+    looked_up, warning = _lookups(ctx, selection, [h for h in hosts if h.name in reached], plans, actor, warning)
     findings, coverage = [], []
     for host in hosts:
         if host.name not in reached:
@@ -129,7 +128,7 @@ def scan_integrity(
         outputs = {**outcome.outputs.get(host.name, {}), **looked_up.get(host.name, {})}
         found, missing = integrity.observations(host.host_id, outputs, _held(ctx, host))
         references, notes = _references(ctx, outputs)
-        autostart, autostart_gaps = provenance.judge(host.host_id, outputs)
+        autostart, autostart_gaps = provenance.judge(host.host_id, outputs, plans.get(host.name))
         found += package_truth.findings(host.host_id, outputs, references) + autostart
         missing += package_truth.gaps(outputs) + autostart_gaps
         findings += found

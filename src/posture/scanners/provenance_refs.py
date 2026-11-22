@@ -18,9 +18,10 @@ from __future__ import annotations
 import posixpath
 import re
 import shlex
-from dataclasses import dataclass
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 
-from src.posture.scanners.triage import INTERPRETERS, _command, _cron_kind, _inner, _program, _tokens
+from src.posture.scanners.triage import INTERPRETERS, SHELL_WORDS, _command, _cron_kind, _inner, _program, _tokens
 
 RUN, NAMED, READ, FOLDER = "run", "named", "read", "folder"
 PATH_DIRS = ("/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin")
@@ -54,37 +55,50 @@ class Ref:
     how: str  # RUN: root runs or loads it; NAMED: any path in the text; READ: a file root reads; FOLDER: loader folder
 
 
+MAX_CANDIDATE = 1024  # characters in one path to look up
+
+
+class Over(Exception):
+    """A host's text asks for more lookups, or longer paths, than posture follows (the host is partial)."""
+
+
+@dataclass
+class Budget:
+    """Candidate paths one host may cost, charged where every reference is made (`_ref`): the same
+    reference twice is built once and charged once, so repeating a word costs nothing."""
+
+    left: int
+    made: dict[tuple, Ref] = field(default_factory=dict)
+
+
+BUDGET: ContextVar[Budget | None] = ContextVar("provenance_budget", default=None)
+
+
+def _ref(how: str, *paths: str, word: str = "", dirs: tuple[str, ...] = ()) -> Ref:
+    """The one place a reference is made: `paths`, or `word` in each of `dirs` (built only once)."""
+    budget, key = BUDGET.get(), (how, paths, word, dirs)
+    if budget is not None and key in budget.made:
+        return budget.made[key]
+    candidates = paths or tuple(f"{d}/{word}" for d in dirs)
+    if budget is not None:
+        if any(len(c) > MAX_CANDIDATE for c in candidates):
+            raise Over("a referenced path is longer than posture reads")
+        budget.left -= len(candidates)
+        if budget.left < 0:
+            raise Over("more paths to look up than posture reads")
+    ref = Ref(candidates, how)
+    if budget is not None:
+        budget.made[key] = ref
+    return ref
+
+
 def _abs(word: str) -> str | None:
     word = word.strip("'\"`")
     return None if not word.startswith("/") or word.startswith(NOT_FILES) or "\n" in word else word.rstrip("/") or "/"
 
 
 # the shell's own words: never a program to look for
-_SHELL_WORDS = frozenset(
-    [
-        "if",
-        "then",
-        "else",
-        "elif",
-        "fi",
-        "for",
-        "while",
-        "until",
-        "do",
-        "done",
-        "case",
-        "esac",
-        "in",
-        "function",
-        "select",
-        "time",
-        "{",
-        "}",
-        "!",
-        "[[",
-        "]]",
-    ]
-)
+_SHELL_WORDS = SHELL_WORDS | {"case", "esac", "in", "function", "select", "[[", "]]"}
 
 
 def _bare(word: str) -> bool:
@@ -97,9 +111,9 @@ def _bare(word: str) -> bool:
 def _found(word: str, dirs: tuple[str, ...], how: str = RUN) -> list[Ref]:
     """A word as the mechanism finds it: an absolute path as written, a bare name in `dirs`."""
     if path := _abs(word):
-        return [Ref((path,), how)]
+        return [_ref(how, path)]
     word = word.strip("'\"`")
-    return [Ref(tuple(f"{d}/{word}" for d in dirs), how)] if _bare(word) and dirs else []
+    return [_ref(how, word=word, dirs=dirs)] if _bare(word) and dirs else []
 
 
 def shell(command: str, dirs: tuple[str, ...] = PATH_DIRS, depth: int = 0) -> list[Ref]:
@@ -125,14 +139,14 @@ def shell(command: str, dirs: tuple[str, ...] = PATH_DIRS, depth: int = 0) -> li
             cwd = _abs(words[1])
             continue
         if program.startswith(("./", "../")) or ("/" in program and not program.startswith("/")):
-            found += [Ref((f"{cwd}/{program.removeprefix('./')}",), RUN)] if cwd else []  # `..` the host resolves
+            found += [_ref(RUN, f"{cwd}/{program.removeprefix('./')}")] if cwd else []  # `..` the host resolves
         else:
             found += _found(program, dirs)
         if (program in (".", "source") or INTERPRETERS.fullmatch(name) or name == "exec") and "-m" not in words:
             # the script it is given: its first path (later ones are the script's own arguments)
             script = next(filter(None, map(_abs, words[1:])), None)
-            found += [Ref((script,), RUN)] if script else []
-        found += [Ref((p,), RUN) for i, w in enumerate(raw[:-1]) if w == "<" and (p := _abs(raw[i + 1]))]
+            found += [_ref(RUN, script)] if script else []
+        found += [_ref(RUN, p) for i, w in enumerate(raw[:-1]) if w == "<" and (p := _abs(raw[i + 1]))]
     return found
 
 
@@ -152,9 +166,7 @@ def _loader_vars(line: str, dirs: tuple[str, ...] = TRUSTED_LIB_DIRS) -> list[Re
     found = []
     for match in _LOADER_VAR.finditer(line):
         for word in re.split(r"[\s:]+", match[1]):
-            found += (
-                [Ref((p,), FOLDER) for p in [_abs(word)] if p] if "LIBRARY_PATH" in match[0] else _found(word, dirs)
-            )
+            found += [_ref(FOLDER, p) for p in [_abs(word)] if p] if "LIBRARY_PATH" in match[0] else _found(word, dirs)
     return found
 
 
@@ -187,14 +199,14 @@ def _pam(text: str) -> list[Ref]:
             continue
         module, args = words[end], words[end + 1 :]
         if module.startswith("/"):
-            found += [Ref((module,), RUN)]
+            found += [_ref(RUN, module)]
         elif module and "\n" not in module:
-            found += [Ref(tuple(f"{d}/{module}" for d in PAM_DIRS), RUN)]
+            found += [_ref(RUN, word=module, dirs=PAM_DIRS)]
         if module.rsplit("/", 1)[-1] == "pam_exec.so":
             rest = [a for a in args if not re.match(r"^(?:debug|expose_authtok|seteuid|quiet|quiet_log|stdout|"
                                                     r"log=\S*|type=\S*)$", a)]  # fmt: skip
             found += shell(" ".join(shlex.quote(a) for a in rest)) if rest else []
-        found += [Ref((p,), READ) for a in args if (p := _abs(a.partition("=")[2]))]
+        found += [_ref(READ, p) for a in args if (p := _abs(a.partition("=")[2]))]
     return found
 
 
@@ -245,7 +257,7 @@ def _config(path: str, text: str, folders: tuple[str, ...]) -> list[Ref]:
         words = stripped.split("#", 1)[0].split()
         if name == "nsswitch.conf" and words and words[0].endswith(":"):
             for source in (w for w in words[1:] if not w.startswith("[")):
-                found.append(Ref(tuple(f"{d}/libnss_{source}.so.2" for d in (*folders, *TRUSTED_LIB_DIRS)), RUN))
+                found.append(_ref(RUN, word=f"libnss_{source}.so.2", dirs=(*folders, *TRUSTED_LIB_DIRS)))
         elif name == "inetd.conf" and len(words) >= 6:
             found += shell(" ".join(shlex.quote(w) for w in words[5:]))
         elif "/xinetd" in path and len(words) >= 3 and words[0] == "server" and words[1] == "=":
@@ -257,6 +269,11 @@ def _config(path: str, text: str, folders: tuple[str, ...]) -> list[Ref]:
             found += shell(value[1:]) if value.startswith("|") else _found(value, ())
         elif "modprobe" in path and words and words[0] in ("install", "remove") and len(words) > 2:
             found += shell(" ".join(words[2:]))
+        elif "post-transaction-actions" in path and stripped.count(":") >= 2:  # dnf: glob:state:command
+            found += shell(stripped.split(":", 2)[2])
+        elif "tmpfiles" in path and len(words) >= 7 and words[0] in ("w", "w+") and words[1].startswith("/proc/sys/"):
+            value = stripped.split(None, 6)[6]  # a kernel setting written at boot (core_pattern, modprobe)
+            found += shell(value[1:]) if value.startswith("|") else _found(value, ())
         elif "dpkg" in path and (
             hook := re.match(r"^(?:pre-invoke|post-invoke|status-logger)\s*[= ]\s*(.*)$", stripped)
         ):
@@ -289,7 +306,7 @@ def _named(text: str) -> list[Ref]:
     found = []
     for line in text.splitlines():
         if not line.lstrip().startswith(("#", ";", "//")) or line.startswith("#!"):
-            found += [Ref((p,), NAMED) for p in (_abs(m) for m in _PATHS.findall(line)) if p]
+            found += [_ref(NAMED, p) for p in (_abs(m) for m in _PATHS.findall(line)) if p]
     return found
 
 
@@ -310,10 +327,10 @@ def references(mechanism: str, path: str, text: str, loader: tuple[str, ...]) ->
     elif mechanism == "pam":
         found += _pam(text)
     elif mechanism == "preload":
-        found += [r for w in re.split(r"[\s:]+", "\n".join(x.split("#", 1)[0] for x in text.splitlines()))
-                  if w for r in _found(w, lib_dirs)]  # fmt: skip
+        words = dict.fromkeys(re.split(r"[\s:]+", "\n".join(x.split("#", 1)[0] for x in text.splitlines())))
+        found += [r for w in words if w for r in _found(w, lib_dirs)]
     elif mechanism == "libpath":
-        found += [Ref((f,), FOLDER) for f in folders([(mechanism, path, text)])]
+        found += [_ref(FOLDER, f) for f in folders([(mechanism, path, text)])]
     elif mechanism == "udev":  # RUN and PROGRAM run a program unless marked {builtin}; IMPORT only {program}
         for key, kind, value in _UDEV.findall(text):
             if kind in ("", "{program}") and (key != "IMPORT" or kind == "{program}"):

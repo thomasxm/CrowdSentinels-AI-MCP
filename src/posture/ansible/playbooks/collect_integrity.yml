@@ -137,7 +137,8 @@
     # (scanners/provenance.py). Only what is there is collected here: what those files name is
     # worked out on the controller and looked up exactly (collect_provenance.yml). Every limit is
     # said, never silent: N counts every file (E lines may stop short), Z gives each file's size
-    # (only the first MiB is sent), R names what the identity may not read, P counts every socket.
+    # (only the first MiB is sent), R names what the identity may not read, P says whether the
+    # socket list was read.
     # Read-only.
     - name: "collect: autorun"
       vars:
@@ -167,7 +168,11 @@
               /run/systemd/generator.early /etc/systemd/system /etc/systemd/system.attached /run/systemd/system
               /run/systemd/system.attached /run/systemd/generator /usr/local/lib/systemd/system /usr/lib/systemd/system
               $lib/systemd/system /run/systemd/generator.late"
+            read_dirs=" "
             for d in $units /etc/systemd/user /usr/local/lib/systemd/user /usr/lib/systemd/user /root/.config/systemd/user; do
+              real=$(readlink -f -- "$d" 2>/dev/null) || real=$d
+              case "$read_dirs" in *" $real "*) continue ;; esac  # one folder under two names is read once
+              read_dirs="$read_dirs$real "
               folder systemd "$d" 2 \( -name '*.service' -o -name '*.timer' -o -name '*.socket' -o -name '*.path' \
                 -o -name '*.mount' -o -name '*.conf' \)
             done
@@ -221,7 +226,10 @@
           printf '%s\n' "$list" | while IFS="$tab" read -r mech path; do
             case "$path" in /*) ;; *) continue ;; esac
             if [ "$mech" = oddname ]; then printf 'W\t%s\n' "$path"; continue; fi
-            if [ -L "$path" ] && [ ! -e "$path" ]; then printf 'G\t%s\n' "$path"; continue; fi  # a link to nothing: nothing read
+            # a link to nothing: nothing to read now, but who made it and where its target would appear are judged
+            if [ -L "$path" ] && [ ! -e "$path" ]; then
+              printf 'G\t%s\t%s\n' "$(readlink -- "$path" | base64 -w0)" "$path"; continue
+            fi
             if [ "$mech" = unreadable ] || [ ! -r "$path" ]; then printf 'R\t%s\n' "$path"; continue; fi
             printf 'Z\t%s\t%s\n' "$(stat -L -c %s -- "$path" 2>/dev/null || echo -)" "$path"
             printf 'E\t%s\t%s\t%s\n' "$mech" "$(head -c 1048576 -- "$path" 2>/dev/null | base64 -w0)" "$path"
@@ -231,9 +239,10 @@
           # second package manager's truth for the units and programs it installs
           awk '{ split($0, half, " - "); split(half[2], f, " ") }
                f[1] == "squashfs" && f[2] ~ /^\/var\/lib\/snapd\/snaps\// { print "S\t" $5 }' /proc/self/mountinfo 2>/dev/null
-          # listening sockets: P<TAB>ok (or why there is no list), then per process
+          # listening sockets: P<TAB>ok, failed or missing (no list), then per process
           # L<TAB>pid<TAB>port<TAB>unit<TAB>command line (base64)<TAB>its program's device:inode<TAB>its folder
-          # (base64)<TAB>program (last): the inode shows whether the path still names the program it runs
+          # (base64)<TAB>same or other mount namespace<TAB>program (base64): the inode shows whether the path
+          # still names the program it runs; every host-chosen string is base64, so none can fake a line
           if command -v ss >/dev/null 2>&1; then
             if sockets=$(ss -Htlnup 2>/dev/null); then printf 'P\tok\n'; else printf 'P\tfailed\n'; fi
           else
@@ -247,7 +256,10 @@
               cmd=$(head -c 4096 "/proc/$pid/cmdline" 2>/dev/null | tr '\0' ' ' | base64 -w0)
               inode=$(stat -L -c '%d:%i' "/proc/$pid/exe" 2>/dev/null || echo -)
               cwd=$(readlink "/proc/$pid/cwd" 2>/dev/null | base64 -w0)
-              printf 'L\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$pid" "$port" "$unit" "$cmd" "$inode" "$cwd" "$exe"
+              if [ "$(readlink "/proc/$pid/ns/mnt" 2>/dev/null)" = "$(readlink /proc/self/ns/mnt)" ]; then ns=same; else ns=other; fi
+              unit=$(printf '%s' "$unit" | tr -c 'A-Za-z0-9@._:-' '_')
+              printf 'L\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$pid" "$port" "$unit" "$cmd" "$inode" "$cwd" "$ns" \
+                "$(printf '%s' "$exe" | base64 -w0)"
             done
           done | awk 'NR <= 4000; END { if (NR > 4000) print "T\tlisteners" }'
           exit 0

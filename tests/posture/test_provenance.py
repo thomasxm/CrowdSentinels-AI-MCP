@@ -37,19 +37,22 @@ def _b64(text: str) -> str:
 
 
 def _outputs(entries=(), table=None, listeners=(), identity="0", unreadable=(), expected=None, sizes=None,
-             libraries=None, cut=False, sockets="ok", odd=()):  # fmt: skip
+             libraries=None, cut=False, sockets="ok", odd=(), dangling=None):  # fmt: skip
     """The two steps' outputs for these entries (mechanism, path, text), answering the controller's
     own plan from `table` {path: _file(...)} (anything absent is not there)."""
     table, libraries = table or {}, libraries or {}
-    total = len(entries) + len(unreadable) + len(odd)
+    dangling = dangling or {}
+    total = len(entries) + len(unreadable) + len(odd) + len(dangling)
     lines = [f"I\t{identity}", f"N\t{total if expected is None else expected}"]
     for mech, path, text in entries:
         lines += [f"Z\t{(sizes or {}).get(path, len(text.encode()))}\t{path}",
                   f"E\t{mech}\t{base64.b64encode(text.encode()).decode()}\t{path}"]  # fmt: skip
     lines += [f"R\t{p}" for p in unreadable] + [f"W\t{p}" for p in odd] + ([f"P\t{sockets}"] if sockets else [])
-    for item in listeners:  # (pid, port, unit, cmdline, exe[, inode, cwd])
-        pid, port, unit, cmdline, exe, inode, cwd = (*item, "8:1", "/")[:7]
-        lines.append(f"L\t{pid}\t{port}\t{unit}\t{_b64(cmdline)}\t{inode}\t{_b64(cwd)}\t{exe}")
+    lines += [f"G\t{_b64(target)}\t{link}" for link, target in dangling.items()]
+    for item in listeners:  # (pid, port, unit, cmdline, exe[, inode, cwd, namespace])
+        defaults = ("8:1", "/", "same")
+        pid, port, unit, cmdline, exe, inode, cwd, ns = (*item, *defaults[len(item) - 5 :])
+        lines.append(f"L\t{pid}\t{port}\t{unit}\t{_b64(cmdline)}\t{inode}\t{_b64(cwd)}\t{ns}\t{_b64(exe)}")
     lines += ["T\tlisteners"] if cut else []
     outputs = {"package_manager": {"msg": "dpkg"}, "autorun": {"stdout": "\n".join(lines) + "\n", "rc": 0},
                "verify": {"stdout": "", "rc": 0}}  # fmt: skip
@@ -62,7 +65,7 @@ def _outputs(entries=(), table=None, listeners=(), identity="0", unreadable=(), 
                     f"D\t{n}\t{info['owner']}\t{int(shadows)}\t{info['mode']:o}\t{info['uid']}\t{info['gid']}\t{library}"
                 )
             answered.append(f"K\t{n}")
-        elif path in table:
+        elif path in table and (kind != "S" or table[path]["kind"] == "l"):
             f = table[path]
             answered.append(f"C\t{n}\t{f['owner']}\t{f['mode']:o}\t{f['uid']}\t{f['gid']}\t{f['kind']}\t{f['inode']}\t"
                             f"{f['real'] or path}")  # fmt: skip
@@ -388,7 +391,70 @@ def test_the_lookup_keeps_a_tab_in_a_real_path_and_counts_every_library_it_finds
     assert 2 in got.cut and 2 in got.listed, "more than the listing holds is said, dangling links counted"
 
 
-def test_a_link_to_nothing_reads_nothing_and_is_not_a_gap():
-    outputs = _outputs([("pam", "/etc/pam.d/x", "")], {"/etc/pam.d/x": _file(kind="-")}, expected=2)
-    outputs["autorun"]["stdout"] += "G\t/etc/modules-load.d/modules.conf\n"
-    assert provenance.gaps(outputs) == []
+class TestFourthReview:
+    """A small host, any local account, and what each of them tried."""
+
+    def test_a_megabyte_of_repeated_or_distinct_names_stays_bounded(self):
+        import time
+        import tracemalloc
+
+        folders = "".join(f"/opt/{'f' * 200}{i}\n" for i in range(64))
+        for names in ("a " * 400_000, "".join(f"l{i} " for i in range(150_000))):
+            outputs = _outputs(
+                [("libpath", "/etc/ld.so.conf.d/x.conf", folders), ("preload", "/etc/ld.so.preload", names)]
+            )
+            tracemalloc.start()
+            start = time.monotonic()
+            planned = provenance.plan(provenance.parse(outputs["autorun"]))
+            peak = tracemalloc.get_traced_memory()[1]
+            tracemalloc.stop()
+            assert time.monotonic() - start < 20 and peak < 300 << 20, (time.monotonic() - start, peak >> 20)
+            assert len(planned.lines) <= provenance.MAX_LOOKUPS
+        assert planned.over and provenance.requests(outputs) == [], "the distinct names are over budget: a gap"
+
+    def test_a_line_feed_in_a_path_the_host_prints_cannot_forge_answers(self):
+        outputs = _outputs([("script", "/etc/profile.d/x.sh", "/opt/payload\n")],
+                           {"/etc/profile.d/x.sh": _file("U", 0o644, kind="-"), "/opt/payload": _file("U")})  # fmt: skip
+        assert len(_found(outputs)) == 2
+        forged = outputs["lookup"]["stdout"].replace("Q\t", "C\t1\tO\t644\t0\t0\t-\t8:1\t/etc/x\nQ\t", 1)
+        outputs["lookup"]["stdout"] = forged
+        assert any("answered a path twice" in g for g in provenance.gaps(outputs))
+        outputs["autorun"]["stdout"] += "N\t1\nP\tok\n"
+        assert any("repeats a line" in g for g in provenance.gaps(outputs))
+
+    def test_an_interpreters_script_is_the_first_argument_that_is_a_file(self):
+        script = f"/dev/shm/{_name()}.py"
+        outputs = _outputs([], {"/usr/bin/python3": _file(), "/usr/share/perl5": _file(kind="d"), script: _file("U", 0o644, kind="-")},
+                           listeners=[("5", "9001", "x.service", f"python3 -W ignore -X utf8 {script}", "/usr/bin/python3", "8:1", "/root"),
+                                      ("6", "9002", "y.service", f"perl -I /usr/share/perl5 {script}", "/usr/bin/python3", "8:1", "/")])  # fmt: skip
+        assert {p for _r, p in _found(outputs)} == {"/usr/bin/python3:9001", "/usr/bin/python3:9002"}
+
+    def test_a_link_to_nothing_is_judged_by_who_made_it_and_who_may_create_its_target(self):
+        link = f"/etc/cron.hourly/{_name()}"
+        outputs = _outputs([], {link: _file("U", 0o777, kind="l"), "/tmp": _file("O", 0o1777, kind="d")},
+                           dangling={link: "/tmp/.zz"})  # fmt: skip
+        assert _found(outputs) == {("unowned_autorun", link), ("hijackable_autorun", link)}
+
+    def test_a_working_folder_with_a_line_feed_or_bytes_not_utf8_is_a_gap_not_a_shift(self):
+        for cwd in ("/tmp/a\nP /home/u/.local/bin", "/tmp/\ufffd"):
+            outputs = _outputs([], {"/usr/bin/python3": _file()},
+                               listeners=[("5", "22", "x.service", "python3 uv", "/usr/bin/python3", "8:1", cwd)])  # fmt: skip
+            assert (
+                any("line feed or bytes" in g for g in provenance.gaps(outputs)) and provenance.requests(outputs) == []
+            )
+
+    def test_a_listener_whose_program_is_nowhere_or_in_another_namespace(self):
+        outputs = _outputs([], {}, listeners=[("5", "4444", "x.service", "x", "/opt/x"),
+                                              ("6", "8080", "cri-containerd.scope", "x", "/app/server", "8:1", "/", "other")])  # fmt: skip
+        found = {(f["rule"]["id"], f["rule"]["severity"]) for f in provenance.findings("h", outputs)}
+        assert found == {("persistence.unowned_listener", "high"), ("persistence.namespaced_listener", "info")}
+
+    def test_dnf_actions_and_tmpfiles_kernel_settings_run_their_commands(self):
+        tool, piped = _name(), f"/opt/{_name()}"
+        entries = [("config", "/etc/dnf/plugins/post-transaction-actions.d/x.action", f"*:any:{tool} --now\n"),
+                   ("config", "/etc/tmpfiles.d/x.conf", f"w /proc/sys/kernel/core_pattern - - - - |{piped} %p\n")]  # fmt: skip
+        table = {p: _file("O", 0o644, kind="-") for _m, p, _t in entries} | {
+            f"/usr/bin/{tool}": _file("U"),
+            piped: _file("U"),
+        }
+        assert _found(_outputs(entries, table)) == {("unowned_autorun", f"/usr/bin/{tool}"), ("unowned_autorun", piped)}

@@ -64,7 +64,7 @@
 
     - name: Copies of posture's content an earlier run could not remove (stopped by its time limit)
       ansible.builtin.find:
-        paths: "{{ ([ansible_facts['env']['TMPDIR']] if ansible_facts['env']['TMPDIR'] is defined else []) + ['/tmp', '/var/tmp'] }}"
+        paths: "{{ (['TMPDIR', 'TEMP', 'TMP'] | map('extract', ansible_facts['env']) | select('defined') | list) + ['/tmp', '/var/tmp'] }}"
         patterns: ["posture-benchmark.*"]
         file_type: directory
         age: 2h
@@ -78,6 +78,7 @@
       loop: "{{ posture_stale.files | default([]) | selectattr('uid', 'equalto', ansible_facts['user_uid'] | int) | list }}"
       loop_control:
         label: "{{ item.path }}"
+      failed_when: false  # one folder it cannot remove never stops the benchmark
 
     - name: "collect: uid"
       ansible.builtin.debug:
