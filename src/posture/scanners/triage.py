@@ -276,7 +276,9 @@ MAX_LINE = (
 )
 
 
-_SHELL_RUNNERS = frozenset({"exec", "command", "builtin"})  # the shell's own launchers: no program of their own
+# the shell's own launchers that no distribution ships as programs (RHEL's /usr/bin/command is a
+# wrapper that runs its arguments: past a launcher it still runs the program after it)
+_SHELL_RUNNERS = frozenset({"exec", "builtin"})
 
 
 def _walk(words: list[str], keywords: bool = True) -> tuple[list[str], list[str]]:
@@ -294,7 +296,7 @@ def _walk(words: list[str], keywords: bool = True) -> tuple[list[str], list[str]
             continue
         if name not in RUNNERS or (launched and name in _SHELL_RUNNERS):
             return words[i:], inner  # past a launcher, the shell's own words are programs it execs (`env exec`)
-        launched = launched or name not in _SHELL_RUNNERS
+        launched = launched or name not in (*_SHELL_RUNNERS, "command")  # command runs its words in a shell
         i += 1
         while i < n and words[i].startswith("-"):
             option = words[i]

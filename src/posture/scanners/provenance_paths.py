@@ -99,7 +99,7 @@ def _abs(word: str) -> str | None:
     expands in, where whoever may create a match makes root run it)."""
     word = word.strip("'\"`")
     normal = posixpath.normpath("/" + word.lstrip("/"))  # //proc and /x/../sys are the kernel's views too
-    if (rooted := through_root(normal)) != normal:  # through a process's own root: the path itself
+    if word.startswith("/") and (rooted := through_root(normal)) != normal:  # through a process's own root
         word = normal = rooted
     if not word.startswith("/") or "\n" in word or f"{normal}/".startswith(NOT_FILES) or normal in DESCRIPTORS:
         return None

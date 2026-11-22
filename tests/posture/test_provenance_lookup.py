@@ -708,6 +708,16 @@ class TestTwelfthReview:
                      "builtin trap '/var/tmp/m1' EXIT\n", "command -p trap '/var/tmp/m1' EXIT\n"):  # fmt: skip
             assert "/var/tmp/m1" in self._runs("script", "/etc/init.d/x", text), text
 
+    def test_launchers_through_command_still_run_their_program(self):
+        """The review's case: on RHEL /usr/bin/command is a wrapper (builtin command "$@")."""
+        found = refs.references("cron", "/etc/crontab", "* * * * * root env command /var/tmp/evil\n", ())
+        assert "/var/tmp/evil" in {c for r in found for c in r.candidates}
+        found = refs.references("cron", "/etc/crontab", "* * * * * root nohup command /var/tmp/m1\n", ())
+        assert any(r.how == refs.RUN and "/var/tmp/m1" in r.candidates for r in found)
+
+    def test_a_relative_word_through_a_root_prefix_stays_relative(self):
+        assert "/var/tmp/x.so" not in self._runs("preload", "/etc/ld.so.preload", "proc/self/root/var/tmp/x.so\n")
+
     def test_a_processs_own_root_is_understood_by_every_mechanism(self):
         assert "/var/tmp/m1" in self._runs("script", "/etc/init.d/x", "#!/proc/self/root/var/tmp/m1\n")
         assert "/var/tmp/m1.so" in self._runs("preload", "/etc/ld.so.preload", "/proc/self/root/var/tmp/m1.so\n")
@@ -731,7 +741,8 @@ class TestTwelfthReview:
         from src.posture.scanners.triage import _program
 
         assert _program(["env", "exec", "foo"]) == ["exec", "foo"]
-        assert _program(["sudo", "-n", "command", "x"]) == ["command", "x"]
+        assert _program(["sudo", "-n", "command", "x"]) == ["x"], "RHEL's /usr/bin/command runs its arguments"
+        assert _program(["env", "builtin", "foo"]) == ["builtin", "foo"]
         assert _program(["exec", "nice", "foo"]) == ["foo"], "the shell's own exec still launches"
         assert _program(["command", "exec", "foo"]) == ["foo"]
         assert any(
