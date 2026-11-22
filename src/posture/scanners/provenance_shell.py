@@ -27,6 +27,7 @@ from src.posture.scanners.provenance_paths import (
     PATH_DIRS,
     RUN,
     SOURCED,
+    SPECIAL_BUILTINS,
     TRUSTED_LIB_DIRS,
     UNTRACED,
     Ref,
@@ -50,6 +51,9 @@ from src.posture.scanners.triage import _inner, _program
 
 _FD_PATH = re.compile(r"/dev/stdin|/dev/fd/(\d{1,4})|/proc/(?:self|thread-self)/fd/(\d{1,4})")
 _PROC = re.compile(r"/proc/(?:self|thread-self|\d{1,10})/(root|cwd)(/.*)?")  # a process's root or folder
+_PROC_ROOTS = re.compile(r"(?:/proc/(?:self|thread-self|\d{1,10})/root(?=/|$))+")  # any number of them, one match
+# words before a command word that leave it the shell's own command (a builtin runs, not a PATH file)
+_OWN_RUNNERS = frozenset({"command", "builtin", "time"})
 _GLOB = re.compile(r"[*?]|\[[^/]*\]")
 _SHADOW = re.compile(r"\b(?:cat|tee)\s*\(\s*\)|\bfunction\s+(?:cat|tee)\b|\balias\s+(?:[^=\s]+=\S*\s+)*(?:cat|tee)=")
 _PROMPTS = ("PS0", "PS1", "PS2", "PS4")  # bash expands them (interactive, or set -x): their substitutions run
@@ -127,14 +131,13 @@ def _paths(word: str, at: _At, folder: tuple[list[str], bool] | None = None) -> 
     folder posture does not know, another kernel view, a glob in a folder's name."""
     if word.startswith("/"):
         normal = posixpath.normpath("/" + word.lstrip("/"))
-        if (proc := _PROC.fullmatch(normal)) is not None:
-            rest = (proc[2] or "/").lstrip("/")
-            if proc[1] == "root":
-                return _paths("/" + rest, at, folder)
-            return _paths(rest or ".", at, folder)
+        if (roots := _PROC_ROOTS.match(normal)) is not None:  # /proc/self/root/x is /x, however many times
+            normal = normal[roots.end() :] or "/"
+        if (proc := _PROC.fullmatch(normal)) is not None:  # what is left is a folder: relative to it
+            return _paths((proc[2] or "/").lstrip("/") or ".", at, folder)
         if normal.startswith("/proc/"):
             return [], [note(f"it runs {word[:100]!r}, a path through a kernel view posture does not follow")]
-        found = [p for p in [_abs(word)] if p]
+        found = [p for p in [_abs(normal if roots else word)] if p]
     else:
         cwds, sure = folder if folder is not None else at.where()
         found = [posixpath.normpath(f"{cwd}/{word}") for cwd in cwds]
@@ -381,7 +384,7 @@ def _simple(at: _At) -> list[Ref]:
     words = at.command.words
     texts = [w.text for w in words]
     if at.command.loop:
-        at.state.looped.add(texts[0].partition("=")[0])
+        at.state.loop(texts[0].partition("=")[0])
     found = _held(words, at)
     at.state.assign(words)
     at.state.open_fds(at.command)
@@ -425,7 +428,10 @@ def _command(words: tuple[shell_read.Word, ...], first: int, at: _At) -> list[Re
     if not sure:
         found.append(note(f"it runs {words[first].text[:100]!r}, a program posture cannot be sure of "
                           "(what an expansion holds or a command prints)"))  # fmt: skip
+    own = all(t in _OWN_RUNNERS or t.startswith("-") or ASSIGNMENT.match(t) for t in texts[:first])
     for name in names[:MAX_VALUES]:
+        if own and name in SPECIAL_BUILTINS:
+            continue  # the shell's own command, run before any PATH search (a launcher would look it up)
         found += _runs(name, [name, *argv], at, root)
     return found
 

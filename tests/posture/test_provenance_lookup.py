@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 from tests.posture.test_provenance import _b64, _file, _found, _name, _outputs, _script
 
-from src.posture.scanners import provenance
+from src.posture.scanners import provenance, provenance_state, shell_read
 from src.posture.scanners import provenance_refs as refs
 
 DPKG = pytest.mark.skipif(not Path("/var/lib/dpkg/info").is_dir(), reason="needs a dpkg host")
@@ -631,3 +631,61 @@ class TestTenthReview:
     def test_loader_variables_a_command_sets_are_followed(self):
         assert "/var/tmp/x.so" in self._runs("script", "/etc/init.d/x", "d=/var/tmp\nLD_PRELOAD=$d/x.so prog\n")
         assert self._said("script", "/root/.bashrc", "LD_LIBRARY_PATH=. prog\n")
+
+
+class TestEleventhReview:
+    @staticmethod
+    def _refs(mechanism: str, path: str, text: str, dirs: tuple[str, ...] = ()) -> list:
+        return refs.references(mechanism, path, text, dirs)
+
+    def _runs(self, mechanism: str, path: str, text: str) -> set[str]:
+        return {c for r in self._refs(mechanism, path, text) if r.how in (refs.RUN, refs.SOURCED) for c in r.candidates}
+
+    def test_any_number_of_root_prefixes_is_read_without_recursion(self):
+        for text in ("/proc/self/root" * 990 + "/var/tmp/x\n", "/proc/1/root" * 80000 + "/var/tmp/x\n"):
+            for mechanism, path, entry in (("script", "/etc/init.d/x", text),
+                                           ("cron", "/etc/crontab", f"* * * * * root {text}"),
+                                           ("systemd", "/etc/systemd/system/x.service",
+                                            f"[Service]\nExecStart={text}")):  # fmt: skip
+                assert "/var/tmp/x" in self._runs(mechanism, path, entry)
+        assert "/var/tmp/x" in self._runs("script", "/etc/init.d/x", "cd /var/tmp\n/proc/self/root/proc/self/cwd/x\n")
+
+    @pytest.mark.parametrize("launcher", ["env", "exec", "nice", "nohup", "timeout 5", "xargs"])
+    @pytest.mark.parametrize("name", ["set", "eval", "trap", "export", "times", "exit"])
+    def test_a_program_named_like_a_special_builtin_is_found_through_a_launcher(self, launcher, name):
+        assert f"/var/tmp/{name}" in {
+            c for r in refs.shell(f"{launcher} {name}\n", ("/var/tmp",)) for c in r.candidates
+        }, "a launcher execs it from PATH: real bash and dash run that file"
+
+    def test_a_special_builtin_as_the_shells_own_command_word_is_not_looked_up(self):
+        for text in ("set -e\n", "export X=1\n", "command eval :\n", "X=1 trap : EXIT\n", "time exit 0\n"):
+            assert not [c for r in refs.shell(text, ("/var/tmp",)) for c in r.candidates], text
+
+    def test_shebangs_crons_units_and_the_loader_find_such_names_too(self):
+        assert "/usr/bin/set" in self._runs("script", "/etc/init.d/x", "#!/usr/bin/env set\n")
+        assert "/usr/bin/eval" in self._runs("cron", "/etc/crontab", "* * * * * root nohup eval\n")
+        assert "/usr/bin/trap" in self._runs("systemd", "/etc/systemd/system/x.service",
+                                             "[Service]\nExecStart=/usr/bin/env trap\n")  # fmt: skip
+        assert any(c.endswith("/exec") for c in self._runs("preload", "/etc/ld.so.preload", "exec\n"))
+
+    def test_loop_variables_and_descriptors_kept_are_bounded(self):
+        state = provenance_state.Shell(base=())
+        for i in range(provenance_state.MAX_NAMES * 4):
+            state.loop(f"a{i}")
+        assert len(state.looped) == provenance_state.MAX_NAMES
+        text = "exec " + " ".join(f"{i}<<<a" for i in range(3, provenance_state.MAX_FDS * 4)) + "\n"
+        command = shell_read.parse(text, True).commands[0]
+        state.open_fds(command)
+        assert len(state.fds) <= provenance_state.MAX_FDS
+        assert len(state.fd_files) <= provenance_state.MAX_FDS
+
+    def test_a_descriptor_past_the_bound_is_said_never_guessed(self):
+        many = " ".join(f"{i}<<<a" for i in range(3, provenance_state.MAX_FDS + 10))
+        text = f"exec {many} 999<<E\nm1\nE\nsh <&999\n"
+        found = refs.shell(text, ("/var/tmp",))
+        named = {c for r in found for c in r.candidates}
+        assert "/var/tmp/m1" in named or any(r.how == refs.UNTRACED for r in found)
+
+    def test_a_descriptor_reopened_on_a_text_no_longer_names_its_old_file(self):
+        named = {c for r in refs.shell("exec 3</var/tmp/a\nexec 3<<<x\n/dev/fd/3\n", ()) for c in r.candidates}
+        assert "/var/tmp/a" not in named

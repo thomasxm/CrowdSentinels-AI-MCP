@@ -29,6 +29,7 @@ _DECLARE = frozenset({"export", "readonly", "declare", "typeset", "local"})
 _UNKNOWABLE = re.compile(r"[$`]|[<>]\(")  # what is left of a word after its variables: no value posture knows
 MAX_VALUES = 8  # values of one variable posture keeps: past it, it is not sure of the variable
 MAX_NAMES = 256  # variables of one script posture keeps the values of (past it, it is sure of none)
+MAX_FDS = 64  # descriptors a script opens that posture keeps (past it, what it reads on another is said)
 MAX_VALUE = 4096  # characters of one value posture keeps
 MAX_HOPS = 8  # descriptors one duplicate may lead through (`0<&3 3<&4 ...`)
 MAX_FOLDERS = 8  # folders one script may be in that posture keeps
@@ -131,6 +132,12 @@ class Shell:
             self.cwds = list(dict.fromkeys((*self.cwds, *folders)))[:MAX_FOLDERS]
         self.lost = self.lost or not sure or not values or len(self.cwds) >= MAX_FOLDERS
 
+    def loop(self, name: str) -> None:
+        """A `for` variable: inside its loop it holds the loop's values (past MAX_NAMES, it is not kept
+        and so counts as unsure once something posture does not follow sets variables)."""
+        if len(self.looped) < MAX_NAMES:
+            self.looped.add(name)
+
     def doubt(self, name: str) -> None:
         if len(self.unsure) < MAX_NAMES:
             self.unsure.add(name)
@@ -228,9 +235,13 @@ class Shell:
             return
         last = last_redirects(command)
         for fd in last:
+            if fd not in self.fds and len(self.fds) >= MAX_FDS:
+                continue  # not kept: what the script reads on it is said, never guessed (copies stay bounded)
             self.fds[fd] = redirected(command, fd, self, last)[1]
             if (file := opened_file(command, fd, last)) is not None:
                 self.fd_files[fd] = file
+            else:
+                self.fd_files.pop(fd, None)  # reopened on a text: no longer that file
 
 
 def last_redirects(command: shell_read.Command) -> dict[str, shell_read.Redirect]:
