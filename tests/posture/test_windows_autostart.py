@@ -239,8 +239,8 @@ class TestJudge:
         assert found == []
 
     def test_a_run_key_program_without_a_signature_is_found(self):
-        entry = {"m": "run", "k": "HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run", "n": "upd",
-                 "c": "C:\\Users\\Public\\upd.exe /q"}  # fmt: skip
+        entry = {"m": "run", "k": "HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run", "n": "upd",  # pragma: allowlist secret
+                 "c": "C:\\Users\\Public\\upd.exe /q"}  # fmt: skip  # pragma: allowlist secret
         found, _, _ = _judged([entry], {"C:\\Users\\Public": {"e": "d", "sd": SYS_DIR},
                                         "C:\\Users\\Public\\upd.exe": {"e": "f", "sd": SYS_FILE, "s": "NotSigned"}})  # fmt: skip
         assert _rules(found) == {("persistence.unsigned_autorun", "high")}
@@ -330,7 +330,9 @@ class TestJudge:
             gaps=["services: x"],
         )
         assert _rules(found) == {("integrity.unsigned_system_file", "high"), ("persistence.untraced_autorun", "info")}
-        assert "which the scan identity may not read" in next(f["title"] for f in found if f["rule"]["severity"] == "info")
+        assert "which the scan identity may not read" in next(
+            f["title"] for f in found if f["rule"]["severity"] == "info"
+        )
         assert gaps == ["services: x", "the host's Administrators group was not read: only broad groups' rights are "
                         "judged", "denied: 1 files or folders"]  # fmt: skip
 
