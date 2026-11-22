@@ -22,9 +22,9 @@
             Get-ItemProperty -Path $key -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName }
         }
         # Microsoft products whose security fixes are versions (src/posture/enrich/msrc.py APP_FAMILIES),
-        # each read from the product itself: Exchange from ExSetup.exe's file version (security
-        # updates change it, not the Uninstall entry), each SQL Server instance's patch level, Office
-        # Click-to-Run's reported version, edition and platform
+        # each read from the product itself: the file version of Exchange ExSetup.exe (security
+        # updates change it, not the Uninstall entry), the patch level of each SQL Server instance,
+        # the version, edition and platform Office Click-to-Run reports
         $exchange = $null
         try {
             $setup = Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\ExchangeServer\v15\Setup' -ErrorAction Stop

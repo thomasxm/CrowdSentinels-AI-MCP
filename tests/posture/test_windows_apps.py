@@ -167,3 +167,22 @@ def test_a_hosts_products_join_its_os_row_and_an_unlisted_one_keeps_it_partial(d
     row, found, coverage = windows._assess(db, host, old_exchange)
     assert found == [] and row["status"] == "partial" and not coverage["complete"]
     assert "no security update data for Exchange Server 15.02.1544.014" in row["detail"]
+
+
+def test_every_free_form_windows_command_splits_as_ansible_splits_it():
+    """Seen live: an apostrophe in a comment of collect_windows_os.yml's win_shell text made
+    Ansible refuse the whole task ("unbalanced jinja2 block or quotes"): every Windows host's
+    os_packages scan stopped."""
+    import yaml
+    from ansible.parsing.splitter import split_args
+
+    books = Path(__file__).resolve().parents[2] / "src/posture/ansible/playbooks"
+    checked = 0
+    for book in sorted(books.glob("*.yml")):
+        for play in yaml.safe_load(book.read_text()) or []:
+            for task in (play.get("tasks") or []) if isinstance(play, dict) else []:
+                for module in ("ansible.windows.win_shell", "win_shell", "ansible.windows.win_command"):
+                    if isinstance(task.get(module), str):
+                        split_args(task[module])  # raises on what Ansible itself refuses
+                        checked += 1
+    assert checked, "the Windows collectors use free-form win_shell text"
