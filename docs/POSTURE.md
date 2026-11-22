@@ -415,6 +415,20 @@ Every command takes `-o json|table|summary`.
     - `persistence.untraced_autorun` (info): code root runs that posture cannot name, such as a
       module found by searching, code read from a pipe, or a script relative to an unknown
       folder. It is reported only for entries that are not their package's own unchanged file.
+    - `access.passwordless_login`: a PAM service whose auth stack lets someone in with no
+      password. Posture runs every stack in `/etc/pam.d` the way libpam does (its control flags,
+      includes, substacks, jumps, and the lines libpam keeps as failing ones). Each module
+      returns what its source returns to someone with no password. A module posture does not
+      know may return anything, and a stack counts only when it lets the caller in whatever such
+      modules return. The finding names the line that decides it. It is high when that line's
+      file is not its package's own, unchanged; a vendor's stack as shipped is shown as info.
+    - `access.host_trust`: a trust file that lets someone log in with no password:
+      `/etc/hosts.equiv`, or an account's `~/.rhosts`. Each counts only where glibc's ruserok
+      would honour it: a regular file, not hard-linked, owned by root or the account, and
+      writable by no one else. It is high when it trusts any host and a service lets someone in
+      through it; medium for named hosts; low when no service reads it now. sshd's
+      `/etc/ssh/shosts.equiv` and `~/.shosts` are reported with the condition that sshd's
+      HostbasedAuthentication is on.
   - What is judged differently:
     - A settings file a package's own unchanged script reads into root's shell (`.`, `source`)
       is judged by its text. If no package installed it, it is high when it runs commands and

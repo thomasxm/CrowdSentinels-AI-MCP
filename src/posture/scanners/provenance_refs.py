@@ -404,7 +404,7 @@ def references(mechanism: str, path: str, text: str, loader: tuple[str, ...]) ->
     """What this entry makes root run, load or read, as candidate paths (`loader`: the folders
     ld.so.conf names on this host)."""
     text = text[:MAX_TEXT]
-    if _binary(text):
+    if _binary(text) or mechanism == "trust":  # a trust file names hosts and accounts, never a path
         return []
     text = text.replace("\x00", "")
     with entry_budget(len(text)):  # one budget for every reading of this entry

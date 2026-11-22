@@ -14,6 +14,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+from src.posture.scanners import logins
 from src.posture.scanners.integrity import MAX_PATH
 
 MAX_ENTRY_BYTES = 1 << 20  # what the host sends of each file
@@ -88,6 +89,8 @@ class Collected:
     socket_lines: bool = False  # the socket list holds a line posture cannot read
     sockets: str | None = None  # ok, or why there is no socket list
     snaps: list[str] = field(default_factory=list)  # mount points of the snap images snapd mounted
+    trust: dict[str, logins.Marks] = field(default_factory=dict)  # trust file -> a link or not, whose home holds it
+    cut_trust: bool = False
 
 
 def _identity(found: Collected, rest: str) -> None:
@@ -143,6 +146,19 @@ def _listener(found: Collected, rest: str) -> None:
 def _cut(found: Collected, rest: str) -> None:
     found.cut_listeners = found.cut_listeners or rest == "listeners"
     found.socket_lines = found.socket_lines or rest == "socketlines"
+    found.cut_trust = found.cut_trust or rest == "trust"
+
+
+def _trust(found: Collected, rest: str) -> None:
+    """A trust file: user id (- for /etc's), account (base64), l (a link) or f, link count, path."""
+    parts = rest.split("\t", 4)
+    if len(parts) != 5 or not parts[4].startswith("/") or parts[2] not in ("l", "f") or not parts[3].isdigit():
+        found.broken += 1
+        return
+    path, name = parts[4][:MAX_PATH], (b64(parts[1], 256) if parts[1] else "") or ""
+    mark = found.trust.get(path, logins.Marks(parts[2] == "l", int(parts[3])))
+    account = ((name, parts[0]),) if parts[0].isdigit() and name else ()
+    found.trust[path] = logins.Marks(mark.link, mark.links, (*mark.accounts, *account))
 
 
 _COLLECTED: dict[str, Callable[[Collected, str], None]] = {
@@ -156,6 +172,7 @@ _COLLECTED: dict[str, Callable[[Collected, str], None]] = {
     "P": _sockets,
     "L": _listener,
     "T": _cut,
+    "U": _trust,
     "S": lambda found, rest: found.snaps.append(rest) if _SNAP_MOUNT.fullmatch(rest) else None,
 }
 

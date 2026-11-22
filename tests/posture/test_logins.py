@@ -1,0 +1,231 @@
+"""Who may log in with no password, by effect: PAM stacks run as libpam runs them, the trust files
+read as glibc's ruserok reads them, and the package truth that tells a vendor's design from a
+change. Each expectation follows the libpam or glibc source the module cites.
+
+Service, account and host names are random for every run: no check may depend on one."""
+
+from __future__ import annotations
+
+import base64
+
+import pytest
+from tests.posture.test_provenance import _file, _name, _outputs
+
+from src.posture.scanners import logins, provenance
+
+DEBIAN_COMMON_AUTH = "auth\t[success=1 default=ignore]\tpam_unix.so nullok\nauth\trequisite\tpam_deny.so\nauth\trequired\tpam_permit.so\n"
+RHEL_SYSTEM_AUTH = ("auth required pam_env.so\nauth required pam_faildelay.so delay=2000000\n"
+                    "auth sufficient pam_unix.so try_first_pass\nauth required pam_deny.so\n")  # fmt: skip
+NO_FILES = logins.Facts(securetty=False, nologin=False)
+
+
+def _in(stack: str, root: bool = False, trusted: bool = False, facts: logins.Facts = NO_FILES, **files: str) -> bool:
+    name = _name("s")
+    stacks = logins.services({name: stack.split("\n"), **{k: v.split("\n") for k, v in files.items()}})
+    return logins.lets_in(stacks[name], root, trusted, facts) is not None
+
+
+class TestStacksAsLibpamRunsThem:
+    @pytest.mark.parametrize("stack", [DEBIAN_COMMON_AUTH, RHEL_SYSTEM_AUTH, "@include common-auth\n",
+                                       "auth required pam_unix.so\nauth sufficient pam_permit.so\n", ""])  # fmt: skip
+    def test_the_distributions_stacks_a_late_sufficient_and_no_stack_ask_for_a_password(self, stack):
+        for root in (False, True):
+            assert not _in(stack, root=root, **{"common-auth": DEBIAN_COMMON_AUTH})
+
+    @pytest.mark.parametrize("stack", [
+        "auth sufficient pam_permit.so\n@include common-auth\n",
+        "auth [success=done default=ignore] pam_permit.so\n" + DEBIAN_COMMON_AUTH,
+        "auth [success=2 default=ignore] pam_permit.so\nauth requisite pam_deny.so\nauth requisite pam_deny.so\n"
+        "auth required pam_permit.so\n",  # a jump only skips: the success is the last line's
+        "auth [default=ignore] pam_exec.so quiet /usr/bin/x\nauth sufficient pam_permit.so\n" + DEBIAN_COMMON_AUTH,
+        "AUTH SUFFICIENT pam_permit.so\n",
+    ])  # fmt: skip
+    def test_a_stack_that_decides_before_any_password_lets_everyone_in(self, stack):
+        for root in (False, True):
+            assert _in(stack, root=root, **{"common-auth": DEBIAN_COMMON_AUTH})
+
+    def test_securetty_refuses_only_root_and_root_only_where_a_securetty_file_is(self):
+        stack = "auth sufficient pam_nologin.so\nauth sufficient pam_securetty.so\n@include common-auth\n"
+        files = {"common-auth": DEBIAN_COMMON_AUTH}
+        assert _in(stack, **files) and _in(stack, root=True, **files), "no securetty file: root too"
+        there = logins.Facts(securetty=True, nologin=False)
+        assert _in(stack, facts=there, **files) and not _in(stack, root=True, facts=there, **files)
+        # with a securetty file it returns only success, auth_err, service_err or user_unknown (its source)
+        rhosts = "auth sufficient pam_securetty.so\nauth sufficient pam_rhosts.so\nauth requisite pam_deny.so\n"
+        assert _in(rhosts, root=True, trusted=True, facts=there) and not _in(rhosts, root=True, facts=there)
+
+    def test_a_nologin_file_shuts_out_every_account_but_root(self):
+        stack = "auth required pam_nologin.so\nauth required pam_permit.so\n"
+        there = logins.Facts(securetty=False, nologin=True)
+        assert _in(stack) and not _in(stack, facts=there) and _in(stack, root=True, facts=there)
+        assert not _in(stack, facts=logins.Facts()), "not known: posture claims nothing"
+
+    def test_a_stack_decided_by_ignore_lets_no_one_in(self):
+        assert not _in("auth required pam_env.so\n")
+        assert not _in("auth [default=ok] pam_env.so\nauth required pam_permit.so\n"), "status stays ignore"
+
+    def test_a_module_posture_does_not_know_may_return_anything(self):
+        assert not _in("auth sufficient pam_exec.so /usr/bin/x\nauth requisite pam_deny.so\n")
+        assert not _in("auth required pam_exec.so /usr/bin/x\nauth sufficient pam_permit.so\n")
+        # new_authtok_reqd is ok for optional: the status it leaves is no success (pam_dispatch.c)
+        assert not _in("auth optional pam_exec.so /usr/bin/x\nauth sufficient pam_permit.so\n")
+
+    def test_a_trust_file_is_the_only_thing_rhosts_asks_for(self):
+        stack = "auth required pam_rhosts.so\nauth required pam_nologin.so\nauth required pam_env.so\n"
+        assert _in(stack, trusted=True) and not _in(stack)
+        assert not _in("auth required pam_rhosts.so\nauth required pam_unix.so\n", trusted=True), "and a password"
+
+    @pytest.mark.parametrize(("line", "fails"), [
+        ("auth sufficient\n", "sufficient"),  # no module: fails with its own control
+        ("auth whenever pam_permit.so\n", "bad"),  # a control libpam cannot parse: every action bad
+        ("auth [success=ok bogus=ignore] pam_permit.so\n", "bad"),
+        ("auth [SUCCESS=done] pam_permit.so\n", "bad"),
+        ("auth [success=0] pam_permit.so\n", "bad"),
+        ("@include gone\n", "bad"),
+        ("auth include gone\n", "bad"),
+        ("aut sufficient pam_permit.so\n", "sufficient"),  # an illegal type: an auth line that fails
+    ])  # fmt: skip
+    def test_a_line_libpam_cannot_use_fails_and_the_rest_still_runs(self, line, fails):
+        assert _in(line + "auth sufficient pam_permit.so\n") is (fails == "sufficient")
+        assert _in("auth required pam_permit.so\n" + line) is (fails == "sufficient")
+
+    def test_the_first_default_fills_the_codes_not_named(self):
+        assert _in("auth [default=done default=bad] pam_permit.so\n")
+        assert not _in("auth [default=bad success=bad] pam_permit.so\n")
+
+    def test_a_jump_past_the_end_fails_and_a_jump_counts_a_substack_as_one(self):
+        assert not _in(
+            "auth required pam_permit.so\nauth [success=3 default=bad] pam_permit.so\nauth required pam_env.so\n"
+        )
+        files = {"inner": "auth requisite pam_deny.so\nauth requisite pam_deny.so\n"}
+        assert _in(
+            "auth [success=1 default=bad] pam_permit.so\nauth substack inner\nauth required pam_permit.so\n", **files
+        )
+        assert not _in("auth [success=1 default=bad] pam_permit.so\nauth required pam_env.so\n"), (
+            "a jump grants nothing"
+        )
+
+    def test_done_and_die_in_a_substack_end_only_the_substack(self):
+        files = {"yes": "auth sufficient pam_permit.so\n", "no": "auth requisite pam_deny.so\n"}
+        assert not _in("auth substack yes\nauth requisite pam_deny.so\n", **files)
+        assert _in("auth include yes\nauth requisite pam_deny.so\n", **files)
+        assert not _in("auth substack no\nauth sufficient pam_permit.so\n", **files), "its failure stands"
+
+    def test_reset_returns_to_the_state_the_stack_had(self):
+        assert _in("auth [default=reset] pam_deny.so\nauth required pam_permit.so\n")
+        assert not _in("auth required pam_deny.so\nauth [success=reset] pam_permit.so\nauth sufficient pam_unix.so\n")
+
+    def test_comments_continuations_and_a_file_libpam_cannot_read(self):
+        assert _in("auth \\\n  sufficient pam_permit.so\n")
+        assert not _in("auth sufficient pam_deny.so # \\\npam_permit.so\n")
+        assert not _in("auth required pam_permit.so\nauth optional pam_env.so \\")
+
+    def test_includes_that_loop_stay_bounded(self):
+        assert not _in("@include a\n", a="@include b\n", b="@include a\n")
+
+
+class TestTrustFiles:
+    def _equiv(self, text: str, owner="0", mode=0o644, link=False, links=1, accounts=()):
+        marks = logins.Marks(link, links, accounts)
+        path = "/etc/hosts.equiv" if not accounts else f"/home/{accounts[0][0]}/.rhosts"
+        return logins.trusts([(path, owner, mode, marks, text.split("\n"))])
+
+    @pytest.mark.parametrize(("text", "any_host", "hosts"), [
+        ("+ +\n", True, ()), ("+\n", True, ()), ("+ someone\n", True, ()),
+        ("# + +\nBuild01 deploy\n+@ops\n", False, ("build01", "@ops")),
+        ("-+\n+ +\n", True, ()),  # glibc reads `-+` as a host named `+`: it shuts out no one
+        ("-evil\n+ -bob\n", None, None), (" build01\n+ +\n", None, None),  # a line led by a blank ends the file
+    ])  # fmt: skip
+    def test_the_entries_ruserok_honours(self, text, any_host, hosts):
+        found = self._equiv(text).equiv
+        if any_host is None:
+            assert found == []
+        else:
+            assert (found[0].any_host, found[0].hosts) == (any_host, hosts)
+
+    @pytest.mark.parametrize(
+        "change", [{"owner": "1000"}, {"mode": 0o664}, {"mode": 0o646}, {"link": True}, {"links": 2}]
+    )
+    def test_a_file_ruserok_refuses_lets_no_one_in(self, change):
+        assert self._equiv("+ +\n", **change).equiv == []
+
+    def test_an_accounts_own_file_may_be_its_own_and_root_is_by_user_id(self):
+        found = self._equiv("+ +\n", owner="1000", accounts=(("u", "1000"),))
+        assert list(found.own) == ["u"] and not found.root
+        found = self._equiv("+ +\n", accounts=(("toor", "0"),))
+        assert found.root == {"toor"}
+
+
+def _host(pam: dict[str, tuple[str, dict]], trust: dict | None = None, verify="", facts: dict | None = None):
+    """Both steps' outputs for these PAM files {name: (text, lookup answer)}, trust files
+    {path: (text, owner uid, mode, accounts)} and `facts` {path: answer} for the files pam_securetty
+    and pam_nologin read (absent: not there)."""
+    entries = [("pam", f"/etc/pam.d/{name}", text) for name, (text, _info) in pam.items()]
+    table = {f"/etc/pam.d/{name}": info for name, (_t, info) in pam.items()} | (facts or {})
+    lines = []
+    for path, (text, owner, mode, accounts) in (trust or {}).items():
+        entries.append(("trust", path, text))
+        table[path] = _file("U", mode, uid=owner, kind="-")
+        lines += (
+            [f"U\t-\t\tf\t1\t{path}"]
+            if not accounts
+            else [f"U\t{uid}\t{base64.b64encode(name.encode()).decode()}\tf\t1\t{path}" for name, uid in accounts]
+        )
+    outputs = _outputs(entries, table)
+    outputs["autorun"]["stdout"] += "\n".join(lines) + "\n"
+    outputs["verify"]["stdout"] = verify
+    return outputs
+
+
+def _ways(outputs) -> dict[str, tuple[str, str]]:
+    return {f["package"]["path"]: (f["rule"]["id"], f["rule"]["severity"]) for f in provenance.findings("h", outputs)
+            if f["rule"]["id"].startswith("access.")}  # fmt: skip
+
+
+class TestJudgedOnTheHost:
+    def test_a_vendors_stack_as_shipped_is_shown_and_a_changed_or_added_one_is_high(self):
+        stack = "auth required pam_permit.so\n"
+        shipped, changed, added = _name("a"), _name("b"), _name("c")
+        outputs = _host({shipped: (stack, _file("O", 0o644, kind="-")), changed: (stack, _file("O", 0o644, kind="-")),
+                         added: (stack, _file("U", 0o644, kind="-"))},
+                        verify=f"??5??????  c /etc/pam.d/{changed}\n")  # fmt: skip
+        assert _ways(outputs) == {f"/etc/pam.d/{shipped}": ("access.passwordless_login", "info"),
+                                  f"/etc/pam.d/{changed}": ("access.passwordless_login", "high"),
+                                  f"/etc/pam.d/{added}": ("access.passwordless_login", "high")}  # fmt: skip
+        assert provenance.gaps(outputs) == []
+
+    def test_the_line_that_decides_names_the_file_it_is_in(self):
+        service, common = _name("s"), _name("common")
+        outputs = _host({service: (f"@include {common}\n", _file("O", 0o644, kind="-")),
+                         common: ("auth sufficient pam_permit.so\n", _file("U", 0o644, kind="-"))})  # fmt: skip
+        ways = _ways(outputs)
+        assert ways == {f"/etc/pam.d/{common}": ("access.passwordless_login", "high")}
+
+    def test_trust_files_are_judged_by_the_services_that_let_someone_in_with_them(self):
+        service = _name("r")
+        rhosts = "auth required pam_rhosts.so\nauth required pam_nologin.so\nauth required pam_env.so\n"
+        trust = {"/etc/hosts.equiv": ("+ +\n", "0", 0o644, ()), "/root/.rhosts": ("+ +\n", "0", 0o600, (("root", "0"),)),
+                 "/home/u/.rhosts": ("build01\n", "1000", 0o600, (("u", "1000"),))}  # fmt: skip
+        outputs = _host({service: (rhosts, _file("O", 0o644, kind="-"))}, trust)
+        assert _ways(outputs) == {"/etc/hosts.equiv": ("access.host_trust", "high"),
+                                  "/root/.rhosts": ("access.host_trust", "high"),
+                                  "/home/u/.rhosts": ("access.host_trust", "medium")}  # fmt: skip
+        assert all(f"through {service}" in f["title"] for f in provenance.findings("h", outputs))
+
+    def test_a_trust_file_nothing_lets_anyone_in_through_is_low_and_a_refused_one_says_nothing(self):
+        trust = {
+            "/etc/hosts.equiv": ("+ +\n", "0", 0o644, ()),
+            "/home/u/.rhosts": ("+ +\n", "0", 0o666, (("u", "1000"),)),
+        }
+        outputs = _host({_name("s"): (DEBIAN_COMMON_AUTH, _file("O", 0o644, kind="-"))}, trust)
+        assert _ways(outputs) == {"/etc/hosts.equiv": ("access.host_trust", "low")}
+        assert not [f for f in provenance.findings("h", outputs) if "/home/u/.rhosts" in f["package"]["path"]]
+
+    def test_the_securetty_and_nologin_files_are_looked_up_and_decide(self):
+        service = _name("s")
+        stack = "auth sufficient pam_securetty.so\nauth requisite pam_deny.so\n"
+        pam = {service: (stack, _file("O", 0o644, kind="-"))}
+        (free,) = provenance.findings("h", _host(pam))
+        assert free["title"].startswith(f"{service}: root (line 1) and an account other than root (line 1) may log in")
+        (guarded,) = provenance.findings("h", _host(pam, facts={"/etc/securetty": _file("O", 0o644, kind="-")}))
+        assert guarded["title"].startswith(f"{service}: an account other than root (line 1) may log in")
