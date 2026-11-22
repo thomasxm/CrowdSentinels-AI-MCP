@@ -226,9 +226,13 @@ def _powershell(args: list[str], found: _Found) -> None:
 
 
 def _rundll(args: list[str], found: _Found) -> None:
-    if not args:
+    if any(a.lower() in ("-sta", "-localserver") for a in args[:1]):
+        found.notes.append("rundll32 starts a COM object by its class id, which posture does not follow")
         return
-    target = args[0].split(",", 1)[0].strip('"')
+    words = [a for a in args if not a.startswith(("/", "-"))]  # options (/d) come before the library
+    if not words:
+        return
+    target = words[0].split(",", 1)[0].strip('"')
     if _URL.match(target) or target.lower().startswith("javascript"):
         found.notes.append("it runs code rundll32 is given on its command line, which posture does not read")
         return

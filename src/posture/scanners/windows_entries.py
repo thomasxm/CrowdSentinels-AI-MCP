@@ -68,6 +68,7 @@ class Starts:
 @dataclass(frozen=True)
 class Collected:
     user: str
+    elevated: bool
     user_sid: str | None
     domain_sid: str | None
     admins: frozenset[str] | None
@@ -115,6 +116,7 @@ def parse(stdout: str) -> Collected:
     env = raw_env if isinstance(raw_env, dict) else {}
     return Collected(
         user=str(doc.get("user") or ""),
+        elevated=doc.get("elevated") is True,
         user_sid=_text(doc.get("user_sid")),
         domain_sid=_text(doc.get("domain_sid")),
         admins=frozenset(str(a) for a in admins) if isinstance(admins, list) else None,

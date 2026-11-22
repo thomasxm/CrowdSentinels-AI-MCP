@@ -25,6 +25,7 @@ from src.posture.service import PostureError, ServiceContext, _recorded_run, ing
 from src.version import __version__
 
 PLAYBOOK = "collect_windows_autostart.yml"
+AUDIT_PLAYBOOK = "audit_windows_autostart.yml"  # the same collector as the host's audit identity
 FILES_PLAYBOOK = "collect_windows_files.yml"
 SCANNER = "windows-autostart"
 MAX_USER_GAPS = 3  # per-account notes shown in a row
@@ -46,6 +47,43 @@ def _collected(host: Host, outputs: dict[str, Any]) -> entries.Collected | dict[
         return _row(host, "failed", str(exc))
     except (TypeError, KeyError, AttributeError, RecursionError) as exc:
         return _row(host, "failed", f"the host's answer could not be read ({type(exc).__name__})")
+
+
+def _audited(
+    ctx: ServiceContext, selection: Any, hosts: tuple[Host, ...], actor: str
+) -> tuple[dict[str, entries.Collected], dict[str, str], str | None]:
+    """(collections read as each host's audit identity, a note per host where it could not be
+    used, warning): only hosts that name one (an administrator reads every task, the WMI
+    subscriptions and every loaded hive); used only when the account that ran is the one the
+    inventory names and holds an elevated token."""
+    from src.posture import windows_audit
+
+    chosen = tuple(h for h in hosts if h.has_audit_identity)
+    if not chosen:
+        return {}, {}, None
+    if windows_audit._in_container(ctx, selection):  # the password file is read by Ansible: not mounted there
+        return {}, {h.name: "the audit identity is not used in the execution environment yet" for h in chosen}, None
+    extravars = {"posture_collect_max_entries": entries.MAX_ENTRIES}
+    outcome, warning = _recorded_run(ctx, selection, AUDIT_PLAYBOOK, chosen, actor, extravars, identity="audit")
+    if outcome.status == "scope_violation" or outcome.unexpected_hosts:
+        return {}, {}, "the audit run touched hosts outside the selection: nothing it read is used"
+    status = {r.host: r.status for r in outcome.hosts}
+    got: dict[str, entries.Collected] = {}
+    notes: dict[str, str] = {}
+    for host in chosen:
+        if status.get(host.name) != "ok":
+            notes[host.name] = f"the audit identity's run failed ({status.get(host.name, 'not run')})"
+            continue
+        collected = _collected(host, outcome.outputs.get(host.name, {}))
+        if isinstance(collected, dict):
+            notes[host.name] = f"the audit identity's answer: {collected['detail']}"
+        elif not windows_audit._same_account(host.audit_user or "", collected.user):
+            notes[host.name] = "the audit run was not the account the inventory names: nothing it read is used"
+        elif not collected.elevated:
+            notes[host.name] = f"{collected.user} has no elevated token here: nothing it read is used"
+        else:
+            got[host.name] = collected
+    return got, notes, warning
 
 
 def _lookups(
@@ -112,22 +150,23 @@ def scan_windows_autostart(
     if outcome.status == "scope_violation" or outcome.unexpected_hosts:
         return outcome.summary(), "the run touched hosts outside the selection: nothing it collected is used", rows, {}
     reached = {r.host for r in outcome.hosts if r.status == "ok"}
+    audited, notes, third = _audited(ctx, selection, tuple(h for h in hosts if h.name in reached), actor)
     read: dict[str, tuple[entries.Collected, list[str], bool]] = {}
     for host in (h for h in hosts if h.name in reached):
-        collected = _collected(host, outcome.outputs.get(host.name, {}))
+        collected = audited.get(host.name) or _collected(host, outcome.outputs.get(host.name, {}))
         if isinstance(collected, dict):
             rows.append(collected)
             continue
         paths, cut = judge.plan(collected)
         read[host.name] = (collected, paths, cut)
     answers, second = _lookups(ctx, selection, {n: r[1] for n, r in read.items()}, hosts, actor)
-    warning = "; ".join(w for w in (warning, second) if w) or None
+    warning = "; ".join(w for w in (warning, third, second) if w) or None
     findings, coverage = [], []
     for host in (h for h in hosts if h.name in read):
         collected, paths, cut = read[host.name]
         answer = (answers.get(host.name) or None) if paths else {}
         row, found, covered = _judged(host, collected, cut, answer)
-        rows.append(row)
+        rows.append({**row, "detail": f"{row['detail']}; {notes[host.name]}"} if host.name in notes else row)
         findings += found
         coverage.append(covered)
     ingested = _ingest(ctx, outcome.run_id, actor, findings, coverage) if coverage else {}

@@ -1,0 +1,17 @@
+---
+# The Windows autostart entries again (windows_autostart_tasks.yml), read as the host's audit
+# identity (audit_identity.yml: an administrator account over PSRP, only on hosts that name one):
+# an administrator also reads every scheduled task, the WMI event subscriptions and every loaded
+# hive, which the scan identity may not. Read-only, as collect_windows_autostart.yml; the collector
+# reports who it ran as, and the controller compares that with posture_audit_user.
+- name: Posture Windows autostart entries as the audit identity (read-only)
+  hosts: all
+  gather_facts: false
+  pre_tasks:
+    - name: Posture scope pin
+      ansible.builtin.import_tasks: scope_pin.yml
+    - name: Posture audit identity
+      ansible.builtin.import_tasks: audit_identity.yml
+  tasks:
+    - name: Posture Windows autostart collector
+      ansible.builtin.import_tasks: windows_autostart_tasks.yml

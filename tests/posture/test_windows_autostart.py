@@ -113,6 +113,9 @@ class TestCommands:
     def test_interpreters_and_loaders_name_the_file_they_are_given(self):
         assert ("C:\\ProgramData\\v.vbs",) in wc.runs("wscript.exe //B C:\\ProgramData\\v.vbs", ENV).files
         assert ("C:\\x\\y.dll",) in wc.runs("rundll32.exe C:\\x\\y.dll,Run", ENV).files
+        options = wc.runs("%windir%\\system32\\rundll32.exe /d srrstr.dll,ExecuteScheduledSPPCreation", ENV).files
+        assert options[1][0] == "C:\\Windows\\System32\\srrstr.dll", "an option is never the library"
+        assert wc.runs("rundll32.exe -sta {00000000-0000-0000-0000-000000000000}", ENV).notes
         assert ("C:\\Scripts\\up.ps1",) in wc.runs("powershell.exe -File up.ps1", ENV, "C:\\Scripts").files
         assert any("relative" in n for n in wc.runs("powershell.exe -File up.ps1", ENV).notes)
 
@@ -322,9 +325,14 @@ class TestJudge:
 
 
 class TestPlaybooks:
-    @pytest.mark.parametrize("name", ["collect_windows_autostart.yml", "collect_windows_files.yml"])
+    @pytest.mark.parametrize("name", ["windows_autostart_tasks.yml", "collect_windows_files.yml"])
     def test_the_collectors_only_read(self, name):
-        (play,) = yaml.safe_load((PLAYBOOKS / name).read_text())
+        doc = yaml.safe_load((PLAYBOOKS / name).read_text())
+        play = (
+            doc[0]
+            if "hosts" in doc[0]
+            else {"tasks": doc, "pre_tasks": [{"ansible.builtin.import_tasks": "scope_pin.yml"}]}
+        )
         assert play["pre_tasks"][0]["ansible.builtin.import_tasks"] == "scope_pin.yml"
         (task,) = play["tasks"]
         script = task["ansible.windows.win_powershell"]["script"]
@@ -333,6 +341,21 @@ class TestPlaybooks:
                           "Import-Module", ".Save(", "Register-", "Out-File", "Add-Type", "Invoke-Expression"):  # fmt: skip
             assert forbidden not in script, forbidden
         assert "become" not in str(play)
+
+    def test_both_plays_run_the_one_collector_the_audit_one_as_the_audit_identity(self):
+        from src.posture.executors.runner import BUILTIN_PLAYBOOKS, TASK_FILES
+
+        (scan,) = yaml.safe_load((PLAYBOOKS / "collect_windows_autostart.yml").read_text())
+        (audit,) = yaml.safe_load((PLAYBOOKS / "audit_windows_autostart.yml").read_text())
+        for play in (scan, audit):
+            assert play["pre_tasks"][0]["ansible.builtin.import_tasks"] == "scope_pin.yml"
+            assert play["tasks"] == [{"name": "Posture Windows autostart collector",
+                                      "ansible.builtin.import_tasks": "windows_autostart_tasks.yml"}]  # fmt: skip
+        assert [t["ansible.builtin.import_tasks"] for t in audit["pre_tasks"]] == [
+            "scope_pin.yml",
+            "audit_identity.yml",
+        ]
+        assert "windows_autostart_tasks.yml" in TASK_FILES and "windows_autostart_tasks.yml" not in BUILTIN_PLAYBOOKS
 
     def test_the_file_lookup_reads_local_drive_paths_only(self):
         script = yaml.safe_load((PLAYBOOKS / "collect_windows_files.yml").read_text())[0]["tasks"][0][
@@ -388,3 +411,46 @@ class TestRuns:
         assert batch["scanner"]["name"] == "windows-autostart" and len(batch["findings"]) == 1
         assert {c["host_id"] for c in batch["coverage"]} == {"id-w1", "id-w2"}
         assert ingested["windows-autostart"]["status"] == "ingested"
+
+    @pytest.mark.parametrize(("user", "elevated", "used"), [("LAB\\audit", True, True), ("LAB\\other", True, False),
+                                                            ("LAB\\audit", False, False)])  # fmt: skip
+    def test_the_audit_identity_is_used_only_as_the_named_elevated_account(self, monkeypatch, user, elevated, used):
+        from datetime import UTC, datetime
+
+        from src.posture import windows_audit
+        from src.posture import windows_autostart as layer
+        from src.posture.executors.runner import HostResult, RunOutcome
+        from src.posture.inventory.models import Host
+
+        host = Host("dc", "id-dc", None, (), (), "server", "psrp", audit_user="audit", audit_password=True)
+        wmi = {"m": "wmi", "k": "root/subscription", "n": "c", "c": "C:\\Users\\Public\\w.exe"}
+        playbooks = []
+
+        def run(ctx, selection, playbook, chosen, actor, extravars=None, identity="scan", inputs=None, timeouts=None):
+            playbooks.append((playbook, identity))
+            results = (HostResult("dc", "ok"),)
+            if playbook == layer.FILES_PLAYBOOK:
+                (name,) = extravars["posture_collect_paths"]
+                asked = json.loads(base64.b64decode(inputs[extravars["posture_collect_paths"][name]]))["p"]
+                files = [{"p": p, "e": "f", "sd": SYS_FILE, "s": "NotSigned"} if p.endswith(".exe") else
+                         {"p": p, "e": "d", "sd": SYS_DIR} for p in asked]  # fmt: skip
+                return RunOutcome("r3", playbook, "successful", 0, results, (),
+                                  {"dc": {"files": {"stdout": json.dumps({"v": 1, "files": files})}}}), None  # fmt: skip
+            stdout = (_collection([wmi], user=user, elevated=elevated) if identity == "audit"
+                      else _collection([], gaps=["WMI event subscriptions: CimException"]))  # fmt: skip
+            return RunOutcome(
+                "r", playbook, "successful", 0, results, (), {"dc": {"autostart": {"stdout": stdout}}}
+            ), None
+
+        monkeypatch.setattr(layer, "_recorded_run", run)
+        monkeypatch.setattr(windows_audit, "_in_container", lambda ctx, selection: False)
+        monkeypatch.setattr(
+            layer, "ingest_batch", lambda *a, **k: {"status": "ingested", "counts": {}, "warning": None}
+        )
+        ctx = type("Ctx", (), {"now": staticmethod(lambda: datetime(2026, 11, 22, tzinfo=UTC))})()
+        _summary, _warning, (row,), _ = layer.scan_windows_autostart(ctx, None, (host,), "tester")
+        assert (layer.AUDIT_PLAYBOOK, "audit") in playbooks
+        if used:
+            assert row["status"] == "scanned" and row["findings"] == {"integrity": 1}
+        else:
+            assert row["status"] == "partial" and "nothing it read is used" in row["detail"]
