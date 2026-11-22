@@ -144,7 +144,8 @@ def test_the_collector_writes_nothing_and_reads_only_facts():
     assert "files/pfsense_facts.php" in command and "base64_decode(stream_get_contents(STDIN))" in command
     assert "/etc/platform" in command
     plain = command.replace("2>/dev/null", "")
-    assert ">" not in plain and "config.inc" not in plain, "no redirection to a file, never pfSense's config library"
+    assert not re.search(r"[^?]>\s*[/\w$~]", plain), "no redirection into a file (PHP's own `?>` aside)"
+    assert "config.inc" not in plain, "never pfSense's config library"
     for program in ("tee", "cp", "mv", "rm", "dd", "install"):
         assert not re.search(rf"(?:^|[\s;|&]){program}\s", plain), program
     reader = READER.read_text()
