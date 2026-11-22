@@ -65,8 +65,8 @@ def _judged(entries: list[dict], files: dict[str, dict], **more) -> tuple[list[d
         else:
             answer.append({"p": path, "e": "n", "up": "C:\\Windows", "sd": SYS_DIR})
     parsed = judge.parse_files(json.dumps({"v": 1, "files": answer}), collected.domain_sid)
-    found, gaps = judge.judge("h1", collected, parsed, cut)
-    return found, gaps, asked
+    found, gaps, denied = judge.judge("h1", collected, parsed, cut)
+    return found, gaps + [f"denied: {d}" for d in denied], asked
 
 
 def _rules(found: list[dict]) -> set[tuple[str, str]]:
@@ -104,6 +104,11 @@ class TestCommands:
     )  # fmt: skip
     def test_code_given_on_the_command_line_is_said(self, command, note):
         assert any(note in n for n in wc.runs(command, ENV).notes)
+
+    def test_an_option_where_a_program_belongs_names_no_program(self):
+        """Seen live: Active Setup StubPath `/UserInstall` on a stock Server 2022."""
+        found = wc.runs("/UserInstall", ENV)
+        assert found.files == () and found.notes == ("it names no program",)
 
     def test_cmd_runs_each_of_its_commands(self):
         files = wc.runs('cmd.exe /c "C:\\Users\\Public\\a.bat && whoami"', ENV).files
@@ -218,6 +223,21 @@ class TestJudge:
         )
         assert "Windows looks for C:\\Apps\\My.exe first" in finding["title"]
 
+    def test_windows_own_files_are_known_by_their_component_store_link(self):
+        """Seen live: a non-administrator over the network reads NotSigned for every catalog-signed
+        Windows file (notepad.exe too); each is a hard link into WinSxS."""
+        entry = {"m": "service", "k": "K", "n": "Svc", "c": "C:\\Windows\\System32\\svc.exe", "t": 16, "s": 2}
+        own = {"e": "f", "sd": SYS_FILE, "s": "NotSigned", "cs": True}
+        assert _judged([entry], {"C:\\Windows\\System32\\svc.exe": own})[0] == []
+        found = _judged([entry], {"C:\\Windows\\System32\\svc.exe": {**own, "cs": False}})[0]
+        assert _rules(found) == {("persistence.unsigned_autorun", "high")}
+
+    def test_a_program_named_like_another_is_a_copy_only_when_its_content_is_that_programs(self):
+        """Seen live: QLogic and QUIC drivers whose version resources name a sibling driver."""
+        entry = {"m": "service", "k": "K", "n": "drv", "c": "System32\\drivers\\evbd0a.sys", "t": 1, "s": 3}
+        found = _judged([entry], {"C:\\Windows\\System32\\drivers\\evbd0a.sys": _signed(o="evbda.sys")})[0]
+        assert found == []
+
     def test_a_run_key_program_without_a_signature_is_found(self):
         entry = {"m": "run", "k": "HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run", "n": "upd",
                  "c": "C:\\Users\\Public\\upd.exe /q"}  # fmt: skip
@@ -241,7 +261,7 @@ class TestJudge:
                    {"m": "ifeo", "k": "HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Image "
                     "File Execution Options\\utilman.exe", "n": "Debugger", "c": "C:\\Windows\\System32\\cmd.exe"},
                    {"m": "logon_screen", "k": "winlogon", "n": "utilman", "c": "%SystemRoot%\\System32\\utilman.exe"}]  # fmt: skip
-        found, _, _ = _judged(entries, {sethc: _signed(o="Cmd.Exe.MUI", tw=True),
+        found, _, _ = _judged(entries, {sethc: _signed(o="Cmd.Exe.MUI", tw="C:\\Windows\\System32\\cmd.exe"),
                                         "C:\\Windows\\System32\\utilman.exe": _signed(o="utilman.exe.mui"),
                                         "C:\\Windows\\System32\\cmd.exe": _signed(o="Cmd.Exe.MUI")})  # fmt: skip
         assert _rules(found) == {("persistence.replaced_program", "high"), ("persistence.redirected_program", "high")}
@@ -254,6 +274,14 @@ class TestJudge:
                      "kd": kd, "sd": sd}  # fmt: skip
             found, _, _ = _judged([entry], {})
             assert _rules(found) == {("persistence.hijackable_autorun", "high")}, (kd, sd)
+
+    def test_a_tasks_own_descriptor_is_not_judged(self):
+        """Seen live: Windows ships tasks whose descriptors grant Authenticated Users or NETWORK write;
+        the Task Scheduler checks the principal again when a task is registered."""
+        entry = {"m": "task", "k": "\\Microsoft\\Windows\\Speech\\SpeechModelDownloadTask", "n": "x",
+                 "c": '"C:\\Windows\\System32\\speech.exe"', "u": "NETWORK SERVICE",
+                 "kd": "O:BAD:PAI(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;NU)"}  # fmt: skip
+        assert _judged([entry], {"C:\\Windows\\System32\\speech.exe": _signed()})[0] == []
 
     def test_a_path_folder_another_account_may_create_or_add_to(self):
         entries = [{"m": "path", "k": "environment", "n": "Path", "d": "C:\\Python27"},
@@ -289,6 +317,10 @@ class TestJudge:
         assert _rules(found) == {("persistence.unsigned_autorun", "high")}
         assert gaps == ["1 scheduled tasks the scan identity may not read"]
 
+    def test_places_only_an_administrator_may_read_are_said_apart(self):
+        _, gaps, _ = _judged([], {}, denied=["WMI event subscriptions", "the task cache"])
+        assert gaps == ["denied: WMI event subscriptions", "denied: the task cache"]
+
     def test_unsigned_system_files_and_what_keeps_a_host_partial(self):
         found, gaps, _ = _judged(
             [{"m": "run", "k": "K", "n": "x", "c": "C:\\Locked\\x.exe"}],
@@ -297,15 +329,17 @@ class TestJudge:
             admins=None,
             gaps=["services: x"],
         )
-        assert _rules(found) == {("integrity.unsigned_system_file", "high")}
+        assert _rules(found) == {("integrity.unsigned_system_file", "high"), ("persistence.untraced_autorun", "info")}
+        assert "which the scan identity may not read" in next(f["title"] for f in found if f["rule"]["severity"] == "info")
         assert gaps == ["services: x", "the host's Administrators group was not read: only broad groups' rights are "
-                        "judged", "1 files or folders the scan identity may not read"]  # fmt: skip
+                        "judged", "denied: 1 files or folders"]  # fmt: skip
 
     def test_a_file_the_identity_may_not_read_is_not_taken_as_unsigned(self):
         entry = {"m": "run", "k": "K", "n": "x", "c": "C:\\Tools\\x.exe"}
         for status in ("unreadable", "error", None):
             found, gaps, _ = _judged([entry], {"C:\\Tools\\x.exe": {"e": "f", "sd": SYS_FILE, "s": status}})
-            assert found == [] and gaps == ["1 files or folders the scan identity may not read"], status
+            assert _rules(found) == {("persistence.untraced_autorun", "info")}, "named, never taken as unsigned"
+            assert gaps == ["denied: 1 files or folders"], status
 
     def test_switched_off_libraries_are_not_loaded(self):
         entry = {"m": "appinit", "k": "K", "n": "AppInit_DLLs", "l": "C:\\x\\hook.dll", "s": 0}
@@ -437,20 +471,28 @@ class TestRuns:
                 return RunOutcome("r3", playbook, "successful", 0, results, (),
                                   {"dc": {"files": {"stdout": json.dumps({"v": 1, "files": files})}}}), None  # fmt: skip
             stdout = (_collection([wmi], user=user, elevated=elevated) if identity == "audit"
-                      else _collection([], gaps=["WMI event subscriptions: CimException"]))  # fmt: skip
+                      else _collection([], denied=["WMI event subscriptions"]))  # fmt: skip
             return RunOutcome(
                 "r", playbook, "successful", 0, results, (), {"dc": {"autostart": {"stdout": stdout}}}
             ), None
 
+        batches = []
         monkeypatch.setattr(layer, "_recorded_run", run)
         monkeypatch.setattr(windows_audit, "_in_container", lambda ctx, selection: False)
-        monkeypatch.setattr(
-            layer, "ingest_batch", lambda *a, **k: {"status": "ingested", "counts": {}, "warning": None}
-        )
+        monkeypatch.setattr(layer, "ingest_batch", lambda ctx, content, *a, **k: batches.append(json.loads(content))
+                            or {"status": "ingested", "counts": {}, "warning": None})  # fmt: skip
         ctx = type("Ctx", (), {"now": staticmethod(lambda: datetime(2026, 11, 22, tzinfo=UTC))})()
         _summary, _warning, (row,), _ = layer.scan_windows_autostart(ctx, None, (host,), "tester")
         assert (layer.AUDIT_PLAYBOOK, "audit") in playbooks
+        assert row["status"] == "scanned", "the scan identity read every place it may read"
+        assert "only an administrator may read (posture_audit_user): WMI event subscriptions" in row["detail"]
+        scanners = {b["scanner"]["name"]: b for b in batches}
+        assert (
+            scanners["windows-autostart"]["coverage"][0]["complete"] and not scanners["windows-autostart"]["findings"]
+        )
         if used:
-            assert row["status"] == "scanned" and row["findings"] == {"integrity": 1}
+            assert row["findings"] == {"integrity": 1} and "as the audit identity" in row["detail"]
+            assert len(scanners["windows-autostart-admin"]["findings"]) == 1, "its own scanner: only it retires them"
         else:
-            assert row["status"] == "partial" and "nothing it read is used" in row["detail"]
+            assert row["findings"] == {} and "nothing it read is used" in row["detail"]
+            assert "windows-autostart-admin" not in scanners

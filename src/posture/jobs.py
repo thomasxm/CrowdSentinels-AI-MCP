@@ -177,7 +177,11 @@ def prepare(  # noqa: PLR0913 - the MCP posture_scan_prepare tool passes its par
         "scanners": list(scanners),
         "will_scan": [{"host": h.name, "addresses": list(h.addresses), "groups": list(h.groups)} for h in posix],
         # hosts an administrator account (the audit identity) will also connect to: show the user first
-        "administrator_connects": sorted(h.name for h in posix if "config" in layers and h.has_audit_identity),
+        "administrator_connects": sorted(
+            h.name
+            for h in posix
+            if h.has_audit_identity and ("config" in layers or ("integrity" in layers and h.is_windows))
+        ),
         "not_run": rows,
         "refused": _refused(selection.result),
         "layers": list(layers),

@@ -4,23 +4,28 @@ runs or loads found with Windows' own rules (scanners/windows_commands.py), and 
 what the host itself says about that file:
 
 - `persistence.unsigned_autorun` (high): the program, library or script has no valid Authenticode
-  signature (embedded or catalog, as Windows checks it): no publisher stands behind it, or it was
-  changed after signing;
+  signature and is not one of Windows' own files: no publisher stands behind it, or it was changed
+  after signing. Windows' own files are known by their hard link into the component store
+  (%SystemRoot%\\WinSxS, which servicing keeps): a non-administrator connected over the network
+  cannot check catalog signatures, which is how Windows signs most of its files;
 - `persistence.hijackable_autorun` (high): an account that is not an administrator may change what
   runs (scanners/windows_acl.py): the file; for a program, its folder (Windows loads a program's
   libraries from its own folder first); a path Windows tries before the real one (an unquoted path
   with blanks, a folder searched first) that such an account may create; the service's registry
-  key or the service itself (its descriptor lets it be reconfigured); the task; a startup folder;
-  a folder of the machine PATH;
-- `persistence.replaced_program` (high): a signed program whose own version resource names another
-  program of the same folder: a copy of that program under this name (a logon-screen program
-  replaced by a shell);
+  key or the service itself (its descriptor lets it be reconfigured); a startup folder; a folder
+  of the machine PATH;
+- `persistence.replaced_program` (high): a program that is a byte-for-byte copy of the program its
+  own version resource names (in its folder or a system folder): that program under this name (a
+  logon-screen program replaced by a shell);
 - `persistence.redirected_program` (medium, high for a logon-screen program): Image File Execution
   Options or silent-exit monitoring start another program whenever this one starts;
 - `persistence.untraced_autorun` (info): what posture cannot name (code given on a command line,
   a URL, a relative path) is said, never guessed;
-- `integrity.unsigned_system_file` (high): an executable in a system folder without a valid
-  signature (Windows signs every program it installs there).
+- `integrity.unsigned_system_file` (high): an executable in a system folder with no valid
+  signature that is not one of Windows' own files.
+
+What only an administrator may read (WMI subscriptions, the task cache, some keys and files) is
+returned apart: a run as the scan identity says it; a run as the audit identity counts it.
 
 Host data only: whatever the hosts sent gives findings and gaps, never an exception.
 """
@@ -56,8 +61,9 @@ class File:
     kind: str  # f file, d folder, n missing, x there but not readable
     sd: acl.Descriptor | None = None
     status: str | None = None
+    component: bool = False  # a hard link into the component store: Windows' own (servicing keeps it)
     built: str | None = None  # the name its version resource gives
-    twin: bool = False  # a file of that name is in the same folder
+    twin: str | None = None  # the program of that name it is a byte-for-byte copy of
     up: str | None = None  # a missing path's nearest folder
 
 
@@ -84,8 +90,9 @@ def parse_files(stdout: str, domain: str | None) -> dict[str, File]:
             kind=str(kind),
             sd=acl.parse(item.get("sd"), domain),
             status=str(item["s"]) if item.get("s") is not None else None,
+            component=item.get("cs") is True,
             built=str(item["o"])[:260] if item.get("o") else None,
-            twin=item.get("tw") is True,
+            twin=str(item["tw"])[:260] if isinstance(item.get("tw"), str) and item.get("tw") else None,
             up=str(item["up"]) if item.get("up") else None,
         )
     return found
@@ -162,12 +169,14 @@ class _Judge:
         self.registered(entry, label)
 
     def registered(self, entry: we.Entry, label: str) -> None:
-        """Who may change the entry itself (a service's key and descriptor, a task), and redirections."""
-        checks = ((entry.kd, acl.KEY_WRITE, "its registry key") if entry.m == "service" else
-                  (entry.kd, acl.FILE_WRITE, "the task") if entry.m == "task" else (None, 0, ""))  # fmt: skip
-        if checks[0] and (who := acl.writers(acl.parse(checks[0], self.collected.domain_sid), checks[1], self.admins)):
+        """Who may change the entry itself (a service's key and descriptor), and redirections. A
+        task's own descriptor is not judged: the Task Scheduler checks the principal again when a
+        task is registered, so a non-administrator who may write a task still cannot make it run
+        as another account (Windows ships tasks whose descriptors let users write them)."""
+        key = acl.parse(entry.kd, self.collected.domain_sid) if entry.m == "service" else None
+        if key and (who := acl.writers(key, acl.KEY_WRITE, self.admins)):
             self.add("persistence.hijackable_autorun", entry.label(),
-                     f"{label}: {_who(who)} may change {checks[2]}, and so what it starts", entry.m)  # fmt: skip
+                     f"{label}: {_who(who)} may change its registry key, and so what it starts", entry.m)  # fmt: skip
         sd = acl.parse(entry.sd, self.collected.domain_sid) if entry.m == "service" else None
         if sd and (who := acl.writers(sd, acl.SERVICE_CHANGE, self.admins)):
             self.add("persistence.hijackable_autorun", entry.label(),
@@ -194,7 +203,10 @@ class _Judge:
             return
         for n, path in enumerate(target.candidates):
             info = self.file(path)
-            if info is None:
+            if info is None:  # there, but the scan identity may not read it: named, never guessed
+                self.add("persistence.untraced_autorun", path,
+                         f"{label} {_VERBS.get(target.kind, 'runs')} {path}, which the scan identity may not read",
+                         entry.m)  # fmt: skip
                 return
             if info.kind == "f":
                 self.present(entry, label, target, path, info)
@@ -236,35 +248,43 @@ class _Judge:
                          f"{label} {verb} {path}; {_who(adds)} may replace it in its folder", entry.m)  # fmt: skip
         if target.kind == "file":
             return
+        if info.twin:
+            self.add("persistence.replaced_program", path,
+                     f"{path} is a byte-for-byte copy of {info.twin}, which {label} {verb} in its place",
+                     entry.m)  # fmt: skip
+        if info.status == "Valid" or info.component:
+            return  # a publisher's valid signature, or Windows' own file (a component-store link)
         if info.status in (None, "unreadable", "error"):
             self.unread.add(path.lower())  # its signature was not read: said, never taken as unsigned
-        elif info.status != "Valid":
-            status = info.status or "not read"
+            self.add("persistence.untraced_autorun", path, f"{label} {verb} {path}, whose content the scan identity "
+                     "may not read", entry.m)  # fmt: skip
+        else:
             self.add("persistence.unsigned_autorun", path,
-                     f"{label} {verb} {path}, which has no valid signature ({status})", entry.m)  # fmt: skip
-        elif info.twin and info.built:
-            self.add("persistence.replaced_program", path,
-                     f"{path} is a copy of {info.built} (its own version resource), which {label} {verb}",
-                     entry.m)  # fmt: skip
+                     f"{label} {verb} {path}, which has no valid signature ({info.status}) and is not one of "
+                     "Windows' own files", entry.m)  # fmt: skip
 
 
-def judge(host_id: str, collected: we.Collected, files: dict[str, File], cut: bool) -> tuple[list[dict], list[str]]:
-    """(findings, gaps: what keeps the host's coverage partial)."""
+def judge(
+    host_id: str, collected: we.Collected, files: dict[str, File], cut: bool
+) -> tuple[list[dict], list[str], list[str]]:
+    """(findings, gaps: what keeps the host's coverage partial, what only an administrator may
+    read: said, not counted against a run as the scan identity)."""
     judging = _Judge(host_id, collected, files)
     entries, unread_tasks = _all_entries(collected)
     for entry in entries:
         judging.entry(entry)
     for path, status in collected.unsigned:
         judging.add("integrity.unsigned_system_file", path,
-                    f"{path} has no valid signature ({status}): Windows signs every program it installs in its "
-                    "system folders", "system folder")  # fmt: skip
+                    f"{path} in a system folder has no valid signature ({status}) and is not one of Windows' "
+                    "own files", "system folder")  # fmt: skip
     gaps = list(collected.gaps[:10])
     gaps += ["more autostart entries than posture reads"] if collected.cut else []
     gaps += ["the host's Administrators group was not read: only broad groups' rights are judged"] * (
         collected.admins is None
     )
     gaps += [f"{len(unread_tasks)} scheduled tasks the scan identity may not read"] if unread_tasks else []
-    gaps += [f"{len(judging.unread)} files or folders the scan identity may not read"] if judging.unread else []
     gaps += ["more files than posture looks up"] if cut else []
     gaps += ["more findings than posture reports"] if len(judging.found) >= MAX_FINDINGS else []
-    return judging.found, gaps
+    denied = list(collected.denied[:10])
+    denied += [f"{len(judging.unread)} files or folders"] if judging.unread else []
+    return judging.found, gaps, denied

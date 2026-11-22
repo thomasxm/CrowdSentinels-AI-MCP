@@ -8,8 +8,12 @@ as registered (and the system folders' executables without a valid signature); t
 each entry with Windows' own rules into the paths it starts, and collect_windows_files.yml reads
 exactly those paths (each host its own list): signature, version resource, security descriptor.
 Findings: scanner `windows-autostart`, layer `integrity`. A host is complete when every machine-wide
-place was read; what only another account may read (its own registry, its startup folder) is said
-in the row, not counted against the host.
+place the scan identity may read was read; what only an administrator may read (WMI subscriptions,
+the task cache, a few keys and files) and what only another account may read (its own registry
+while it is not logged on, its startup folder) are said in the row, not counted against the host.
+On a host that names an audit identity (posture_audit_user) the same collector also runs as that
+administrator (audit_windows_autostart.yml); its findings are scanner `windows-autostart-admin`,
+which only such a run retires, and there every place counts.
 """
 
 from __future__ import annotations
@@ -26,6 +30,7 @@ from src.version import __version__
 
 PLAYBOOK = "collect_windows_autostart.yml"
 AUDIT_PLAYBOOK = "audit_windows_autostart.yml"  # the same collector as the host's audit identity
+ADMIN_SCANNER = "windows-autostart-admin"  # its findings: only an audit run retires them
 FILES_PLAYBOOK = "collect_windows_files.yml"
 SCANNER = "windows-autostart"
 MAX_USER_GAPS = 3  # per-account notes shown in a row
@@ -103,41 +108,52 @@ def _lookups(
     return {h.name: run.outputs.get(h.name, {}).get("files") or {} for h in chosen}, warning
 
 
-def _judged(host: Host, collected: entries.Collected, cut: bool, answer: dict[str, Any] | None) -> tuple:
-    """(row, findings, coverage) for one host (`answer`: its file lookup's output; None when it
-    named paths and the lookup did not answer)."""
-    files: dict[str, judge.File] = {}
-    missing: list[str] = []
+def _files(collected: entries.Collected, answer: dict[str, Any] | None) -> tuple[dict[str, judge.File], list[str]]:
+    """(the host's file lookup, read; what failed): `answer` None when the lookup did not answer."""
     try:
         if answer is None:
             raise entries.EntriesError("the file lookup did not answer")
         if answer.get("truncated"):
             raise entries.EntriesError("the file lookup's answer is larger than posture reads")
-        if answer.get("stdout") is not None:
-            files = judge.parse_files(str(answer["stdout"]), collected.domain_sid)
+        stdout = answer.get("stdout")
+        return (judge.parse_files(str(stdout), collected.domain_sid) if stdout is not None else {}), []
     except entries.EntriesError as exc:
-        missing.append(str(exc))
-    found, gaps = judge.judge(host.host_id, collected, files, cut)
-    gaps = missing + gaps
-    shown = [*gaps, *collected.user_gaps[:MAX_USER_GAPS]]
-    shown += [f"{len(collected.user_gaps) - MAX_USER_GAPS} more"] if len(collected.user_gaps) > MAX_USER_GAPS else []
-    status = "partial" if gaps else "scanned"
-    detail = (f"{len(collected.entries)} autostart entries read as {collected.user or 'the scan identity'}; "
-              f"{len(found)} findings" + (f"; not read: {'; '.join(shown)}" if shown else ""))[:2000]  # fmt: skip
+        return {}, [str(exc)]
+
+
+def _judged(host: Host, collected: entries.Collected, cut: bool, files: tuple, admin: bool) -> tuple:
+    """(row detail, status, findings, coverage) for one host's collection. As the scan identity, the
+    places only an administrator may read are said, not counted (the audit identity's run, its own
+    scanner, reads them); as the audit identity, every place counts."""
+    read, failed = files
+    found, gaps, denied = judge.judge(host.host_id, collected, read, cut)
+    gaps = failed + gaps + (denied if admin else [])
+    who = collected.user or ("the audit identity" if admin else "the scan identity")
+    detail = f"{len(collected.entries)} autostart entries read as {who}; {len(found)} findings"
+    detail += f"; not read: {'; '.join(gaps)}" if gaps else ""
+    if denied and not admin:
+        detail += f"; only an administrator may read (posture_audit_user): {'; '.join(denied)}"
+    if collected.user_gaps:
+        more = len(collected.user_gaps) - MAX_USER_GAPS
+        detail += f"; each account's own: {'; '.join(collected.user_gaps[:MAX_USER_GAPS])}" + (
+            f"; {more} more" if more > 0 else ""
+        )
     coverage = {"host_id": host.host_id, "host_name": host.fqdn or host.name, "layer": judge.LAYER,
                 "complete": not gaps}  # fmt: skip
-    return _row(host, status, detail, len(found)), found, coverage
+    return detail[:2000], "partial" if gaps else "scanned", found, coverage
 
 
-def _ingest(ctx: ServiceContext, run_id: str, actor: str, findings: list, coverage: list) -> dict[str, Any]:
-    batch = {"batch_version": 1, "run_id": f"{run_id}-{SCANNER}", "scanner": {"name": SCANNER, "version": __version__},
+def _ingest(
+    ctx: ServiceContext, run_id: str, actor: str, scanner: str, findings: list, coverage: list
+) -> dict[str, Any]:
+    batch = {"batch_version": 1, "run_id": f"{run_id}-{scanner}", "scanner": {"name": scanner, "version": __version__},
              "observed_at": ctx.now().isoformat(), "coverage": coverage, "findings": findings}  # fmt: skip
     try:
-        row = ingest_batch(ctx, json.dumps(batch, sort_keys=True).encode(), f"posture scan {run_id} ({SCANNER})",
+        row = ingest_batch(ctx, json.dumps(batch, sort_keys=True).encode(), f"posture scan {run_id} ({scanner})",
                            actor, sync=False)  # fmt: skip
-        return {SCANNER: {"status": row["status"], "counts": row["counts"], "warning": row["warning"]}}
+        return {scanner: {"status": row["status"], "counts": row["counts"], "warning": row["warning"]}}
     except PostureError as exc:
-        return {SCANNER: {"status": "failed", "counts": {}, "warning": str(exc)}}
+        return {scanner: {"status": "failed", "counts": {}, "warning": str(exc)}}
 
 
 def scan_windows_autostart(
@@ -149,25 +165,42 @@ def scan_windows_autostart(
     rows = [{**r.to_dict(), "layer": "integrity"} for r in outcome.hosts if r.status != "ok"]
     if outcome.status == "scope_violation" or outcome.unexpected_hosts:
         return outcome.summary(), "the run touched hosts outside the selection: nothing it collected is used", rows, {}
-    reached = {r.host for r in outcome.hosts if r.status == "ok"}
-    audited, notes, third = _audited(ctx, selection, tuple(h for h in hosts if h.name in reached), actor)
+    reached = tuple(h for h in hosts if h.name in {r.host for r in outcome.hosts if r.status == "ok"})
+    audited, notes, third = _audited(ctx, selection, reached, actor)
     read: dict[str, tuple[entries.Collected, list[str], bool]] = {}
-    for host in (h for h in hosts if h.name in reached):
-        collected = audited.get(host.name) or _collected(host, outcome.outputs.get(host.name, {}))
+    for host in reached:
+        collected = _collected(host, outcome.outputs.get(host.name, {}))
         if isinstance(collected, dict):
             rows.append(collected)
             continue
-        paths, cut = judge.plan(collected)
-        read[host.name] = (collected, paths, cut)
-    answers, second = _lookups(ctx, selection, {n: r[1] for n, r in read.items()}, hosts, actor)
+        read[host.name] = (collected, *judge.plan(collected))
+    planned = {n: judge.plan(c) for n, c in audited.items()}
+    wanted = {n: list(dict.fromkeys([*read[n][1], *planned.get(n, ([], False))[0]])) if n in read else planned[n][0]
+              for n in {*read, *planned}}  # fmt: skip
+    answers, second = _lookups(ctx, selection, wanted, hosts, actor)
     warning = "; ".join(w for w in (warning, third, second) if w) or None
-    findings, coverage = [], []
-    for host in (h for h in hosts if h.name in read):
-        collected, paths, cut = read[host.name]
-        answer = (answers.get(host.name) or None) if paths else {}
-        row, found, covered = _judged(host, collected, cut, answer)
-        rows.append({**row, "detail": f"{row['detail']}; {notes[host.name]}"} if host.name in notes else row)
-        findings += found
-        coverage.append(covered)
-    ingested = _ingest(ctx, outcome.run_id, actor, findings, coverage) if coverage else {}
+    found: dict[str, tuple[list, list]] = {SCANNER: ([], []), ADMIN_SCANNER: ([], [])}
+    for host in (h for h in reached if h.name in read or h.name in audited):
+        own = read[host.name][0] if host.name in read else audited[host.name]
+        files = _files(own, (answers.get(host.name) or None) if wanted[host.name] else {})
+        parts, statuses, seen = [], [], set()
+        for scanner, collected, cut in (
+            (SCANNER, *(read[host.name][::2] if host.name in read else (None, False))),
+            (ADMIN_SCANNER, audited.get(host.name), planned.get(host.name, ([], False))[1]),
+        ):
+            if collected is None:
+                continue
+            admin = scanner == ADMIN_SCANNER
+            detail, status, more, covered = _judged(host, collected, cut, files, admin)
+            parts.append(f"as the audit identity: {detail}" if admin else detail)
+            statuses.append(status)
+            found[scanner][0].extend(more)
+            found[scanner][1].append(covered)
+            seen |= {(f["rule"]["id"], f["package"]["path"].lower()) for f in more}
+        parts += [notes[host.name]] if host.name in notes else []
+        rows.append(_row(host, "partial" if "partial" in statuses else "scanned", "; ".join(parts)[:3000], len(seen)))
+    ingested: dict[str, Any] = {}
+    for scanner, (findings, coverage) in found.items():
+        if coverage:
+            ingested |= _ingest(ctx, outcome.run_id, actor, scanner, findings, coverage)
     return outcome.summary(), warning, rows, ingested

@@ -77,8 +77,9 @@ class Collected:
     cut: bool
     unread: tuple[tuple[str, str | None], ...]  # tasks the identity may not open: (path, cached actions)
     unsigned: tuple[tuple[str, str], ...]  # system-folder executables without a valid signature
-    gaps: tuple[str, ...]
+    gaps: tuple[str, ...]  # places that could not be read
     user_gaps: tuple[str, ...]
+    denied: tuple[str, ...] = ()  # places only an administrator may read (the audit identity reads them)
 
 
 def _text(value: Any) -> str | None:
@@ -131,6 +132,7 @@ def parse(stdout: str) -> Collected:
         ),
         gaps=tuple(str(g)[:300] for g in _list(doc.get("gaps"))),
         user_gaps=tuple(str(g)[:300] for g in _list(doc.get("user_gaps"))),
+        denied=tuple(dict.fromkeys(str(g)[:300] for g in _list(doc.get("denied")))),
     )
 
 

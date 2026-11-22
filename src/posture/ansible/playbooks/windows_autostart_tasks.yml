@@ -14,6 +14,25 @@
       $entries = New-Object System.Collections.Generic.List[object]
       $gaps = New-Object System.Collections.Generic.List[string]
       $userGaps = New-Object System.Collections.Generic.List[string]  # one account's own autostarts
+      $denied = New-Object System.Collections.Generic.List[string]  # places only an administrator may read
+      function Test-Denied([System.Management.Automation.ErrorRecord]$Record) {
+          $e = $Record.Exception
+          while ($null -ne $e) {
+              if ($e -is [System.Security.SecurityException] -or $e -is [System.UnauthorizedAccessException]) { return $true }
+              if ($e.GetType().Name -eq 'CimException' -and $e.Message -match 'Access denied') { return $true }
+              if ($e.HResult -eq -2147024891) { return $true }  # E_ACCESSDENIED
+              $e = $e.InnerException
+          }
+          return $false
+      }
+      function Add-Gap([string]$What, [System.Management.Automation.ErrorRecord]$Record, [bool]$Own) {
+          $why = $Record.Exception.GetType().Name
+          $isDenied = Test-Denied $Record
+          if ($isDenied) { $why = 'denied' }
+          if ($Own) { $userGaps.Add("${What}: $why") }
+          elseif ($isDenied) { $denied.Add($What) }
+          else { $gaps.Add("${What}: $why") }
+      }
       $state = @{ cut = $false; user = $false }
       function Get-Cut([object]$Value) {
           if ($null -eq $Value) { return $null }
@@ -32,11 +51,7 @@
       $hklm = [Microsoft.Win32.Registry]::LocalMachine
       function Open-Key([Microsoft.Win32.RegistryKey]$Root, [string]$Path) {
           try { return $Root.OpenSubKey($Path, $false) }
-          catch {
-              $gap = "$($Root.Name)\$($Path): $($_.Exception.GetType().Name)"
-              if ($state.user) { $userGaps.Add($gap) } else { $gaps.Add($gap) }
-              return $null
-          }
+          catch { Add-Gap "$($Root.Name)\$Path" $_ $state.user; return $null }
       }
       function Get-Value([Microsoft.Win32.RegistryKey]$Key, [string]$Name) {
           try { return $Key.GetValue($Name, $null, $raw) } catch { return $null }
@@ -82,7 +97,7 @@
               $bytes = $_.GetType().InvokeMember('objectSid', 'GetProperty', $null, $_, $null)
               (New-Object Security.Principal.SecurityIdentifier($bytes, 0)).Value
           })
-      } catch { $gaps.Add("the Administrators group's members: $($_.Exception.GetType().Name)") }
+      } catch { Add-Gap "the Administrators group's members" $_ $false }
       $environment = [ordered]@{}
       foreach ($pair in [Environment]::GetEnvironmentVariables('Machine').GetEnumerator()) { $environment[[string]$pair.Key] = [string]$pair.Value }
       foreach ($name in 'SystemRoot', 'windir', 'SystemDrive', 'ProgramFiles', 'ProgramFiles(x86)', 'ProgramW6432',
@@ -114,8 +129,15 @@
                       if ($null -ne $parameters) { try { $dll = (Get-Value $parameters 'ServiceDll'), $dll | Where-Object { $_ } | Select-Object -First 1 } finally { $parameters.Close() } }
                       $more = @{ t = [int]$type; s = (Get-Value $key 'Start'); u = (Get-Value $key 'ObjectName'); kd = (Get-KeySddl $key); sd = $sd }
                       Add-Entry 'service' "$($key.Name)" $name (Get-Value $key 'ImagePath') $dll $null $more
+                      # its failure command runs only when one of its failure actions is to run it (type 3)
                       $failure = Get-Value $key 'FailureCommand'
-                      if ($failure) { Add-Entry 'service_failure' "$($key.Name)" $name $failure $null $null @{ u = $more.u; s = $more.s } }
+                      $actions = Get-Value $key 'FailureActions'
+                      $runs = $false
+                      if ($actions -is [byte[]] -and $actions.Length -ge 20) {
+                          $count = [Math]::Min([BitConverter]::ToUInt32($actions, 12), [uint32](($actions.Length - 20) / 8))
+                          for ($n = 0; $n -lt $count; $n++) { if ([BitConverter]::ToUInt32($actions, 20 + 8 * $n) -eq 3) { $runs = $true } }
+                      }
+                      if ($failure -and $runs) { Add-Entry 'service_failure' "$($key.Name)" $name $failure $null $null @{ u = $more.u; s = $more.s } }
                   } finally { $key.Close() }
               }
           } finally { $services.Close() }
@@ -162,6 +184,7 @@
                   if ($null -eq $key) { continue }
                   try {
                       $start = Get-Value $key 'StartExe'
+                      if ($start -and [string]$start -notmatch '[\\.]') { $start = $null }  # a tool utilman runs itself (its number)
                       if (-not $start) { $exe = Get-Value $key 'ATExe'; if ($exe) { $start = "%SystemRoot%\System32\$exe" } }
                       if ($start) { $logonScreen += [string]$start }
                   } finally { $key.Close() }
@@ -222,7 +245,7 @@
 
       # startup folders (a shortcut is sent with what it starts)
       $shell = $null
-      try { $shell = New-Object -ComObject WScript.Shell } catch { $gaps.Add("startup shortcuts: $($_.Exception.GetType().Name)") }
+      try { $shell = New-Object -ComObject WScript.Shell } catch { Add-Gap 'startup shortcuts' $_ $false }
       $startups = @(, @((Join-Path $environment['ProgramData'] 'Microsoft\Windows\Start Menu\Programs\StartUp'), $null))
       try {
           $profiles = Open-Key $hklm "$nt\ProfileList"
@@ -237,18 +260,14 @@
               }
           }
           $profiles.Close()
-      } catch { $gaps.Add("the profile list: $($_.Exception.GetType().Name)") }
+      } catch { Add-Gap 'the profile list' $_ $false }
       foreach ($pair in $startups) {
           $folder = $pair[0]; $owner = @{ o = $pair[1] }
           try { $files = [IO.Directory]::GetFiles($folder) }
           catch [System.IO.DirectoryNotFoundException] { continue }
-          catch {
-              $gap = "the startup folder ${folder}: $($_.Exception.GetType().Name)"
-              if ($pair[1]) { $userGaps.Add($gap) } else { $gaps.Add($gap) }
-              continue
-          }
+          catch { Add-Gap "the startup folder $folder" $_ ([bool]$pair[1]); continue }
           Add-Entry 'startup_folder' $folder '' $null $null $folder $owner
-          foreach ($file in $files) {
+          foreach ($file in $files | Where-Object { [IO.Path]::GetFileName($_) -ne 'desktop.ini' }) {  # Explorer's folder settings
               $target = $null; $arguments = $null
               if ($file -match '\.lnk$' -and $shell) {
                   try { $link = $shell.CreateShortcut($file); $target = $link.TargetPath; $arguments = $link.Arguments } catch { $target = $null }
@@ -277,7 +296,7 @@
                       try { $more.kd = [string]$task.GetSecurityDescriptor(5) } catch { $more.kd = $null }
                       foreach ($action in @($definition.Actions)) {
                           if ($action.Type -eq 0) {
-                              $command = '"' + [string]$action.Path + '" ' + [string]$action.Arguments
+                              $command = '"' + ([string]$action.Path).Trim().Trim('"') + '" ' + [string]$action.Arguments
                               Add-Entry 'task' ([string]$task.Path) ([string]$task.Name) $command $null $null ($more + @{ w = [string]$action.WorkingDirectory })
                           } elseif ($action.Type -eq 5) {
                               $clsid = [string]$action.ClassId
@@ -291,15 +310,15 @@
                               Add-Entry 'task' ([string]$task.Path) ([string]$task.Name) $null $null $null ($more + @{ other = [int]$action.Type })
                           }
                       }
-                  } catch { $gaps.Add("the task $($task.Path): $($_.Exception.GetType().Name)") }
+                  } catch { Add-Gap "the task $($task.Path)" $_ $false }
               }
           }
-      } catch { $gaps.Add("scheduled tasks: $($_.Exception.GetType().Name)") }
+      } catch { Add-Gap 'scheduled tasks' $_ $false }
       $unread = New-Object System.Collections.Generic.List[object]
       try {
           $tree = Open-Key $hklm "$nt\Schedule\TaskCache\Tree"
           $pending = New-Object System.Collections.Generic.Queue[string]
-          $pending.Enqueue('')
+          if ($null -ne $tree) { $pending.Enqueue('') }  # not opened: Open-Key said why
           while ($pending.Count -gt 0 -and $unread.Count -lt 5000) {
               $relative = $pending.Dequeue()
               $key = if ($relative) { Open-Key $tree $relative } else { $tree }
@@ -318,8 +337,8 @@
               }
               if ($relative) { $key.Close() }
           }
-          $tree.Close()
-      } catch { $gaps.Add("the task cache: $($_.Exception.GetType().Name)") }
+          if ($null -ne $tree) { $tree.Close() }
+      } catch { Add-Gap 'the task cache' $_ $false }
 
       # WMI event subscriptions (a consumer runs a command or a script when its filter fires)
       try {
@@ -330,9 +349,16 @@
           foreach ($consumer in @(Get-CimInstance -Namespace 'root/subscription' -ClassName 'ActiveScriptEventConsumer')) {
               Add-Entry 'wmi' 'root/subscription' ([string]$consumer.Name) $null $null $null @{ x = [string]$consumer.ScriptFileName; code = [bool]$consumer.ScriptText }
           }
-      } catch { $gaps.Add("WMI event subscriptions: $($_.Exception.GetType().Name)") }
+      } catch { Add-Gap 'WMI event subscriptions' $_ $false }
 
-      # executables in the system folders without a valid signature (Windows signs every one it ships)
+      # executables in the system folders that are neither validly signed nor Windows' own (a hard link
+      # into the component store, which servicing keeps): a non-administrator over the network cannot
+      # check catalog signatures, so Windows' own files are known by their component-store link
+      $store = (Join-Path $environment['SystemRoot'] 'WinSxS') + '\'
+      function Test-Component([string]$Path) {
+          try { return [bool](@((Get-Item -LiteralPath $Path -Force).Target) | Where-Object { ([string]$_).StartsWith($store, [StringComparison]::OrdinalIgnoreCase) }) }
+          catch { return $false }
+      }
       $unsigned = New-Object System.Collections.Generic.List[object]
       $root = $environment['SystemRoot']
       $sweep = @(@($root, '*.exe'), @("$root\System32", '*.exe'), @("$root\SysWOW64", '*.exe'), @("$root\System32", '*.scr'),
@@ -343,24 +369,29 @@
               foreach ($file in [IO.Directory]::GetFiles($pair[0], $pair[1])) {
                   $status = 'error'
                   try { $status = [string](Get-AuthenticodeSignature -LiteralPath $file).Status } catch { $status = 'error' }
-                  if ($status -ne 'Valid' -and $unsigned.Count -lt 1000) { $unsigned.Add([ordered]@{ p = $file; s = $status }) }
+                  if ($status -ne 'Valid' -and $unsigned.Count -lt 1000 -and -not (Test-Component $file)) { $unsigned.Add([ordered]@{ p = $file; s = $status }) }
               }
-          } catch { $gaps.Add("the system folder $($pair[0]): $($_.Exception.GetType().Name)") }
+          } catch { Add-Gap "the system folder $($pair[0])" $_ $false }
       }
 
-      [ordered]@{
-          v           = 1
-          user        = [string]$identity.Name
-          user_sid    = [string]$identity.User.Value
-          domain_sid  = if ($identity.User.AccountDomainSid) { $identity.User.AccountDomainSid.Value } else { $null }
-          elevated    = $elevated
-          admins      = $admins
-          env         = $environment
-          entries     = $entries
-          cut         = $state.cut
-          unread      = @($unread)
-          unsigned    = @($unsigned)
-          gaps        = @($gaps)
-          user_gaps   = @($userGaps)
-      } | ConvertTo-Json -Compress -Depth 6
+      # built key by key: Windows PowerShell 5.1 fails to build this one as an [ordered] literal
+      # ("Argument types do not match")
+      $domainSid = $null
+      if ($identity.User.AccountDomainSid) { $domainSid = $identity.User.AccountDomainSid.Value }
+      $doc = [ordered]@{}
+      $doc['v'] = 1
+      $doc['user'] = [string]$identity.Name
+      $doc['user_sid'] = [string]$identity.User.Value
+      $doc['domain_sid'] = $domainSid
+      $doc['elevated'] = [bool]$elevated
+      $doc['admins'] = $admins
+      $doc['env'] = $environment
+      $doc['entries'] = $entries.ToArray()
+      $doc['cut'] = [bool]$state.cut
+      $doc['unread'] = $unread.ToArray()
+      $doc['unsigned'] = $unsigned.ToArray()
+      $doc['gaps'] = $gaps.ToArray()
+      $doc['user_gaps'] = $userGaps.ToArray()
+      $doc['denied'] = $denied.ToArray()
+      $doc | ConvertTo-Json -Compress -Depth 6
   changed_when: false

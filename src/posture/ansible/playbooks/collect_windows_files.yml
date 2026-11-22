@@ -5,7 +5,9 @@
 # a file its Authenticode status (embedded or catalog signature, as Windows checks it), its signer
 # and the name it was built as (its version resource), with whether a file of that name sits in
 # the same folder; for a path that does not exist, the nearest folder that does and its
-# descriptor. Only local drive paths are read (never a network path: reading one would connect
+# descriptor. A file without a valid signature is Windows' own when it is a hard link into the
+# component store, or a byte-for-byte copy of a driver-store file that is (the spooler's printer
+# driver files). Only local drive paths are read (never a network path: reading one would connect
 # to it as the scan identity). Nothing is written on the host and nothing third-party runs.
 - name: Posture Windows autostart files (read-only)
   hosts: all
@@ -23,6 +25,29 @@
           $ErrorActionPreference = 'Stop'
           $wanted = ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($Paths)) | ConvertFrom-Json).p
           $local = '^[A-Za-z]:\\(?:[^\\/:*?"<>|]+\\)*[^\\/:*?"<>|]*$'
+          # Windows' own file: a hard link into the component store (servicing keeps it); a
+          # non-administrator over the network cannot check catalog signatures
+          $store = (Join-Path $env:SystemRoot 'WinSxS') + '\'
+          function Test-Component([string]$Path) {
+              try { return [bool](@((Get-Item -LiteralPath $Path -Force).Target) | Where-Object { ([string]$_).StartsWith($store, [StringComparison]::OrdinalIgnoreCase) }) }
+              catch { return $false }
+          }
+          # a copy Windows made of one of its own driver-store files (the spooler's printer driver files):
+          # the same name and content as a driver-store file that is itself Windows' own
+          $repository = Join-Path $env:SystemRoot 'System32\DriverStore\FileRepository'
+          function Test-StoreCopy([string]$Path) {
+              try {
+                  $mine = Get-Sum $Path
+                  $name = [IO.Path]::GetFileName($Path)
+                  foreach ($other in [IO.Directory]::EnumerateFiles($repository, $name, [IO.SearchOption]::AllDirectories)) {
+                      if ((Get-Sum $other) -eq $mine -and ((Test-Component $other) -or (Get-AuthenticodeSignature -LiteralPath $other).Status -eq 'Valid')) { return $true }
+                  }
+              } catch { return $false }
+              return $false
+          }
+          function Get-Sum([string]$Path) {
+              try { return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash } catch { return $null }
+          }
           function Get-Sddl([string]$Path) {
               try { return [string](Get-Acl -LiteralPath $Path).Sddl } catch { return $null }
           }
@@ -46,13 +71,22 @@
                           $one.os = [bool]$signature.IsOSBinary
                           if ($signature.SignerCertificate) { $one.by = [string]$signature.SignerCertificate.Subject }
                       } catch { $one.s = 'error' } }
+                      if ($one.s -ne 'Valid') { $one.cs = (Test-Component $path) -or (Test-StoreCopy $path) }
                       try {
                           $built = [string][Diagnostics.FileVersionInfo]::GetVersionInfo($path).OriginalFilename
                           if ($built) {
                               $one.o = $built
                               $name = $built -replace '\.mui$', ''
                               if ($name -and $name -ne [IO.Path]::GetFileName($path) -and $name -notmatch '[\\/:*?"<>|]') {
-                                  $one.tw = [IO.File]::Exists((Join-Path ([IO.Path]::GetDirectoryName($path)) $name))
+                                  # a copy of the program it names: that file, here or in a system folder, with the same content
+                                  $folders = @([IO.Path]::GetDirectoryName($path), "$env:SystemRoot\System32", "$env:SystemRoot\SysWOW64")
+                                  $mine = $null
+                                  foreach ($folder in $folders | Select-Object -Unique) {
+                                      $twin = Join-Path $folder $name
+                                      if (-not [IO.File]::Exists($twin)) { continue }
+                                      if ($null -eq $mine) { $mine = Get-Sum $path }
+                                      if ($mine -and $mine -eq (Get-Sum $twin)) { $one.tw = $twin; break }
+                                  }
                               }
                           }
                       } catch { $one.o = $null }

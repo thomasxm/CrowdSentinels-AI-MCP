@@ -163,8 +163,12 @@ def program(command: str, found: _Found) -> tuple[tuple[str, ...], str]:
         end = text.find('"', 1)
         end = end if end > 0 else len(text)
         name = windows_path(text[1:end], found.env)
+        if not name:
+            return (), text[end + 1 :]  # no program named
         return ((_with_extension(name),) if absolute(name) else _bare(name, found)), text[end + 1 :]
     first, _, rest = text.partition(" ")
+    if first.startswith(("/", "-")):
+        return (), text  # an option where a program belongs: no program named
     if "\\" not in first and ":" not in first:  # a name without a folder: its first word
         return _bare(first, found), rest
     pieces = text.split(" ")
@@ -293,6 +297,9 @@ def _read(command: str, found: _Found, depth: int) -> None:
         found.notes.append(f"it opens {text[:80]!r}, which posture does not read")
         return
     candidates, rest = program(text, found)
+    if not candidates:
+        found.notes.append("it names no program")
+        return
     found.files.append(candidates)
     _interpreter(candidates[-1].rsplit("\\", 1)[-1].lower(), rest, found, depth)
 
