@@ -1,0 +1,390 @@
+"""The Windows autostart check: Windows' own rules for what a command line runs, security
+descriptors read into who may change what, the task cache, and the judge on collections shaped as
+collect_windows_autostart.yml and collect_windows_files.yml send them (descriptors as Windows writes
+them for System32, C:\\, Program Files and a service key)."""
+
+from __future__ import annotations
+
+import base64
+import json
+import re
+import struct
+import uuid
+from pathlib import Path
+
+import pytest
+import yaml
+
+from src.posture.scanners import windows_acl as acl
+from src.posture.scanners import windows_autostart as judge
+from src.posture.scanners import windows_commands as wc
+from src.posture.scanners import windows_entries as we
+from src.posture.scanners import windows_taskcache as cache
+
+PLAYBOOKS = Path(__file__).resolve().parents[2] / "src" / "posture" / "ansible" / "playbooks"
+ENV = {"SystemRoot": "C:\\Windows", "windir": "C:\\Windows", "ProgramFiles": "C:\\Program Files",
+       "ProgramData": "C:\\ProgramData", "SystemDrive": "C:",
+       "Path": "%SystemRoot%\\system32;%SystemRoot%;%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\"}  # fmt: skip
+TI = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"  # TrustedInstaller
+SYS_FILE = f"O:{TI}G:{TI}D:PAI(A;;FA;;;{TI})(A;;0x1200a9;;;BA)(A;;0x1200a9;;;SY)(A;;0x1200a9;;;BU)(A;;0x1200a9;;;AC)"
+SYS_DIR = (f"O:{TI}G:{TI}D:PAI(A;OICIIO;GA;;;CO)(A;OICIIO;GA;;;SY)(A;;0x1301bf;;;SY)(A;OICIIO;GA;;;BA)"
+           f"(A;;0x1301bf;;;BA)(A;OICIIO;GXGR;;;BU)(A;;0x1200a9;;;BU)(A;CIIO;GA;;;{TI})(A;;FA;;;{TI})")  # fmt: skip
+ROOT = "O:BAG:SYD:PAI(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1200a9;;;BU)(A;CI;LC;;;BU)(A;CIIO;DC;;;BU)(A;OICIIO;GA;;;CO)"
+USERS_MODIFY = "O:BAD:AI(A;OICIID;FA;;;BA)(A;OICIID;FA;;;SY)(A;OICIID;0x1301bf;;;BU)"
+SERVICE_KEY = (
+    "O:SYG:SYD:AI(A;ID;KR;;;BU)(A;CIIOID;GR;;;BU)(A;ID;KA;;;BA)(A;CIIOID;GA;;;BA)(A;ID;KA;;;SY)(A;CIIOID;GA;;;SY)"
+)
+SERVICE_SD = ("D:(A;;CCLCSWLOCRRC;;;AU)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWRPWPDTLOCRRC;;;SY)"
+              "(A;;CCLCSWLOCRRC;;;IU)(A;;CCLCSWLOCRRC;;;SU)S:(AU;FA;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;WD)")  # fmt: skip
+ADMINS = ["S-1-5-21-1-2-3-500", "S-1-5-21-1-2-3-512"]
+
+
+def _collection(entries: list[dict], **more) -> str:
+    doc = {"v": 1, "user": "HOST\\posture", "user_sid": "S-1-5-21-1-2-3-1001", "domain_sid": "S-1-5-21-1-2-3",
+           "elevated": False, "admins": ADMINS, "env": ENV, "entries": entries, "cut": False, "unread": [],
+           "unsigned": [], "gaps": [], "user_gaps": []}  # fmt: skip
+    return json.dumps({**doc, **more})
+
+
+def _signed(sd: str = SYS_FILE, **more) -> dict:
+    return {"e": "f", "sd": sd, "s": "Valid", "os": True, **more}
+
+
+def _judged(entries: list[dict], files: dict[str, dict], **more) -> tuple[list[dict], list[str], list[str]]:
+    """(findings, gaps, paths asked): every path asked and not given is missing, in a System32-like folder."""
+    collected = we.parse(_collection(entries, **more))
+    asked, cut = judge.plan(collected)
+    folders = {"c:\\": ROOT, "c:\\windows": SYS_DIR, "c:\\windows\\system32": SYS_DIR, "c:\\program files": SYS_DIR}
+    given = {k.lower(): v for k, v in files.items()}
+    answer = []
+    for path in asked:
+        if path.lower() in given:
+            answer.append({"p": path, **given[path.lower()]})
+        elif path.lower() in folders:
+            answer.append({"p": path, "e": "d", "sd": folders[path.lower()]})
+        else:
+            answer.append({"p": path, "e": "n", "up": "C:\\Windows", "sd": SYS_DIR})
+    parsed = judge.parse_files(json.dumps({"v": 1, "files": answer}), collected.domain_sid)
+    found, gaps = judge.judge("h1", collected, parsed, cut)
+    return found, gaps, asked
+
+
+def _rules(found: list[dict]) -> set[tuple[str, str]]:
+    return {(f["rule"]["id"], f["rule"]["severity"]) for f in found}
+
+
+class TestCommands:
+    def test_an_unquoted_path_with_blanks_is_tried_at_each_blank_shortest_first(self):
+        found = wc.runs("C:\\Program Files\\My App\\svc.exe -k x", ENV)
+        assert found.files[0] == ("C:\\Program.exe", "C:\\Program Files\\My.exe", "C:\\Program Files\\My App\\svc.exe")
+
+    def test_a_quoted_path_is_the_program(self):
+        assert wc.runs('"C:\\Program Files\\App\\svc.exe" -k', ENV).files == (("C:\\Program Files\\App\\svc.exe",),)
+
+    def test_environment_names_and_driver_forms_are_windows_own(self):
+        assert wc.runs("%SystemRoot%\\system32\\svchost.exe -k netsvcs", ENV).files[0] == (
+            "C:\\Windows\\system32\\svchost.exe",
+        )
+        assert wc.windows_path("\\SystemRoot\\System32\\drivers\\x.sys", ENV) == "C:\\Windows\\System32\\drivers\\x.sys"
+        assert wc.windows_path("System32\\drivers\\y.sys", ENV) == "C:\\Windows\\System32\\drivers\\y.sys"
+        assert wc.windows_path("\\??\\C:\\a\\..\\b.sys", ENV) == "C:\\b.sys"
+
+    def test_a_bare_name_follows_the_system_folders_then_the_machine_path(self):
+        (program, script) = wc.runs("powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\\x\\up.ps1", ENV).files
+        assert program[:2] == ("C:\\Windows\\System32\\powershell.exe", "C:\\Windows\\powershell.exe")
+        assert "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" in program
+        assert len({p.lower() for p in program}) == len(program), "folders differing only in case are one"
+        assert script == ("C:\\x\\up.ps1",)
+
+    @pytest.mark.parametrize(
+        ("command", "note"),
+        [("powershell -enc SQBFAFgA", "encoded"), ("powershell -w hidden -c iex x", "command line"),
+         ("pwsh -EncodedCommand AA==", "encoded"), ("mshta http://x/a.hta", "URL"),
+         ("regsvr32 /s /n /u /i:http://x/a.sct scrobj.dll", "URL"), ("rundll32 javascript:x", "command line")],
+    )  # fmt: skip
+    def test_code_given_on_the_command_line_is_said(self, command, note):
+        assert any(note in n for n in wc.runs(command, ENV).notes)
+
+    def test_cmd_runs_each_of_its_commands(self):
+        files = wc.runs('cmd.exe /c "C:\\Users\\Public\\a.bat && whoami"', ENV).files
+        assert ("C:\\Users\\Public\\a.bat",) in files
+        assert any(f[-1].lower().endswith("whoami.exe") for f in files)
+
+    def test_interpreters_and_loaders_name_the_file_they_are_given(self):
+        assert ("C:\\ProgramData\\v.vbs",) in wc.runs("wscript.exe //B C:\\ProgramData\\v.vbs", ENV).files
+        assert ("C:\\x\\y.dll",) in wc.runs("rundll32.exe C:\\x\\y.dll,Run", ENV).files
+        assert ("C:\\Scripts\\up.ps1",) in wc.runs("powershell.exe -File up.ps1", ENV, "C:\\Scripts").files
+        assert any("relative" in n for n in wc.runs("powershell.exe -File up.ps1", ENV).notes)
+
+    @pytest.mark.parametrize(
+        ("text", "words"),
+        [('a "b c" d', ["a", "b c", "d"]), ('d\\"e', ['d"e']), ('"f\\\\" g', ["f\\", "g"]), ('""', [""]),
+         ('a\\\\\\"b', ['a\\"b']), ("a\\b", ["a\\b"])],
+    )  # fmt: skip
+    def test_arguments_are_split_as_commandlinetoargvw_splits_them(self, text, words):
+        assert wc.split_args(text) == words
+
+
+class TestDescriptors:
+    def test_a_system_file_and_folder_give_no_one_but_administrators_write(self):
+        for sddl, wanted in ((SYS_FILE, acl.FILE_WRITE), (SYS_DIR, acl.FOLDER_ADD_FILE), (SERVICE_KEY, acl.KEY_WRITE),
+                             (SERVICE_SD, acl.SERVICE_CHANGE)):  # fmt: skip
+            assert acl.writers(acl.parse(sddl), wanted, frozenset(ADMINS)) == [], sddl
+
+    def test_the_drive_root_lets_users_make_folders_not_files(self):
+        root = acl.parse(ROOT)
+        assert acl.writers(root, acl.FOLDER_ADD_FOLDER, frozenset()) == ["S-1-5-32-545"]
+        assert acl.writers(root, acl.FOLDER_ADD_FILE, frozenset()) == [], "the file right is inherit-only (IO)"
+
+    def test_deny_null_dacl_owner_and_accounts(self):
+        assert acl.writers(acl.parse("D:(D;;FA;;;WD)(A;;FA;;;BU)"), acl.FILE_WRITE, frozenset()) == []
+        assert acl.writers(acl.parse("D:NO_ACCESS_CONTROL"), acl.FILE_WRITE, frozenset()) == ["S-1-1-0"]
+        assert acl.writers(acl.parse("O:S-1-5-21-1-2-3-1005D:(A;;FR;;;BA)"), acl.FILE_WRITE, frozenset(ADMINS)) == [
+            "S-1-5-21-1-2-3-1005"
+        ], "an owner may rewrite the DACL"
+        user = "D:(A;;FA;;;S-1-5-21-1-2-3-1005)"
+        assert acl.writers(acl.parse(user), acl.FILE_WRITE, frozenset(ADMINS)) == ["S-1-5-21-1-2-3-1005"]
+        assert acl.writers(acl.parse(user), acl.FILE_WRITE, frozenset(ADMINS), but="S-1-5-21-1-2-3-1005") == []
+        assert acl.writers(acl.parse(user), acl.FILE_WRITE, None) == [], "admins unknown: only broad groups"
+        assert (
+            acl.writers(
+                acl.parse("D:(A;;FA;;;DU)"),
+                acl.FILE_WRITE,
+                frozenset(),
+            )
+            == []
+        ), "no domain: not placed"
+        assert acl.writers(acl.parse("D:(A;;FA;;;DU)", "S-1-5-21-1-2-3"), acl.FILE_WRITE, frozenset()) == [
+            "S-1-5-21-1-2-3-513"
+        ]
+
+    @pytest.mark.parametrize("sddl", [None, "", "x" * (acl.MAX_SDDL + 1), "O:BA", "D:(A;;ZZ;;;BU)", "D:(A;;FA;;;??)"])
+    def test_a_descriptor_posture_cannot_read_grants_nothing(self, sddl):
+        assert acl.writers(acl.parse(sddl), acl.FILE_WRITE, frozenset()) == []
+
+
+def _text(value: str) -> bytes:
+    data = value.encode("utf-16-le")
+    return struct.pack("<I", len(data)) + data
+
+
+class TestTaskCache:
+    def test_programs_and_handlers_are_read(self):
+        clsid = uuid.UUID("{0f87369f-a4e5-4cfc-bd3e-73e6154572dd}")
+        blob = (struct.pack("<H", 3) + _text("LocalSystem")
+                + struct.pack("<H", 0x6666) + _text("") + _text("C:\\x\\a.exe") + _text("-q") + _text("C:\\x") + b"\0\0"
+                + struct.pack("<H", 0x7777) + _text("") + clsid.bytes_le + _text(""))  # fmt: skip
+        principal, actions = cache.actions(base64.b64encode(blob).decode())
+        assert principal == "LocalSystem"
+        assert actions[0] == cache.Action(program="C:\\x\\a.exe", arguments="-q", folder="C:\\x")
+        assert actions[1].handler == "{0F87369F-A4E5-4CFC-BD3E-73E6154572DD}"
+
+    @pytest.mark.parametrize(
+        "blob",
+        [b"", struct.pack("<H", 9), struct.pack("<H", 3) + _text("x") + struct.pack("<H", 0x8888) + _text(""),
+         struct.pack("<H", 3) + _text("x") + struct.pack("<H", 0x6666) + struct.pack("<I", 999), b"\xff" * 3],
+    )  # fmt: skip
+    def test_a_value_posture_cannot_read_is_none(self, blob):
+        assert cache.actions(base64.b64encode(blob).decode()) is None
+        assert cache.actions("not base64!") is None
+
+
+class TestJudge:
+    def test_a_clean_system_service_gives_nothing(self):
+        entry = {"m": "service", "k": "HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\Spooler",
+                 "n": "Spooler", "c": "%SystemRoot%\\System32\\spoolsv.exe", "t": 16, "s": 2, "u": "LocalSystem",
+                 "kd": SERVICE_KEY, "sd": SERVICE_SD}  # fmt: skip
+        found, gaps, _ = _judged([entry], {"C:\\Windows\\System32\\spoolsv.exe": _signed()})
+        assert found == [] and gaps == []
+
+    def test_an_unquoted_path_through_folders_only_administrators_change_gives_nothing(self):
+        entry = {"m": "service", "k": "K", "n": "App", "c": "C:\\Program Files\\My App\\svc.exe", "t": 16, "s": 2}
+        found, _, asked = _judged([entry], {"C:\\Program Files\\My App": {"e": "d", "sd": SYS_DIR},
+                                            "C:\\Program Files\\My App\\svc.exe": _signed()})  # fmt: skip
+        assert "C:\\Program.exe" in asked and found == []
+
+    def test_an_unquoted_path_another_account_may_get_ahead_of_is_hijackable(self):
+        entry = {"m": "service", "k": "K", "n": "App", "c": "C:\\Apps\\My App\\svc.exe -k", "t": 16, "s": 2}
+        found, _, _ = _judged([entry], {"C:\\Apps": {"e": "d", "sd": USERS_MODIFY},
+                                        "C:\\Apps\\My App": {"e": "d", "sd": SYS_DIR},
+                                        "C:\\Apps\\My App\\svc.exe": _signed()})  # fmt: skip
+        (finding,) = found
+        assert (
+            finding["rule"]["id"] == "persistence.hijackable_autorun"
+            and finding["package"]["path"] == "C:\\Apps\\My.exe"
+        )
+        assert "Windows looks for C:\\Apps\\My.exe first" in finding["title"]
+
+    def test_a_run_key_program_without_a_signature_is_found(self):
+        entry = {"m": "run", "k": "HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run", "n": "upd",
+                 "c": "C:\\Users\\Public\\upd.exe /q"}  # fmt: skip
+        found, _, _ = _judged([entry], {"C:\\Users\\Public": {"e": "d", "sd": SYS_DIR},
+                                        "C:\\Users\\Public\\upd.exe": {"e": "f", "sd": SYS_FILE, "s": "NotSigned"}})  # fmt: skip
+        assert _rules(found) == {("persistence.unsigned_autorun", "high")}
+
+    def test_a_program_another_account_may_change_or_whose_folder_it_may_add_to_is_hijackable(self):
+        entry = {"m": "service", "k": "K", "n": "Svc", "c": '"C:\\Tools\\svc.exe"', "t": 16, "s": 3}
+        found, _, _ = _judged([entry], {"C:\\Tools": {"e": "d", "sd": USERS_MODIFY},
+                                        "C:\\Tools\\svc.exe": _signed(USERS_MODIFY)})  # fmt: skip
+        assert {f["title"].split("; ")[-1][:40] for f in found} and _rules(found) == {
+            ("persistence.hijackable_autorun", "high")
+        }
+        assert len(found) == 1, "one finding per path: the file and its folder are the same place"
+
+    def test_a_logon_screen_program_replaced_by_a_shell_and_a_debugger_redirect(self):
+        sethc = "C:\\Windows\\System32\\sethc.exe"
+        entries = [{"m": "logon_screen", "k": "winlogon", "n": "%SystemRoot%\\System32\\sethc.exe",
+                    "c": "%SystemRoot%\\System32\\sethc.exe"},
+                   {"m": "ifeo", "k": "HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Image "
+                    "File Execution Options\\utilman.exe", "n": "Debugger", "c": "C:\\Windows\\System32\\cmd.exe"},
+                   {"m": "logon_screen", "k": "winlogon", "n": "utilman", "c": "%SystemRoot%\\System32\\utilman.exe"}]  # fmt: skip
+        found, _, _ = _judged(entries, {sethc: _signed(o="Cmd.Exe.MUI", tw=True),
+                                        "C:\\Windows\\System32\\utilman.exe": _signed(o="utilman.exe.mui"),
+                                        "C:\\Windows\\System32\\cmd.exe": _signed(o="Cmd.Exe.MUI")})  # fmt: skip
+        assert _rules(found) == {("persistence.replaced_program", "high"), ("persistence.redirected_program", "high")}
+
+    def test_a_service_key_or_descriptor_another_account_may_change(self):
+        weak_key = SERVICE_KEY + "(A;;KA;;;BU)"
+        weak_sd = "D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWLOCRRCDCRP;;;AU)"
+        for kd, sd in ((weak_key, SERVICE_SD), (SERVICE_KEY, weak_sd)):
+            entry = {"m": "service", "k": "K", "n": "Svc", "c": "C:\\Windows\\System32\\svc.exe", "t": 16, "s": 4,
+                     "kd": kd, "sd": sd}  # fmt: skip
+            found, _, _ = _judged([entry], {})
+            assert _rules(found) == {("persistence.hijackable_autorun", "high")}, (kd, sd)
+
+    def test_a_path_folder_another_account_may_create_or_add_to(self):
+        entries = [{"m": "path", "k": "environment", "n": "Path", "d": "C:\\Python27"},
+                   {"m": "path", "k": "environment", "n": "Path", "d": "%SystemRoot%\\system32"}]  # fmt: skip
+        found, _, _ = _judged(entries, {"C:\\Python27": {"e": "n", "up": "C:\\", "sd": ROOT}})
+        assert [f["package"]["path"] for f in found] == ["C:\\Python27"], "users may make folders on the drive root"
+
+    def test_an_accounts_own_startup_folder_is_its_own(self):
+        own = "O:S-1-5-21-1-2-3-1005D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;S-1-5-21-1-2-3-1005)"
+        folder = "C:\\Users\\u\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup"
+        entry = {"m": "startup_folder", "k": folder, "n": "", "d": folder, "o": "S-1-5-21-1-2-3-1005"}
+        assert _judged([entry], {folder: {"e": "d", "sd": own}})[0] == []
+        assert len(_judged([{**entry, "o": None}], {folder: {"e": "d", "sd": own}})[0]) == 1
+
+    def test_a_shortcut_is_judged_with_what_it_starts(self):
+        folder = "C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\StartUp"
+        entry = {"m": "startup", "k": folder, "n": "a.lnk", "x": f"{folder}\\a.lnk", "tg": "C:\\x\\a.exe", "a": "-q"}
+        found, _, _ = _judged([entry], {f"{folder}\\a.lnk": _signed(), "C:\\x\\a.exe": {"e": "f", "sd": SYS_FILE,
+                                                                                       "s": "HashMismatch"}})  # fmt: skip
+        assert [f["package"]["path"] for f in found] == ["C:\\x\\a.exe"] and "HashMismatch" in found[0]["title"]
+
+    def test_code_posture_cannot_read_is_an_info_note(self):
+        entry = {"m": "task", "k": "\\Updater", "n": "Updater", "c": '"powershell.exe" -enc SQBFAFgA'}
+        found, _, _ = _judged([entry], {"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe": _signed()})
+        assert _rules(found) == {("persistence.untraced_autorun", "info")}
+
+    def test_tasks_the_identity_may_not_open_are_read_from_the_cache_or_said(self):
+        blob = (struct.pack("<H", 3) + _text("Author") + struct.pack("<H", 0x6666) + _text("")
+                + _text("C:\\Users\\Public\\t.exe") + _text("") + _text("") + b"\0\0")  # fmt: skip
+        unread = [{"p": "\\Hidden", "a": base64.b64encode(blob).decode()}, {"p": "\\Locked", "a": None}]
+        found, gaps, _ = _judged([], {"C:\\Users\\Public\\t.exe": {"e": "f", "sd": SYS_FILE, "s": "NotSigned"}},
+                                 unread=unread)  # fmt: skip
+        assert _rules(found) == {("persistence.unsigned_autorun", "high")}
+        assert gaps == ["1 scheduled tasks the scan identity may not read"]
+
+    def test_unsigned_system_files_and_what_keeps_a_host_partial(self):
+        found, gaps, _ = _judged(
+            [{"m": "run", "k": "K", "n": "x", "c": "C:\\Locked\\x.exe"}],
+            {"C:\\Locked\\x.exe": {"e": "x"}},
+            unsigned=[{"p": "C:\\Windows\\System32\\nc.exe", "s": "NotSigned"}],
+            admins=None,
+            gaps=["services: x"],
+        )
+        assert _rules(found) == {("integrity.unsigned_system_file", "high")}
+        assert gaps == ["services: x", "the host's Administrators group was not read: only broad groups' rights are "
+                        "judged", "1 files or folders the scan identity may not read"]  # fmt: skip
+
+    def test_a_file_the_identity_may_not_read_is_not_taken_as_unsigned(self):
+        entry = {"m": "run", "k": "K", "n": "x", "c": "C:\\Tools\\x.exe"}
+        for status in ("unreadable", "error", None):
+            found, gaps, _ = _judged([entry], {"C:\\Tools\\x.exe": {"e": "f", "sd": SYS_FILE, "s": status}})
+            assert found == [] and gaps == ["1 files or folders the scan identity may not read"], status
+
+    def test_switched_off_libraries_are_not_loaded(self):
+        entry = {"m": "appinit", "k": "K", "n": "AppInit_DLLs", "l": "C:\\x\\hook.dll", "s": 0}
+        assert _judged([entry], {"C:\\x\\hook.dll": {"e": "f", "sd": SYS_FILE, "s": "NotSigned"}})[0] == []
+        assert len(_judged([{**entry, "s": 1}], {"C:\\x\\hook.dll": {"e": "f", "sd": SYS_FILE, "s": "NotSigned"}})[0])
+
+    @pytest.mark.parametrize("stdout", ["", "[]", '{"v": 2}', "{" * 100000, '{"v": 1, "entries": 5}'])
+    def test_a_collection_posture_cannot_read_is_an_error_never_an_exception(self, stdout):
+        with pytest.raises(we.EntriesError):
+            we.parse(stdout)
+
+    def test_hostile_entries_are_bounded(self):
+        entries = [{"m": "run", "k": "K", "n": str(i), "c": "C:\\a b " * 600} for i in range(300)]
+        collected = we.parse(_collection(entries))
+        paths, _ = judge.plan(collected)
+        assert len(paths) <= judge.MAX_PATHS
+
+
+class TestPlaybooks:
+    @pytest.mark.parametrize("name", ["collect_windows_autostart.yml", "collect_windows_files.yml"])
+    def test_the_collectors_only_read(self, name):
+        (play,) = yaml.safe_load((PLAYBOOKS / name).read_text())
+        assert play["pre_tasks"][0]["ansible.builtin.import_tasks"] == "scope_pin.yml"
+        (task,) = play["tasks"]
+        script = task["ansible.windows.win_powershell"]["script"]
+        assert "{{" not in script, "nothing is templated into the script itself"
+        for forbidden in ("Set-", "New-Item", "Remove-", "Start-Process", "CreateSubKey", "SetValue", "DeleteValue",
+                          "Import-Module", ".Save(", "Register-", "Out-File", "Add-Type", "Invoke-Expression"):  # fmt: skip
+            assert forbidden not in script, forbidden
+        assert "become" not in str(play)
+
+    def test_the_file_lookup_reads_local_drive_paths_only(self):
+        script = yaml.safe_load((PLAYBOOKS / "collect_windows_files.yml").read_text())[0]["tasks"][0][
+            "ansible.windows.win_powershell"]["script"]  # fmt: skip
+        pattern = re.search(r"\$local = '([^']+)'", script)[1]
+        local = re.compile(pattern)
+        assert local.match("C:\\Windows\\System32\\x.exe") and local.match("C:\\")
+        for remote in ("\\\\server\\share\\x.exe", "\\\\?\\C:\\x", "C:\\x:stream", "C:x", "C:/x", "\\x"):
+            assert not local.match(remote), remote
+        assert all(not p.startswith("\\\\") for p in judge.plan(we.parse(_collection(
+            [{"m": "run", "k": "K", "n": "x", "c": "\\\\evil\\share\\x.exe"}])))[0])  # fmt: skip
+
+
+class TestRuns:
+    def test_two_runs_each_host_its_own_paths_one_ingest(self, monkeypatch):
+        from datetime import UTC, datetime
+
+        from src.posture import windows_autostart as layer
+        from src.posture.executors.runner import HostResult, RunOutcome
+        from src.posture.inventory.models import Host
+
+        hosts = tuple(Host(n, f"id-{n}", None, (), (), "server", "psrp") for n in ("w1", "w2", "w3"))
+        upd = {"m": "run", "k": "K", "n": "upd", "c": "C:\\Users\\Public\\upd.exe"}
+        calls = []
+
+        def run(ctx, selection, playbook, chosen, actor, extravars=None, identity="scan", inputs=None, timeouts=None):
+            calls.append((playbook, tuple(h.name for h in chosen), extravars, inputs))
+            results = tuple(HostResult(h.name, "ok") for h in chosen)
+            if playbook == layer.PLAYBOOK:
+                outputs = {"w1": {"autostart": {"stdout": _collection([upd])}},
+                           "w2": {"autostart": {"stdout": _collection([])}},
+                           "w3": {"autostart": {"stdout": "garbage"}}}  # fmt: skip
+                return RunOutcome("r1", playbook, "successful", 0, results, (), outputs), None
+            (name,) = extravars["posture_collect_paths"]
+            asked = json.loads(base64.b64decode(inputs[extravars["posture_collect_paths"][name]]))["p"]
+            files = [{"p": p, "e": "f", "sd": SYS_FILE, "s": "NotSigned"} if p.endswith("upd.exe") else
+                     {"p": p, "e": "d", "sd": SYS_DIR} for p in asked]  # fmt: skip
+            outputs = {name: {"files": {"stdout": json.dumps({"v": 1, "files": files})}}}
+            return RunOutcome("r2", playbook, "successful", 0, results, (), outputs), None
+
+        batches = []
+        monkeypatch.setattr(layer, "_recorded_run", run)
+        monkeypatch.setattr(layer, "ingest_batch", lambda ctx, content, *a, **k: batches.append(json.loads(content))
+                            or {"status": "ingested", "counts": {}, "warning": None})  # fmt: skip
+        ctx = type("Ctx", (), {"now": staticmethod(lambda: datetime(2026, 11, 22, tzinfo=UTC))})()
+        _summary, warning, rows, ingested = layer.scan_windows_autostart(ctx, None, hosts, "tester")
+        assert warning is None and [c[:2] for c in calls] == [(layer.PLAYBOOK, ("w1", "w2", "w3")),
+                                                               (layer.FILES_PLAYBOOK, ("w1",))]  # fmt: skip
+        by_host = {r["host"]: r for r in rows}
+        assert by_host["w1"]["status"] == "scanned" and by_host["w1"]["findings"] == {"integrity": 1}
+        assert by_host["w2"]["status"] == "scanned" and by_host["w3"]["status"] == "failed"
+        (batch,) = batches
+        assert batch["scanner"]["name"] == "windows-autostart" and len(batch["findings"]) == 1
+        assert {c["host_id"] for c in batch["coverage"]} == {"id-w1", "id-w2"}
+        assert ingested["windows-autostart"]["status"] == "ingested"

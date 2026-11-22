@@ -1,0 +1,382 @@
+---
+# Windows autostart entries: read-only, as the scan identity (src/posture/windows_autostart.py,
+# src/posture/scanners/windows_autostart.py). Everything Windows starts by itself, as registered:
+# services and drivers (with each service key's and each service's security descriptor), Run and
+# RunOnce keys (the machine's, and the loaded hives the identity may read), Winlogon, the
+# logon-screen programs, Image File Execution Options, AppInit and AppCert DLLs, LSA packages, print
+# monitors, Session Manager programs, netsh helpers, time providers, Active Setup, the command
+# processor's AutoRun, startup scripts, the startup folders (shortcuts read with WScript.Shell),
+# scheduled tasks (Schedule.Service, as the identity may read them; the task cache for those it may
+# not), WMI event subscriptions, .NET profilers and the machine PATH. Values are sent as stored
+# (environment names unexpanded): the controller reads them with Windows' own rules. Plus the
+# executables in the system folders that carry no valid signature. Whatever the identity may not
+# read is named in `gaps`. Nothing is written on the host and nothing third-party runs.
+- name: Posture Windows autostart entries (read-only)
+  hosts: all
+  gather_facts: false
+  pre_tasks:
+    - name: Posture scope pin
+      ansible.builtin.import_tasks: scope_pin.yml
+  tasks:
+    - name: "collect: autostart"
+      ansible.windows.win_powershell:
+        parameters:
+          MaxEntries: "{{ posture_collect_max_entries }}"
+        script: |
+          param([Parameter(Mandatory = $true)][int]$MaxEntries)
+          $ErrorActionPreference = 'Stop'
+          $limit = 4096
+          $most = $MaxEntries
+          $entries = New-Object System.Collections.Generic.List[object]
+          $gaps = New-Object System.Collections.Generic.List[string]
+          $userGaps = New-Object System.Collections.Generic.List[string]  # one account's own autostarts
+          $state = @{ cut = $false; user = $false }
+          function Get-Cut([object]$Value) {
+              if ($null -eq $Value) { return $null }
+              $text = [string]$Value
+              if ($text.Length -gt $limit) { return $text.Substring(0, $limit) }
+              return $text
+          }
+          function Add-Entry([string]$M, [string]$K, [string]$N, [object]$C, [object]$L, [object]$D, [hashtable]$More) {
+              if ($entries.Count -ge $most) { $state.cut = $true; return }
+              $entry = [ordered]@{ m = $M; k = $K; n = $N; c = (Get-Cut $C); l = (Get-Cut $L); d = (Get-Cut $D) }
+              if ($More) { foreach ($name in $More.Keys) { $entry[$name] = $More[$name] } }
+              $entries.Add($entry)
+          }
+          $raw = [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames
+          $sections = [System.Security.AccessControl.AccessControlSections]'Owner, Access'
+          $hklm = [Microsoft.Win32.Registry]::LocalMachine
+          function Open-Key([Microsoft.Win32.RegistryKey]$Root, [string]$Path) {
+              try { return $Root.OpenSubKey($Path, $false) }
+              catch {
+                  $gap = "$($Root.Name)\$($Path): $($_.Exception.GetType().Name)"
+                  if ($state.user) { $userGaps.Add($gap) } else { $gaps.Add($gap) }
+                  return $null
+              }
+          }
+          function Get-Value([Microsoft.Win32.RegistryKey]$Key, [string]$Name) {
+              try { return $Key.GetValue($Name, $null, $raw) } catch { return $null }
+          }
+          function Get-KeySddl([Microsoft.Win32.RegistryKey]$Key) {
+              try { return $Key.GetAccessControl($sections).GetSecurityDescriptorSddlForm($sections) } catch { return $null }
+          }
+          function Add-From([Microsoft.Win32.RegistryKey]$Key, [string[]]$Names, [string]$M, [string]$As, [hashtable]$More) {
+              foreach ($name in $Names) {
+                  $value = Get-Value $Key $name
+                  if ($null -eq $value) { continue }
+                  foreach ($one in @($value)) {
+                      if ($As -eq 'l') { Add-Entry $M "$($Key.Name)" $name $null $one $null $More }
+                      else { Add-Entry $M "$($Key.Name)" $name $one $null $null $More }
+                  }
+              }
+          }
+          function Add-EveryValue([Microsoft.Win32.RegistryKey]$Root, [string]$Path, [string]$M, [string]$As, [hashtable]$More) {
+              $key = Open-Key $Root $Path
+              if ($null -eq $key) { return }
+              try { Add-From $key $key.GetValueNames() $M $As $More } finally { $key.Close() }
+          }
+          function Add-Named([Microsoft.Win32.RegistryKey]$Root, [string]$Path, [string[]]$Names, [string]$M, [string]$As, [hashtable]$More) {
+              $key = Open-Key $Root $Path
+              if ($null -eq $key) { return }
+              try { Add-From $key $Names $M $As $More } finally { $key.Close() }
+          }
+          function Add-SubkeyValue([Microsoft.Win32.RegistryKey]$Root, [string]$Path, [string]$Value, [string]$M, [string]$As) {
+              $key = Open-Key $Root $Path
+              if ($null -eq $key) { return }
+              try {
+                  foreach ($sub in $key.GetSubKeyNames()) { Add-Named $key $sub @($Value) $M $As }
+              } finally { $key.Close() }
+          }
+
+          # who ran, and who the host's Administrators are (the controller never guesses another account's rights)
+          $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+          $elevated = ([Security.Principal.WindowsPrincipal]$identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+          $admins = $null
+          try {
+              $group = [ADSI]'WinNT://./Administrators,group'
+              $admins = @($group.Invoke('Members') | ForEach-Object {
+                  $bytes = $_.GetType().InvokeMember('objectSid', 'GetProperty', $null, $_, $null)
+                  (New-Object Security.Principal.SecurityIdentifier($bytes, 0)).Value
+              })
+          } catch { $gaps.Add("the Administrators group's members: $($_.Exception.GetType().Name)") }
+          $environment = [ordered]@{}
+          foreach ($pair in [Environment]::GetEnvironmentVariables('Machine').GetEnumerator()) { $environment[[string]$pair.Key] = [string]$pair.Value }
+          foreach ($name in 'SystemRoot', 'windir', 'SystemDrive', 'ProgramFiles', 'ProgramFiles(x86)', 'ProgramW6432',
+                            'CommonProgramFiles', 'CommonProgramFiles(x86)', 'CommonProgramW6432', 'ProgramData', 'ALLUSERSPROFILE', 'PUBLIC') {
+              $value = [Environment]::GetEnvironmentVariable($name)
+              if ($value) { $environment[$name] = $value }
+          }
+          $machinePath = Get-Value (Open-Key $hklm 'SYSTEM\CurrentControlSet\Control\Session Manager\Environment') 'Path'
+
+          # services and drivers
+          $services = Open-Key $hklm 'SYSTEM\CurrentControlSet\Services'
+          if ($null -ne $services) {
+              try {
+                  foreach ($name in $services.GetSubKeyNames()) {
+                      $key = Open-Key $services $name
+                      if ($null -eq $key) { continue }
+                      try {
+                          $type = Get-Value $key 'Type'
+                          if ($null -eq $type) { continue }
+                          $sd = $null
+                          if (([int]$type -band 0x30) -ne 0) {
+                              try {  # sc.exe writes errors to its output; Windows PowerShell turns redirected stderr into errors
+                                  $shown = (@(& sc.exe sdshow $name) -join '').Trim()
+                                  if ($LASTEXITCODE -eq 0 -and $shown.StartsWith('D:')) { $sd = $shown }
+                              } catch { $sd = $null }
+                          }
+                          $dll = Get-Value $key 'ServiceDll'
+                          $parameters = Open-Key $key 'Parameters'
+                          if ($null -ne $parameters) { try { $dll = (Get-Value $parameters 'ServiceDll'), $dll | Where-Object { $_ } | Select-Object -First 1 } finally { $parameters.Close() } }
+                          $more = @{ t = [int]$type; s = (Get-Value $key 'Start'); u = (Get-Value $key 'ObjectName'); kd = (Get-KeySddl $key); sd = $sd }
+                          Add-Entry 'service' "$($key.Name)" $name (Get-Value $key 'ImagePath') $dll $null $more
+                          $failure = Get-Value $key 'FailureCommand'
+                          if ($failure) { Add-Entry 'service_failure' "$($key.Name)" $name $failure $null $null @{ u = $more.u; s = $more.s } }
+                      } finally { $key.Close() }
+                  }
+              } finally { $services.Close() }
+          }
+
+          # registry autostarts (each value: a command `c` or a library `l`)
+          $runs = 'Run', 'RunOnce', 'RunServices', 'RunServicesOnce', 'Policies\Explorer\Run'
+          foreach ($root in 'SOFTWARE\Microsoft\Windows\CurrentVersion', 'SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion') {
+              foreach ($run in $runs) { Add-EveryValue $hklm "$root\$run" 'run' 'c' }
+          }
+          $nt = 'SOFTWARE\Microsoft\Windows NT\CurrentVersion'
+          Add-Named $hklm "$nt\Winlogon" @('Userinit', 'Shell', 'Taskman', 'AppSetup', 'VMApplet') 'winlogon' 'c'
+          Add-Named $hklm "$nt\Winlogon" @('GinaDLL') 'winlogon' 'l'
+          Add-SubkeyValue $hklm "$nt\Winlogon\Notify" 'DllName' 'winlogon' 'l'
+          Add-SubkeyValue $hklm "$nt\Winlogon\GPExtensions" 'DllName' 'winlogon' 'l'
+          Add-Named $hklm 'SYSTEM\CurrentControlSet\Control\SafeBoot' @('AlternateShell') 'winlogon' 'c'
+          foreach ($root in $nt, 'SOFTWARE\WOW6432Node\Microsoft\Windows NT\CurrentVersion') {
+              $ifeo = Open-Key $hklm "$root\Image File Execution Options"
+              if ($null -ne $ifeo) {
+                  try {
+                      foreach ($image in $ifeo.GetSubKeyNames()) {
+                          Add-Named $ifeo $image @('Debugger') 'ifeo' 'c'
+                          Add-Named $ifeo $image @('VerifierDlls') 'ifeo' 'l'
+                      }
+                  } finally { $ifeo.Close() }
+              }
+              Add-SubkeyValue $hklm "$root\SilentProcessExit" 'MonitorProcess' 'silent_exit' 'c'
+              $windows = Open-Key $hklm "$root\Windows"
+              if ($null -ne $windows) {
+                  try {
+                      $load = Get-Value $windows 'LoadAppInit_DLLs'
+                      foreach ($dll in ([string](Get-Value $windows 'AppInit_DLLs')) -split '[,\s]+' | Where-Object { $_ }) {
+                          Add-Entry 'appinit' "$($windows.Name)" 'AppInit_DLLs' $null $dll $null @{ s = $load }
+                      }
+                  } finally { $windows.Close() }
+              }
+          }
+          $logonScreen = @('%SystemRoot%\System32\sethc.exe', '%SystemRoot%\System32\utilman.exe')
+          $ats = Open-Key $hklm "$nt\Accessibility\ATs"
+          if ($null -ne $ats) {
+              try {
+                  foreach ($at in $ats.GetSubKeyNames()) {
+                      $key = Open-Key $ats $at
+                      if ($null -eq $key) { continue }
+                      try {
+                          $start = Get-Value $key 'StartExe'
+                          if (-not $start) { $exe = Get-Value $key 'ATExe'; if ($exe) { $start = "%SystemRoot%\System32\$exe" } }
+                          if ($start) { $logonScreen += [string]$start }
+                      } finally { $key.Close() }
+                  }
+              } finally { $ats.Close() }
+          }
+          foreach ($program in $logonScreen | Select-Object -Unique) { Add-Entry 'logon_screen' 'winlogon' $program $program $null $null $null }
+          Add-EveryValue $hklm 'SYSTEM\CurrentControlSet\Control\Session Manager\AppCertDlls' 'appcert' 'l'
+          Add-Named $hklm 'SYSTEM\CurrentControlSet\Control\Lsa' @('Authentication Packages', 'Notification Packages', 'Security Packages') 'lsa' 'l'
+          Add-Named $hklm 'SYSTEM\CurrentControlSet\Control\Lsa\OSConfig' @('Security Packages') 'lsa' 'l'
+          Add-SubkeyValue $hklm 'SYSTEM\CurrentControlSet\Control\Print\Monitors' 'Driver' 'print_monitor' 'l'
+          Add-Named $hklm 'SYSTEM\CurrentControlSet\Control\Session Manager' @('BootExecute', 'SetupExecute', 'Execute', 'S0InitialCommand') 'native' 'c'
+          Add-EveryValue $hklm 'SOFTWARE\Microsoft\NetSh' 'netsh' 'l'
+          Add-EveryValue $hklm 'SOFTWARE\WOW6432Node\Microsoft\NetSh' 'netsh' 'l'
+          Add-SubkeyValue $hklm 'SYSTEM\CurrentControlSet\Services\W32Time\TimeProviders' 'DllName' 'time_provider' 'l'
+          foreach ($root in 'SOFTWARE\Microsoft', 'SOFTWARE\WOW6432Node\Microsoft') {
+              Add-SubkeyValue $hklm "$root\Active Setup\Installed Components" 'StubPath' 'active_setup' 'c'
+              Add-Named $hklm "$root\Command Processor" @('AutoRun') 'cmd_autorun' 'c'
+          }
+          foreach ($kind in 'Startup', 'Shutdown') {
+              $scripts = Open-Key $hklm "SOFTWARE\Microsoft\Windows\CurrentVersion\Group Policy\Scripts\$kind"
+              if ($null -eq $scripts) { continue }
+              try {
+                  foreach ($gpo in $scripts.GetSubKeyNames()) {
+                      $policy = Open-Key $scripts $gpo
+                      if ($null -eq $policy) { continue }
+                      try {
+                          foreach ($n in $policy.GetSubKeyNames()) {
+                              $script = Open-Key $policy $n
+                              if ($null -eq $script) { continue }
+                              try {
+                                  $path = Get-Value $script 'Script'
+                                  if ($path) { Add-Entry 'gpo_script' "$($script.Name)" $kind $null $null $null @{ x = [string]$path; a = (Get-Cut (Get-Value $script 'Parameters')) } }
+                              } finally { $script.Close() }
+                          }
+                      } finally { $policy.Close() }
+                  }
+              } finally { $scripts.Close() }
+          }
+          foreach ($name in 'COR_PROFILER_PATH', 'COR_PROFILER_PATH_64', 'COR_PROFILER_PATH_32', 'CORECLR_PROFILER_PATH',
+                            'CORECLR_PROFILER_PATH_64', 'CORECLR_PROFILER_PATH_32') {
+              if ($environment.Contains($name)) { Add-Entry 'profiler' 'environment' $name $null $environment[$name] $null @{ s = $environment['COR_ENABLE_PROFILING'] } }
+          }
+          foreach ($folder in ([string]$machinePath) -split ';' | Where-Object { $_ }) { Add-Entry 'path' 'environment' 'Path' $null $null $folder $null }
+
+          # the loaded hives this identity may read (each account's own autostarts)
+          $users = [Microsoft.Win32.Registry]::Users
+          $loaded = @($users.GetSubKeyNames() | Where-Object { $_ -match '^S-1-5-21-[\d-]+$' })
+          $state.user = $true
+          foreach ($sid in $loaded) {
+              $owner = @{ o = $sid }
+              foreach ($run in 'Run', 'RunOnce', 'Policies\Explorer\Run') { Add-EveryValue $users "$sid\Software\Microsoft\Windows\CurrentVersion\$run" 'user_run' 'c' $owner }
+              Add-Named $users "$sid\Software\Microsoft\Windows NT\CurrentVersion\Winlogon" @('Shell') 'user_run' 'c' $owner
+              Add-Named $users "$sid\Software\Microsoft\Windows NT\CurrentVersion\Windows" @('Load', 'Run') 'user_run' 'c' $owner
+              Add-Named $users "$sid\Software\Microsoft\Command Processor" @('AutoRun') 'user_run' 'c' $owner
+          }
+          $state.user = $false
+
+          # startup folders (a shortcut is sent with what it starts)
+          $shell = $null
+          try { $shell = New-Object -ComObject WScript.Shell } catch { $gaps.Add("startup shortcuts: $($_.Exception.GetType().Name)") }
+          $startups = @(, @((Join-Path $environment['ProgramData'] 'Microsoft\Windows\Start Menu\Programs\StartUp'), $null))
+          try {
+              $profiles = Open-Key $hklm "$nt\ProfileList"
+              foreach ($sid in $profiles.GetSubKeyNames() | Where-Object { $_ -match '^S-1-5-21-[\d-]+$' }) {
+                  $profileKey = Open-Key $profiles $sid
+                  $profilePath = Get-Value $profileKey 'ProfileImagePath'
+                  if ($null -ne $profileKey) { $profileKey.Close() }
+                  if ($profilePath) {
+                      $folder = Join-Path ([Environment]::ExpandEnvironmentVariables($profilePath)) 'AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup'
+                      $startups += , @($folder, $sid)
+                      if ($loaded -notcontains $sid) { $userGaps.Add("the registry autostarts of $sid (not logged on: its registry is not loaded)") }
+                  }
+              }
+              $profiles.Close()
+          } catch { $gaps.Add("the profile list: $($_.Exception.GetType().Name)") }
+          foreach ($pair in $startups) {
+              $folder = $pair[0]; $owner = @{ o = $pair[1] }
+              try { $files = [IO.Directory]::GetFiles($folder) }
+              catch [System.IO.DirectoryNotFoundException] { continue }
+              catch {
+                  $gap = "the startup folder ${folder}: $($_.Exception.GetType().Name)"
+                  if ($pair[1]) { $userGaps.Add($gap) } else { $gaps.Add($gap) }
+                  continue
+              }
+              Add-Entry 'startup_folder' $folder '' $null $null $folder $owner
+              foreach ($file in $files) {
+                  $target = $null; $arguments = $null
+                  if ($file -match '\.lnk$' -and $shell) {
+                      try { $link = $shell.CreateShortcut($file); $target = $link.TargetPath; $arguments = $link.Arguments } catch { $target = $null }
+                  }
+                  Add-Entry 'startup' $folder ([IO.Path]::GetFileName($file)) $null $null $null ($owner + @{ x = $file; tg = (Get-Cut $target); a = (Get-Cut $arguments) })
+              }
+          }
+
+          # scheduled tasks: what the identity may read, and the task cache's list of every task
+          $seen = @{}
+          try {
+              $scheduler = New-Object -ComObject Schedule.Service
+              $scheduler.Connect()
+              $folders = New-Object System.Collections.Generic.Queue[object]
+              $folders.Enqueue($scheduler.GetFolder('\'))
+              while ($folders.Count -gt 0) {
+                  $folder = $folders.Dequeue()
+                  foreach ($sub in @($folder.GetFolders(0))) { $folders.Enqueue($sub) }
+                  foreach ($task in @($folder.GetTasks(1))) {
+                      $seen[[string]$task.Path] = $true
+                      try {
+                          $definition = $task.Definition
+                          $principal = $definition.Principal
+                          $user = if ($principal.UserId) { [string]$principal.UserId } else { [string]$principal.GroupId }
+                          $more = @{ u = $user; s = [bool]$task.Enabled; rl = [int]$principal.RunLevel; kd = $null }
+                          try { $more.kd = [string]$task.GetSecurityDescriptor(5) } catch { $more.kd = $null }
+                          foreach ($action in @($definition.Actions)) {
+                              if ($action.Type -eq 0) {
+                                  $command = '"' + [string]$action.Path + '" ' + [string]$action.Arguments
+                                  Add-Entry 'task' ([string]$task.Path) ([string]$task.Name) $command $null $null ($more + @{ w = [string]$action.WorkingDirectory })
+                              } elseif ($action.Type -eq 5) {
+                                  $clsid = [string]$action.ClassId
+                                  $server = $null
+                                  foreach ($classes in 'SOFTWARE\Classes\CLSID', 'SOFTWARE\WOW6432Node\Classes\CLSID') {
+                                      $server = Get-Value (Open-Key $hklm "$classes\$clsid\InprocServer32") ''
+                                      if ($server) { break }
+                                  }
+                                  Add-Entry 'task' ([string]$task.Path) ([string]$task.Name) $null $server $null ($more + @{ id = $clsid })
+                              } else {
+                                  Add-Entry 'task' ([string]$task.Path) ([string]$task.Name) $null $null $null ($more + @{ other = [int]$action.Type })
+                              }
+                          }
+                      } catch { $gaps.Add("the task $($task.Path): $($_.Exception.GetType().Name)") }
+                  }
+              }
+          } catch { $gaps.Add("scheduled tasks: $($_.Exception.GetType().Name)") }
+          $unread = New-Object System.Collections.Generic.List[object]
+          try {
+              $tree = Open-Key $hklm "$nt\Schedule\TaskCache\Tree"
+              $pending = New-Object System.Collections.Generic.Queue[string]
+              $pending.Enqueue('')
+              while ($pending.Count -gt 0 -and $unread.Count -lt 5000) {
+                  $relative = $pending.Dequeue()
+                  $key = if ($relative) { Open-Key $tree $relative } else { $tree }
+                  if ($null -eq $key) { continue }
+                  foreach ($sub in $key.GetSubKeyNames()) { $pending.Enqueue($(if ($relative) { "$relative\$sub" } else { $sub })) }
+                  $id = if ($relative) { Get-Value $key 'Id' } else { $null }
+                  if ($id -and -not $seen.ContainsKey("\$relative")) {
+                      # a task the identity may not open: the actions the task cache keeps for it, if it may read them
+                      $actions = $null
+                      try {
+                          $cached = $hklm.OpenSubKey("$nt\Schedule\TaskCache\Tasks\$id", $false)
+                          if ($null -ne $cached) { try { $actions = Get-Value $cached 'Actions' } finally { $cached.Close() } }
+                      } catch { $actions = $null }  # said by the controller: a task it cannot read
+                      $blob = if ($actions -is [byte[]] -and $actions.Length -le 65536) { [Convert]::ToBase64String($actions) } else { $null }
+                      $unread.Add([ordered]@{ p = "\$relative"; a = $blob })
+                  }
+                  if ($relative) { $key.Close() }
+              }
+              $tree.Close()
+          } catch { $gaps.Add("the task cache: $($_.Exception.GetType().Name)") }
+
+          # WMI event subscriptions (a consumer runs a command or a script when its filter fires)
+          try {
+              foreach ($consumer in @(Get-CimInstance -Namespace 'root/subscription' -ClassName 'CommandLineEventConsumer')) {
+                  $command = if ($consumer.CommandLineTemplate) { [string]$consumer.CommandLineTemplate } else { '"' + [string]$consumer.ExecutablePath + '"' }
+                  Add-Entry 'wmi' 'root/subscription' ([string]$consumer.Name) $command $null $null $null
+              }
+              foreach ($consumer in @(Get-CimInstance -Namespace 'root/subscription' -ClassName 'ActiveScriptEventConsumer')) {
+                  Add-Entry 'wmi' 'root/subscription' ([string]$consumer.Name) $null $null $null @{ x = [string]$consumer.ScriptFileName; code = [bool]$consumer.ScriptText }
+              }
+          } catch { $gaps.Add("WMI event subscriptions: $($_.Exception.GetType().Name)") }
+
+          # executables in the system folders without a valid signature (Windows signs every one it ships)
+          $unsigned = New-Object System.Collections.Generic.List[object]
+          $root = $environment['SystemRoot']
+          $sweep = @(@($root, '*.exe'), @("$root\System32", '*.exe'), @("$root\SysWOW64", '*.exe'), @("$root\System32", '*.scr'),
+                     @("$root\System32", '*.com'), @("$root\System32", '*.cpl'), @("$root\System32\drivers", '*.sys'))
+          foreach ($pair in $sweep) {
+              try {
+                  if (-not [IO.Directory]::Exists($pair[0])) { continue }
+                  foreach ($file in [IO.Directory]::GetFiles($pair[0], $pair[1])) {
+                      $status = 'error'
+                      try { $status = [string](Get-AuthenticodeSignature -LiteralPath $file).Status } catch { $status = 'error' }
+                      if ($status -ne 'Valid' -and $unsigned.Count -lt 1000) { $unsigned.Add([ordered]@{ p = $file; s = $status }) }
+                  }
+              } catch { $gaps.Add("the system folder $($pair[0]): $($_.Exception.GetType().Name)") }
+          }
+
+          [ordered]@{
+              v           = 1
+              user        = [string]$identity.Name
+              user_sid    = [string]$identity.User.Value
+              domain_sid  = if ($identity.User.AccountDomainSid) { $identity.User.AccountDomainSid.Value } else { $null }
+              elevated    = $elevated
+              admins      = $admins
+              env         = $environment
+              entries     = $entries
+              cut         = $state.cut
+              unread      = @($unread)
+              unsigned    = @($unsigned)
+              gaps        = @($gaps)
+              user_gaps   = @($userGaps)
+          } | ConvertTo-Json -Compress -Depth 6
+      changed_when: false

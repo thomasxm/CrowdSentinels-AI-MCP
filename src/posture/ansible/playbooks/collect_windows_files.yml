@@ -1,0 +1,73 @@
+---
+# The second step of the Windows autostart check (src/posture/windows_autostart.py): for exactly
+# the local paths the controller read from the host's autostart entries, read-only, as the scan
+# identity: whether each is a file or a folder, its security descriptor (owner and DACL), and for
+# a file its Authenticode status (embedded or catalog signature, as Windows checks it), its signer
+# and the name it was built as (its version resource), with whether a file of that name sits in
+# the same folder; for a path that does not exist, the nearest folder that does and its
+# descriptor. Only local drive paths are read (never a network path: reading one would connect
+# to it as the scan identity). Nothing is written on the host and nothing third-party runs.
+- name: Posture Windows autostart files (read-only)
+  hosts: all
+  gather_facts: false
+  pre_tasks:
+    - name: Posture scope pin
+      ansible.builtin.import_tasks: scope_pin.yml
+  tasks:
+    - name: "collect: files"
+      ansible.windows.win_powershell:
+        parameters:  # this host's list (base64 JSON), a file in the run's inputs (posture_collect_paths: host -> file)
+          Paths: "{{ lookup('ansible.builtin.file', posture_run_dir ~ '/inputs/' ~ posture_collect_paths[inventory_hostname]) }}"
+        script: |
+          param([Parameter(Mandatory = $true)][string]$Paths)
+          $ErrorActionPreference = 'Stop'
+          $wanted = ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($Paths)) | ConvertFrom-Json).p
+          $local = '^[A-Za-z]:\\(?:[^\\/:*?"<>|]+\\)*[^\\/:*?"<>|]*$'
+          function Get-Sddl([string]$Path) {
+              try { return [string](Get-Acl -LiteralPath $Path).Sddl } catch { return $null }
+          }
+          $found = foreach ($path in @($wanted) | Select-Object -First 4000) {
+              $path = [string]$path
+              $one = [ordered]@{ p = $path; e = 'x' }
+              if ($path.Length -gt 1024 -or $path -notmatch $local) { $one; continue }
+              $kind = 'x'
+              try { $kind = if (([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::Directory) -ne 0) { 'd' } else { 'f' } }
+              catch [System.IO.FileNotFoundException], [System.IO.DirectoryNotFoundException] { $kind = 'n' }
+              catch { $kind = 'x' }  # there, but the identity may not read it (said, never taken as missing)
+              try {
+                  if ($kind -eq 'f') {
+                      $one.e = 'f'
+                      $one.sd = Get-Sddl $path
+                      $readable = $true
+                      try { [IO.File]::OpenRead($path).Dispose() } catch { $readable = $false }
+                      if (-not $readable) { $one.s = 'unreadable' } else { try {
+                          $signature = Get-AuthenticodeSignature -LiteralPath $path
+                          $one.s = [string]$signature.Status
+                          $one.os = [bool]$signature.IsOSBinary
+                          if ($signature.SignerCertificate) { $one.by = [string]$signature.SignerCertificate.Subject }
+                      } catch { $one.s = 'error' } }
+                      try {
+                          $built = [string][Diagnostics.FileVersionInfo]::GetVersionInfo($path).OriginalFilename
+                          if ($built) {
+                              $one.o = $built
+                              $name = $built -replace '\.mui$', ''
+                              if ($name -and $name -ne [IO.Path]::GetFileName($path) -and $name -notmatch '[\\/:*?"<>|]') {
+                                  $one.tw = [IO.File]::Exists((Join-Path ([IO.Path]::GetDirectoryName($path)) $name))
+                              }
+                          }
+                      } catch { $one.o = $null }
+                  } elseif ($kind -eq 'd') {
+                      $one.e = 'd'
+                      $one.sd = Get-Sddl $path
+                  } elseif ($kind -eq 'n') {
+                      $one.e = 'n'
+                      $up = [IO.Path]::GetDirectoryName($path)
+                      while ($up -and -not [IO.Directory]::Exists($up)) { $up = [IO.Path]::GetDirectoryName($up) }
+                      if ($up) { $one.up = $up; $one.sd = Get-Sddl $up }
+                  }
+              } catch { $one.e = 'x' }
+              $one
+          }
+          [ordered]@{ v = 1; files = @($found) } | ConvertTo-Json -Compress -Depth 4
+      changed_when: false
+      when: inventory_hostname in posture_collect_paths

@@ -421,6 +421,8 @@ class TestSecondReviewFixes:
             "collect_inventory.yml",
             "collect_windows_os.yml",
             "collect_windows_config.yml",
+            "collect_windows_autostart.yml",
+            "collect_windows_files.yml",
             "audit_windows_config.yml",
             "collect_windows_ad.yml",
             "check_access_freebsd.yml",

@@ -1,0 +1,134 @@
+"""The Windows half of `posture scan --layer integrity`: everything Windows starts by itself, and
+whether each program, library and script it starts is what it claims to be and only an
+administrator may change it (src/posture/scanners/windows_autostart.py judges; the rules are listed
+there).
+
+Two runs, as the scan identity, both read-only: collect_windows_autostart.yml sends every entry
+as registered (and the system folders' executables without a valid signature); the controller reads
+each entry with Windows' own rules into the paths it starts, and collect_windows_files.yml reads
+exactly those paths (each host its own list): signature, version resource, security descriptor.
+Findings: scanner `windows-autostart`, layer `integrity`. A host is complete when every machine-wide
+place was read; what only another account may read (its own registry, its startup folder) is said
+in the row, not counted against the host.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+from typing import Any
+
+from src.posture.inventory.models import Host
+from src.posture.scanners import windows_autostart as judge
+from src.posture.scanners import windows_entries as entries
+from src.posture.service import PostureError, ServiceContext, _recorded_run, ingest_batch
+from src.version import __version__
+
+PLAYBOOK = "collect_windows_autostart.yml"
+FILES_PLAYBOOK = "collect_windows_files.yml"
+SCANNER = "windows-autostart"
+MAX_USER_GAPS = 3  # per-account notes shown in a row
+
+
+def _row(host: Host, status: str, detail: str | None, count: int = 0) -> dict[str, Any]:
+    return {"host": host.name, "layer": "integrity", "status": status, "detail": detail,
+            "findings": {judge.LAYER: count} if count else {}}  # fmt: skip
+
+
+def _collected(host: Host, outputs: dict[str, Any]) -> entries.Collected | dict[str, Any]:
+    """The host's entries, or the row saying why there are none."""
+    answer = outputs.get("autostart") or {}
+    if answer.get("truncated"):
+        return _row(host, "failed", "the host's answer is larger than posture reads")
+    try:
+        return entries.parse(str(answer.get("stdout") or ""))
+    except entries.EntriesError as exc:
+        return _row(host, "failed", str(exc))
+    except (TypeError, KeyError, AttributeError, RecursionError) as exc:
+        return _row(host, "failed", f"the host's answer could not be read ({type(exc).__name__})")
+
+
+def _lookups(
+    ctx: ServiceContext, selection: Any, wanted: dict[str, list[str]], hosts: tuple[Host, ...], actor: str
+) -> tuple[dict[str, dict[str, Any]], str | None]:
+    """({host: its file-lookup output}, warning) for every host that names paths."""
+    wanted = {name: paths for name, paths in wanted.items() if paths}
+    if not wanted:
+        return {}, None
+    files = {name: f"paths-{n}.txt" for n, name in enumerate(sorted(wanted))}
+    inputs = {files[name]: base64.b64encode(json.dumps({"p": paths}).encode()) for name, paths in wanted.items()}
+    chosen = tuple(h for h in hosts if h.name in wanted)
+    run, warning = _recorded_run(ctx, selection, FILES_PLAYBOOK, chosen, actor, {"posture_collect_paths": files},
+                                 inputs=inputs)  # fmt: skip
+    if run.status == "scope_violation" or run.unexpected_hosts:
+        return {}, "the file lookup touched hosts outside the selection: nothing it read is used"
+    return {h.name: run.outputs.get(h.name, {}).get("files") or {} for h in chosen}, warning
+
+
+def _judged(host: Host, collected: entries.Collected, cut: bool, answer: dict[str, Any] | None) -> tuple:
+    """(row, findings, coverage) for one host (`answer`: its file lookup's output; None when it
+    named paths and the lookup did not answer)."""
+    files: dict[str, judge.File] = {}
+    missing: list[str] = []
+    try:
+        if answer is None:
+            raise entries.EntriesError("the file lookup did not answer")
+        if answer.get("truncated"):
+            raise entries.EntriesError("the file lookup's answer is larger than posture reads")
+        if answer.get("stdout") is not None:
+            files = judge.parse_files(str(answer["stdout"]), collected.domain_sid)
+    except entries.EntriesError as exc:
+        missing.append(str(exc))
+    found, gaps = judge.judge(host.host_id, collected, files, cut)
+    gaps = missing + gaps
+    shown = [*gaps, *collected.user_gaps[:MAX_USER_GAPS]]
+    shown += [f"{len(collected.user_gaps) - MAX_USER_GAPS} more"] if len(collected.user_gaps) > MAX_USER_GAPS else []
+    status = "partial" if gaps else "scanned"
+    detail = (f"{len(collected.entries)} autostart entries read as {collected.user or 'the scan identity'}; "
+              f"{len(found)} findings" + (f"; not read: {'; '.join(shown)}" if shown else ""))[:2000]  # fmt: skip
+    coverage = {"host_id": host.host_id, "host_name": host.fqdn or host.name, "layer": judge.LAYER,
+                "complete": not gaps}  # fmt: skip
+    return _row(host, status, detail, len(found)), found, coverage
+
+
+def _ingest(ctx: ServiceContext, run_id: str, actor: str, findings: list, coverage: list) -> dict[str, Any]:
+    batch = {"batch_version": 1, "run_id": f"{run_id}-{SCANNER}", "scanner": {"name": SCANNER, "version": __version__},
+             "observed_at": ctx.now().isoformat(), "coverage": coverage, "findings": findings}  # fmt: skip
+    try:
+        row = ingest_batch(ctx, json.dumps(batch, sort_keys=True).encode(), f"posture scan {run_id} ({SCANNER})",
+                           actor, sync=False)  # fmt: skip
+        return {SCANNER: {"status": row["status"], "counts": row["counts"], "warning": row["warning"]}}
+    except PostureError as exc:
+        return {SCANNER: {"status": "failed", "counts": {}, "warning": str(exc)}}
+
+
+def scan_windows_autostart(
+    ctx: ServiceContext, selection: Any, hosts: tuple[Host, ...], actor: str
+) -> tuple[dict[str, Any], str | None, list[dict[str, Any]], dict[str, Any]]:
+    """(run summary, warning, result rows, ingest summary) for the Windows hosts of `integrity`."""
+    extravars = {"posture_collect_max_entries": entries.MAX_ENTRIES}
+    outcome, warning = _recorded_run(ctx, selection, PLAYBOOK, hosts, actor, extravars)
+    rows = [{**r.to_dict(), "layer": "integrity"} for r in outcome.hosts if r.status != "ok"]
+    if outcome.status == "scope_violation" or outcome.unexpected_hosts:
+        return outcome.summary(), "the run touched hosts outside the selection: nothing it collected is used", rows, {}
+    reached = {r.host for r in outcome.hosts if r.status == "ok"}
+    read: dict[str, tuple[entries.Collected, list[str], bool]] = {}
+    for host in (h for h in hosts if h.name in reached):
+        collected = _collected(host, outcome.outputs.get(host.name, {}))
+        if isinstance(collected, dict):
+            rows.append(collected)
+            continue
+        paths, cut = judge.plan(collected)
+        read[host.name] = (collected, paths, cut)
+    answers, second = _lookups(ctx, selection, {n: r[1] for n, r in read.items()}, hosts, actor)
+    warning = "; ".join(w for w in (warning, second) if w) or None
+    findings, coverage = [], []
+    for host in (h for h in hosts if h.name in read):
+        collected, paths, cut = read[host.name]
+        answer = (answers.get(host.name) or None) if paths else {}
+        row, found, covered = _judged(host, collected, cut, answer)
+        rows.append(row)
+        findings += found
+        coverage.append(covered)
+    ingested = _ingest(ctx, outcome.run_id, actor, findings, coverage) if coverage else {}
+    return outcome.summary(), warning, rows, ingested
