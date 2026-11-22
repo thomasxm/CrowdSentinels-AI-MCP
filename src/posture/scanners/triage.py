@@ -276,21 +276,25 @@ MAX_LINE = (
 )
 
 
+_SHELL_RUNNERS = frozenset({"exec", "command", "builtin"})  # the shell's own launchers: no program of their own
+
+
 def _walk(words: list[str], keywords: bool = True) -> tuple[list[str], list[str]]:
     """The words of a command from its program on (shell keywords, variable assignments and
     launchers with their options and arguments skipped), and the command strings launchers carry
     (`env -S S`, `flock FILE -c S`). Walks by index: a million assignments cost one pass. A caller
     that has removed the shell's reserved words itself (scanners/shell_read.py) turns `keywords` off:
     then a quoted `'fi'` is a command named fi."""
-    i, n, inner = 0, len(words), list[str]()
+    i, n, inner, launched = 0, len(words), list[str](), False
     while i < n:
         word = words[i]
         name = word.rsplit("/", 1)[-1]
-        if (keywords and word in SHELL_WORDS) or re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", word):
+        if (keywords and word in SHELL_WORDS and not launched) or re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", word):
             i += 1
             continue
-        if name not in RUNNERS:
-            return words[i:], inner
+        if name not in RUNNERS or (launched and name in _SHELL_RUNNERS):
+            return words[i:], inner  # past a launcher, the shell's own words are programs it execs (`env exec`)
+        launched = launched or name not in _SHELL_RUNNERS
         i += 1
         while i < n and words[i].startswith("-"):
             option = words[i]

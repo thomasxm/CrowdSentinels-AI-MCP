@@ -689,3 +689,51 @@ class TestEleventhReview:
     def test_a_descriptor_reopened_on_a_text_no_longer_names_its_old_file(self):
         named = {c for r in refs.shell("exec 3</var/tmp/a\nexec 3<<<x\n/dev/fd/3\n", ()) for c in r.candidates}
         assert "/var/tmp/a" not in named
+
+
+class TestTwelfthReview:
+    @staticmethod
+    def _runs(mechanism: str, path: str, text: str) -> set[str]:
+        found = refs.references(mechanism, path, text, ())
+        return {c for r in found if r.how in (refs.RUN, refs.SOURCED, refs.READ) for c in r.candidates}
+
+    def test_a_commands_own_redirection_wins_over_an_older_exec(self):
+        named = {
+            c for r in refs.shell("exec 3</var/tmp/a\nsh /dev/fd/3 3<<E\n/var/tmp/m1\nE\n", ()) for c in r.candidates
+        }
+        assert "/var/tmp/m1" in named and "/var/tmp/a" not in named
+
+    def test_bash_keeps_a_trap_behind_assignments_command_and_builtin(self):
+        for text in ("X=1 trap '/var/tmp/m1' EXIT\n", "command trap '/var/tmp/m1' EXIT\n",
+                     "builtin trap '/var/tmp/m1' EXIT\n", "command -p trap '/var/tmp/m1' EXIT\n"):  # fmt: skip
+            assert "/var/tmp/m1" in self._runs("script", "/etc/init.d/x", text), text
+
+    def test_a_processs_own_root_is_understood_by_every_mechanism(self):
+        assert "/var/tmp/m1" in self._runs("script", "/etc/init.d/x", "#!/proc/self/root/var/tmp/m1\n")
+        assert "/var/tmp/m1.so" in self._runs("preload", "/etc/ld.so.preload", "/proc/self/root/var/tmp/m1.so\n")
+        assert "/var/tmp/m1.so" in self._runs(
+            "script", "/etc/init.d/x", "LD_PRELOAD=/proc/self/root/var/tmp/m1.so ls\n"
+        )
+        assert "/var/tmp/m1" in self._runs("systemd", "/etc/systemd/system/x.service",
+                                           "[Service]\nExecStart=/proc/1/root/var/tmp/m1\n")  # fmt: skip
+
+    @pytest.mark.parametrize("word", ["eval", "set", "exec", "if", "trap"])
+    def test_a_service_executing_a_command_itself_looks_its_first_word_up(self, word):
+        for mechanism, path, text in (("systemd", "/etc/systemd/system/x.service", f"[Service]\nExecStart={word} -e\n"),
+                                      ("udev", "/etc/udev/rules.d/90-x.rules", f'ACTION=="add", RUN+="{word}"\n'),
+                                      ("config", "/etc/xdg/autostart/x.desktop", f"[Desktop Entry]\nExec={word}\n")):  # fmt: skip
+            assert any(c.endswith(f"/{word}") for c in self._runs(mechanism, path, text)), (mechanism, word)
+
+    def test_acpid_actions_stay_shell_commands(self):
+        assert not any(c.endswith("/eval") for c in self._runs("config", "/etc/acpi/events/x", "action=eval :\n"))
+
+    def test_past_a_launcher_the_shells_own_words_are_programs(self):
+        from src.posture.scanners.triage import _program
+
+        assert _program(["env", "exec", "foo"]) == ["exec", "foo"]
+        assert _program(["sudo", "-n", "command", "x"]) == ["command", "x"]
+        assert _program(["exec", "nice", "foo"]) == ["foo"], "the shell's own exec still launches"
+        assert _program(["command", "exec", "foo"]) == ["foo"]
+        assert any(
+            c.endswith("/exec") for c in {c for r in refs.shell("env exec foo\n", ("/usr/bin",)) for c in r.candidates}
+        )

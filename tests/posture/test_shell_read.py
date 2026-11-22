@@ -322,6 +322,12 @@ REVIEW_CASES = [
     "/bin/sh /dev/stdin 0<&3 3<<E\nm1\nE\n",
     "exec 3<<E\nm1\nE\nexec 0<&3\n/bin/sh\n",
     "exec <<E\nm1\nE\n/bin/sh\n",
+    # the twelfth review's: a command's own redirection, a trap behind words, a process's own root
+    "exec 3</etc/hostname\nsh /dev/fd/3 3<<E\nm1\nE\n",
+    "X=1 trap 'm1' EXIT\n",
+    "command trap 'm1' EXIT\n",
+    ". /proc/self/root/dev/stdin <<E\nm1\nE\n",
+    "exec 3<<E\nm1\nE\nsh /proc/self/root/dev/fd/3\n",
 ]
 
 
