@@ -18,6 +18,8 @@ from src.posture.scanners import windows_taskcache
 
 MAX_ENTRIES = 20000
 MAX_TEXT = 4096
+MAX_ENV = 1024  # environment names posture keeps
+MAX_BLOB = 90000  # characters of a cached task's actions (the collector sends at most 64 KiB, base64)
 _PROGRAMS = re.compile(r"(?i)\.(?:exe|com|scr|pif)$")
 _LIBRARIES = re.compile(r"(?i)\.(?:dll|ocx|cpl|sys|drv|ax|acm|tlb)$")
 _DRIVER_TYPES = 0x0F  # kernel, file system, adapter and recognizer drivers
@@ -76,6 +78,7 @@ class Collected:
     entries: tuple[Entry, ...]
     cut: bool
     unread: tuple[tuple[str, str | None], ...]  # tasks the identity may not open: (path, cached actions)
+    unread_cut: bool  # more such tasks than the collector reads
     unsigned: tuple[tuple[str, str], ...]  # system-folder executables without a valid signature
     gaps: tuple[str, ...]  # places that could not be read
     user_gaps: tuple[str, ...]
@@ -121,12 +124,15 @@ def parse(stdout: str) -> Collected:
         user_sid=_text(doc.get("user_sid")),
         domain_sid=_text(doc.get("domain_sid")),
         admins=frozenset(str(a) for a in admins) if isinstance(admins, list) else None,
-        env={str(k): str(v)[:MAX_TEXT] for k, v in env.items() if v is not None},
+        env={str(k): str(v)[:MAX_TEXT] for k, v in list(env.items())[:MAX_ENV] if v is not None},
         entries=entries,
         cut=bool(doc.get("cut")) or len(raw_entries) > MAX_ENTRIES,
         unread=tuple(
-            (str(u.get("p") or ""), _text(u.get("a"))) for u in _list(doc.get("unread")) if isinstance(u, dict)
+            (str(u.get("p") or "")[:MAX_TEXT], str(u["a"])[:MAX_BLOB] if u.get("a") else None)
+            for u in _list(doc.get("unread"))[:MAX_ENTRIES]
+            if isinstance(u, dict)
         ),
+        unread_cut=doc.get("unread_cut") is True,
         unsigned=tuple(
             (str(u.get("p") or ""), str(u.get("s") or "")) for u in _list(doc.get("unsigned")) if isinstance(u, dict)
         ),
@@ -278,13 +284,22 @@ def _native_entry(entry: Entry, found: Starts, env: dict[str, str]) -> None:
         _native(entry.c, found, env)
 
 
+def _ifeo(entry: Entry, found: Starts, env: dict[str, str]) -> None:
+    if entry.lib:  # VerifierDlls: the libraries the verifier loads into the program, separated by blanks
+        for name in entry.lib.split()[:32]:
+            _library(name, found, env)
+    else:
+        _default(entry, found, env)
+
+
 def _user_run(entry: Entry, found: Starts, env: dict[str, str]) -> None:
     (_cmd if entry.n == "AutoRun" else _default)(entry, found, env)
 
 
 _MECHANISMS = {"service": _service, "winlogon": _winlogon, "native": _native_entry, "cmd_autorun": _cmd,
                "user_run": _user_run, "startup_folder": _folder, "path": _folder, "startup": _startup,
-               "gpo_script": _script, "wmi": _wmi, "appinit": _switched, "profiler": _switched}  # fmt: skip
+               "gpo_script": _script, "wmi": _wmi, "appinit": _switched, "profiler": _switched,
+               "ifeo": _ifeo}  # fmt: skip
 
 
 def starts(entry: Entry, env: dict[str, str]) -> Starts:

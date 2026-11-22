@@ -22,6 +22,8 @@ import base64
 import json
 from typing import Any
 
+from src.posture.config.loader import load_posture_config
+from src.posture.findings.store import Filters, FindingsStore
 from src.posture.inventory.models import Host
 from src.posture.scanners import windows_autostart as judge
 from src.posture.scanners import windows_entries as entries
@@ -108,6 +110,18 @@ def _lookups(
     return {h.name: run.outputs.get(h.name, {}).get("files") or {} for h in chosen}, warning
 
 
+def _held(ctx: ServiceContext, host: Host) -> frozenset[str]:
+    """The lower-case paths of the host's active autostart findings (info notes aside): a run that
+    cannot read one of them retires nothing."""
+    store = FindingsStore(ctx.home.findings_db)
+    if not store.exists():
+        return frozenset()
+    tenant = load_posture_config(ctx.home).config.tenant
+    page = store.query(tenant, Filters(hosts=(host.host_id,), layers=(judge.LAYER,), limit=500))
+    return frozenset(str((f.get("package") or {}).get("path") or "").lower() for f in page["findings"]
+                     if (f.get("rule") or {}).get("severity") != "info") - {""}  # fmt: skip
+
+
 def _files(collected: entries.Collected, answer: dict[str, Any] | None) -> tuple[dict[str, judge.File], list[str]]:
     """(the host's file lookup, read; what failed): `answer` None when the lookup did not answer."""
     try:
@@ -121,12 +135,14 @@ def _files(collected: entries.Collected, answer: dict[str, Any] | None) -> tuple
         return {}, [str(exc)]
 
 
-def _judged(host: Host, collected: entries.Collected, cut: bool, files: tuple, admin: bool) -> tuple:
+def _judged(
+    host: Host, collected: entries.Collected, cut: bool, files: tuple, admin: bool, held: frozenset[str]
+) -> tuple:
     """(row detail, status, findings, coverage) for one host's collection. As the scan identity, the
     places only an administrator may read are said, not counted (the audit identity's run, its own
     scanner, reads them); as the audit identity, every place counts."""
     read, failed = files
-    found, gaps, denied = judge.judge(host.host_id, collected, read, cut)
+    found, gaps, denied = judge.judge(host.host_id, collected, read, cut, held)
     gaps = failed + gaps + (denied if admin else [])
     who = collected.user or ("the audit identity" if admin else "the scan identity")
     detail = f"{len(collected.entries)} autostart entries read as {who}; {len(found)} findings"
@@ -183,6 +199,7 @@ def scan_windows_autostart(
     for host in (h for h in reached if h.name in read or h.name in audited):
         own = read[host.name][0] if host.name in read else audited[host.name]
         files = _files(own, (answers.get(host.name) or None) if wanted[host.name] else {})
+        held = _held(ctx, host)
         parts, statuses, seen = [], [], set()
         for scanner, collected, cut in (
             (SCANNER, *(read[host.name][::2] if host.name in read else (None, False))),
@@ -191,7 +208,7 @@ def scan_windows_autostart(
             if collected is None:
                 continue
             admin = scanner == ADMIN_SCANNER
-            detail, status, more, covered = _judged(host, collected, cut, files, admin)
+            detail, status, more, covered = _judged(host, collected, cut, files, admin, held)
             parts.append(f"as the audit identity: {detail}" if admin else detail)
             statuses.append(status)
             found[scanner][0].extend(more)

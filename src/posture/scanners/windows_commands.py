@@ -24,6 +24,9 @@ from dataclasses import dataclass, field
 
 MAX_COMMAND = 8192  # characters of one command line posture reads
 MAX_DEPTH = 3  # commands inside commands (cmd /c "cmd /c ...")
+MAX_PIECES = 32  # blanks of an unquoted path tried (CreateProcess tries each)
+MAX_CANDIDATE = 1024  # characters of one path posture looks up
+MAX_FILES = 64  # files one command line may name (cmd /c a & b & ...)
 _ENV = re.compile(r"%([A-Za-z_][A-Za-z0-9_()]{0,63})%")
 _URL = re.compile(r"^(?:[A-Za-z][A-Za-z0-9+.-]{1,15}://|(?:javascript|vbscript|about):)", re.IGNORECASE)
 _PROGRAM_FILE = re.compile(r"(?i)\.(?:exe|com|bat|cmd|scr|pif)$")
@@ -49,6 +52,7 @@ class _Found:
     cwd: str = ""  # the folder it starts in (a task's working folder), when posture knows it
     files: list[tuple[str, ...]] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
+    _search: list[str] | None = None
 
     def runs(self) -> Runs:
         return Runs(tuple(dict.fromkeys(self.files)), tuple(dict.fromkeys(self.notes)))
@@ -57,9 +61,18 @@ class _Found:
     def root(self) -> str:
         return self.env.get("SystemRoot") or self.env.get("windir") or "C:\\Windows"
 
+    @property
+    def search(self) -> list[str]:
+        """The folders a bare program name is looked for in (worked out once per command line)."""
+        if self._search is None:
+            self._search = search_path(self.env)
+        return self._search
+
 
 def expand(text: str, env: dict[str, str]) -> str:
     """%NAME% replaced by the host's value of it (names are case-insensitive); an unknown one stays."""
+    if "%" not in text:
+        return text
     lowered = {k.lower(): v for k, v in env.items()}
     return _ENV.sub(lambda m: lowered.get(m[1].lower(), m[0]), text)
 
@@ -127,8 +140,8 @@ def split_args(text: str) -> list[str]:
     return words
 
 
-def _with_extension(path: str) -> str:
-    return path if re.search(r"\.[A-Za-z0-9]{1,4}$", path.rsplit("\\", 1)[-1]) else f"{path}.exe"
+def _with_extension(path: str, extension: str = ".exe") -> str:
+    return path if re.search(r"\.[A-Za-z0-9]{1,4}$", path.rsplit("\\", 1)[-1]) else f"{path}{extension}"
 
 
 MAX_SEARCH = 64  # folders of the machine PATH posture follows
@@ -150,10 +163,11 @@ def search_path(env: dict[str, str]) -> list[str]:
     return list(unique.values())
 
 
-def _bare(name: str, found: _Found) -> tuple[str, ...]:
-    """Where CreateProcess finds a program named without a folder: each folder it searches, in order."""
-    name = _with_extension(name)
-    return tuple(f"{folder}\\{name}" for folder in search_path(found.env))
+def _bare(name: str, found: _Found, extension: str = ".exe") -> tuple[str, ...]:
+    """Where CreateProcess (or LoadLibrary, for a library: `.dll` added) finds a file named without a
+    folder: each folder it searches, in order."""
+    name = _with_extension(name, extension)
+    return tuple(f"{folder}\\{name}" for folder in found.search)
 
 
 def program(command: str, found: _Found) -> tuple[tuple[str, ...], str]:
@@ -172,14 +186,18 @@ def program(command: str, found: _Found) -> tuple[tuple[str, ...], str]:
     if "\\" not in first and ":" not in first:  # a name without a folder: its first word
         return _bare(first, found), rest
     pieces = text.split(" ")
-    candidates, rests = [], []
-    for n in range(1, len(pieces) + 1):
-        head = " ".join(pieces[:n])
+    candidates, at = [], 0
+    for n, piece in enumerate(pieces[:MAX_PIECES], 1):
+        at += len(piece) + (n > 1)
+        head = text[:at]
+        if len(head) > MAX_CANDIDATE:
+            break
         candidates.append(_with_extension(windows_path(head, found.env)))
-        rests.append(" ".join(pieces[n:]))
         if _PROGRAM_FILE.search(head):
-            break  # a piece naming a program file: what follows is its arguments
-    return tuple(candidates), rests[-1]
+            return tuple(candidates), text[at + 1 :]  # a piece naming a program file: what follows is its arguments
+    if len(pieces) > len(candidates):
+        found.notes.append("its unquoted program path has more blanks than posture follows")
+    return tuple(candidates), text[at + 1 :]
 
 
 def _file(word: str, found: _Found) -> None:
@@ -241,7 +259,7 @@ def _rundll(args: list[str], found: _Found) -> None:
         found.notes.append("it runs code rundll32 is given on its command line, which posture does not read")
         return
     path = windows_path(target, found.env)
-    found.files.append((path,) if absolute(path) else _bare(path, found))
+    found.files.append((path,) if absolute(path) else _bare(path, found, ".dll"))
 
 
 def _regsvr(args: list[str], found: _Found) -> None:
@@ -250,7 +268,7 @@ def _regsvr(args: list[str], found: _Found) -> None:
             found.notes.append("regsvr32 runs a scriptlet from a URL, which posture does not read")
         elif arg and not arg.startswith(("/", "-")):
             path = windows_path(arg, found.env)
-            found.files.append((path,) if absolute(path) else _bare(path, found))
+            found.files.append((path,) if absolute(path) else _bare(path, found, ".dll"))
 
 
 def _cmd(rest: str, found: _Found, depth: int) -> None:
@@ -295,6 +313,9 @@ def _read(command: str, found: _Found, depth: int) -> None:
         return
     if _URL.match(text.strip('"')):
         found.notes.append(f"it opens {text[:80]!r}, which posture does not read")
+        return
+    if len(found.files) >= MAX_FILES:
+        found.notes.append("it names more programs and files than posture follows")
         return
     candidates, rest = program(text, found)
     if not candidates:

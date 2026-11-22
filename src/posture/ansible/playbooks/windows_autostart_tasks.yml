@@ -33,7 +33,7 @@
           elseif ($isDenied) { $denied.Add($What) }
           else { $gaps.Add("${What}: $why") }
       }
-      $state = @{ cut = $false; user = $false }
+      $state = @{ cut = $false; user = $false; taskcut = $false }
       function Get-Cut([object]$Value) {
           if ($null -eq $Value) { return $null }
           $text = [string]$Value
@@ -115,10 +115,10 @@
                   $key = Open-Key $services $name
                   if ($null -eq $key) { continue }
                   try {
-                      $type = Get-Value $key 'Type'
+                      $type = (Get-Value $key 'Type') -as [int]  # a value that is no number: not a service Windows starts
                       if ($null -eq $type) { continue }
                       $sd = $null
-                      if (([int]$type -band 0x30) -ne 0) {
+                      if (($type -band 0x30) -ne 0) {
                           try {  # sc.exe writes errors to its output; Windows PowerShell turns redirected stderr into errors
                               $shown = (@(& sc.exe sdshow $name) -join '').Trim()
                               if ($LASTEXITCODE -eq 0 -and $shown.StartsWith('D:')) { $sd = $shown }
@@ -127,7 +127,7 @@
                       $dll = Get-Value $key 'ServiceDll'
                       $parameters = Open-Key $key 'Parameters'
                       if ($null -ne $parameters) { try { $dll = (Get-Value $parameters 'ServiceDll'), $dll | Where-Object { $_ } | Select-Object -First 1 } finally { $parameters.Close() } }
-                      $more = @{ t = [int]$type; s = (Get-Value $key 'Start'); u = (Get-Value $key 'ObjectName'); kd = (Get-KeySddl $key); sd = $sd }
+                      $more = @{ t = $type; s = ((Get-Value $key 'Start') -as [int]); u = (Get-Value $key 'ObjectName'); kd = (Get-KeySddl $key); sd = $sd }
                       Add-Entry 'service' "$($key.Name)" $name (Get-Value $key 'ImagePath') $dll $null $more
                       # its failure command runs only when one of its failure actions is to run it (type 3)
                       $failure = Get-Value $key 'FailureCommand'
@@ -226,7 +226,8 @@
       }
       foreach ($name in 'COR_PROFILER_PATH', 'COR_PROFILER_PATH_64', 'COR_PROFILER_PATH_32', 'CORECLR_PROFILER_PATH',
                         'CORECLR_PROFILER_PATH_64', 'CORECLR_PROFILER_PATH_32') {
-          if ($environment.Contains($name)) { Add-Entry 'profiler' 'environment' $name $null $environment[$name] $null @{ s = $environment['COR_ENABLE_PROFILING'] } }
+          $switch = if ($name.StartsWith('CORECLR')) { 'CORECLR_ENABLE_PROFILING' } else { 'COR_ENABLE_PROFILING' }  # .NET Core reads its own
+          if ($environment.Contains($name)) { Add-Entry 'profiler' 'environment' $name $null $environment[$name] $null @{ s = $environment[$switch] } }
       }
       foreach ($folder in ([string]$machinePath) -split ';' | Where-Object { $_ }) { Add-Entry 'path' 'environment' 'Path' $null $null $folder $null }
 
@@ -319,7 +320,8 @@
           $tree = Open-Key $hklm "$nt\Schedule\TaskCache\Tree"
           $pending = New-Object System.Collections.Generic.Queue[string]
           if ($null -ne $tree) { $pending.Enqueue('') }  # not opened: Open-Key said why
-          while ($pending.Count -gt 0 -and $unread.Count -lt 5000) {
+          while ($pending.Count -gt 0) {
+              if ($unread.Count -ge 5000) { $state.taskcut = $true; break }  # said: more tasks than posture reads
               $relative = $pending.Dequeue()
               $key = if ($relative) { Open-Key $tree $relative } else { $tree }
               if ($null -eq $key) { continue }
@@ -343,7 +345,9 @@
       # WMI event subscriptions (a consumer runs a command or a script when its filter fires)
       try {
           foreach ($consumer in @(Get-CimInstance -Namespace 'root/subscription' -ClassName 'CommandLineEventConsumer')) {
-              $command = if ($consumer.CommandLineTemplate) { [string]$consumer.CommandLineTemplate } else { '"' + [string]$consumer.ExecutablePath + '"' }
+              # ExecutablePath, when set, is the program that runs (the template is then its command line)
+              $command = [string]$consumer.CommandLineTemplate
+              if ($consumer.ExecutablePath) { $command = '"' + [string]$consumer.ExecutablePath + '" ' + $command }
               Add-Entry 'wmi' 'root/subscription' ([string]$consumer.Name) $command $null $null $null
           }
           foreach ($consumer in @(Get-CimInstance -Namespace 'root/subscription' -ClassName 'ActiveScriptEventConsumer')) {
@@ -389,6 +393,7 @@
       $doc['entries'] = $entries.ToArray()
       $doc['cut'] = [bool]$state.cut
       $doc['unread'] = $unread.ToArray()
+      $doc['unread_cut'] = [bool]$state.taskcut
       $doc['unsigned'] = $unsigned.ToArray()
       $doc['gaps'] = $gaps.ToArray()
       $doc['user_gaps'] = $userGaps.ToArray()

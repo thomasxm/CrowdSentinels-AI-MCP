@@ -108,14 +108,15 @@ def plan(collected: we.Collected) -> tuple[list[str], bool]:
     folder each sits in."""
     wanted: dict[str, str] = {}
     entries, _unread = _all_entries(collected)
-    for entry in entries:
+    for entry in entries:  # built up to the bound, never past it: a host cannot make the plan large
         for target in we.starts(entry, collected.env).targets:
             for path in target.candidates:
                 if wc.absolute(path) and not path.startswith("\\\\"):
                     wanted.setdefault(path.lower(), path)
                     wanted.setdefault(parent(path).lower(), parent(path))
-    paths = list(wanted.values())
-    return paths[:MAX_PATHS], len(paths) > MAX_PATHS
+            if len(wanted) > MAX_PATHS:
+                return list(wanted.values())[:MAX_PATHS], True
+    return list(wanted.values()), False
 
 
 def _who(sids: list[str]) -> str:
@@ -265,10 +266,12 @@ class _Judge:
 
 
 def judge(
-    host_id: str, collected: we.Collected, files: dict[str, File], cut: bool
+    host_id: str, collected: we.Collected, files: dict[str, File], cut: bool, held: frozenset[str] = frozenset()
 ) -> tuple[list[dict], list[str], list[str]]:
     """(findings, gaps: what keeps the host's coverage partial, what only an administrator may
-    read: said, not counted against a run as the scan identity)."""
+    read: said, not counted against a run as the scan identity). `held`: the lower-case paths of
+    the host's active findings: one this run could not read keeps the host partial, so a finding is
+    never retired because its file became unreadable."""
     judging = _Judge(host_id, collected, files)
     entries, unread_tasks = _all_entries(collected)
     for entry in entries:
@@ -283,7 +286,10 @@ def judge(
         collected.admins is None
     )
     gaps += [f"{len(unread_tasks)} scheduled tasks the scan identity may not read"] if unread_tasks else []
+    gaps += ["more scheduled tasks the scan identity may not open than posture reads"] if collected.unread_cut else []
     gaps += ["more files than posture looks up"] if cut else []
+    if hidden := judging.unread & held:
+        gaps.append(f"{len(hidden)} files with findings the scan identity may no longer read")
     gaps += ["more findings than posture reports"] if len(judging.found) >= MAX_FINDINGS else []
     denied = list(collected.denied[:10])
     denied += [f"{len(judging.unread)} files or folders"] if judging.unread else []

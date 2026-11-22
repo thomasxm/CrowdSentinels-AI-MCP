@@ -353,6 +353,46 @@ class TestJudge:
         with pytest.raises(we.EntriesError):
             we.parse(stdout)
 
+    def test_long_distinct_unquoted_commands_are_planned_in_bounded_memory(self):
+        """The review's case: 400 distinct 4 KB unquoted Run values (1.6 MiB) took 2.4 GB in plan()."""
+        import resource
+        import time
+
+        entries = [{"m": "run", "k": "K", "n": str(i), "c": f"C:\\{i}" + " a" * 2000} for i in range(400)]
+        collected = we.parse(_collection(entries, env={**ENV, **{f"V{i}": "x" for i in range(5000)}}))
+        start, before = time.process_time(), resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        paths, cut = judge.plan(collected)
+        assert cut and len(paths) == judge.MAX_PATHS and len(collected.env) <= we.MAX_ENV
+        found, gaps, _ = judge.judge("h", collected, {}, cut)
+        assert time.process_time() - start < 10
+        assert resource.getrusage(resource.RUSAGE_SELF).ru_maxrss - before < 300_000, "kilobytes: under 300 MB"
+        assert "more files than posture looks up" in gaps
+        assert any("more blanks than posture follows" in f["title"] for f in found)
+
+    def test_tasks_past_the_cache_bound_and_long_cached_actions(self):
+        long_args = "x" * 30000
+        blob = (struct.pack("<H", 3) + _text("Author") + struct.pack("<H", 0x6666) + _text("")
+                + _text("C:\\Users\\Public\\t.exe") + _text(long_args) + _text("") + b"\0\0")  # fmt: skip
+        found, gaps, _ = _judged([], {"C:\\Users\\Public\\t.exe": {"e": "f", "sd": SYS_FILE, "s": "NotSigned"}},
+                                 unread=[{"p": "\\Long", "a": base64.b64encode(blob).decode()}], unread_cut=True)  # fmt: skip
+        assert _rules(found) == {("persistence.unsigned_autorun", "high")}, "actions past 4 KB are still read"
+        assert gaps == ["more scheduled tasks the scan identity may not open than posture reads"]
+
+    def test_a_file_with_findings_that_can_no_longer_be_read_retires_nothing(self):
+        entry = {"m": "run", "k": "K", "n": "x", "c": "C:\\Vendor\\svc.exe"}
+        collected = we.parse(_collection([entry]))
+        answer = judge.parse_files(json.dumps({"v": 1, "files": [{"p": "C:\\Vendor\\svc.exe", "e": "x"},
+                                                                {"p": "C:\\Vendor", "e": "d", "sd": SYS_DIR}]}), None)  # fmt: skip
+        _, gaps, _ = judge.judge("h", collected, answer, False, frozenset({"c:\\vendor\\svc.exe"}))
+        assert gaps == ["1 files with findings the scan identity may no longer read"]
+        assert judge.judge("h", collected, answer, False)[1] == [], "nothing held there: an unreadable file is a note"
+
+    def test_bare_libraries_get_dll_and_verifier_dlls_are_a_list(self):
+        assert wc.runs("rundll32.exe shell32,Control_RunDLL", ENV).files[1][0] == "C:\\Windows\\System32\\shell32.dll"
+        entry = we.Entry(m="ifeo", k="K\\app.exe", n="VerifierDlls", lib="vrfa.dll  vrfb.dll")
+        assert [t.candidates[0] for t in we.starts(entry, ENV).targets] == [
+            "C:\\Windows\\System32\\vrfa.dll", "C:\\Windows\\System32\\vrfb.dll"]  # fmt: skip
+
     def test_hostile_entries_are_bounded(self):
         entries = [{"m": "run", "k": "K", "n": str(i), "c": "C:\\a b " * 600} for i in range(300)]
         collected = we.parse(_collection(entries))
@@ -392,6 +432,14 @@ class TestPlaybooks:
             "audit_identity.yml",
         ]
         assert "windows_autostart_tasks.yml" in TASK_FILES and "windows_autostart_tasks.yml" not in BUILTIN_PLAYBOOKS
+
+    def test_the_collector_survives_odd_values_and_reads_each_profiler_switch(self):
+        script = yaml.safe_load((PLAYBOOKS / "windows_autostart_tasks.yml").read_text())[0][
+            "ansible.windows.win_powershell"]["script"]  # fmt: skip
+        assert "[int]$type" not in script and "(Get-Value $key 'Type') -as [int]" in script, "a REG_SZ Type is skipped"
+        assert "CORECLR_ENABLE_PROFILING" in script, ".NET Core's profilers have their own switch"
+        assert "if ($consumer.ExecutablePath)" in script, "a WMI consumer's ExecutablePath is what runs"
+        assert "$state.taskcut = $true" in script
 
     def test_the_file_lookup_reads_local_drive_paths_only(self):
         script = yaml.safe_load((PLAYBOOKS / "collect_windows_files.yml").read_text())[0]["tasks"][0][
@@ -434,6 +482,7 @@ class TestRuns:
 
         batches = []
         monkeypatch.setattr(layer, "_recorded_run", run)
+        monkeypatch.setattr(layer, "_held", lambda ctx, host: frozenset())
         monkeypatch.setattr(layer, "ingest_batch", lambda ctx, content, *a, **k: batches.append(json.loads(content))
                             or {"status": "ingested", "counts": {}, "warning": None})  # fmt: skip
         ctx = type("Ctx", (), {"now": staticmethod(lambda: datetime(2026, 11, 22, tzinfo=UTC))})()
@@ -480,6 +529,7 @@ class TestRuns:
 
         batches = []
         monkeypatch.setattr(layer, "_recorded_run", run)
+        monkeypatch.setattr(layer, "_held", lambda ctx, host: frozenset())
         monkeypatch.setattr(windows_audit, "_in_container", lambda ctx, selection: False)
         monkeypatch.setattr(layer, "ingest_batch", lambda ctx, content, *a, **k: batches.append(json.loads(content))
                             or {"status": "ingested", "counts": {}, "warning": None})  # fmt: skip
