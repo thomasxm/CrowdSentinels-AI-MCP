@@ -479,7 +479,7 @@ class TestEighthReview:
         crontab = "/var/spool/cron/crontabs/root"
         outputs = _outputs([("cron", crontab, f"* * * * * {command}\n")], {crontab: _file("U", 0o600, kind="-")})
         notes = [f for f in provenance.findings("h", outputs) if f["rule"]["id"].endswith("untraced_autorun")]
-        assert notes and "a program posture cannot know" in notes[0]["title"]
+        assert notes and "a program posture cannot be sure of" in notes[0]["title"]
 
     def test_the_scripts_own_path_is_where_its_bare_names_are_found(self):
         job = "#!/bin/sh\n# atrun uid=0 gid=0\nPATH=/opt/bin:/usr/bin; export PATH\nplanted\n"
@@ -532,3 +532,46 @@ class TestEighthReview:
                            {profile: _file("U", 0o644, kind="-"), bashrc: _file("U", 0o644, kind="-"),
                             "/opt/planted/run": _file("U")})  # fmt: skip
         assert _found(outputs) == {("unowned_autorun", "/opt/planted/run")}, "what .bashrc runs, not .bashrc itself"
+
+
+class TestNinthReview:
+    @staticmethod
+    def _runs(mechanism: str, path: str, text: str) -> set[str]:
+        return {
+            c
+            for r in refs.references(mechanism, path, text, ())
+            if r.how in (refs.RUN, refs.SOURCED)
+            for c in r.candidates
+        }
+
+    def test_a_config_file_a_shell_reads_in_is_shell_code_judged_by_who_installed_it(self):
+        bashrc, conf = "/root/.bashrc", "/etc/apt/apt.conf.d/99x"
+        outputs = _outputs([("script", bashrc, f". {conf}\n"), ("apt", conf, "APT::x \"y\";\n")],
+                           {bashrc: _file("U", 0o644, kind="-"), conf: _file("U", 0o644, kind="-")})  # fmt: skip
+        assert ("unowned_autorun", conf) in _found(outputs)
+
+    def test_a_program_chroot_runs_is_the_one_inside_its_folder(self):
+        assert "/var/tmp/r/bin/sh" in self._runs("script", "/etc/init.d/x", "chroot /var/tmp/r /bin/sh\n")
+        assert "/bin/sh" not in self._runs("script", "/etc/init.d/x", "chroot /var/tmp/r /bin/sh\n")
+
+    def test_what_bash_itself_runs_from_its_variables_is_read(self):
+        runs = self._runs("script", "/root/.bashrc",
+                          "PROMPT_COMMAND=/opt/a\nPS1='$(/opt/b)> '\nexport BASH_ENV=/opt/c\n")  # fmt: skip
+        assert {"/opt/a", "/opt/b", "/opt/c"} <= runs
+
+    @pytest.mark.parametrize("text", ["x=/opt/a\nread x\n$x\n", "x=/opt/a\nx=$(date)\n$x\n", "x='/opt/a b'\n$x\n",
+                                      ". /etc/default/x\n$DAEMON\n", "x=/opt/a\nx+=b\n$x\n"])  # fmt: skip
+    def test_a_variable_posture_cannot_be_sure_of_is_said(self, text):
+        found = refs.references("script", "/root/.bashrc", text, ())
+        assert any(r.how == refs.UNTRACED for r in found)
+
+    def test_a_for_variable_is_sure_inside_its_loop_after_a_sourced_file(self):
+        profile = ". /etc/bash.bashrc\nfor i in /etc/profile.d/*.sh; do\n  if [ -r $i ]; then . $i; fi\ndone\n"
+        found = refs.references("script", "/etc/profile", profile, ())
+        assert not [r for r in found if r.how == refs.UNTRACED and "profile.d" in r.note]
+
+    @pytest.mark.parametrize(("line", "said"), [("ExecReload=/bin/kill -HUP $MAINPID", False),
+                                                ("ExecStart=${PROG} --x", True), ("ExecStart=/bin/sh /opt/%i.sh", True)])  # fmt: skip
+    def test_systemd_fills_in_what_runs_said_and_a_mere_argument_not(self, line, said):
+        found = refs.references("systemd", "/etc/systemd/system/x.service", f"[Service]\n{line}\n", ())
+        assert any(r.how == refs.UNTRACED for r in found) == said

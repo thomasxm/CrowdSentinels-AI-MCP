@@ -17,23 +17,25 @@ _C_ESCAPES = {"a": "\a", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t", 
               "'": "'", "s": " "}  # fmt: skip
 _C_NUMBERS = re.compile(r"x([0-9A-Fa-f]{2})|u([0-9A-Fa-f]{4})|U([0-9A-Fa-f]{8})|([0-7]{3})")
 _TMPFILES_BLANKS = " \t\n\r"
-_TMPFILES_SPECIFIERS = frozenset("abBHlmovwWhCLStgGuUTV")  # tmpfiles.c's table: each expands to a host value
 _SPECIFIER_MAX = 4095  # PATH_MAX - 1: a longer expansion is refused (specifier_printf)
 
 
-def _specifiers(text: str) -> str | None:
-    """systemd's specifier_printf for tmpfiles.d: `%%` is `%`, a specifier of its table stays as
-    written (its value is the host's), a letter or digit not in it refuses the line (None)."""
-    out, at = [], 0
+def _specifiers(text: str) -> tuple[str, bool] | None:
+    """systemd's specifier_printf for tmpfiles.d: `%%` is `%`; a specifier (a letter or digit) is a
+    value the host fills in, which may be empty (%W and %B are on hosts whose os-release lacks
+    them): it is taken out, and the text is said to hold one (True). systemd 256 refuses one not in
+    its table, other versions know more: posture takes every one (it never misses a write)."""
+    out, at, hosted = [], 0, False
     while (percent := text.find("%", at)) >= 0 and percent + 1 < len(text):
         out.append(text[at:percent])
         nxt = text[percent + 1]
-        if nxt.isascii() and nxt.isalnum() and nxt not in _TMPFILES_SPECIFIERS:
-            return None
-        out.append("%" if nxt == "%" else "%" + nxt)
+        if nxt.isascii() and nxt.isalnum():
+            hosted = True
+        else:
+            out.append("%" if nxt == "%" else "%" + nxt)
         at = percent + 2
     found = "".join([*out, text[at:]])
-    return found if len(found) <= _SPECIFIER_MAX else None
+    return (found, hosted) if len(found) <= _SPECIFIER_MAX else None
 
 
 def _cunescape_one(text: str, at: int) -> tuple[str, int] | None:
@@ -96,7 +98,7 @@ def _tmpfiles_word(line: str, at: int, separators: bool = False) -> tuple[str | 
     return "".join(word), at
 
 
-def read(line: str) -> tuple[str, str, str] | None:
+def read(line: str) -> tuple[str, str, str, bool] | None:
     """(type, path, argument) of a tmpfiles.d line as systemd-tmpfiles reads it (tmpfiles.c,
     parse_line): six fields with quotes removed and C escapes decoded, then the rest of the line,
     which is the argument as written (quotes kept); unless the type has `~` (base64) its escapes are
@@ -114,18 +116,21 @@ def read(line: str) -> tuple[str, str, str] | None:
     if len(fields) < 2 or argument in ("", "-"):
         return None
     path = _specifiers(fields[1])
-    value: str | None = argument  # base64 (`~`): as written
+    value: tuple[str, bool] | None = (argument, False)  # base64 (`~`): as written
     if "~" not in fields[0]:
         unescaped = _cunescape(argument)
         value = _specifiers(unescaped) if unescaped is not None else None
     if path is None or value is None:
         return None
-    return fields[0], path, value
+    return fields[0], path[0], value[0], path[1] or value[1]
 
 
-def exec_commands(value: str) -> list[list[str]] | None:
-    """The commands of an Exec= value, each as its words, or None for one systemd refuses."""
+def exec_commands(value: str) -> list[tuple[list[str], bool]] | None:
+    """The commands of an Exec= value, each as its words and whether systemd fills in what it runs
+    (its program, or a path it is given: `$NAME`, `${NAME}` from the environment, `%i` and the
+    unit's other specifiers), or None for one systemd refuses. `$$` is a `$`, `%%` a `%`."""
     commands: list[list[str]] = [[]]
+    filled: list[bool] = [False]
     at = 0
     while True:
         got = _tmpfiles_word(value, at, separators=True)
@@ -136,6 +141,10 @@ def exec_commands(value: str) -> list[list[str]] | None:
             break
         if word == ";" and value[at - 2 : at - 1] != "\\":
             commands.append([])
-        else:
-            commands[-1].append(word.replace("$$", "$"))
-    return [c for c in commands if c]
+            filled.append(False)
+            continue
+        plain = word.replace("$$", "").replace("%%", "")
+        program_or_path = not commands[-1] or plain.startswith("/")  # what runs, not a mere argument ($MAINPID)
+        filled[-1] = filled[-1] or (program_or_path and bool(re.search(r"\$[{A-Za-z_]|%[A-Za-z0-9]", plain)))
+        commands[-1].append(word.replace("$$", "$").replace("%%", "%"))
+    return [(c, f) for c, f in zip(commands, filled) if c]

@@ -58,6 +58,13 @@
             done
             printf '%s\t%s' "$(stat -L -c '%a %u %g' -- "$a" 2>/dev/null || echo '- - -')" "$(printf '%s' "$a" | base64 -w0)"
           }
+          kernel() {  # whether a real path is a kernel view (proc, sysfs ...: a read there may block, or take what it gives)
+            case "$1" in /proc|/proc/*|/sys|/sys/*) return 0 ;; esac
+            case "$(stat -f -c %T -- "$1" 2>/dev/null)" in
+              proc|sysfs|tracefs|debugfs|securityfs|configfs|cgroup*|bpf_fs|pstore|efivarfs|binfmt_misc) return 0 ;;
+            esac
+            return 1
+          }
           answer() {  # <n> <path>: the lookup line awk adds the owner to (the real path last: it may hold tabs)
             p=$2
             if [ ! -e "$p" ]; then printf '=M\t%s\t%s\n' "$1" "$(nearest "$p")"; return; fi
@@ -67,21 +74,19 @@
             case "$real" in *"$nl"*) printf '=N\t%s\n' "$1"; return ;; esac  # no line carries it, no package has it
             set -- "$1" $st
             kind=-
-            case "$real" in
-              /proc|/proc/*|/sys|/sys/*) ;;  # a kernel view: never read (a read there may block, or take what it gives)
-              *)
+            if ! kernel "$real"; then  # a kernel view is never read
                 case "$6 $7" in
                   directory*) kind=d ;;
                   character*|block*|fifo*|socket*) kind=c ;;
                   regular*)
                     if [ $((0$2 & 0111)) -ne 0 ]; then kind=x
                     else
-                      case "$(head -c 4 -- "$p" 2>/dev/null | od -An -tx1 | tr -d ' \n')" in
+                      case "$(head -c 4 -- "$real" 2>/dev/null | od -An -tx1 | tr -d ' \n')" in
                         7f454c46) kind=e ;; 2321*) kind=s ;;
                       esac
                     fi ;;
-                esac ;;
-            esac
+                esac
+            fi
             printf 'C\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" "$kind" "$5" "$real"
           }
           libraries() {  # <n> <folder>: its libraries, and whether one shadows a trusted folder's
@@ -115,11 +120,11 @@
           text() {  # <n> <path>: the first 16384 bytes of a file root's shell reads in, and whether it is longer
             [ -f "$2" ] || { printf '=M\t%s\n' "$1"; return; }  # no file to read in: what is there, P says
             exact "$2" || { printf '=X\t%s\n' "$1"; return; }
-            case "$exact" in /proc|/proc/*|/sys|/sys/*) printf '=M\t%s\n' "$1"; return ;; esac  # a kernel view: never read
-            [ -r "$2" ] || { printf '=X\t%s\n' "$1"; return; }
-            size=$(head -c 16385 -- "$2" 2>/dev/null | wc -c)
+            if kernel "$exact"; then printf '=M\t%s\n' "$1"; return; fi  # a kernel view is never read
+            [ -r "$exact" ] || { printf '=X\t%s\n' "$1"; return; }
+            size=$(head -c 16385 -- "$exact" 2>/dev/null | wc -c)
             cut=0; [ "$size" -gt 16384 ] && cut=1
-            printf '=R\t%s\t%s\t%s\n' "$1" "$cut" "$(head -c 16384 -- "$2" 2>/dev/null | base64 -w0)"
+            printf '=R\t%s\t%s\t%s\n' "$1" "$cut" "$(head -c 16384 -- "$exact" 2>/dev/null | base64 -w0)"
           }
           link() {  # <n> <path>: the link itself, not what it points at (its maker: the package that lists it)
             [ -L "$2" ] || { printf '=M\t%s\n' "$1"; return; }

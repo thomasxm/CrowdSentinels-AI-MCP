@@ -1,7 +1,9 @@
 """The shell reader against the shells themselves: every script below is run by bash (and the
 POSIX ones by dash) with programs on PATH that only log their names, and every program the
-shell really ran must be one the reader says the script runs. Programs named n* sit where no
-shell runs anything (comments, quotes, data): the reader must not say they run either.
+shell really ran must be one the reader names, or the reading must say there is code it cannot
+be sure of (a note): nothing a shell runs is passed over in silence. Programs named n* sit where
+no shell runs anything (comments, quotes, data): the reader must not say they run either.
+REVIEW_CASES are the reviews' own probes (bash and dash both).
 """
 
 from __future__ import annotations
@@ -145,6 +147,128 @@ SCRIPTS = [
 ]
 
 
+REVIEW_CASES = [
+    "x=m2\nx=$(echo m1)\n$x\n",
+    "x=m2\nread x <<E\nm1\nE\n$x\n",
+    "x=a1;x=a2;x=a3;x=a4;x=a5;x=a6;x=a7;x=a8\nx=m1\n$x\n",
+    "a=n;a=o;a=m\nb=2;b=3;b=1\n$a$b\n",
+    "x=m2\nx=${x%2}1\n$x\n",
+    "x=m2\nprintf -v x m1\n$x\n",
+    "x=m2\nset -- m1\nx=$1\n$x\n",
+    "x=m2\ngetopts m1 x\n$x\n",
+    "x=m2; : ${x:=m3}\nunset x; : ${x:=m1}\n$x\n",
+    "x=m2\nx+=1\n$x\n",
+    "x=m\ny=${x}1\nunset x\n$y\n",
+    "x=m2\nf() { x=m1; }\nf\n$x\n",
+    "IFS=:\nx=m2:m1\nfor i in $x; do $i; done\n",
+    "x='m2 m1'\nfor i in $x; do $i; done\n",
+    "set -- m1\nfor i; do $i; done\n",
+    "for i in m2; do :; done; i=$(echo m1); $i\n",
+    ". <(echo m1)\n",
+    "source <(printf m1)\n",
+    "echo 1m | rev | sh\n",
+    "echo bTE= | base64 -d | sh\n",
+    "echo m2 | tr 2 1 | sh\n",
+    "echo : | cat - /dev/null | sh\n",
+    "echo m2 | sed s/2/1/ | sh\n",
+    "printf '%s\\n' m2 | sed s/2/1/ | bash\n",
+    'sh -c "$(echo m1)"\n',
+    "echo m2 | xargs -I{} sh -c m1\n",
+    "echo m1 | xargs sh -c\n",
+    "echo m1 | xargs -0 env\n",
+    "echo m1 | xargs\n",
+    "echo m1 | sh\n",
+    "echo m1 | xargs -n1 env\n",
+    "echo m1 | cat | sh\n",
+    "echo m1 > f\nsh f\n",
+    "echo 'm1' | tee /dev/null | sh\n",
+    "echo m1 | sh -s\n",
+    "echo m2 | { read x; m1; }\n",
+    "printf 'm%d\\n' 1 | sh\n",
+    "printf 'm\\061' | sh\n",
+    "echo -e 'm\\x31' | bash\n",
+    "echo 'm\\061' | sh\n",
+    "printf %s m2 m1 | sh\n",
+    "echo m2 | sh -c 'read x; m1'\n",
+    "cat <<E | sed s/2/1/ | sh\nm2\nE\n",
+    "sh <<E\n$(echo m1)\nE\n",
+    "cat >/dev/null <<EOF; a=(\nEOF\n)\nm1\nEOF\n",
+    "cat >/dev/null <<EOF; a=(x\nEOF\ny)\nm1\nEOF\n",
+    "cat >/dev/null <<EOF; [[ -n x &&\nEOF\n-n y ]]\nm1\nEOF\n",
+    "cat >/dev/null <<EOF; (( 1 +\nEOF\n1 ))\nm1\nEOF\n",
+    "cat >/dev/null <<EOF; x=$((1 +\nEOF\n1))\nm1\nEOF\n",
+    "cat >/dev/null <<EOF; echo ${x:-\nEOF\n}\nm1\nEOF\n",
+    "cat >/dev/null <<EOF; echo `\nEOF\n`\nm1\nEOF\n",
+    "cat >/dev/null <<EOF; case x in\nEOF\n) :;; esac\nm1\nEOF\n",
+    "cat >/dev/null <<EOF; for i in a\nEOF\ndo :; done\nm1\nEOF\n",
+    "x='m1 a'\n$x\n",
+    "cd /usr\npushd /tmp >/dev/null\n./m1\n",
+    "f() { m1; }\nalias g=f\n",
+    "trap -- 'm1' EXIT\n",
+    "trap 'm1' 0\n",
+    "trap m1 EXIT\n",
+    "trap 'm1' ERR\nfalse\n",
+    'trap "m1" INT TERM EXIT\n',
+    "PS4='$(m1)'; set -x; :\n",
+    "PROMPT_COMMAND=m1\n",
+    "command -p m1\n",
+    "command -- m1\n",
+    "builtin command m1\n",
+    "exec -c m1\n",
+    "exec -l m1\n",
+    "exec -cl m1\n",
+    "nohup -- m1\n",
+    "time -- m1\n",
+    "time -p -- m1\n",
+    "! m1\n",
+    "env -i m1\n",
+    "env -- m1\n",
+    "env -iu X m1\n",
+    "env -S'm1'\n",
+    "env --ignore-environment m1\n",
+    "nice -10 m1\n",
+    "nice -n10 m1\n",
+    "timeout -sKILL 5 m1\n",
+    "timeout --preserve-status 5 m1\n",
+    "timeout -v 5 m1\n",
+    "setsid -f m1\n",
+    "stdbuf -oL m1\n",
+    "flock -n /dev/null m1\n",
+    "flock /dev/null -c m1\n",
+    "xargs -a /dev/null m1\n",
+    "echo | xargs -r -- m1\n",
+    "echo | xargs --null m1\n",
+    "echo | xargs -i m1\n",
+    "echo | xargs -t m1\n",
+    "busybox sh -c m1\n",
+    "coproc m1\nwait\n",
+    "coproc { m1; }\nwait\n",
+    "coproc N m1\nwait\n",
+    ": $(( $(cat <<E) ) )\nE\n: $(: $(\nm1\nE\n))\n",
+    ": $(( $(: <<E) ) )\n: $(: $(\nm1\nE\n))\n",
+    "x=$(( $(: <<E) ) ); : $(: $(\nm1\nE\n))\nm2\n",
+    ": $(( $(: <<E) ) )\nm2\nE\n: $(: $(\nm1\nE\n))\n",
+    ": $( ( $(: <<E) ) )\nm2\nE\n: $(: $(\nm1\nE\n))\n",
+    ": $(( : $(: <<E) ) )\nE\n: $(: $(\nm1\nE\n))\n",
+    ": $(( : $(: <<E) ) )\nE\nx=$(: $(\nm1\nE\n))\n",
+    ': $(( : $(: <<E) ) )\nE\n: "$(: "$(\nm1\nE\n)")"\n',
+    ": $(: <<E)\nE\n: $(\nm1\nE\n)\n",
+    "x=$(cat <<E)\nE\ny=$(\nm1\nE\n)\n",
+    ": `: <<E`\nE\n: $(\nm1\nE\n)\n",
+    ": $(: <<E)\nE\n: $(\nm1\n)\nE\n",
+    ". /dev//stdin <<E\nm1\nE\n",
+    ". /dev/./stdin <<E\nm1\nE\n",
+    "/bin/sh /dev/fd/../fd/0 <<E\nm1\nE\n",
+    "/bin/sh /dev//fd/0 <<E\nm1\nE\n",
+    "cd /tmp\n. /proc/thread-self/fd/0 <<E\nm1\nE\n",
+    "cd /tmp\n. /proc/self/fd//0 <<E\nm1\nE\n",
+    "/bin/sh - <<E\nm1\nE\n",
+    "/bin/sh /dev/stdin 0<&3 3<<E\nm1\nE\n",
+    "exec 3<<E\nm1\nE\nexec 0<&3\n/bin/sh\n",
+    "exec <<E\nm1\nE\n/bin/sh\n",
+]
+
+
 def _stubs(root: Path) -> dict[str, str]:
     """A PATH of programs that only log their names (and the real cat), and the shells' environment."""
     stubs, tools = root / "bin", root / "tools"
@@ -154,9 +278,15 @@ def _stubs(root: Path) -> dict[str, str]:
         program = stubs / name
         program.write_text('#!/bin/sh\necho "${0##*/}" >> "$LOG"\n')
         program.chmod(0o755)
-    for tool in ("cat", "nice", "timeout", "env"):
-        (tools / tool).symlink_to(shutil.which(tool) or f"/usr/bin/{tool}")
+    for tool in TOOLS:
+        if found := shutil.which(tool):
+            (tools / tool).symlink_to(found)
     return {"PATH": f"{stubs}:{tools}", "LOG": str(root / "log"), "HOME": str(root)}
+
+
+TOOLS = ("cat", "nice", "timeout", "env", "printf", "echo", "base64", "tr", "rev", "sed", "xargs", "head", "tee",
+         "find", "awk", "stdbuf", "setsid", "nohup", "flock", "ionice", "true", "false", "sleep", "sh", "bash",
+         "dash", "busybox")  # fmt: skip
 
 
 def _ran(shell: str, script: str, root: Path) -> set[str]:
@@ -164,15 +294,20 @@ def _ran(shell: str, script: str, root: Path) -> set[str]:
     log = Path(env["LOG"])
     path = root / "script"
     path.write_text(script)
-    subprocess.run([shell, str(path)], env=env, cwd=root, capture_output=True, timeout=20, check=False)  # noqa: S603
+    try:
+        subprocess.run([shell, str(path)], env=env, cwd=root, capture_output=True, timeout=20, check=False)  # noqa: S603
+    except subprocess.TimeoutExpired:
+        pass
     return set(log.read_text().split()) if log.exists() else set()
 
 
-def _said(script: str, root: Path, bash: bool) -> set[str]:
-    """The names the reader, in one shell's dialect, says the script runs from the stub folder."""
+def _said(script: str, root: Path, bash: bool) -> tuple[set[str], bool]:
+    """The names the reader, in one shell's dialect, says the script runs from the stub folder, and
+    whether it says there is code it cannot be sure of."""
     stubs = str(root / "bin")
     found = refs.shell(script, (stubs,), dialects=(bash,))
-    return {path.rsplit("/", 1)[-1] for ref in found for path in ref.candidates if path.startswith(stubs)}
+    names = {path.rsplit("/", 1)[-1] for ref in found for path in ref.candidates if path.startswith(stubs)}
+    return names, any(ref.how == refs.UNTRACED for ref in found)
 
 
 @pytest.mark.parametrize(("script", "bash_only"), SCRIPTS, ids=[s[:40] for s, _ in SCRIPTS])
@@ -182,10 +317,21 @@ def test_every_program_the_shell_runs_is_one_the_reader_names(tmp_path, script, 
     if program is None or (bash_only and shell == "dash"):
         pytest.skip(f"{shell} is not installed" if program is None else "a bash script")
     ran = _ran(program, script, tmp_path)
-    said = _said(script, tmp_path, bash=shell == "bash")
+    said, noted = _said(script, tmp_path, bash=shell == "bash")
     assert ran, f"{shell} ran none of the programs: the case tests nothing"
-    assert ran <= said, f"{shell} ran {sorted(ran - said)}, which the reader missed"
+    assert ran <= said or noted, f"{shell} ran {sorted(ran - said)}, which the reader missed without a note"
     assert not {n for n in said if n.startswith("n")}, f"the reader says {sorted(said)}: n* never run"
+
+
+@pytest.mark.parametrize("script", REVIEW_CASES, ids=[c[:40] for c in REVIEW_CASES])
+@pytest.mark.parametrize("shell", ["bash", "dash"])
+def test_no_review_probe_runs_a_program_the_reader_passes_over(tmp_path, script, shell):
+    program = BASH if shell == "bash" else DASH
+    if program is None:
+        pytest.skip(f"{shell} is not installed")
+    ran = _ran(program, script, tmp_path)
+    said, noted = _said(script, tmp_path, bash=shell == "bash")
+    assert ran <= said or noted, f"{shell} ran {sorted(ran - said)}, which the reader missed without a note"
 
 
 @pytest.mark.parametrize("bash", [True, False])
@@ -214,6 +360,24 @@ class TestBounds:
         start = time.process_time()
         refs.shell(text, dialects=(bash,))
         assert time.process_time() - start < 3, "linear in the text"
+
+    @pytest.mark.parametrize(
+        ("mechanism", "text"),
+        [("script", "v0=x\n" + "".join(f"v{i}=$v{i - 1}$v{i - 1}\n" for i in range(1, 40)) + "$v39\n"),
+         ("script", ": " + " ".join(f"{i}<&{i + 1}" for i in range(1200)) + "\n"),
+         ("script", ": " + " ".join(f"{i}<&{i + 1} {i}<&{i + 1}" for i in range(2000)) + "\n"),
+         ("script", "exec 3<<E\n" + "m1 a b c\n" * 500 + "E\n" + "sh <&3\n" * 2000),
+         ("cron", "* * * * * root " + "sh;" * 3000 + "%" + "m1;" * 300 + "\n"),
+         ("script", "echo '" + "m1;" * 500 + "'" + " | sh" * 2000 + "\n"),
+         ("script", "$(:<<E)" * 16000 + "\n" * 16000)],
+        ids=["doubling", "chain", "fanout", "fd3", "cron", "pipe", "stale"],
+    )  # fmt: skip
+    def test_an_entry_read_again_and_again_costs_a_bound_of_its_length(self, bash, mechanism, text):
+        """The ninth review's: variables that double, descriptor chains, the same text read again
+        by every reader of it, here-documents left waiting: bounded per entry, no error."""
+        start = time.process_time()
+        found = refs.references(mechanism, "/etc/crontab" if mechanism == "cron" else "/root/.bashrc", text, ())
+        assert time.process_time() - start < 6 and isinstance(found, list)
 
     def test_unclosed_quotes_and_substitutions_end_at_the_text_end(self, bash):
         for text in ("echo 'abc", 'echo "abc', "echo $(abc", "echo `abc", "echo ${abc", "cat <<EOF\nabc", "x=$((1"):

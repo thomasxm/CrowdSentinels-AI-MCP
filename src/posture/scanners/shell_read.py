@@ -35,6 +35,7 @@ from dataclasses import dataclass, field
 
 MAX_TEXT = 1 << 20
 MAX_NESTING = 32
+MAX_PENDING = 256  # here-documents waiting for their lines at once: past it, the rest of the text is not read
 RETRIES = 4  # times its length a text's characters may be read again (an arithmetic guess that was wrong)
 
 _METACHARACTERS = frozenset(" \t\n;&|()<>")
@@ -89,6 +90,7 @@ class Command:
     redirects: tuple[Redirect, ...]
     pipeline: int  # the commands of one pipeline share it
     piped: bool  # its standard input is the output of the command before it (`a | b`)
+    loop: bool = False  # a `for` loop's own `NAME=value`: inside the loop, NAME is exactly one of its values
 
 
 @dataclass
@@ -135,6 +137,12 @@ class _Lexer:
             return False
         self.depth += 1
         return True
+
+    def _shallower(self) -> None:
+        """Back out of a nesting that closed: its here-documents still waiting (a `$(: <<E)` closed on
+        its own line) wait for the next line feed out here, as the shells read them."""
+        self.depth -= 1
+        self.pending = [(r, d, tabs, min(depth, self.depth)) for r, d, tabs, depth in self.pending]
 
     def tokens(self, closing: bool = False) -> list[Token]:
         """The tokens up to the end of the text, or (`closing`) to the `)` that ends a substitution."""
@@ -192,6 +200,8 @@ class _Lexer:
             if delimiter is not None:
                 redirect.expands = not any(q in self.text[start : self.at] for q in "'\"\\")
                 self.pending.append((redirect, delimiter.text, op == "<<-", self.depth))
+                if len(self.pending) > MAX_PENDING:
+                    self.cut, self.at = True, len(self.text)
             return redirect
         if self.bash and self.peek() in ("<", ">") and self.peek(1) == "(":
             return Redirect(fd, op, self._process_substitution())
@@ -289,7 +299,7 @@ class _Lexer:
         """The script of a `$(...)` (or `<(...)`), read to its closing `)`."""
         if self._deeper():
             self.subs.append(self.tokens(closing=True))
-            self.depth -= 1
+            self._shallower()
 
     def _process_substitution(self) -> Word:
         start = self.at
@@ -343,7 +353,7 @@ class _Lexer:
         """A ${...} expansion, read to its closing brace (its own substitutions found on the way)."""
         if self._deeper():
             self._brace_body(quoted)
-            self.depth -= 1
+            self._shallower()
 
     def _brace_body(self, quoted: bool) -> None:
         depth = 0
@@ -378,10 +388,10 @@ class _Lexer:
         try:
             return self._arithmetic_body(begin)
         finally:
-            self.depth -= 1
+            self._shallower()
 
     def _arithmetic_body(self, begin: int) -> bool:
-        at, subs = self.at, len(self.subs)
+        at, subs, pending = self.at, len(self.subs), list(self.pending)
         self.at, depth = begin, 0
         while self.at < len(self.text) and not self.cut:
             c = self.text[self.at]
@@ -400,7 +410,7 @@ class _Lexer:
             else:
                 self.at += 2 if c == "\\" else 1
         self.work.left -= self.at - begin + 1
-        self.at = at
+        self.at, self.pending = at, pending
         del self.subs[subs:]
         return False
 
@@ -409,7 +419,7 @@ class _Lexer:
         self.at += 1
         if self._deeper():
             self.tokens(closing=True)
-            self.depth -= 1
+            self._shallower()
 
     def _ansi_c(self) -> str:
         """A $'...' string's text, its C escapes decoded."""
@@ -516,7 +526,8 @@ class _Parser:
         self.joining = False
         after, self.after = self.after, None
         if after == "time" and word.plain and word.text in ("-p", "--"):
-            return  # time's own option: the command follows
+            self.after = "time"  # time's own options: the command follows them
+            return
         if after == "coproc":  # `coproc NAME { ...; }` or `coproc cmd`: the word is judged as a program either way
             self.words = [word]
             self._end()
@@ -602,7 +613,7 @@ class _Parser:
         if len(words) > 2 and words[1].plain and words[1].text == "in" and words[0].plain:
             for value in words[2:]:
                 self.commands.append(Command((Word(f"{words[0].text}={value.text}", value.literal, False),), (),
-                                             self.pipeline, False))  # fmt: skip
+                                             self.pipeline, False, loop=True))  # fmt: skip
 
     def _end(self) -> None:
         if self.words or self.redirects:

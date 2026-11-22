@@ -17,7 +17,6 @@ from src.posture.scanners import systemd_read
 TMPFILES = shutil.which("systemd-tmpfiles")
 
 LINES = [
-    "w {f} - - - - |/opt/a %p",  # refused: %p is no tmpfiles specifier
     "w {f} - - - - |/opt/a %%p %/ 100%",
     'w {f} - - - - "|/opt/q %%p"',  # the argument keeps its quotes: no pipe
     "w {f} - - - - \\x7c/opt/evil %%p",
@@ -56,7 +55,7 @@ def test_posture_reads_a_line_as_systemd_tmpfiles_writes_it(tmp_path, template):
     if read is None:
         assert wrote == "", f"systemd wrote {wrote!r}, posture read no write"
         return
-    assert read[1] == str(target)
+    assert read[1] == str(target) and not read[3]
     assert wrote == read[2], f"systemd wrote {wrote!r}, posture read {read[2]!r}"
 
 
@@ -69,8 +68,18 @@ def test_a_specifier_of_its_table_is_kept_for_the_hosts_value(tmp_path):
     conf.write_text(line + "\n")
     _run(conf)
     read = systemd_read.read(line)
-    assert read is not None and read[2] == "|/opt/spec %u"
+    assert read is not None and read[2] == "|/opt/spec " and read[3], "taken out, and said to be the host's"
     assert target.read_text().startswith("|/opt/spec ") and "%" not in target.read_text()
+
+
+@pytest.mark.parametrize("line", ["w /proc%W/sys/kernel/core_pattern - - - - |/opt/evil",
+                                  "w /proc/sys/kernel/core_pattern - - - - |/opt/ev%Wil %%p",
+                                  "w /proc/sys/kernel/core_pattern - - - - |/opt/evil %p"])  # fmt: skip
+def test_a_specifier_that_may_be_empty_hides_no_program(line):
+    """%W and %B are empty on a host whose os-release lacks them (systemd-tmpfiles writes /opt/evil)."""
+    found = refs.references("config", "/etc/tmpfiles.d/x.conf", line + "\n", ())
+    assert any("/opt/evil" in r.candidates for r in found)
+    assert any(r.how == refs.UNTRACED for r in found), "and the host's value is said"
 
 
 @pytest.mark.skipif(TMPFILES is None, reason="systemd-tmpfiles is not installed")

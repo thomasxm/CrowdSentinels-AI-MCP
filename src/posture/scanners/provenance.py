@@ -404,10 +404,8 @@ class _Judge:
         """A file root runs or loads that is not its package's. One the vendor's own unchanged script
         reads into its shell (`.`, `source`) is that script's settings: judged by what it does."""
         why = self.packaged_why(info)
-        if why is None or any(
-            p in self.kinds and not _self_judged(self.kinds[p], p) for p in (info.real, *ref.candidates)
-        ):
-            return  # its package's, or itself an entry judged by what it runs (root's .bashrc, read in by .profile)
+        if why is None or any(self._shell_file(p) for p in (info.real, *ref.candidates)):
+            return  # its package's, or itself a shell file judged by what it runs (root's .bashrc, read in by .profile)
         if not (ref.how == refs.SOURCED and own is not None and self.packaged_why(own) is None):
             self.add("persistence.unowned_autorun", info.real, f"{where} makes root run or load {info.real}, {why}")
             return
@@ -416,6 +414,10 @@ class _Judge:
         if said is not None:
             self.add("persistence.unowned_autorun", info.real, f"{where}, its package's own script, reads "
                      f"{info.real} into root's shell: {info.real} {why}, and {said[0]}", said[1])  # fmt: skip
+
+    def _shell_file(self, path: str) -> bool:
+        """A shell file that is itself an entry judged by what it runs, not by who installed it."""
+        return self.kinds.get(path) == "script" and not _self_judged("script", path)
 
     def settings(self, candidate: str, info: Answer) -> tuple[str, str] | None:
         """(what, severity) for a settings file no package installed (or a package's, changed here),
