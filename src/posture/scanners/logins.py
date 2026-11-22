@@ -191,7 +191,8 @@ def _included(
 def services(files: dict[str, list[str]]) -> dict[str, list[Line] | None]:
     """Every PAM service's auth stack, from the files of /etc/pam.d by name (None: too long to
     follow, or past the lines posture expands for one host). Each file is read once."""
-    total, parsed = [MAX_LINES], {}
+    total: list[int] = [MAX_LINES]
+    parsed: dict[str, tuple[list[tuple[int, str]], bool]] = {}
     return {name: _stack(_Reading(files, MAX_STACK, total, parsed), name, 0, 0) for name in sorted(files)}
 
 
