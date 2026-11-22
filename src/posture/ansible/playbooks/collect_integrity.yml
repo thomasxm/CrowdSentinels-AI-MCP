@@ -38,7 +38,8 @@
     - name: "collect: writable"
       ansible.builtin.command:
         argv: [find, /, -xdev, "(", -path, /tmp, -o, -path, /var/tmp, -o, -path, /dev/shm, -o, -path, /proc,
-               -o, -path, /sys, -o, -path, /run, ")", -prune, -o, -type, f, -perm, "-0002", -print]
+               -o, -path, /sys, -o, -path, /run, -o, -path, /home, ")", -prune, -o, -type, f, -perm, "-0002",
+               "!", -name, "*\n*", -print]
       register: posture_writable
       changed_when: false
       failed_when: false
@@ -65,11 +66,12 @@
         # names are used.
         script: |
           pm=$1; shift
+          if [ -L /bin ]; then printf 'Y\tmerged\n'; else printf 'Y\tsplit\n'; fi
           all=
           for p in "$@"; do
             if [ "$pm" = dpkg ]; then out=$(dpkg-query -S -- "$p" 2>&1); rc=$?; else out=$(rpm -qf -- "$p" 2>&1); rc=$?; fi
             case "$out" in *diversion*) d=1 ;; *) d=0 ;; esac
-            if [ "$pm" = dpkg ]; then pk=$(printf '%s\n' "$out" | sed -n 's/^\([^ :][^:]*\): \/.*/\1/p' | head -n 1); else pk=$(printf '%s\n' "$out" | head -n 1); fi
+            if [ "$pm" = dpkg ]; then pk=$(printf '%s\n' "$out" | sed -n 's/^\([^ ].*\): \/.*/\1/p' | head -n 1); else pk=$(printf '%s\n' "$out" | head -n 1); fi
             [ "$rc" = 0 ] || pk=
             m=$(stat -c %a -- "$p" 2>/dev/null || echo -)
             printf '%s\t%s\t%s\t%s\t%s\n' "$rc" "$d" "$m" "$pk" "$p"
@@ -109,14 +111,14 @@
           {
             if [ "$pm" = dpkg ]; then
               cat /var/lib/dpkg/info/*.list 2>/dev/null
-              dpkg-divert --list 2>/dev/null | sed -n 's/^.* to \(\/.*\) by .*$/\1/p'
+              dpkg-divert --list 2>/dev/null | sed -n 's/^.* to \(\/.*\) by .*$/\1/p; s/^local diversion of .* to \(\/.*\)$/\1/p'
             else
               rpm -qal 2>/dev/null
             fi | sed 's/^/O\t/'
             find /usr/bin /usr/sbin /usr/lib /usr/lib32 /usr/lib64 /usr/libexec /usr/local/bin /usr/local/sbin \
               /usr/local/lib /etc /bin /sbin /lib /lib64 -xdev -type f \
               \( -perm -0100 -o -name '*.so' -o -name '*.so.[0-9]*' \) -print | sed 's/^/F\t/'
-          } | awk -F'\t' '{ p = $2; if (p ~ /^\/(bin|sbin|lib|lib32|lib64)\//) p = "/usr" p }
+          } | awk -F'\t' -v merged="$([ -L /bin ] && echo 1 || echo 0)" '{ p = $2; if (merged && p ~ /^\/(bin|sbin|lib|lib32|lib64)\//) p = "/usr" p }
                           $1 == "O" { own[p] = 1; next }
                           $1 == "F" && !(p in own) && !(p in seen) { seen[p] = 1; print p }' | head -n 2000
       ansible.builtin.command:
@@ -213,14 +215,14 @@
             ss -Htlnup 2>/dev/null | grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u | while read -r pid; do readlink "/proc/$pid/exe"; done
           } | sort -u | head -n 20000 | while read -r c; do
             [ -e "$c" ] && printf '%s\t%s\n' "$c" "$(stat -L -c '%a %u %g' -- "$c" 2>/dev/null)"
-          done | awk -F'\t' -v pm="$pm" '
+          done | awk -F'\t' -v pm="$pm" -v merged="$([ -L /bin ] && echo 1 || echo 0)" '
             BEGIN {
-              if (pm == "dpkg") { cmd = "cat /var/lib/dpkg/info/*.list 2>/dev/null; dpkg-divert --list 2>/dev/null | sed -n \"s/^.* to \\(\\/.*\\) by .*$/\\1/p\"" }
+              if (pm == "dpkg") { cmd = "cat /var/lib/dpkg/info/*.list 2>/dev/null; dpkg-divert --list 2>/dev/null | sed -n \"s/^.* to \\(\\/.*\\) by .*$/\\1/p; s/^local diversion of .* to \\(\\/.*\\)$/\\1/p\"" }
               else { cmd = "rpm -qal 2>/dev/null" }
-              while ((cmd | getline line) > 0) { if (line ~ /^\/(bin|sbin|lib|lib32|lib64)\//) line = "/usr" line; own[line] = 1 }
+              while ((cmd | getline line) > 0) { if (merged && line ~ /^\/(bin|sbin|lib|lib32|lib64)\//) line = "/usr" line; own[line] = 1 }
               close(cmd)
             }
-            { p = $1; q = p; if (q ~ /^\/(bin|sbin|lib|lib32|lib64)\//) q = "/usr" q
+            { p = $1; q = p; if (merged && q ~ /^\/(bin|sbin|lib|lib32|lib64)\//) q = "/usr" q
               split($2, s, " "); printf "C\t%s\t%s\t%s\t%s\t%s\n", ((q in own) ? "O" : "U"), s[1], s[2], s[3], p }'
           exit 0
       ansible.builtin.command:

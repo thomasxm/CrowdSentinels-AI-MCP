@@ -233,3 +233,69 @@ def test_nested_aliases_cannot_make_the_reading_run_away():
     start = time.monotonic()
     privilege.findings("h", _sudo(*lines), "", "")
     assert time.monotonic() - start < 2.0
+
+
+def _json(*specs, defaults=()) -> str:
+    import json
+
+    return json.dumps({"Defaults": list(defaults), "User_Specs": list(specs)})
+
+
+def _cmnd(runas=None, nopasswd=None, commands=("ALL",)) -> dict:
+    spec = {"Commands": [{"command": c} for c in commands]}
+    if runas is not None:
+        spec["runasusers"] = runas
+    if nopasswd is not None:
+        spec["Options"] = [{"authenticate": not nopasswd}]
+    return spec
+
+
+class TestSudoJsonShapes:
+    """cvtsudoers' own keys and shapes (as sudo 1.9 writes them), judged without a second reader."""
+
+    @pytest.mark.parametrize(("users", "who"), [([{"usergid": 27}], "%#27"), ([{"nonunixgid": 5000}], "%:#5000"),
+                                                ([{"userid": 1002}], "#1002")])  # fmt: skip
+    def test_numeric_groups_and_users_are_principals(self, users, who):
+        policy = _json({"User_List": users, "Cmnd_Specs": [_cmnd([{"username": "ALL"}], True)]})
+        found = privilege.findings("h", _sudo(), "", "", None, policy)
+        assert [
+            (f["package"]["name"], f["rule"]["severity"]) for f in found if f["rule"]["id"] == "triage.sudo_root_rule"
+        ] == [(who, "high")]
+
+    def test_root_by_number_is_root_and_a_run_as_root_group_by_number_reaches_root(self):
+        policy = _json({"User_List": [{"userid": 0}], "Cmnd_Specs": [_cmnd()]},
+                       {"User_List": [{"username": "lee"}], "Cmnd_Specs": [_cmnd([{"usergid": 0}], True, ("/bin/x",))]})  # fmt: skip
+        found = _by(privilege.findings("h", _sudo(), "", "", None, policy))["triage.sudo_root_rule"]
+        assert [f["package"]["name"] for f in found] == ["lee"]
+
+    def test_an_explicit_password_tag_wins_over_a_global_no_password(self):
+        policy = _json({"User_List": [{"username": "pat"}], "Cmnd_Specs": [_cmnd([{"username": "root"}], False, ("/bin/y",))]},
+                       defaults=[{"Options": [{"authenticate": False}]}])  # fmt: skip
+        found = privilege.findings("h", _sudo(), "pat:x:2001:2001::/h:/bin/bash\n", "", None, policy)
+        assert [f["rule"]["severity"] for f in found if f["rule"]["id"] == "triage.sudo_root_rule"] == ["info"]
+
+    @pytest.mark.parametrize("shape", [{"User_List": 5, "Cmnd_Specs": []}, {"User_List": [], "Cmnd_Specs": {}},
+                                       {"User_List": [], "Cmnd_Specs": [{"Commands": 7}]}])  # fmt: skip
+    def test_a_shape_cvtsudoers_never_writes_makes_the_reading_unusable_not_a_crash(self, shape):
+        assert privilege.partial(_sudo(), _json(shape), "", "") is not None
+
+    def test_long_lists_make_the_reading_partial_never_silently_shorter(self):
+        many_specs = [_cmnd([{"username": "nobody"}], True, ("/bin/x",))] * 300 + [_cmnd([{"username": "root"}], True)]
+        assert privilege.partial(_sudo(), _json({"User_List": [{"username": "m"}], "Cmnd_Specs": many_specs}), "", "")
+        runas = (
+            [{"username": "root", "negated": True}]
+            + [{"username": f"u{i}"} for i in range(1100)]
+            + [{"username": "ALL"}]
+        )
+        assert privilege.partial(
+            _sudo(), _json({"User_List": [{"username": "m"}], "Cmnd_Specs": [_cmnd(runas, True)]}), "", ""
+        )
+
+    def test_an_empty_reading_where_the_files_hold_rules_is_partial(self):
+        assert privilege.partial(_sudo(f"{_name('u')} ALL=(ALL) NOPASSWD: ALL"), "{}", "", "") is not None
+
+    def test_a_policy_that_grants_root_to_very_many_accounts_is_bounded_and_partial(self):
+        users = [{"username": f"u{i}"} for i in range(4000)]
+        policy = _json(*[{"User_List": users, "Cmnd_Specs": [_cmnd([{"username": "ALL"}], True)]}] * 3)
+        assert len(privilege.findings("h", _sudo(), "", "", None, policy)) <= privilege.MAX_RULE_FINDINGS + 10
+        assert privilege.partial(_sudo(), policy, "", "") is not None

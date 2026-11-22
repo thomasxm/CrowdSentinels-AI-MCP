@@ -70,10 +70,13 @@ def owned_paths(outputs: dict[str, Any], suid: list[str]) -> set[str]:
     """SUID paths a package owns: a lookup of the path (or, on dpkg, its merged-/usr alias)
     exited 0 and was not answered by a diversion."""
     owned_by = {path: rc == "0" and diverted == "0" for rc, diverted, path in _owner_lines(outputs)}
+    stdout = str((outputs.get("owners") or {}).get("stdout") or "")
+    # a lookup that predates the merged-/usr line keeps the old behaviour (alias on dpkg)
+    alias = "Y\tmerged" in stdout.splitlines() or "Y\t" not in stdout
     for item in (outputs.get("owners") or {}).get("results", []):  # an older collector: one result per path
         stdout = str(item.get("stdout") or "")
         owned_by[item.get("item")] = item.get("rc") == 0 and "diversion" not in stdout
-    return {p for p in suid if not _GLOB.search(p) and (owned_by.get(p) or owned_by.get(_alias(p)))}
+    return {p for p in suid if not _GLOB.search(p) and (owned_by.get(p) or (alias and owned_by.get(_alias(p))))}
 
 
 _OWNER5 = re.compile(r"^(\d{1,3})\t([01])\t(?:[0-7]{1,4}|-)\t[^\t]*\t(/.*)$")  # rc, diversion, mode, packages, path

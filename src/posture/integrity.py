@@ -9,6 +9,7 @@ where a collector did not report is covered partially, so nothing is retired on 
 from __future__ import annotations
 
 import json
+import time
 from typing import Any
 
 from src.posture import package_modes
@@ -47,22 +48,24 @@ def _references(ctx: ServiceContext, outputs: dict[str, Any]) -> tuple[dict[str,
     if not sources.package_downloads:
         return dict.fromkeys(wanted), ["package modes: downloads are turned off (data_sources.package_downloads)"]
     distro, facts = package_modes.parse_facts(str((outputs.get("owners") or {}).get("stdout") or "").splitlines())
-    repos = [
-        integrity._decoded(item) for item in (outputs.get("repos") or {}).get("results", []) if isinstance(item, dict)
-    ]
-    bases = list(sources.package_archives) + package_modes.apt_bases(repos)
+    archives = list(sources.package_archives)  # never the host's own sources: a host names no address
+    deadline = time.monotonic() + package_modes.HOST_SECONDS
     found: dict[str, dict[str, int] | None] = {}
     errors: dict[str, str] = {}
-    for package, paths in sorted(wanted.items()):
-        if package not in facts:
-            found[package], errors[package] = None, "the host gave no version for it"
+    for count, (package, paths) in enumerate(sorted(wanted.items())):
+        if package not in facts or count >= package_modes.MAX_PACKAGES_PER_HOST:
+            found[package] = None
+            errors[package] = (
+                "the host gave no version for it" if package not in facts else "more packages than posture reads"
+            )
             continue
         try:
-            found[package] = package_modes.modes(
-                ctx.home, facts[package], distro, bases, paths, sources.feeds.ca_bundle
-            )
+            found[package] = package_modes.modes(ctx.home, facts[package], distro, archives, paths,
+                                                 sources.feeds.ca_bundle, deadline)  # fmt: skip
         except package_modes.PackageError as exc:
             found[package], errors[package] = None, str(exc)
+        except Exception as exc:  # noqa: BLE001 - one package never stops the scan
+            found[package], errors[package] = None, f"could not be read ({type(exc).__name__})"
     return found, package_modes.summary(errors)
 
 
