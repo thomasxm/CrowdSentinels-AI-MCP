@@ -1262,6 +1262,17 @@ each upstream, its readiness and what it offers.
 
 - The scan identity is a non-administrator account in Remote Management Users; PSRP certificates
   are validated.
+- `--layer os_packages` on a Windows host matches its build against Microsoft's security updates
+  (the `msrc` feed). It also checks Exchange Server, SQL Server and Office LTSC (Click-to-Run),
+  each by the version the product itself reports, not its Uninstall entry, which security updates
+  do not change:
+  - Exchange: `ExSetup.exe`'s file version, against the fix for its cumulative update;
+  - SQL Server: each instance's patch level, against the fix on its line (GDR or CU);
+  - Office LTSC: Click-to-Run's version, against the fix for its edition and platform.
+
+  A product whose line Microsoft's data does not list (an older cumulative update, a version older
+  than the data's months) is said in the row, and the host is then partial. Microsoft 365 Apps are
+  not matched, because their fixes are channel releases.
 - Settings that only an administrator can read (audit policy, user rights, security options, ASR)
   need an opt-in audit identity per host: `posture_audit_user` and `posture_audit_password_file` in
   the inventory. A domain account is used, because UAC filters local administrators over the

@@ -6,7 +6,9 @@ whose build line matches and whose update revision (UBR) is below the fix is mis
 
 Refresh: the API's update index (`<base>updates`), then the CVRF document of each of the last
 `months` releases (`<base>cvrf/<ID>`, built here from a validated ID, never taken from the
-index), JSON via the Accept header. Only Windows OS products with an OS fixed build are kept;
+index), JSON via the Accept header. Windows OS products with an OS fixed build are kept, and the
+Microsoft server and Office products whose fix is a version (APP_FAMILIES: Exchange Server, SQL
+Server, Office LTSC; app rows have build_major 0, and a KB only where Microsoft names one);
 hotpatch KBs are not (they patch in memory on a different build numbering). Documents are
 untrusted: each is parsed in a separate process with memory, CPU-time and output limits
 (`parse_isolated`), in time linear in its size, with caps on everything it may list. Parsed rows
@@ -30,7 +32,7 @@ from typing import Any
 UTC = timezone.utc  # datetime.UTC needs Python 3.11; this module is imported on 3.10 too (doctor)
 
 FEED = "msrc"
-PARSER_VERSION = 2  # in cache file names: a parser change never reuses rows the old one made
+PARSER_VERSION = 3  # in cache file names: a parser change never reuses rows the old one made
 SCHEMA = (
     "CREATE TABLE data (product_id TEXT, product TEXT, cve TEXT, kb TEXT, build_major INTEGER, "
     "fixed_ubr INTEGER, fixed_build TEXT, severity TEXT, cvss REAL, vector TEXT, month TEXT, "
@@ -49,6 +51,10 @@ _CVE = re.compile(r"CVE-[0-9]{4}-[0-9]{4,9}", re.ASCII)
 _KB = re.compile(r"[0-9]{6,8}", re.ASCII)
 _PRODUCT_ID = re.compile(r"[0-9]{1,8}", re.ASCII)
 _OS_BUILD = re.compile(r"(?:10\.0|6\.[0-3])\.([0-9]{4,5})\.([0-9]{1,6})", re.ASCII)
+_APP_BUILD = re.compile(r"[0-9]{1,3}(?:\.[0-9]{1,6}){2,3}", re.ASCII)  # 15.02.1544.014, 16.0.14334.21048
+# Microsoft products besides Windows whose installed version posture reads from the product itself
+# (scanners/windows_os.py) and whose fixes MSRC lists as a version
+APP_FAMILIES = ("Microsoft Exchange Server ", "Microsoft SQL Server ", "Microsoft Office LTSC ")
 _SEVERITIES = {"Critical": "critical", "Important": "high", "Moderate": "medium", "Low": "low"}
 _MONTHS = {
     m: i for i, m in enumerate(("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"), 1)
@@ -110,7 +116,7 @@ def _windows_products(document: dict[str, Any]) -> dict[str, str]:
             isinstance(pid, str)
             and _PRODUCT_ID.fullmatch(pid)
             and isinstance(name, str)
-            and name.startswith("Windows ")
+            and name.startswith(("Windows ", *APP_FAMILIES))
         ):
             names[pid] = " ".join(name.split())[:128]
     return names
@@ -156,17 +162,24 @@ def _rows(vulnerability: dict[str, Any], products: dict[str, str], month: str) -
             or "hotpatch" in str(remedy.get("SubType") or "").lower()
         ):
             continue
-        build = _OS_BUILD.fullmatch(str(remedy.get("FixedBuild") or ""))
+        fixed = str(remedy.get("FixedBuild") or "")
+        build = _OS_BUILD.fullmatch(fixed)
         kb = str(
             ((remedy.get("Description") or {}) if isinstance(remedy.get("Description"), dict) else {}).get("Value")
             or ""
         )
-        if build is None or not _KB.fullmatch(kb):
-            continue
         for pid in (p for p in _ids(remedy) if p in products):
             cvss, vector = scores.get(pid, (None, ""))
-            found.append((pid, products[pid], cve, kb, int(build.group(1)), int(build.group(2)), build.group(0),
-                          severity.get(pid, ""), cvss, vector, month, order))  # fmt: skip
+            if products[pid].startswith("Windows "):
+                if build is None or not _KB.fullmatch(kb):
+                    continue
+                row = (int(build.group(1)), int(build.group(2)), build.group(0))
+            elif _APP_BUILD.fullmatch(fixed):  # a product besides Windows: its fix is a version
+                row = (0, 0, fixed)
+                kb = kb if _KB.fullmatch(kb) else ""  # Office names release notes, not a KB
+            else:
+                continue
+            found.append((pid, products[pid], cve, kb, *row, severity.get(pid, ""), cvss, vector, month, order))
     return found
 
 
@@ -229,7 +242,8 @@ def _valid_row(row: Any, month: str) -> bool:
     pid, product, cve, kb, build, ubr, fixed, severity, cvss, vector, row_month, order = row
     texts = (pid, product, cve, kb, fixed, severity, vector, row_month)
     return (all(isinstance(t, str) for t in texts) and row_month == month and order == month_ord(month)
-            and _PRODUCT_ID.fullmatch(pid) is not None and _CVE.fullmatch(cve) is not None and _KB.fullmatch(kb) is not None
+            and _PRODUCT_ID.fullmatch(pid) is not None and _CVE.fullmatch(cve) is not None
+            and (_KB.fullmatch(kb) is not None or (kb == "" and build == 0 and _APP_BUILD.fullmatch(fixed) is not None))
             and all(isinstance(n, int) and not isinstance(n, bool) for n in (build, ubr, order))
             and (cvss is None or (isinstance(cvss, int | float) and not isinstance(cvss, bool))))  # fmt: skip
 

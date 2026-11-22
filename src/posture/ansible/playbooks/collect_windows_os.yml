@@ -3,7 +3,8 @@
 # the registry only. A non-administrator network logon (WinRM, OpenSSH) is denied WMI
 # (Get-HotFix, Win32_OperatingSystem) but reads these keys. The OS build and update revision
 # (UBR) are what Windows OS vulnerability matching needs (src/posture/scanners/windows_os.py);
-# installed applications are inventory. Nothing is written on the host.
+# installed applications are inventory; Exchange, SQL Server and Office Click-to-Run versions come
+# from the products themselves, for their security fixes. Nothing is written on the host.
 - name: Posture Windows OS inventory (read-only)
   hosts: all
   gather_facts: false
@@ -20,6 +21,29 @@
                                  'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*') {
             Get-ItemProperty -Path $key -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName }
         }
+        # Microsoft products whose security fixes are versions (src/posture/enrich/msrc.py APP_FAMILIES),
+        # each read from the product itself: Exchange from ExSetup.exe's file version (security
+        # updates change it, not the Uninstall entry), each SQL Server instance's patch level, Office
+        # Click-to-Run's reported version, edition and platform
+        $exchange = $null
+        try {
+            $setup = Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\ExchangeServer\v15\Setup' -ErrorAction Stop
+            $exsetup = Join-Path ([string]$setup.MsiInstallPath) 'Bin\ExSetup.exe'
+            if (Test-Path -LiteralPath $exsetup) { $exchange = [string][Diagnostics.FileVersionInfo]::GetVersionInfo($exsetup).FileVersion }
+        } catch { $exchange = $null }
+        $sql = @()
+        try {
+            $names = Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Microsoft SQL Server\Instance Names\SQL' -ErrorAction Stop
+            foreach ($instance in $names.PSObject.Properties | Where-Object { $_.Name -notlike 'PS*' }) {
+                $instanceSetup = Get-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Microsoft SQL Server\$($instance.Value)\Setup" -ErrorAction SilentlyContinue
+                if ($instanceSetup) { $sql += [ordered]@{ name = [string]$instance.Name; version = [string]$instanceSetup.PatchLevel } }
+            }
+        } catch { $sql = @() }
+        $office = $null
+        try {
+            $c2r = Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Office\ClickToRun\Configuration' -ErrorAction Stop
+            $office = [ordered]@{ version = [string]$c2r.VersionToReport; releases = [string]$c2r.ProductReleaseIds; platform = [string]$c2r.Platform }
+        } catch { $office = $null }
         [ordered]@{
             product_name      = [string]$cv.ProductName
             edition           = [string]$cv.EditionID
@@ -29,6 +53,9 @@
             display_version   = [string]$cv.DisplayVersion
             release_id        = [string]$cv.ReleaseId
             architecture      = [string]$environment.PROCESSOR_ARCHITECTURE
+            exchange          = $exchange
+            sql               = @($sql | Select-Object -First 50)
+            office            = $office
             apps              = @($apps | Select-Object -First 2000 | ForEach-Object {
                 [ordered]@{ name = [string]$_.DisplayName; version = [string]$_.DisplayVersion; publisher = [string]$_.Publisher }
             })
