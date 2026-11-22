@@ -37,9 +37,10 @@ def _b64(text: str) -> str:
 
 
 def _outputs(entries=(), table=None, listeners=(), identity="0", unreadable=(), expected=None, sizes=None,
-             libraries=None, cut=False, sockets="ok", odd=(), dangling=None):  # fmt: skip
+             libraries=None, cut=False, sockets="ok", odd=(), dangling=None, texts=None):  # fmt: skip
     """The two steps' outputs for these entries (mechanism, path, text), answering the controller's
-    own plan from `table` {path: _file(...)} (anything absent is not there)."""
+    own plan from `table` {path: _file(...)} (anything absent is not there) and `texts` {path: text}
+    (the text of a file root's shell reads in; one absent is not readable)."""
     table, libraries = table or {}, libraries or {}
     dangling = dangling or {}
     total = len(entries) + len(unreadable) + len(odd) + len(dangling)
@@ -69,6 +70,9 @@ def _outputs(entries=(), table=None, listeners=(), identity="0", unreadable=(), 
                     f"D\t{n}\t{info['owner']}\t{int(shadows)}\t{info['mode']:o}\t{info['uid']}\t{info['gid']}\t{library}"
                 )
             answered.append(f"K\t{n}")
+        elif kind == "R":
+            text = (texts or {}).get(path)
+            answered.append(f"R\t{n}\t0\t{_b64(text)}" if text is not None else f"X\t{n}")
         elif path in table and (kind != "S" or table[path]["kind"] == "l"):
             f = table[path]
             answered.append(f"C\t{n}\t{f['owner']}\t{f['mode']:o}\t{f['uid']}\t{f['gid']}\t{f['kind']}\t{f['inode']}\t"
@@ -82,8 +86,8 @@ def _outputs(entries=(), table=None, listeners=(), identity="0", unreadable=(), 
 def _nearest(path: str, table: dict) -> str:
     """The lookup's answer for a path not there: the nearest folder of it in `table` (else /)."""
     parent = path
-    while parent not in ("/", ""):
-        parent = os.path.dirname(parent)
+    while (up := os.path.dirname(parent)) != parent:  # dirname("//") is "//": stop where it goes no higher
+        parent = up
         if (info := table.get(parent)) and info["kind"] == "d":
             return f"{info['mode']:o} {info['uid']} {info['gid']}\t{_b64(parent)}"
     return f"755 0 0\t{_b64('/')}"

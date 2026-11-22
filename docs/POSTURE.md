@@ -398,6 +398,12 @@ Every command takes `-o json|table|summary`.
        mechanism's own syntax and search order, and looks up exactly those paths. For each one
        the host reports its package owner, mode, owner account, the kind of file and the path it
        really is.
+       - Shell scripts are read the way the shell reads them (quotes, comments, here-documents,
+         substitutions, `case` patterns, redirections), in bash's dialect and in dash's: a script
+         whose shell is unknown is read in both. A shell's here-document, here-string or piped
+         input is read as its code.
+       - Interpreters are read with their own options (`bash -ec CODE`, `ruby -C dir`, `perl -I`).
+       - tmpfiles.d lines are read with systemd-tmpfiles' own quoting, escapes and specifiers.
   - What is reported:
     - `persistence.unowned_autorun`: an entry no package installed, or a program, script or
       library it makes root run or load that no package installed. The same applies when a local
@@ -406,7 +412,14 @@ Every command takes `-o json|table|summary`.
       may change.
     - `persistence.unowned_listener`: a listening port served by such a program, or by one no
       longer on disk, or started by such a unit.
+    - `persistence.untraced_autorun` (info): code root runs that posture cannot name, such as a
+      module found by searching, code read from a pipe, or a script relative to an unknown
+      folder. It is reported only for entries that are not their package's own unchanged file.
   - What is judged differently:
+    - A settings file a package's own unchanged script reads into root's shell (`.`, `source`)
+      is judged by its text. If no package installed it, it is high when it runs commands and
+      info when it only sets variables. If it is a package's file changed here, it is medium when
+      it runs commands.
     - Configuration that package tools generate or people keep, and units systemd generates at
       run time, are judged by what they make root run.
     - A user's own crontab is judged only by whether other accounts may change it.

@@ -4,8 +4,9 @@
 # path they make root run, load or read; this looks up exactly those, nothing it chose itself.
 #
 # The request list arrives on stdin (posture_collect_lookup: this host's file in the run's
-# inputs), one per line: `P <path>` (that path), `S <path>` (a link itself, not what it points at)
-# or `L <folder>` (the libraries in a folder the loader searches). Each is answered by its line number, so a path never has to be parsed back:
+# inputs), one per line: `P <path>` (that path), `S <path>` (a link itself, not what it points at),
+# `L <folder>` (the libraries in a folder the loader searches) or `R <path>` (the text of a file
+# root's shell reads in). Each is answered by its line number, so a path never has to be parsed back:
 #   C<TAB>n<TAB>owner<TAB>mode<TAB>uid<TAB>gid<TAB>kind<TAB>device:inode<TAB>real path (last; owner: O a package's,
 #       U no package's, L moved aside by a local dpkg diversion: what is here is not the package's;
 #       kind: x executable, s script (#!), e ELF, d folder, c a device, - other)
@@ -18,6 +19,7 @@
 #       and the nearest folder its target would be made in)
 #   K<TAB>n   (the folder was listed)    T<TAB>n   (it holds more libraries than are listed, or a name
 #       no line can carry whole)
+#   R<TAB>n<TAB>cut<TAB>text (base64)   (its first 16384 bytes; cut: 1 when it is longer; M: no file there)
 #   Q<TAB>count   (how many requests were read: the controller checks every one was answered)
 # Paths go to commands only as "$p" after `--`.
 - name: Posture autostart lookup (POSIX)
@@ -106,6 +108,13 @@
                 done
             printf '=K\t%s\n' "$n"
           }
+          text() {  # <n> <path>: the first 16384 bytes of a file root's shell reads in, and whether it is longer
+            [ -f "$2" ] || { printf '=M\t%s\n' "$1"; return; }  # no file to read in: what is there, P says
+            [ -r "$2" ] || { printf '=X\t%s\n' "$1"; return; }
+            size=$(head -c 16385 -- "$2" 2>/dev/null | wc -c)
+            cut=0; [ "$size" -gt 16384 ] && cut=1
+            printf '=R\t%s\t%s\t%s\n' "$1" "$cut" "$(head -c 16384 -- "$2" 2>/dev/null | base64 -w0)"
+          }
           link() {  # <n> <path>: the link itself, not what it points at (its maker: the package that lists it)
             [ -L "$2" ] || { printf '=M\t%s\n' "$1"; return; }
             st=$(stat -c '%a %u %g %d:%i' -- "$2" 2>/dev/null) || { printf '=X\t%s\n' "$1"; return; }
@@ -121,6 +130,7 @@
                 "P "/*) answer "$n" "${line#P }" ;;
                 "L "/*) libraries "$n" "${line#L }" ;;
                 "S "/*) link "$n" "${line#S }" ;;
+                "R "/*) text "$n" "${line#R }" ;;
                 *) printf '=X\t%s\n' "$n" ;;
               esac
             done

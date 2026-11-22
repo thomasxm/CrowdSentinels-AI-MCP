@@ -30,23 +30,36 @@ crontab or queued job runs as that user: only its being changeable by other acco
 
 from __future__ import annotations
 
-import base64
-import binascii
 import posixpath
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
 from src.posture.scanners import interpreted
 from src.posture.scanners import provenance_refs as refs
 from src.posture.scanners.integrity import INTEGRITY, MAX_PATH, _rule, _verify_entries
+from src.posture.scanners.provenance_host import MAX_ENTRY_BYTES, Answer, Answers, Collected, Listener, answers, parse
+
+__all__ = [
+    "Answer",
+    "Answers",
+    "Collected",
+    "Listener",
+    "answers",
+    "findings",
+    "gaps",
+    "judge",
+    "parse",
+    "plan",
+    "requests",
+]
 
 MAX_FINDINGS = 2000
 MAX_LOOKUPS = 20_000
 MAX_LOADER_FOLDERS = 64  # folders ld.so.conf names: each bare library name is looked for in every one
-MAX_ENTRY_BYTES = 1 << 20  # what the host sends of each file
-MAX_CMDLINE = 4096  # bytes of a process's command line the host sends (it reads one more, to say a cut)
 OWN_LOOKUPS = 4000  # lookups the entries accounts own (their crontabs, queued jobs) may cost together: beyond, left out
+MAX_SOURCED_TEXTS = 128  # files root's shell reads in (`.`, `source`) whose text is asked for: beyond, left out
+_ROOT_JOB = re.compile(r"#!/bin/sh\n# atrun uid=0 gid=")
 # Debian's systemd helper records every enablement link it makes (deb-systemd-helper(1)): a link it
 # made is the packaging's, also once the package that asked for it is removed and the link leads nowhere
 HELPER_STATE = "/var/lib/systemd/deb-systemd-helper-enabled"
@@ -54,127 +67,7 @@ SELF_JUDGED = ("systemd", "script", "cron", "config")  # mechanisms whose files 
 _CONFIG_SELF = re.compile(r"^/etc/(?:xinetd\.d|xdg/autostart)/|^/usr/share/dbus-1/system-services/")
 _SYSTEM_CRON = re.compile(r"^/etc/(?:crontab|anacrontab|cron\.d/.+)$")
 _SPOOL = re.compile(r"^/var/spool/cron/(?:crontabs/|tabs/)?([^/]+)$")
-_SNAP_MOUNT = re.compile(r"/snap/[a-z0-9][a-z0-9-]{0,39}(?:_[a-z0-9]{1,40})?/[A-Za-z0-9.]{1,20}")
 _SNAP_UNIT = re.compile(r"^/etc/systemd/system/snap[.-]([a-z0-9][a-z0-9-]{0,39})(?:_[a-z0-9]+)?[.-][^/]*$")
-_INODE = re.compile(r"[0-9]{1,20}:[0-9]{1,20}")
-
-
-def _lines(output: dict[str, Any] | None) -> list[str]:
-    """The host's lines, split at line feeds only: any other control character stays in its line."""
-    return str((output or {}).get("stdout") or "").split("\n")
-
-
-def _b64(text: str, limit: int) -> str | None:
-    try:
-        return base64.b64decode(text, validate=True)[:limit].decode("utf-8", "replace")
-    except (binascii.Error, ValueError):
-        return None
-
-
-@dataclass(frozen=True)
-class Answer:
-    owner: str  # O a package's, U no package's, L put in a package's place by a local diversion
-    mode: int
-    uid: str
-    gid: str
-    kind: str  # x executable, s script, e ELF, d folder, c device, - other
-    real: str
-    inode: str = "-"  # device:inode
-
-
-@dataclass(frozen=True)
-class Listener:
-    pid: str
-    port: str
-    unit: str
-    argv: tuple[str, ...]  # its command line, word by word (as the process keeps it)
-    inode: str  # device:inode of the program the process runs
-    cwd: str
-    namespace: str  # same: the host's own mount namespace; other: a container's or a private one
-    exe: str
-    cut: bool = False  # its command line is longer than the host sends
-
-
-def _argv(text: str) -> tuple[tuple[str, ...], bool]:
-    """A command line sent as base64 of its bytes (words end at NUL): (its words, whether it was cut)."""
-    try:
-        raw = base64.b64decode(text, validate=True)
-    except (binascii.Error, ValueError):
-        return (), False
-    words = raw[:MAX_CMDLINE].split(b"\0")
-    if words and words[-1] == b"":
-        words = words[:-1]
-    return tuple(w.decode("utf-8", "replace") for w in words), len(raw) > MAX_CMDLINE
-
-
-@dataclass
-class Collected:
-    entries: list[tuple[str, str, str]] = field(default_factory=list)  # (mechanism, path, text)
-    sizes: dict[str, int] = field(default_factory=dict)
-    listeners: list[Listener] = field(default_factory=list)
-    identity: str | None = None
-    expected: int | None = None
-    broken: int = 0
-    unreadable: list[str] = field(default_factory=list)
-    odd_names: list[str] = field(default_factory=list)  # folders holding a name with a line break or a tab
-    dangling: dict[str, str] = field(default_factory=dict)  # link -> its target, which does not exist
-    repeated: int = 0  # lines a whole reading has once (I, N, P) seen again: the output was tampered with
-    cut_listeners: bool = False
-    socket_lines: bool = False  # the socket list holds a line posture cannot read
-    sockets: str | None = None  # ok, or why there is no socket list
-    snaps: list[str] = field(default_factory=list)  # mount points of the snap images snapd mounted
-
-
-def parse(output: dict[str, Any] | None) -> Collected:
-    found = Collected()
-    for line in _lines(output):
-        kind, _, rest = line.partition("\t")
-        if kind == "I":
-            found.repeated += found.identity is not None
-            found.identity = rest.strip()[:12]
-        elif kind == "N" and rest.isdigit():
-            found.repeated += found.expected is not None
-            found.expected = int(rest)
-        elif kind == "Z":
-            size, _, path = rest.partition("\t")
-            found.sizes[path[:MAX_PATH]] = int(size) if size.isdigit() else -1
-        elif kind == "E":
-            parts = rest.split("\t", 2)
-            text = _b64(parts[1], MAX_ENTRY_BYTES) if len(parts) == 3 and parts[2].startswith("/") else None
-            if text is None:
-                found.broken += 1
-                continue
-            found.entries.append((parts[0][:16], parts[2][:MAX_PATH], text))
-        elif kind == "R":
-            found.unreadable.append(rest[:MAX_PATH])
-        elif kind == "W":
-            found.odd_names.append(rest[:MAX_PATH])
-        elif kind == "G":
-            target, _, link = rest.partition("\t")
-            if link.startswith("/") and (text := _b64(target, MAX_PATH)) is not None:
-                found.dangling[link[:MAX_PATH]] = posixpath.join(posixpath.dirname(link), text)
-            else:
-                found.broken += 1
-        elif kind == "P":
-            found.repeated += found.sockets is not None
-            found.sockets = rest.strip()[:16]
-        elif kind == "L":
-            parts = rest.split("\t")
-            exe = _b64(parts[7], MAX_PATH) if len(parts) == 8 and parts[0].isdigit() else None
-            if exe is None:
-                found.broken += 1
-                continue
-            argv, cut = _argv(parts[3])
-            found.listeners.append(Listener(parts[0], parts[1][:8], (_b64(parts[2], 256) or "").strip(), argv,
-                                            parts[4] if _INODE.fullmatch(parts[4]) else "-",
-                                            _b64(parts[5], MAX_PATH) or "", parts[6][:8], exe, cut))  # fmt: skip
-        elif kind == "T" and rest == "listeners":
-            found.cut_listeners = True
-        elif kind == "T" and rest == "socketlines":
-            found.socket_lines = True
-        elif kind == "S" and _SNAP_MOUNT.fullmatch(rest):
-            found.snaps.append(rest)
-    return found
 
 
 def _nameable(path: str) -> bool:
@@ -226,6 +119,73 @@ class Plan:
     wanted: list[tuple[str, str, refs.Ref]]  # (mechanism, entry path, reference)
     over: str | None = None  # why the plan stopped short (then nothing is sent: the host is partial)
     unnamed: int = 0  # referenced paths posture cannot name exactly: left out (the host is partial)
+    left_out: int = 0  # references of the accounts' own entries past their share: left out (the host is partial)
+    unread: int = 0  # files root's shell reads in past MAX_SOURCED_TEXTS: their text not asked for (partial)
+
+
+class _Planner:
+    """The requests one plan makes, each once, each bounded."""
+
+    def __init__(self, found: Plan) -> None:
+        self.found, self.own, self.texts = found, OWN_LOOKUPS, MAX_SOURCED_TEXTS
+
+    def ask(self, kind: str, path: str, own: bool = False) -> None:
+        """One request; `own`: charged to the share the accounts' own entries have."""
+        found = self.found
+        if not _nameable(path):  # one request per line; a byte not UTF-8 cannot be named back
+            found.unnamed += 1
+            return
+        line = f"{kind} {path}"
+        if line in found.index:
+            return
+        if own and self.own <= 0:
+            found.left_out += 1
+            return
+        if len(found.lines) >= MAX_LOOKUPS:
+            raise refs.Over("more paths to look up than posture reads")
+        self.own -= own
+        found.index[line] = len(found.lines) + 1
+        found.lines.append(line)
+
+    def entry(self, mechanism: str, path: str, text: str, loader: tuple[str, ...], share: refs.Budget) -> None:
+        own = _owned(mechanism, path, text)  # an account's own: one share for them all
+        self.ask("P", path, own)
+        found, cut = _references(mechanism, path, text, loader, share if own else None)
+        self.found.left_out += cut
+        for ref in dict.fromkeys(found):
+            if ref.how == refs.UNTRACED:
+                self.found.wanted.append((mechanism, path, ref))
+            elif ref.candidates:
+                self.found.wanted.append((mechanism, path, ref))
+                self.reference(ref, own)
+
+    def reference(self, ref: refs.Ref, own: bool) -> None:
+        for candidate in ref.candidates:
+            self.ask("P", candidate, own)
+        if ref.how == refs.FOLDER and not refs.trusted(ref.candidates[0]):
+            self.ask("L", ref.candidates[0], own)
+        line = f"R {ref.candidates[0]}"
+        if ref.how == refs.SOURCED and not own and line not in self.found.index:  # its text: does it only set variables
+            if self.texts <= 0:
+                self.found.unread += 1
+                return
+            self.texts -= 1
+            self.ask("R", ref.candidates[0])
+
+    def dangling(self, collected: Collected) -> None:
+        for link, target in collected.dangling.items():
+            self.ask("S", link)  # the link itself (who made it), and where its target would be made
+            self.ask("P", target)
+            if link.startswith("/etc/systemd/system/"):
+                self.ask("P", f"{HELPER_STATE}/{link.removeprefix('/etc/systemd/system/')}")
+
+    def listeners(self, collected: Collected) -> None:
+        for listener in collected.listeners:
+            if listener.exe.startswith("/") and not listener.exe.endswith(" (deleted)") and "\n" not in listener.exe:
+                self.ask("P", listener.exe)  # a name with a line feed is no package's: judged as it is
+            for _word, candidates in code.files if (code := _code(listener)) else ():
+                for candidate in candidates:
+                    self.ask("P", candidate)
 
 
 def plan(collected: Collected) -> Plan:
@@ -236,147 +196,45 @@ def plan(collected: Collected) -> Plan:
     if len(loader) > MAX_LOADER_FOLDERS or any(len(f) > MAX_PATH for f in loader):
         found.over = "the loader is told about more, or longer, library folders than posture follows"
         return found
-
-    def ask(kind: str, path: str, own: list[int] | None = None) -> None:
-        """One request; `own`: what is left of the share the accounts' own entries have."""
-        if not _nameable(path):  # one request per line; a byte not UTF-8 cannot be named back
-            found.unnamed += 1
-            return
-        line = f"{kind} {path}"
-        if line not in found.index:
-            if own is not None:
-                if own[0] <= 0:
-                    found.unnamed += 1
-                    return
-                own[0] -= 1
-            if len(found.lines) >= MAX_LOOKUPS:
-                raise refs.Over("more paths to look up than posture reads")
-            found.index[line] = len(found.lines) + 1
-            found.lines.append(line)
-
-    budget, own_budget, own = refs.Budget(MAX_LOOKUPS * 4), refs.Budget(OWN_LOOKUPS * 4), [OWN_LOOKUPS]
+    planner = _Planner(found)
+    budget, share = refs.Budget(MAX_LOOKUPS * 4), refs.Budget(OWN_LOOKUPS * 4)
     token = refs.BUDGET.set(budget)
     try:
         for mechanism, path, text in collected.entries:
-            share = own if _owned(mechanism, path) else None  # an account's own: one share for them all
-            ask("P", path, share)
-            for ref in dict.fromkeys(_references(mechanism, path, text, loader, own_budget if share else None)):
-                if not ref.candidates:
-                    continue
-                found.wanted.append((mechanism, path, ref))
-                for candidate in ref.candidates:
-                    ask("P", candidate, share)
-                if ref.how == refs.FOLDER and not refs.trusted(ref.candidates[0]):
-                    ask("L", ref.candidates[0], share)
-        for link, target in collected.dangling.items():
-            ask("S", link)  # the link itself (who made it), and where its target would be made
-            ask("P", target)
-            if link.startswith("/etc/systemd/system/"):
-                ask("P", f"{HELPER_STATE}/{link.removeprefix('/etc/systemd/system/')}")
-        for listener in collected.listeners:
-            if listener.exe.startswith("/") and not listener.exe.endswith(" (deleted)") and "\n" not in listener.exe:
-                ask("P", listener.exe)  # a name with a line feed is no package's: judged as it is
-            for _word, candidates in code.files if (code := _code(listener)) else ():
-                for candidate in candidates:
-                    ask("P", candidate)
+            planner.entry(mechanism, path, text, loader, share)
+        planner.dangling(collected)
+        planner.listeners(collected)
     except refs.Over as exc:
         found.over = str(exc)
     finally:
         refs.BUDGET.reset(token)
-    found.unnamed += budget.unnamed + own_budget.unnamed
+    found.unnamed += budget.unnamed + share.unnamed
     return found
 
 
-def _owned(mechanism: str, path: str) -> bool:
-    """An entry an account other than root owns, as far as its path says: a user's crontab, a queued job."""
+def _owned(mechanism: str, path: str, text: str) -> bool:
+    """An entry an account other than root owns: a user's crontab (by its name), a job another
+    account queued (atd runs a job only as the uid its header names, at(1) writes that header)."""
+    if mechanism == "atjob":
+        return _ROOT_JOB.match(text) is None
     spool = _SPOOL.match(path)
-    return mechanism == "atjob" or (mechanism == "cron" and bool(spool) and spool[1] != "root")
+    return mechanism == "cron" and spool is not None and spool[1] != "root"
 
 
-def _references(mechanism: str, path: str, text: str, loader: tuple[str, ...], share: refs.Budget | None) -> list:
-    """An entry's references. The accounts' own entries are charged to their one share, and what is
-    past it is left out (counted as unnamed): no account can make the plan stop short of root's."""
+def _references(
+    mechanism: str, path: str, text: str, loader: tuple[str, ...], share: refs.Budget | None
+) -> tuple[list[refs.Ref], bool]:
+    """An entry's references, and whether they were left out. The accounts' own entries are charged
+    to their one share, and what is past it is left out: no account can make the plan stop short of root's."""
     if share is None:
-        return refs.references(mechanism, path, text, loader)
+        return refs.references(mechanism, path, text, loader), False
     token = refs.BUDGET.set(share)
     try:
-        return refs.references(mechanism, path, text, loader)
+        return refs.references(mechanism, path, text, loader), False
     except refs.Over:
-        share.unnamed += 1
-        return []
+        return [], True
     finally:
         refs.BUDGET.reset(token)
-
-
-@dataclass
-class Answers:
-    files: dict[int, Answer] = field(default_factory=dict)
-    missing: set[int] = field(default_factory=set)
-    unreadable: set[int] = field(default_factory=set)
-    listed: set[int] = field(default_factory=set)
-    libraries: dict[int, list[tuple[str, bool, Answer]]] = field(default_factory=dict)
-    cut: set[int] = field(default_factory=set)
-    count: int | None = None
-    conflicts: set[int] = field(default_factory=set)  # numbers answered twice (0: the count itself)
-    linefeed: set[int] = field(default_factory=set)  # paths that are really a file whose name holds a line feed
-    nearest: dict[int, Answer] = field(default_factory=dict)  # a path not there: the nearest folder of it that is
-    leads_nowhere: dict[int, list[tuple[str, Answer]]] = field(default_factory=dict)  # library links to nothing
-
-
-def _folder(fields: list[str]) -> Answer | None:
-    """`mode uid gid` and a base64 folder (the lookup's M and H lines) as the folder's answer."""
-    stat = fields[0].split(" ") if fields else []
-    folder = _b64(fields[1], MAX_PATH) if len(fields) > 1 else None
-    if len(stat) != 3 or not re.fullmatch(r"[0-7]{1,5}", stat[0]) or not folder or not folder.startswith("/"):
-        return None
-    return Answer("-", int(stat[0], 8), stat[1][:12], stat[2][:12], "d", folder)
-
-
-def answers(output: dict[str, Any] | None) -> Answers:
-    """The lookup's answers by request number. A number answered twice (C, M, X or K) means the
-    output was tampered with: `conflicts` (a gap), and neither answer is used."""
-    found = Answers()
-    once: dict[int, int] = {}
-    for line in _lines(output):
-        parts = line.split("\t")
-        kind, number = parts[0], parts[1] if len(parts) > 1 else ""
-        if not number.isdigit():
-            continue
-        n = int(number)
-        if kind in ("C", "M", "X", "K", "N"):
-            once[n] = once.get(n, 0) + 1
-        if kind == "C" and len(parts) >= 9 and re.fullmatch(r"[0-7]{1,5}", parts[3]):
-            found.files[n] = Answer(parts[2][:1], int(parts[3], 8), parts[4][:12], parts[5][:12], parts[6][:1],
-                                    "\t".join(parts[8:])[:MAX_PATH], parts[7] if _INODE.fullmatch(parts[7]) else "-")  # fmt: skip
-        elif kind == "D" and len(parts) >= 8 and re.fullmatch(r"[0-7]{1,5}", parts[4]):
-            library = Answer(
-                parts[2][:1], int(parts[4], 8), parts[5][:12], parts[6][:12], "e", "\t".join(parts[7:])[:MAX_PATH]
-            )
-            found.libraries.setdefault(n, []).append((library.real, parts[3] == "1", library))
-        elif kind == "M":
-            found.missing.add(n)
-            if (near := _folder(parts[2:4])) is not None:
-                found.nearest[n] = near
-        elif kind == "H" and len(parts) == 5 and (near := _folder(parts[2:4])) and (link := _b64(parts[4], MAX_PATH)):
-            found.leads_nowhere.setdefault(n, []).append((link, near))
-        elif kind == "X":
-            found.unreadable.add(n)
-        elif kind == "N":
-            found.linefeed.add(n)
-        elif kind == "K":
-            found.listed.add(n)
-        elif kind == "T":
-            found.cut.add(n)
-        elif kind == "Q":
-            found.conflicts |= {0} if found.count is not None else set()
-            found.count = n
-    found.conflicts |= {n for n, seen in once.items() if seen > 1}
-    for n in found.conflicts:
-        found.files.pop(n, None)
-        found.missing.discard(n)
-        found.linefeed.discard(n)
-        found.nearest.pop(n, None)
-    return found
 
 
 def _others_may_change(info: Answer, also: str | None = None) -> bool:
@@ -388,9 +246,9 @@ def _others_may_change(info: Answer, also: str | None = None) -> bool:
 def _changed(outputs: dict[str, Any]) -> set[str]:
     """Package files whose content differs from the package (dpkg --verify, rpm -V), by real path."""
     found = set()
-    for flags, path, _config in _verify_entries(outputs):
+    for flags, listed, _config in _verify_entries(outputs):
         if len(flags) == 9 and flags[2] == "5":
-            path = posixpath.normpath(path)
+            path = posixpath.normpath(listed)
             found |= {path, f"/usr{path}" if re.match(r"^/(?:bin|sbin|lib|lib32|lib64)/", path) else path}
     return found
 
@@ -419,8 +277,10 @@ _NAMES = {"persistence.unowned_autorun": "Autostart entry or program no package 
           "persistence.hijackable_autorun": "Autostart file another account may change",
           "persistence.unowned_listener": "Listening program or unit no package installed",
           "persistence.namespaced_listener": "Listening program in another mount namespace",
-          "persistence.untraced_listener": "Listening interpreter whose code posture cannot name"}  # fmt: skip
-_INFO = ("persistence.namespaced_listener", "persistence.untraced_listener")
+          "persistence.untraced_listener": "Listening interpreter whose code posture cannot name",
+          "persistence.untraced_autorun": "Autostart entry whose code posture cannot name"}  # fmt: skip
+_INFO = ("persistence.namespaced_listener", "persistence.untraced_listener", "persistence.untraced_autorun")
+_RANK = {"info": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
 
 
 def _finding(host_id: str, rule: str, path: str, title: str, severity: str | None = None) -> dict[str, Any]:
@@ -437,10 +297,10 @@ def _not_packaged(info: Answer, changed: set[str]) -> str | None:
 
 
 class _Judge:
-    def __init__(self, host_id: str, collected: Collected, got: Answers, index: dict[str, int], changed: set[str]):  # noqa: PLR0913
+    def __init__(self, host_id: str, collected: Collected, got: Answers, index: dict[str, int], changed: set[str]):
         self.host_id, self.collected, self.got, self.index, self.changed = host_id, collected, got, index, changed
         self.found: list[dict[str, Any]] = []
-        self.seen: set[tuple[str, str]] = set()
+        self.seen: dict[tuple[str, str], int] = {}  # (rule, path) -> its finding's place in `found`
         self.overflow = False
         self.snaps = {m.split("/")[2].split("_")[0] for m in collected.snaps}
         self.texts = {path: text for _m, path, text in collected.entries}
@@ -460,13 +320,17 @@ class _Judge:
         return bool(match and match[1] in self.snaps and "X-Snappy=yes" in self.texts.get(path, ""))
 
     def add(self, rule: str, path: str, title: str, severity: str | None = None) -> None:
-        if (rule, path) in self.seen:
+        """One finding per rule and path: the most severe of those met (whatever the order)."""
+        finding = _finding(self.host_id, rule, path, title, severity)
+        if (at := self.seen.get((rule, path))) is not None:
+            if _RANK[finding["rule"]["severity"]] > _RANK[self.found[at]["rule"]["severity"]]:
+                self.found[at] = finding
             return
         if len(self.found) >= MAX_FINDINGS:
             self.overflow = True
             return
-        self.seen.add((rule, path))
-        self.found.append(_finding(self.host_id, rule, path, title, severity))
+        self.seen[(rule, path)] = len(self.found)
+        self.found.append(finding)
 
     def answer(self, path: str) -> Answer | None:
         return self.got.files.get(self.index.get(f"P {path}", -1))
@@ -509,6 +373,9 @@ class _Judge:
     def reference(self, mechanism: str, path: str, ref: refs.Ref) -> None:
         own = self.answer(path)
         run_as = _run_as(mechanism, path, own)
+        if ref.how == refs.UNTRACED:
+            self.untraced_code(mechanism, path, ref, own, run_as)
+            return
         first = next((c for c in ref.candidates if self.index.get(f"P {c}", -1) in self.present), None)
         if first is not None and self.nameless(first) and run_as == "0" and ref.how != refs.NAMED:
             self.add("persistence.unowned_autorun", first, f"{path} ({mechanism}) makes root run or load {first}, "
@@ -523,13 +390,47 @@ class _Judge:
             return
         if ref.how == refs.NAMED and info.kind not in ("x", "s", "e"):
             return
-        vendors = ref.how == refs.SOURCED and own is not None and self.packaged_why(own) is None  # the vendor's design
-        if run_as == "0" and ref.how != refs.READ and not vendors and (why := self.packaged_why(info)):
-            self.add("persistence.unowned_autorun", info.real, f"{path} ({mechanism}) makes root run or load "
-                     f"{info.real}, {why}")  # fmt: skip
+        if run_as == "0" and ref.how != refs.READ:
+            self.runs(f"{path} ({mechanism})", ref, own, info)
         if run_as is not None and _others_may_change(info, None if run_as == "0" else run_as):
             self.add("persistence.hijackable_autorun", info.real, f"{info.real} (run or read through {path}) may be "
                      f"changed by another account (mode {info.mode:o}, owner {info.uid}:{info.gid})")  # fmt: skip
+
+    def runs(self, where: str, ref: refs.Ref, own: Answer | None, info: Answer) -> None:
+        """A file root runs or loads that is not its package's. One the vendor's own unchanged script
+        reads into its shell (`.`, `source`) is that script's settings: judged by what it does."""
+        why = self.packaged_why(info)
+        if why is None:
+            return
+        if not (ref.how == refs.SOURCED and own is not None and self.packaged_why(own) is None):
+            self.add("persistence.unowned_autorun", info.real, f"{where} makes root run or load {info.real}, {why}")
+            return
+        said = self.settings(ref.candidates[0], info)
+        if said is not None:
+            self.add("persistence.unowned_autorun", info.real, f"{where}, its package's own script, reads "
+                     f"{info.real} into root's shell: {info.real} {why}, and {said[0]}", said[1])  # fmt: skip
+
+    def settings(self, candidate: str, info: Answer) -> tuple[str, str] | None:
+        """(what, severity) for a settings file no package installed (or a package's, changed here),
+        by its text: its commands run as root. A package's own settings file is its admin's to edit:
+        said only when it runs commands."""
+        edited = info.owner == "O"
+        got = self.got.texts.get(self.index.get(f"R {candidate}", -1))
+        if got is None:
+            return None  # not read (a gap says so): nothing it does is known
+        text, cut = got
+        if programs := refs.commands_run(text):
+            return f"it runs {', '.join(repr(p) for p in programs[:3])}", "medium" if edited else "high"
+        if edited:
+            return None
+        return ("it is too long for posture to read whole", "medium") if cut else ("it only sets variables", "info")
+
+    def untraced_code(self, mechanism: str, path: str, ref: refs.Ref, own: Answer | None, run_as: str | None) -> None:
+        """Code root runs that posture cannot name, said for an entry that is not its package's own
+        unchanged file (a vendor's file is its package's design)."""
+        if run_as == "0" and own is not None and self.packaged_why(own) is not None:
+            self.add("persistence.untraced_autorun", path, f"{path} ({mechanism}) makes root run code posture "
+                     f"cannot name: {ref.note}")  # fmt: skip
 
     def creatable(self, path: str, ref: refs.Ref, run_as: str | None) -> None:
         """A path the mechanism would use that is not there yet, in a folder another account may
@@ -617,9 +518,15 @@ class _Judge:
 
     def code_why(self, listener: Listener, code: Code | None) -> str | None:
         """An interpreter's script (or other code file) no package installed, or gone from where it was named."""
-        if code is not None and code.nameless:
+        if code is None:
+            return None
+        if code.nameless:
             return f"it runs {code.nameless!r}, a file whose name holds a line feed, which no package's file has"
-        for word, candidates in code.files if code else ():
+        for word, candidates in code.files:
+            if any(self.index.get(f"P {c}", -1) in self.got.linefeed for c in candidates):
+                return (
+                    f"it runs {word[:200]!r}, really a file whose name holds a line feed, which no package's file has"
+                )
             found = next((a for a in map(self.answer, candidates) if a is not None), None)
             if found is not None and found.kind not in ("d", "c") and (w := self.packaged_why(found)):
                 return f"it runs {found.real}, {w}"
@@ -683,6 +590,11 @@ def judge(host_id: str, outputs: dict[str, Any], planned: Plan | None = None) ->
         found.append(
             f"autorun: {planned.unnamed + judge_.unnamed} referenced paths have names posture cannot look up exactly"
         )
+    if planned.unread:
+        found.append(f"autorun: {planned.unread} files root's shell reads in were not read: more than posture reads")
+    if planned.left_out:
+        found.append(f"autorun: {planned.left_out} references of the accounts' own entries (crontabs, queued jobs) "
+                     "were left out: more than posture looks up for them")  # fmt: skip
     return judge_.found, found + (["autorun: more findings than posture reports"] if judge_.overflow else [])
 
 
@@ -746,7 +658,7 @@ def _lookup_gaps(outputs: dict[str, Any], collected: Collected, planned: Plan, g
     numbers = set(range(1, len(planned.lines) + 1))
     if planned.lines and (
         got.count != len(planned.lines)
-        or numbers - set(got.files) - got.missing - got.listed - got.unreadable - got.linefeed
+        or numbers - set(got.files) - got.missing - got.listed - got.unreadable - got.linefeed - set(got.texts)
     ):
         found.append("autorun: not every path was looked up")
     if got.conflicts:

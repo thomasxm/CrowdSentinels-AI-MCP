@@ -41,7 +41,7 @@ _TRUE, _FALSE = {"1", "true", "yes"}, {"0", "false", "no"}
 MAX_PATH = 1024
 
 
-def _rule(
+def _rule(  # noqa: PLR0913 - one finding's fields, given by every scanner (36 calls)
     host_id: str, layer: str, rule_id: str, name: str, severity: str, path: str, title: str, package: str
 ) -> dict[str, Any]:
     return {
@@ -323,7 +323,7 @@ def _owners_complete(outputs: dict[str, Any]) -> str | None:
     if owners is None:
         return None if not _suid_paths(outputs) else "did not run"
     results = owners.get("results", [])
-    if any(r.get("rc") not in {0, 1} or r.get("failed") and r.get("rc") is None for r in results):
+    if any(r.get("rc") not in {0, 1} or (r.get("failed") and r.get("rc") is None) for r in results):
         return "a lookup did not finish"
     if not results:  # the host-side loop: it ran to its end, and every path has its own answer
         if owners.get("rc") != 0 or owners.get("truncated") or _timed_out(owners):
@@ -363,7 +363,9 @@ def _repos_complete(outputs: dict[str, Any]) -> str | None:
 
 
 def _capped(found: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[str]]:
-    kept, over, per = [], [], {}
+    kept: list[dict[str, Any]] = []
+    over: list[str] = []
+    per: dict[str, int] = {}
     for finding in found:
         rule = finding["rule"]["id"]
         per[rule] = per.get(rule, 0) + 1

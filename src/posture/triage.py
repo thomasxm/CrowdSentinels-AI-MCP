@@ -73,7 +73,7 @@ def _unsearched_homes(passwd: str) -> list[str]:
     homes = []
     for line in passwd.splitlines():
         parts = line.split(":")
-        if len(parts) >= 7 and parts[2] == "0" and parts[5] not in ("/root",):
+        if len(parts) >= 7 and parts[2] == "0" and parts[5] != "/root":
             home = parts[5]
             if home == "/" or not re.fullmatch(r"/\S*", home):
                 homes.append(triage._text(home, 80) or "(empty)")
@@ -87,39 +87,50 @@ def _reported_absent(outputs: dict[str, Any], name: str, path: str) -> bool:
     return any((match := _ABSENT.match(line.strip())) is not None and match[1] == path for line in stderr)
 
 
+def _output_gap(family: str, name: str, result: dict[str, Any], listed: dict[str, list], marker: str) -> str | None:
+    """Why the collector's `name` output leaves this family incomplete on this host, or None."""
+    if result.get("truncated"):
+        return f"{family}: output was cut"
+    stderr = [line for line in str(result.get("stderr") or "").splitlines() if line.strip()]
+    if family == "caps" and result.get("rc") not in (0, 1) and not result.get("stdout"):
+        return "caps: getcap is not available on the host"
+    if result.get("rc") not in ((0,) if name in ("passwd", "group") else (0, 1)):
+        return f"{family}: could not be read"
+    problems = [line for line in stderr if not _ABSENT.match(line)]
+    if problems:
+        why = "some files are not readable by the scan identity" if _DENIED.search(" ".join(problems)) else (
+            " ".join(problems[0].split())[:120])  # fmt: skip
+        return f"{family}: {why}"
+    if any(lines is None for _p, _u, _m, lines in listed.get(name, [])):
+        return f"{family}: some files could not be read"
+    if name in _FILE_SETS and triage.stray(str(result.get("stdout") or ""), marker):
+        return f"{family}: output that matches no file (a file name with a line break?)"
+    return None
+
+
+def _keys_gap(outputs: dict[str, Any], listed: dict[str, list], sshd: Any) -> str | None:
+    passwd = outputs.get("passwd") or {}
+    if passwd.get("rc") != 0 or passwd.get("truncated"):
+        return "keys: the account list was not complete"
+    skipped = _unsearched_homes(str(passwd.get("stdout") or ""))
+    if skipped:
+        return f"keys: the home of a user id 0 account was not searched ({skipped[0]})"
+    return triage.keys_gap(listed.get("sshd", []), sshd)
+
+
 def _gap(
     family: str, outputs: dict[str, Any], listed: dict[str, list], marker: str = "", sshd: Any = None
 ) -> str | None:
     """Why this family cannot claim complete coverage on this host, or None. Any error output
     (other than a listed path that does not exist) and any file that could not be read is a gap."""
     for name in FAMILIES[family][0]:
-        result = outputs.get(name) or {}
-        if result.get("truncated"):
-            return f"{family}: output was cut"
-        stderr = [line for line in str(result.get("stderr") or "").splitlines() if line.strip()]
-        if family == "caps" and result.get("rc") not in (0, 1) and not result.get("stdout"):
-            return "caps: getcap is not available on the host"
-        if result.get("rc") not in ((0,) if name in ("passwd", "group") else (0, 1)):
-            return f"{family}: could not be read"
-        problems = [line for line in stderr if not _ABSENT.match(line)]
-        if problems:
-            why = "some files are not readable by the scan identity" if _DENIED.search(" ".join(problems)) else (
-                " ".join(problems[0].split())[:120])  # fmt: skip
-            return f"{family}: {why}"
-        if any(lines is None for _p, _u, _m, lines in listed.get(name, [])):
-            return f"{family}: some files could not be read"
-        if name in _FILE_SETS and triage.stray(str(result.get("stdout") or ""), marker):
-            return f"{family}: output that matches no file (a file name with a line break?)"
+        gap = _output_gap(family, name, outputs.get(name) or {}, listed, marker)
+        if gap is not None:
+            return gap
     if family == "cron" and triage.overlong(listed.get("cron", [])):
         return "cron: a line too long to analyse"
     if family == "keys":
-        passwd = outputs.get("passwd") or {}
-        if passwd.get("rc") != 0 or passwd.get("truncated"):
-            return "keys: the account list was not complete"
-        skipped = _unsearched_homes(str(passwd.get("stdout") or ""))
-        if skipped:
-            return f"keys: the home of a user id 0 account was not searched ({skipped[0]})"
-        return triage.keys_gap(listed.get("sshd", []), sshd)
+        return _keys_gap(outputs, listed, sshd)
     if family == "sshd":
         gaps = triage.sshd_gaps(listed.get("sshd", []), sshd)
         return f"sshd: {gaps[0]}" if gaps else None
@@ -141,7 +152,7 @@ def _judge(
     hid = host.host_id
     sshd = triage.read_sshd(listed["sshd"], etc_absent=_reported_absent(outputs, "sshd", "/etc/ssh/sshd_config"))
     sshd_partial = _gap("sshd", outputs, listed, marker, sshd) is not None  # no defaults on a partial read
-    found = {"accounts": triage.accounts(hid, text["passwd"], text.get("group", "")),
+    found = {"accounts": triage.accounts(hid, text["passwd"]),
              "keys": triage.keys(hid, listed["keys"], text["passwd"]),
              "sudo": privilege.findings(hid, listed["sudo"], text["passwd"], text.get("group", ""), own, text.get("sudo_policy", "")),
              "cron": triage.cron(hid, listed["cron"]), "caps": triage.capabilities(hid, text.get("caps", "")),
@@ -149,9 +160,10 @@ def _judge(
     families = {}
     for family, items in found.items():
         gap = _gap(family, outputs, listed, marker, sshd)
+        kept = items
         if len(items) > triage.MAX_ITEMS:
-            items, gap = triage.most_severe(items), gap or f"{family}: too many items, the most severe kept"
-        families[family] = (items, gap)
+            kept, gap = triage.most_severe(items), gap or f"{family}: too many items, the most severe kept"
+        families[family] = (kept, gap)
     every = [f for items, _ in families.values() for f in items]
     counts = {layer: sum(1 for f in every if f["layer"] == layer) for layer in LAYERS}
     gaps = [gap for _, gap in families.values() if gap]
@@ -201,7 +213,7 @@ def _budget(outputs: dict[str, Any]) -> float:
 def _judge_child(conn: Any, host: Host, outputs: dict[str, Any], marker: str, cpu: float, own: Any = None) -> None:
     """In the forked child: no output of its own (a buffer copied from the parent is never
     flushed twice), its bounds, the judgement, then the result or the error's type sent back."""
-    sys.stdout = sys.stderr = open(os.devnull, "w")  # noqa: SIM115 - the child exits with os._exit
+    sys.stdout = sys.stderr = open(os.devnull, "w")
     try:
         _limit_child(JUDGE_MEMORY, math.ceil(cpu * 2))
         result: tuple[str, Any] = ("ok", _judge(host, outputs, marker, own))

@@ -46,7 +46,7 @@ INTEGRITY, TRIAGE, HARDENING = "integrity", "triage", "hardening"
 RISKY_CAPS = ("cap_setuid", "cap_setgid", "cap_sys_admin", "cap_sys_ptrace", "cap_sys_module", "cap_dac_override",
               "cap_dac_read_search", "cap_chown", "cap_fowner", "cap_sys_rawio", "cap_setfcap", "cap_setpcap",
               "cap_bpf")  # fmt: skip
-TEMP_DIRS = ("/tmp", "/var/tmp", "/dev/shm")
+TEMP_DIRS = ("/tmp", "/var/tmp", "/dev/shm")  # noqa: S108 - the hosts' folders anyone may write, checked there
 INTERPRETERS = re.compile(r"(?:ba|da|z|k|c|tc)?sh|python[0-9.]*|perl[0-9.]*|ruby[0-9.]*|php[0-9.]*|node|lua[0-9.]*")
 RUNNERS = {
     "sudo",
@@ -120,8 +120,8 @@ def _framed(stdout: str, marker: str) -> tuple[list[tuple[str, str, str, list[st
             content: str | None = base64.b64decode(line, validate=True).decode("utf-8", "replace")
         except (binascii.Error, ValueError):
             content = None
-        path, uid, mode, lines = found[current]
-        if lines is None and content is not None:
+        path, uid, mode, read = found[current]
+        if read is None and content is not None:
             found[current] = (path, uid, mode, [x.rstrip("\r") for x in content.split("\n")])
         current = None
     return list(found.values()), strays
@@ -141,7 +141,7 @@ def most_severe(items: list[dict[str, Any]], limit: int = MAX_ITEMS) -> list[dic
     return sorted(items, key=lambda f: SEVERITY_ORDER.get(f["rule"]["severity"], 9))[:limit]
 
 
-def accounts(host_id: str, passwd: str, group: str) -> list[dict[str, Any]]:
+def accounts(host_id: str, passwd: str) -> list[dict[str, Any]]:
     found = []
     for line in passwd.splitlines():
         parts = line.split(":")
@@ -263,7 +263,7 @@ def _walk(words: list[str]) -> tuple[list[str], list[str]]:
     """The words of a command from its program on (shell keywords, variable assignments and
     launchers with their options and arguments skipped), and the command strings launchers carry
     (`env -S S`, `flock FILE -c S`). Walks by index: a million assignments cost one pass."""
-    i, n, inner = 0, len(words), []
+    i, n, inner = 0, len(words), list[str]()
     while i < n:
         word = words[i]
         name = word.rsplit("/", 1)[-1]
@@ -335,11 +335,12 @@ def _su(words: list[str]) -> tuple[list[str], list[str]]:
     return inner, programs
 
 
-def _inner(raw: list[str]) -> list[str]:
+def _inner(raw: list[str], *, substitutions: bool = True, interpreters: bool = True) -> list[str]:
     """Command strings a command runs: `$(S)` / backticks anywhere; those its launchers carry;
-    `sh -c S`, `su ... -c S`, `eval S...` and `find ... -exec CMD ;`."""
+    `sh -c S`, `su ... -c S`, `eval S...` and `find ... -exec CMD ;`. A caller that reads the
+    substitutions, and the interpreters' own code, itself (scanners/shell_read.py) turns those off."""
     found = []
-    for word in raw:
+    for word in raw if substitutions else ():
         found += [a or b for a, b in re.findall(r"\$\(([^()]*)\)|`([^`]*)`", word)]
     words, carried = _walk(raw)
     found += carried
@@ -354,7 +355,7 @@ def _inner(raw: list[str]) -> list[str]:
                 rest = words[k + 1 :]
                 end = next((m for m, w in enumerate(rest) if w in (";", "+", "{}")), len(rest))
                 found.append(shlex.join(rest[:end]))
-    elif "-c" in words[1:] and INTERPRETERS.fullmatch(name):
+    elif interpreters and "-c" in words[1:] and INTERPRETERS.fullmatch(name):
         found += words[words.index("-c") + 1 :][:1]
     return found
 

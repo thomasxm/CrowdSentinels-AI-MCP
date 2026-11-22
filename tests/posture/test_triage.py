@@ -132,7 +132,7 @@ class TestParse:
             "h", [("/home/x/.ssh/authorized_keys", "0", "600", ["ssh-ed25519 !!!", "garbage", ""])], PASSWD
         )
         assert found == []
-        assert triage.capabilities("h", "nonsense\n\n") == [] and triage.accounts("h", "a:b\n", "x\n") == []
+        assert triage.capabilities("h", "nonsense\n\n") == [] and triage.accounts("h", "a:b\n") == []
 
 
 def _host(name):
