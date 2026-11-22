@@ -401,7 +401,7 @@ class TestApplyUnit:
 class TestUserManagerProblem:
     def _problem(self, user_ctx, environment: str, directory: Path, **state) -> str | None:
         ctx = user_ctx(FakeSystemctl(environment=environment, **state))
-        return user_manager_problem(ctx, Systemd(ctx, user=True), directory)
+        return user_manager_problem(Systemd(ctx, user=True), directory)
 
     def test_the_manager_reading_this_directory_is_fine(self, user_ctx, tmp_path):
         directory = tmp_path / "user" / ".config" / "systemd" / "user"

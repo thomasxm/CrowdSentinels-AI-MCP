@@ -191,7 +191,7 @@ def _host_key_known(home: Any, jump: Any) -> bool:
         if not path.is_file():
             continue
         try:
-            done = subprocess.run(["ssh-keygen", "-F", name, "-f", str(path)], capture_output=True, timeout=30,  # noqa: S603, S607
+            done = subprocess.run(["ssh-keygen", "-F", name, "-f", str(path)], capture_output=True, timeout=30,
                                   check=False)  # fmt: skip
         except (OSError, subprocess.TimeoutExpired):
             return False

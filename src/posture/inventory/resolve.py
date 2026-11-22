@@ -121,7 +121,9 @@ def resolve(
     selected: Sequence[Host] = [host for host in hosts if _matches(selector, host)]
     if resolver is not None and (guard.needs_resolution() or needs_addresses(holds)):
         selected = _with_dns(selected, resolver)
-    admitted, refused, held = [], [], set()
+    admitted: list[Admission] = []
+    refused: list[Refusal] = []
+    held: set[str] = set()
     for host in selected:
         decision = guard.check(host)
         if not decision.allowed:

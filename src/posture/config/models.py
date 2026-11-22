@@ -773,8 +773,8 @@ class UpstreamConfig(_Strict):
                 raise ValueError("fleet_url: a host name of dot-separated labels (or an IP), a port up to 65535")
             if self.fleet_url and self.fleet_url.startswith("http://") and not _loopback_url(self.fleet_url):
                 raise ValueError("fleet_url: https, or http only to a loopback address (a lab Fleet)")
-        elif extra := [f for f in fleet_fields if getattr(self, f) is not None]:
-            raise ValueError(f"{', '.join(extra)}: only for preset fleet")
+        elif stray := [f for f in fleet_fields if getattr(self, f) is not None]:
+            raise ValueError(f"{', '.join(stray)}: only for preset fleet")
         if self.python_index is not None and self.preset != "cac":
             raise ValueError("python_index: only for preset cac")
         return self
@@ -1128,7 +1128,7 @@ def _segments_coherent(segments: tuple[Segment, ...]) -> tuple[Segment, ...]:
     nets = [(s.name, ipaddress.ip_network(n)) for s in segments for n in s.networks]
     for i, (first, a) in enumerate(nets):
         for second, b in nets[i + 1 :]:
-            if a.version == b.version and a.overlaps(b):  # type: ignore[arg-type]
+            if a.version == b.version and a.overlaps(b):
                 raise ValueError(f"segments {first!r} and {second!r} overlap ({a}, {b}): a host must have one route")
     suffixes = [(s.name, x) for s in segments for x in s.fqdn_suffixes]
     if len({x for _, x in suffixes}) != len(suffixes):

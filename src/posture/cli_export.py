@@ -42,7 +42,7 @@ def _cmd_export(args: argparse.Namespace) -> int:
         os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())  # no second error when Python exits
         print("Error: the output was closed before the export finished (ledgered as incomplete)", file=sys.stderr)
         return EXIT_USAGE
-    except Exception as exc:  # noqa: BLE001 - PostureError, OSError: the message, never a traceback
+    except Exception as exc:
         from src.posture.errors import PostureError
 
         if not isinstance(exc, (PostureError, OSError)):

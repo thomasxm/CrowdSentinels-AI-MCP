@@ -87,7 +87,7 @@ def _job_allowlist() -> str:
     )
 
 
-def _entry(layout: SystemLayout, purpose: str, body: str) -> str:
+def _entry(purpose: str, body: str) -> str:
     return f"#!/bin/sh\n# {MANAGED_HEADER}. {purpose}\numask 077\ncd / || exit 1\n{body}"
 
 
@@ -98,7 +98,6 @@ def _entries(layout: SystemLayout) -> dict[Path, tuple[str, int]]:
     return {
         layout.cli_entry: (
             _entry(
-                layout,
                 f"Operator CLI as {layout.account}, via sudo ({layout.sudoers}).",
                 _allowlist() + f'exec env -i {operator_env} {venv}/crowdsentinel posture "$@"\n',
             ),
@@ -106,7 +105,6 @@ def _entries(layout: SystemLayout) -> dict[Path, tuple[str, int]]:
         ),
         layout.mcp_entry: (
             _entry(
-                layout,
                 f"Posture MCP server (stdio) as {layout.account}, via sudo.",
                 f"exec env -i {operator_env} {venv}/crowdsentinel-posture-mcp-server --transport stdio\n",
             ),
@@ -114,7 +112,6 @@ def _entries(layout: SystemLayout) -> dict[Path, tuple[str, int]]:
         ),
         layout.http_entry: (
             _entry(
-                layout,
                 f"Posture MCP server over HTTP as {layout.account}, started by systemd ({layout.system_unit}).",
                 f"exec env -i {admin_env} {venv}/crowdsentinel-posture-mcp-server --transport streamable-http\n",
             ),
@@ -122,7 +119,6 @@ def _entries(layout: SystemLayout) -> dict[Path, tuple[str, int]]:
         ),
         layout.jobs_entry: (
             _entry(
-                layout,
                 f"Scheduled jobs as {layout.account}, started by systemd timers (data refresh, sbom rematch).",
                 _job_allowlist() + f'exec env -i {admin_env} {venv}/crowdsentinel posture "$@"\n',
             ),
@@ -130,7 +126,6 @@ def _entries(layout: SystemLayout) -> dict[Path, tuple[str, int]]:
         ),
         layout.admin_entry: (
             _entry(
-                layout,
                 f"Full posture CLI as {layout.account}, for administrators (not in sudoers).",
                 f'exec env -i {admin_env} {venv}/crowdsentinel posture "$@"\n',
             ),

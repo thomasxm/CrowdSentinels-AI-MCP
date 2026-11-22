@@ -27,9 +27,7 @@ class ApprovalError(PostureError):
 
 def _keygen(args: list[str], message: bytes, timeout: int) -> subprocess.CompletedProcess[bytes]:
     try:
-        return subprocess.run(  # noqa: S603 - fixed argv, no shell
-            ["ssh-keygen", *args], input=message, capture_output=True, timeout=timeout, check=False
-        )
+        return subprocess.run(["ssh-keygen", *args], input=message, capture_output=True, timeout=timeout, check=False)
     except FileNotFoundError as exc:
         raise ApprovalError("ssh-keygen (OpenSSH) is needed to sign and verify approvals") from exc
     except subprocess.TimeoutExpired as exc:

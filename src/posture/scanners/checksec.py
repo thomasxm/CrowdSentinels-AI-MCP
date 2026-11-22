@@ -74,7 +74,7 @@ def run_checksec(binary: str, directory: Path, workdir: Path) -> list[dict[str, 
     output = workdir / "checksec.json"
     try:
         with output.open("wb") as out:
-            done = subprocess.run(  # noqa: S603 - posture's pinned binary, fixed arguments
+            done = subprocess.run(  # posture's pinned binary, fixed arguments
                 [binary, "dir", str(directory), "--output", "json", "--no-banner", "--no-warnings", "--color", "never"],
                 stdout=out, stderr=subprocess.DEVNULL, timeout=TIMEOUT, cwd=workdir, env=env, check=False,
                 preexec_fn=_limit_memory,

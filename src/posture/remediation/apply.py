@@ -275,8 +275,10 @@ def _batch_run(
         return windows_apply.batch(ctx, plan or {}, entries)
     if kind == "onboard":
         content = {e["name"]: e["benchmark"] for e in entries if e.get("benchmark")}
-        extravars = {"posture_onboarding_script_sha256": {e["name"]: e["script_sha256"] for e in entries},
-                     "posture_onboarding_benchmark": {host: bench["name"] for host, bench in content.items()}}  # fmt: skip
+        extravars: dict[str, Any] = {
+            "posture_onboarding_script_sha256": {e["name"]: e["script_sha256"] for e in entries},
+            "posture_onboarding_benchmark": {host: bench["name"] for host, bench in content.items()},
+        }
         inputs = {f"{e['name']}.sh": e["script"].encode() for e in entries}
         return ONBOARD_PLAYBOOK, extravars, inputs | _benchmark_inputs(ctx, list(content.values()))
     if kind != "config":
@@ -297,7 +299,8 @@ def _benchmark_inputs(ctx: Any, wanted: list[dict[str, Any]]) -> dict[str, bytes
     from src.posture.benchmark import PACK
     from src.posture.service import content_store
 
-    store, found = content_store(ctx), {}
+    store = content_store(ctx)
+    found: dict[str, bytes] = {}
     for bench in wanted:
         data = found.get(bench["name"]) or store.member(PACK, bench["name"])
         if hashlib.sha256(data).hexdigest() != bench["sha256"]:

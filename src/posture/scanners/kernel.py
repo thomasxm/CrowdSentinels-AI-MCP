@@ -50,7 +50,7 @@ def run_checker(
     args += ["-s", str(sysctl)]
     env = {"PATH": "/usr/bin:/bin", "HOME": str(workdir), "LANG": "C.UTF-8"}
     try:
-        done = subprocess.run(  # noqa: S603 - fixed argv, posture's own interpreter
+        done = subprocess.run(  # fixed argv, posture's own interpreter
             [sys.executable, "-I", "-c", _RUNNER, str(root), *args],
             capture_output=True, timeout=TIMEOUT, cwd=workdir, env=env, check=False, preexec_fn=_limit_memory,
         )  # fmt: skip

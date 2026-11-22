@@ -44,14 +44,14 @@ def _cmd_build(args: argparse.Namespace) -> int:
 
     return _run(args, "bundle_build", lambda _svc, ctx: bundle.build(ctx, args.dir, args.platform, args.python, data=args.data,
                                                                 feeds=tuple(args.feed), ee=args.ee),
-                lambda data: True)  # fmt: skip
+                lambda _data: True)  # fmt: skip
 
 
 def _cmd_sign(args: argparse.Namespace) -> int:
     from src.posture import bundle
     from src.posture.cli import _run
 
-    return _run(args, "bundle_sign", lambda _svc, _ctx: bundle.sign(args.bundle, args.key), lambda data: True)
+    return _run(args, "bundle_sign", lambda _svc, _ctx: bundle.sign(args.bundle, args.key), lambda _data: True)
 
 
 def _cmd_verify(args: argparse.Namespace) -> int:

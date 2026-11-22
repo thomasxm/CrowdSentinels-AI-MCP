@@ -91,7 +91,7 @@ def _root(content: bytes) -> ElementTree.Element:
         raise FindingsError(f"pingcastle: larger than {MAX_BYTES} bytes: not a report posture reads")
     _refuse_declarations(content)
     try:
-        root = ElementTree.fromstring(content)  # nosec B314: no document type, so no entities (checked above)
+        root = ElementTree.fromstring(content)  # noqa: S314  # nosec B314: no document type, so no entities (checked above)
     except ElementTree.ParseError as exc:
         raise FindingsError("pingcastle: not well-formed XML") from exc
     if root.tag != "HealthcheckData":

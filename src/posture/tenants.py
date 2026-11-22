@@ -39,9 +39,8 @@ def list_tenants(base: PostureHome) -> dict[str, Any]:
     rows = [_row(base, DEFAULT_TENANT)]
     directory = base.root / TENANTS_DIR
     if directory.is_dir():
-        for entry in sorted(directory.iterdir()):
-            if entry.is_dir() and not entry.is_symlink() and TENANT_NAME.fullmatch(entry.name):
-                rows.append(_row(PostureHome(entry), entry.name))
+        rows += [_row(PostureHome(entry), entry.name) for entry in sorted(directory.iterdir())
+                 if entry.is_dir() and not entry.is_symlink() and TENANT_NAME.fullmatch(entry.name)]  # fmt: skip
     configured = [r.get("configured_tenant") for r in rows]
     for row in rows:
         if row.get("configured_tenant") and configured.count(row["configured_tenant"]) > 1:

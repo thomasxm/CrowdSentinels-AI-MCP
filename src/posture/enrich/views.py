@@ -78,7 +78,7 @@ def query(
                 truncated = True
                 break
         kept = [f for f in (enricher.enrich(c) for c in candidates) if keep(f, wanted, now)]
-    page = kept[filters.offset : filters.offset + max(1, min(filters.limit, MAX_PAGE))]
+    shown = kept[filters.offset : filters.offset + max(1, min(filters.limit, MAX_PAGE))]
     by_state: dict[str, int] = {}
     by_severity: dict[str, int] = {}
     for finding in kept:
@@ -89,9 +89,9 @@ def query(
         "total": len(kept),
         "offset": filters.offset,
         "limit": filters.limit,
-        "returned": len(page),
+        "returned": len(shown),
         "counts": {"by_state": by_state, "by_severity": by_severity},
-        "findings": page,
+        "findings": shown,
         **({"truncated_at": MAX_CANDIDATES} if truncated else {}),
     }
 

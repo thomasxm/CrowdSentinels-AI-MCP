@@ -222,6 +222,11 @@ def _validate(request: RunRequest) -> None:
         raise ValueError("a jump route may only set ProxyCommand")
     if any(not INPUT_NAME.fullmatch(name) for name in request.inputs):
         raise ValueError("input file names: letters, digits, `._-`, no path")
+    _validate_identity(request)
+
+
+def _validate_identity(request: RunRequest) -> None:
+    """Each identity runs its own family of playbooks, and no other identity runs them."""
     windows_patch = request.playbook.startswith(WINPATCH_PLAYBOOK_PREFIX)
     if (request.identity == "winpatch") != windows_patch:
         raise ValueError("the Windows patch identity runs remediate_windows_* playbooks only, and only it runs them")
@@ -354,7 +359,7 @@ def run_playbook(request: RunRequest, home: PostureHome, ee: EeRun | None = None
             fd = os.open(inputs / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
             with os.fdopen(fd, "wb") as handle:
                 if isinstance(content, Path):  # copied, never linked (removed after the run): what the play sends
-                    with open(os.open(content, os.O_RDONLY | os.O_NOFOLLOW), "rb") as source:  # noqa: PTH123
+                    with open(os.open(content, os.O_RDONLY | os.O_NOFOLLOW), "rb") as source:
                         shutil.copyfileobj(source, handle, 1 << 20)
                 else:
                     handle.write(content)
@@ -470,7 +475,7 @@ def _invoke(
             "job_timeout": request.job_timeout,
             "idle_timeout": request.idle_timeout,
             "pexpect_timeout": PEXPECT_TIMEOUT,
-        },  # fmt: skip
+        },
         quiet=True,
         **location,
         **optional,

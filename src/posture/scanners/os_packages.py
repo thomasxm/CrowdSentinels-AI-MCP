@@ -296,7 +296,7 @@ def _cve_ids(matches: list[dict[str, Any]]) -> dict[int, str]:
         artifact = match.get("artifact") or {}
         return artifact.get("purl") or artifact.get("name"), artifact.get("name"), artifact.get("version")
 
-    claims: dict[tuple[Any, ...], set[str]] = {}
+    claims: dict[tuple[str, tuple[Any, Any, Any]], set[str]] = {}
     wanted: dict[int, str] = {}
     for n, match in enumerate(matches):
         primary = str((match.get("vulnerability") or {}).get("id") or "").upper()
@@ -304,10 +304,10 @@ def _cve_ids(matches: list[dict[str, Any]]) -> dict[int, str]:
             continue  # no id of its own: skipped as before
         target = primary if primary.startswith("CVE-") else _single_cve(match)
         if target:
-            claims.setdefault((target, *package(match)), set()).add(primary)
+            claims.setdefault((target, package(match)), set()).add(primary)
             if target != primary:
                 wanted[n] = target
-    return {n: cve for n, cve in wanted.items() if len(claims[(cve, *package(matches[n]))]) == 1}
+    return {n: cve for n, cve in wanted.items() if len(claims[(cve, package(matches[n]))]) == 1}
 
 
 def _grype_observation(

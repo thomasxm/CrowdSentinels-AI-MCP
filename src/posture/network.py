@@ -51,7 +51,7 @@ def _nmap(binary: str, addresses: list[str], settings: Any) -> bytes:
             "-oX", "-", "--", *addresses]  # fmt: skip
     limit = settings.host_timeout_seconds * max(1, len(addresses)) + 60
     try:
-        done = subprocess.run(argv, capture_output=True, timeout=min(limit, 4 * 3600), check=False)  # noqa: S603
+        done = subprocess.run(argv, capture_output=True, timeout=min(limit, 4 * 3600), check=False)
     except subprocess.TimeoutExpired as exc:
         raise PostureError("nmap did not finish in time") from exc
     if done.returncode != 0:
@@ -59,8 +59,47 @@ def _nmap(binary: str, addresses: list[str], settings: Any) -> bytes:
     return done.stdout
 
 
+def _targets(hosts: tuple[Host, ...], config: Any) -> tuple[dict[str, list[Host]], list[dict[str, Any]]]:
+    """({address: its hosts} to scan, rows of the hosts a network scan does not reach)."""
+    by_address: dict[str, list[Host]] = {}
+    rows = []
+    for host in hosts:
+        address = _address(host)
+        behind = segments.jump_segment(host, config.segments)
+        if behind is not None:
+            rows.append(_row(host, "not_run", f"in segment {behind.name}, reached only through its jump host: "
+                                              "network scans do not go through jump hosts"))  # fmt: skip
+        elif address is None:
+            rows.append(_row(host, "not_run", "no admitted IP address"))
+        else:
+            by_address.setdefault(address, []).append(host)
+    return by_address, rows
+
+
+def _scanned(
+    by_address: dict[str, list[Host]], results: dict[str, Any]
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """(findings, coverage, rows) from what nmap found at each address."""
+    findings: list[dict[str, Any]] = []
+    coverage, rows = [], []
+    for address, group in sorted(by_address.items()):
+        seen = results.get(address)
+        for host in group:
+            if not seen or not seen["up"]:
+                rows.append(_row(host, "unreachable", f"{address} did not answer"))
+                continue
+            found = network.findings(host.host_id, seen["ports"])
+            findings += found
+            coverage.append(
+                {"host_id": host.host_id, "host_name": host.fqdn or host.name, "layer": "network", "complete": True}
+            )
+            shared = f"; {address} is shared by {len(group)} inventory hosts" if len(group) > 1 else ""
+            rows.append(_row(host, "scanned", f"{len(seen['ports'])} open ports on {address}{shared}", len(found)))
+    return findings, coverage, rows
+
+
 def scan_network(
-    ctx: ServiceContext, selection: Any, hosts: tuple[Host, ...], actor: str
+    ctx: ServiceContext, _selection: Any, hosts: tuple[Host, ...], actor: str
 ) -> tuple[dict[str, Any], str | None, list[dict[str, Any]], dict[str, Any]]:
     """(run summary, warning, result rows, ingest summary) for the network layer."""
     run_id = _new_run_id(ctx)
@@ -72,22 +111,11 @@ def scan_network(
     binary = shutil.which("nmap")
     if binary is None:
         return summary, None, [_row(h, "not_run", "nmap is not installed on the controller") for h in hosts], {}
-    by_address: dict[str, list[Host]] = {}
-    rows = []
-    settings = load_posture_config(ctx.home).config
-    for host in hosts:
-        address = _address(host)
-        behind = segments.jump_segment(host, settings.segments)
-        if behind is not None:
-            rows.append(_row(host, "not_run", f"in segment {behind.name}, reached only through its jump host: "
-                                              "network scans do not go through jump hosts"))  # fmt: skip
-        elif address is None:
-            rows.append(_row(host, "not_run", "no admitted IP address"))
-        else:
-            by_address.setdefault(address, []).append(host)
+    config = load_posture_config(ctx.home).config
+    by_address, rows = _targets(hosts, config)
     if not by_address:
         return summary, None, rows, {}
-    settings = settings.network
+    settings = config.network
     detail = {"targets": sorted(by_address), "max_rate": settings.max_rate, "top_ports": settings.top_ports}
     append_entry(ctx.home.ledger_file, actor=actor, action="network_scan_started", subject=run_id, detail=detail)
     try:
@@ -103,20 +131,8 @@ def scan_network(
         )
     append_entry(ctx.home.ledger_file, actor=actor, action="network_scan_finished", subject=run_id,
                  detail={"status": "successful", "up": sorted(a for a, r in results.items() if r["up"])})  # fmt: skip
-    findings, coverage = [], []
-    for address, group in sorted(by_address.items()):
-        seen = results.get(address)
-        for host in group:
-            if not seen or not seen["up"]:
-                rows.append(_row(host, "unreachable", f"{address} did not answer"))
-                continue
-            found = network.findings(host.host_id, seen["ports"])
-            findings += found
-            coverage.append(
-                {"host_id": host.host_id, "host_name": host.fqdn or host.name, "layer": "network", "complete": True}
-            )
-            shared = f"; {address} is shared by {len(group)} inventory hosts" if len(group) > 1 else ""
-            rows.append(_row(host, "scanned", f"{len(seen['ports'])} open ports on {address}{shared}", len(found)))
+    findings, coverage, reached = _scanned(by_address, results)
+    rows = [*rows, *reached]
     summary = {**summary, "status": "successful"}
     if not coverage:
         return summary, None, rows, {}

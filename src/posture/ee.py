@@ -93,7 +93,7 @@ def _closure(roots: Iterable[str], environment: dict[str, str]) -> set[str]:
 
 def ee_requirements(lock_text: str, python: str, roots: Sequence[str] = EE_ROOTS) -> str:
     """The EE's hash-pinned requirements: the closure of `roots`, cut from the release lock."""
-    environment = {**default_environment(), "python_version": python}
+    environment = {**{name: str(value) for name, value in default_environment().items()}, "python_version": python}
     wanted = _closure(roots, environment)
     blocks = _blocks(lock_text)
     missing = sorted(wanted - set(blocks))

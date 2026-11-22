@@ -36,7 +36,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import IO, Any
+from typing import IO, Any, Literal
 
 from src.posture.errors import ToolStoreError
 from src.posture.home import PostureHome, ensure_private_dir
@@ -165,7 +165,9 @@ def _extract_zip(archive: Path | IO[bytes], root: str | None, destination: Path)
     return files, 0
 
 
-def _extract(archive: Path | IO[bytes], root: str, destination: Path, mode: str = "r:gz") -> tuple[int, int]:
+def _extract(
+    archive: Path | IO[bytes], root: str, destination: Path, mode: Literal["r:gz", "r:bz2"] = "r:gz"
+) -> tuple[int, int]:
     """(files written, links skipped): regular files and directories under `root/` into
     `destination`. Links that stay inside the pack are skipped (the tree never holds a link; packs
     pushed to hosts go as the verified archive); links leaving it, devices and paths outside `root/`

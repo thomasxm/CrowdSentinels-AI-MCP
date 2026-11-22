@@ -115,7 +115,7 @@ def run(command: list[str], workdir: Path, timeout: int) -> None:
     try:
         with errors.open("wb") as stderr:
             done = subprocess.run(command, stdout=subprocess.DEVNULL, stderr=stderr, timeout=timeout, cwd=workdir,
-                                  env=env, check=False)  # noqa: S603  # fmt: skip
+                                  env=env, check=False)  # fmt: skip
     except subprocess.TimeoutExpired as exc:
         raise NucleiError("nuclei did not finish in time") from exc
     if done.returncode != 0:

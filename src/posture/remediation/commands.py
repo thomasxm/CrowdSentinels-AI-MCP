@@ -57,7 +57,8 @@ def _row(ctx: ServiceContext, plan_id: str) -> dict[str, Any]:
 
 
 def list_plans(ctx: ServiceContext, limit: int = 50) -> dict[str, Any]:
-    rows, problems = [], []
+    rows: list[dict[str, Any]] = []
+    problems: list[str] = []
     for plan_id in plans.plan_ids(ctx.home):
         if len(rows) >= limit:
             break

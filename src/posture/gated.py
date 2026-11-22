@@ -306,7 +306,7 @@ def setup_apply_request(ctx: ServiceContext, answers_path: str, steps: list[str]
     imported = {name: read_limited(file) for name, file in setup_imports(settings).items()}
     if len(content) + sum(map(len, imported.values())) > MAX_SETUP_BYTES:
         raise PostureError(f"the answers and the files they import are larger than {MAX_SETUP_BYTES >> 20} MiB")
-    record = {"answers_path": str(path), "answers_sha256": _sha256(content), "steps": sorted(set(steps or ())),
+    record: dict[str, Any] = {"answers_path": str(path), "answers_sha256": _sha256(content), "steps": sorted(set(steps or ())),
               "imports": {name: {"path": str(file), "sha256": _sha256(imported[name])}
                           for name, file in setup_imports(settings).items()},
               "references": setup_references(settings), "targets": setup_targets(settings)}  # fmt: skip

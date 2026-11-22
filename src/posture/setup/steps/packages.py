@@ -106,7 +106,7 @@ class PythonEnvStep(Step):
                 tool = "pip install" if ctx.settings.bundle is not None else "uv sync"
                 raise StepError(f"{tool} failed: {(result.stderr or result.stdout).strip()[-300:]}")
 
-    def describe(self, ctx: SetupContext) -> str:
+    def describe(self, _ctx: SetupContext) -> str:
         count = len(pinned_requirements(REQUIREMENTS.read_text()))
         return f"{sys.prefix} matches the release lock ({count} pinned distributions, Python {sys.version.split()[0]})"
 

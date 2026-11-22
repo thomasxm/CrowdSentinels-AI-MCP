@@ -19,7 +19,7 @@ TAGS = {"posture", "exceptions"}
 
 def register_exception_tools(mcp: FastMCP, ctx: ServiceContext) -> None:
     @mcp.tool(name="posture_exception_request", annotations=LOCAL_STATE, tags=TAGS)
-    def posture_exception_request(
+    def posture_exception_request(  # noqa: PLR0913 - an MCP tool: its parameters are the tool's input schema
         justification: str,
         owner: str,
         until: str,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
 
@@ -158,7 +159,7 @@ def _apply_table(data: dict[str, Any]) -> str:
     lines.append(
         f"versions and health as the hosts report them; {'; '.join(data.get('notes') or []) or 'verify rescans'}"
     )
-    return "\n".join(lines + [f"next: crowdsentinel posture remediate verify {data['plan_id']}"])
+    return "\n".join([*lines, f"next: crowdsentinel posture remediate verify {data['plan_id']}"])
 
 
 def _apply_summary(data: dict[str, Any]) -> str:
@@ -237,8 +238,8 @@ def _status(data: dict[str, Any]) -> str:
     lines = [f"{data['plan_id']}: {data['state']} (sha256 {data['sha256'][:12]}), ready hosts "
              f"{', '.join(data['ready_hosts']) or '-'}"]  # fmt: skip
     apply = data.get("apply") or {}
-    for host in apply.get("hosts", []) if isinstance(apply, dict) else []:
-        lines.append(f"  {host.get('host')}: {host.get('status')}")
+    lines.extend(f"  {host.get('host')}: {host.get('status')}"
+                 for host in (apply.get("hosts", []) if isinstance(apply, dict) else []))  # fmt: skip
     if isinstance(apply, dict) and apply.get("halted"):
         lines.append("  the apply halted")
     return "\n".join(lines)
@@ -268,7 +269,7 @@ def _kv(data: dict[str, Any]) -> str:
     return "\n".join(f"{k}: {v}" for k, v in data.items())
 
 
-RENDERERS = {
+RENDERERS: dict[str, dict[str, Callable[[dict[str, Any]], str]]] = {
     "remediate_apply": {"table": _apply_table, "summary": _apply_summary},
     "remediate_verify": {"table": _verify_table, "summary": _verify_summary},
     "remediate_plan": {"table": _plan_table, "summary": _plan_summary},
@@ -276,13 +277,13 @@ RENDERERS = {
     "remediate_show": {"table": _show_table, "summary": _show_summary},
     "remediate_decision": {"table": _decision, "summary": _decision},
     "remediate_ticket": {
-        "table": lambda d: _kv(d),
+        "table": _kv,
         "summary": lambda d: (
             f"Plan {d['ticket']['plan_id']}: change ticket {d['ticket']['ticket']} ({d['ticket']['status']}); approve or reject it in the ITSM, then `posture remediate ticket-sync`"
         ),
     },
     "remediate_ticket_sync": {
-        "table": lambda d: _kv(d),
+        "table": _kv,
         "summary": lambda d: (
             "\n".join(
                 f"- {p.get('plan_id')}: " + (p.get("error") or f"ticket {p.get('ticket')} -> {p.get('state')}")

@@ -34,6 +34,14 @@ def mcp_actor() -> str:
 
 
 def register_scan_tools(mcp: FastMCP, ctx: ServiceContext) -> None:
+    _register_run_tools(mcp, ctx)
+    _register_handoff_tools(mcp, ctx)
+    _register_export_tools(mcp, ctx)
+
+
+def _register_run_tools(mcp: FastMCP, ctx: ServiceContext) -> None:
+    """Preparing, starting, following and cancelling scan jobs."""
+
     @mcp.tool(name="posture_scan_prepare", annotations=LOCAL_STATE, tags=TAGS)
     def posture_scan_prepare(
         selector: str,
@@ -117,6 +125,10 @@ def register_scan_tools(mcp: FastMCP, ctx: ServiceContext) -> None:
         """Recent scan jobs, newest first. Read-only."""
         return _guarded(lambda: jobs.list_jobs(ctx, limit))
 
+
+def _register_handoff_tools(mcp: FastMCP, ctx: ServiceContext) -> None:
+    """Leads for incident response, and the handoffs it sends posture."""
+
     @mcp.tool(name="posture_leads_export", annotations=LOCAL_STATE, tags=TAGS)
     def posture_leads_export() -> dict[str, Any]:
         """Write the integrity findings (unowned SUID files, package files that differ from the
@@ -156,6 +168,10 @@ def register_scan_tools(mcp: FastMCP, ctx: ServiceContext) -> None:
 
         return _guarded(lambda: report(ctx, investigation_id, mcp_actor()))
 
+
+def _register_export_tools(mcp: FastMCP, ctx: ServiceContext) -> None:
+    """Files for other tools: Kibana saved objects and findings exports."""
+
     @mcp.tool(name="posture_kibana_objects", annotations=LOCAL_STATE, tags=TAGS)
     def posture_kibana_objects() -> dict[str, Any]:
         """Write Kibana saved objects for posture's indices (data views, saved searches for active
@@ -166,7 +182,7 @@ def register_scan_tools(mcp: FastMCP, ctx: ServiceContext) -> None:
         return _guarded(lambda: kibana.write(ctx))
 
     @mcp.tool(name="posture_export", annotations=LOCAL_STATE, tags=TAGS)
-    def posture_export(
+    def posture_export(  # noqa: PLR0913 - an MCP tool: its parameters are the tool's input schema
         format: str,
         host: list[str] | None = None,
         layer: list[str] | None = None,

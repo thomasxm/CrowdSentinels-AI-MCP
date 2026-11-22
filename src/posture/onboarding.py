@@ -97,13 +97,27 @@ def desired(config: Any) -> dict[str, Any]:
     }
 
 
+def _flag(words: list[str]) -> tuple[str, Any] | None:
+    """A report line that sets one of the host's own facts, as (fact, value); else None."""
+    if len(words) == 2 and words[0] in ("sshd_include", "visudo", "sshd_t", "oscap"):
+        return words[0], words[1] == "yes"
+    if len(words) >= 2 and words[0] == "trustedusercakeys":
+        return "other_ca", words[1].lower() not in ("none", CA_FILE.lower()) or len(words) > 2
+    if len(words) == 2 and words[0] == "platform" and PLATFORM.fullmatch(words[1]):
+        return "platform", words[1]
+    return None
+
+
 def facts(stdout: str) -> dict[str, Any]:
     """onboard_check.yml's report, every value checked (it comes from the host)."""
     found: dict[str, Any] = {"users": {}, "keys": {}, "files": {}, "python": [], "datastreams": [], "uids": {},
                              "placed": {}}  # fmt: skip
     for line in stdout.splitlines():
         words = line.split()
-        if len(words) >= 3 and words[0] == "user":
+        flag = _flag(words)
+        if flag is not None:
+            found[flag[0]] = flag[1]
+        elif len(words) >= 3 and words[0] == "user":
             found["users"][words[1]] = {
                 "present": words[2] == "present",
                 "password": words[3] if len(words) > 3 else "",
@@ -112,20 +126,12 @@ def facts(stdout: str) -> dict[str, Any]:
             found["keys"][words[1]] = words[2]
         elif len(words) == 3 and words[0] == "file" and re.fullmatch(r"[0-9a-f]{64}|none", words[2]):
             found["files"][words[1]] = words[2]
-        elif len(words) == 2 and words[0] in ("sshd_include", "visudo"):
-            found[words[0]] = words[1] == "yes"
         elif len(words) == 3 and words[0] == "python" and re.fullmatch(r"\d+\.\d+", words[2]):
             found["python"].append((words[1], tuple(int(x) for x in words[2].split("."))))
         elif len(words) == 2 and words[0] == "datastream" and DATASTREAM.fullmatch(words[1]):
             found["datastreams"] = sorted({*found["datastreams"], words[1]})
-        elif len(words) >= 2 and words[0] == "trustedusercakeys":
-            found["other_ca"] = words[1].lower() not in ("none", CA_FILE.lower()) or len(words) > 2
         elif len(words) == 3 and words[0] == "uid" and words[2].isdigit():
             found["uids"][words[1]] = int(words[2])
-        elif len(words) == 2 and words[0] == "sshd_t":
-            found["sshd_t"] = words[1] == "yes"
-        elif len(words) == 2 and words[0] == "oscap":
-            found["oscap"] = words[1] == "yes"
         elif (
             len(words) == 3
             and words[0] == "placed"
@@ -133,8 +139,6 @@ def facts(stdout: str) -> dict[str, Any]:
             and re.fullmatch(r"[0-9a-f]{64}", words[2])
         ):
             found["placed"][words[1]] = words[2]
-        elif len(words) == 2 and words[0] == "platform" and PLATFORM.fullmatch(words[1]):
-            found["platform"] = words[1]
     return found
 
 
@@ -195,7 +199,7 @@ def changes(want: dict[str, Any], seen: dict[str, Any], bench: dict[str, Any] | 
         state = seen["users"].get(user) or {}
         if not state.get("present"):
             found.append(f"create account {user}")
-        elif state.get("password") not in ("*",):
+        elif state.get("password") != "*":
             found.append(f"set account {user} to key logins only (its password, or a lock, is replaced by '*')")
     for name, content in _contents(want, seen["datastreams"], bench).items():
         current = (

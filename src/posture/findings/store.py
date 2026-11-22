@@ -155,6 +155,17 @@ class Filters:
         return " AND ".join(clauses), params
 
 
+@dataclass(frozen=True)
+class _Arrival:
+    """What every finding of one batch shares: its tenant, the batch, when it was observed, and
+    the host names its coverage gives."""
+
+    tenant: str
+    batch: Batch
+    observed: str
+    names: dict[str, str]
+
+
 MAX_CHANGED = 100  # fingerprints per transition a batch reports (webhooks, the ledger); counts stay exact
 
 
@@ -349,9 +360,9 @@ class FindingsStore:
             self._refuse_stale(db, tenant, batch, observed)
             counts = _Counts()
             unique = {fingerprint(tenant, o): o for o in reversed(batch.findings)}  # first report wins
-            names = {c.host_id.lower(): c.host_name for c in batch.coverage}
+            arrival = _Arrival(tenant, batch, observed, {c.host_id.lower(): c.host_name for c in batch.coverage})
             for fp, observation in unique.items():
-                self._observe(db, tenant, fp, observation, names, batch, observed, counts)
+                self._observe(db, arrival, fp, observation, counts)
             counts.observed = len(unique)
             self._retire_absent(db, tenant, batch, observed, set(unique), counts)
             self._settle(db, observed, counts)
@@ -388,16 +399,8 @@ class FindingsStore:
             )
 
     @staticmethod
-    def _observe(
-        db: sqlite3.Connection,
-        tenant: str,
-        fp: str,
-        observation: Observation,
-        names: dict[str, str],
-        batch: Batch,
-        observed: str,
-        counts: _Counts,
-    ) -> None:
+    def _observe(db: sqlite3.Connection, arrival: _Arrival, fp: str, observation: Observation, counts: _Counts) -> None:
+        tenant, batch, observed, names = arrival.tenant, arrival.batch, arrival.observed, arrival.names
         host_id = observation.host_id.lower()
         document = json.dumps(
             {**observation.model_dump(mode="json", exclude_none=True), REPORTED_BY: batch.scanner.name}
@@ -669,7 +672,8 @@ class FindingsStore:
             total = db.execute("SELECT count(*) FROM findings").fetchone()[0]
             # only ? placeholders are joined in: the states are parameters
             active = db.execute(  # nosemgrep
-                f"SELECT count(*) FROM findings WHERE state IN ({', '.join('?' * len(ACTIVE_STATES))})", ACTIVE_STATES
+                f"SELECT count(*) FROM findings WHERE state IN ({', '.join('?' * len(ACTIVE_STATES))})",  # noqa: S608
+                ACTIVE_STATES,
             ).fetchone()[0]
             batches = db.execute("SELECT count(*) FROM batches").fetchone()[0]
         return {"integrity": check, "findings": total, "active": active, "batches": batches}

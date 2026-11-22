@@ -32,6 +32,7 @@ import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from src.posture.errors import ExecutorError
 from src.posture.regular import SAFE_READ, fdopen_regular
@@ -80,7 +81,7 @@ def read_token(path: str) -> str:
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
+    def redirect_request(self, *_args: Any, **_kwargs: Any) -> None:
         return None
 
 
@@ -92,8 +93,10 @@ class Client:
     ca_cert: str | None = None
 
     def call(self, method: str, path: str, body: Any = None) -> Any:
+        if urlsplit(self.url).scheme not in {"https", "http"}:  # urllib would open file: and ftp: URLs too
+            raise SemaphoreError("the Semaphore URL is not an http(s) URL")
         data = json.dumps(body).encode() if body is not None else None
-        request = urllib.request.Request(f"{self.url.rstrip('/')}/api{path}", data=data, method=method,
+        request = urllib.request.Request(f"{self.url.rstrip('/')}/api{path}", data=data, method=method,  # noqa: S310 - http(s) only, checked above
                                          headers={"Authorization": f"Bearer {self.token}",
                                                   "Content-Type": "application/json"})  # fmt: skip
         context = ssl.create_default_context(cafile=str(Path(self.ca_cert).expanduser()) if self.ca_cert else None)
@@ -134,9 +137,9 @@ def known_hosts_lines(known_hosts: Path, targets: list[tuple[str, int | None]]) 
     """The lines of posture's known_hosts for exactly these targets (hashed entries included)."""
     lines: list[str] = []
     for target, port in targets:
-        number = int(port) if str(port).isdigit() else None
+        number = int(str(port)) if str(port).isdigit() else None
         name = target if number in (None, 22) else f"[{target}]:{number}"
-        done = subprocess.run(["ssh-keygen", "-F", name, "-f", str(known_hosts)], capture_output=True, text=True,  # noqa: S603, S607
+        done = subprocess.run(["ssh-keygen", "-F", name, "-f", str(known_hosts)], capture_output=True, text=True,
                               timeout=30, check=False)  # fmt: skip
         found = [line for line in done.stdout.splitlines() if line and not line.startswith("#")]
         if not found:
@@ -190,11 +193,12 @@ def outcome_from_events(request: Any, lines: list[str], task_status: str) -> Any
             continue
         if not isinstance(event, dict):
             continue
-        kind, task = event.get("_event"), event.get("task") if isinstance(event.get("task"), dict) else {}
+        raw_task, raw_hosts = event.get("task"), event.get("hosts")
+        kind, task = event.get("_event"), raw_task if isinstance(raw_task, dict) else {}
         if kind == "v2_playbook_on_stats" and isinstance(event.get("stats"), dict):
             stats = event["stats"]
             seen |= {str(h) for h in stats}
-        results = event.get("hosts") if isinstance(event.get("hosts"), dict) else {}
+        results = raw_hosts if isinstance(raw_hosts, dict) else {}
         seen |= {str(h) for h in results}
         name = str(task.get("name") or "")
         for host, res in results.items():

@@ -101,7 +101,8 @@ def _remove(home: PostureHome, request_id: str, *suffixes: str) -> None:
 def _prune(home: PostureHome, now: datetime) -> dict[str, int]:
     """Remove expired requests, old used ones, and leftovers of a request that was never finished
     (each only once older than GRACE); the number still waiting per caller."""
-    folder, waiting = _folder(home), {}
+    folder = _folder(home)
+    waiting: dict[str, int] = {}
     for path in folder.glob("apr-*.json"):
         if not REQUEST_ID.fullmatch(path.stem):
             continue
@@ -159,7 +160,7 @@ def _write_private(path: Path, content: bytes) -> None:
         temporary.unlink(missing_ok=True)
 
 
-def request(
+def request(  # noqa: PLR0913 - callers outside this module (remediation/commands.py) pass these positionally
     home: PostureHome, action: str, subject: str, message: bytes, actor: str, now: datetime,
     payload: bytes | None = None, request_id: str | None = None,
 ) -> dict[str, Any]:  # fmt: skip

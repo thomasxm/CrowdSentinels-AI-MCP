@@ -59,12 +59,12 @@ def purl(value: Any) -> tuple[str, str, str | None] | None:
     if not text.startswith("pkg:"):
         return None
     body = text[4:].split("?", 1)[0].split("#", 1)[0]
-    path, _, version = body.partition("@")
+    path, _, written = body.partition("@")
     parts = path.split("/")
     if len(parts) < 2:
         return None
     kind, name = parts[0].lower(), unquote(parts[-1])
-    version = unquote(version) or None
+    version = unquote(written) or None
     if (
         not PURL_TYPE.fullmatch(kind)
         or not PACKAGE.fullmatch(name)
@@ -76,6 +76,10 @@ def purl(value: Any) -> tuple[str, str, str | None] | None:
 
 def _list(value: Any) -> list[Any]:
     return value if isinstance(value, list) else []
+
+
+def _dict(value: Any) -> dict[Any, Any]:
+    return value if isinstance(value, dict) else {}
 
 
 def _openvex(document: dict[str, Any]) -> tuple[list[Statement], int]:
@@ -102,7 +106,7 @@ def _cyclonedx(document: dict[str, Any]) -> tuple[list[Statement], int]:
     for vulnerability in _list(document.get("vulnerabilities")):
         if not isinstance(vulnerability, dict):
             continue
-        analysis = vulnerability.get("analysis") if isinstance(vulnerability.get("analysis"), dict) else {}
+        analysis = _dict(vulnerability.get("analysis"))
         if analysis.get("state") != "not_affected":
             other += 1
             continue
@@ -137,7 +141,7 @@ def _csaf(document: dict[str, Any]) -> tuple[list[Statement], int]:
     for vulnerability in _list(document.get("vulnerabilities")):
         if not isinstance(vulnerability, dict):
             continue
-        status = vulnerability.get("product_status") if isinstance(vulnerability.get("product_status"), dict) else {}
+        status = _dict(vulnerability.get("product_status"))
         ids = [i for key in NOT_AFFECTED for i in _list(status.get(key))]
         other += sum(len(v) for k, v in status.items() if k not in NOT_AFFECTED and isinstance(v, list))
         why = " ".join(str(f.get("label") or "") for f in _list(vulnerability.get("flags")) if isinstance(f, dict))
@@ -150,8 +154,8 @@ def _format(document: dict[str, Any]) -> tuple[str, tuple[list[Statement], int],
     if "openvex" in str(document.get("@context", "")):
         return "openvex", _openvex(document), document.get("author"), document.get("@id")
     if document.get("bomFormat") == "CycloneDX":
-        metadata = document.get("metadata") if isinstance(document.get("metadata"), dict) else {}
-        supplier = metadata.get("supplier") if isinstance(metadata.get("supplier"), dict) else {}
+        metadata = _dict(document.get("metadata"))
+        supplier = _dict(metadata.get("supplier"))
         return "cyclonedx", _cyclonedx(document), supplier.get("name"), document.get("serialNumber")
     if meta is not None and (meta.get("category") == "csaf_vex" or "csaf_version" in meta):
         publisher = meta.get("publisher") if isinstance(meta.get("publisher"), dict) else {}

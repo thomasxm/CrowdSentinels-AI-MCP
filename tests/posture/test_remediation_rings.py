@@ -250,7 +250,9 @@ class TestRollout:
         ctx, plan_id, runs, _, _, clock = rollout
         apply.apply_plan(ctx, plan_id, "carol")
         clock["now"] = NOW + timedelta(hours=25)
-        monkeypatch.setattr(scanning, "scan_plan", lambda c, sel, a, windows=False: ((), []))  # every host now held or out of scope
+        monkeypatch.setattr(
+            scanning, "scan_plan", lambda c, sel, a, windows=False: ((), [])
+        )  # every host now held or out of scope
         with pytest.raises(apply.PostureError, match="no longer in scope"):
             apply.apply_plan(ctx, plan_id, "carol")
         assert len(runs) == 1

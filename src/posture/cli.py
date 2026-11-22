@@ -24,7 +24,7 @@ EXTRA_HINT = "install the posture extra: pip install 'crowdsentinel-mcp-server[p
 class _TenantAction(argparse.Action):
     """`posture --tenant NAME`: every command (and every job it starts) works in that team's home."""
 
-    def __call__(self, parser: Any, namespace: Any, value: Any, option_string: Any = None) -> None:
+    def __call__(self, parser: Any, namespace: Any, value: Any, _option_string: Any = None) -> None:
         import os
 
         from src.posture.home import ENV_TENANT, TENANT_NAME
@@ -56,6 +56,21 @@ def register(subparsers: Any, output_parent: argparse.ArgumentParser) -> None:
     doctor = commands.add_parser("doctor", parents=[output_parent], help="Readiness checks (exit 1 if not ready)")
     doctor.set_defaults(func=_cmd_doctor)
 
+    _register_scope(commands, output_parent)
+    _register_inventory(commands, output_parent)
+    _register_check_access(commands, output_parent)
+    _register_scan(commands, output_parent)
+    _register_jobs(commands, output_parent)
+    _register_leads(commands, output_parent)
+    _register_holds(commands, output_parent)
+    _register_findings(commands, output_parent)
+    _register_token(commands, output_parent)
+    _register_network(commands, output_parent)
+    _register_modules(commands, output_parent)
+    _register_tools(commands, output_parent)
+
+
+def _register_scope(commands: Any, output_parent: argparse.ArgumentParser) -> None:
     scope = commands.add_parser("scope", help="Rules of engagement (scope.yaml)")
     scope.set_defaults(func=_print_help(scope))
     scope_commands = scope.add_subparsers(dest="scope_command", metavar="{show,import}")
@@ -65,6 +80,8 @@ def register(subparsers: Any, output_parent: argparse.ArgumentParser) -> None:
     load.add_argument("file", type=Path, help="scope.yaml written and signed off by the approving authority")
     load.set_defaults(func=_cmd_scope_import)
 
+
+def _register_inventory(commands: Any, output_parent: argparse.ArgumentParser) -> None:
     inventory = commands.add_parser("inventory", help="Inventory resolution through the scope guard")
     inventory.set_defaults(func=_print_help(inventory))
     inventory_commands = inventory.add_subparsers(dest="inventory_command", metavar="{resolve}")
@@ -72,6 +89,8 @@ def register(subparsers: Any, output_parent: argparse.ArgumentParser) -> None:
     resolve.add_argument("selector", help="all | group:<name> | host:<name> | handoff:<id> (an IR handoff's hosts)")
     resolve.set_defaults(func=_cmd_inventory_resolve)
 
+
+def _register_check_access(commands: Any, output_parent: argparse.ArgumentParser) -> None:
     access = commands.add_parser(
         "check-access",
         parents=[output_parent],
@@ -91,18 +110,17 @@ def register(subparsers: Any, output_parent: argparse.ArgumentParser) -> None:
         "--hold-grant", metavar="GRANT_ID", help="IR holds an approver acknowledged (`approvals request hold-ack`)"
     )
     access.set_defaults(func=_cmd_check_access)
-    _register_scan(commands, output_parent)
-    _register_jobs(commands, output_parent)
-    _register_leads(commands, output_parent)
 
+
+def _register_holds(commands: Any, output_parent: argparse.ArgumentParser) -> None:
     holds = commands.add_parser("holds", help="IR host holds (read-only: IR records and releases them)")
     holds.set_defaults(func=_print_help(holds))
     holds_commands = holds.add_subparsers(dest="holds_command", metavar="{list}")
     holds_list = holds_commands.add_parser("list", parents=[output_parent], help="Holds IR has recorded")
     holds_list.set_defaults(func=_cmd_holds_list)
 
-    _register_findings(commands, output_parent)
-    _register_token(commands, output_parent)
+
+def _register_network(commands: Any, output_parent: argparse.ArgumentParser) -> None:
     net = commands.add_parser("network", help="Network view beyond the inventory")
     net.set_defaults(func=_print_help(net))
     net_commands = net.add_subparsers(dest="network_command", metavar="{discover}")
@@ -110,6 +128,10 @@ def register(subparsers: Any, output_parent: argparse.ArgumentParser) -> None:
         "discover", parents=[output_parent], help="Sweep network.discovery_cidrs for hosts in no inventory"
     )
     discover.set_defaults(func=_cmd_network_discover)
+
+
+def _register_modules(commands: Any, output_parent: argparse.ArgumentParser) -> None:
+    """The commands that live in their own cli_* modules."""
     from src.posture import cli_remediate
 
     cli_remediate.register(commands, output_parent)
@@ -138,6 +160,8 @@ def register(subparsers: Any, output_parent: argparse.ArgumentParser) -> None:
     cli_fleet.register(commands, output_parent)
     cli_exceptions.register(commands, output_parent)
 
+
+def _register_tools(commands: Any, output_parent: argparse.ArgumentParser) -> None:
     tools = commands.add_parser("tools", help="Pinned, hash-verified scanner binaries (tool store)")
     tools.set_defaults(func=_print_help(tools))
     tool_commands = tools.add_subparsers(dest="tools_command", metavar="{list,install,verify}")

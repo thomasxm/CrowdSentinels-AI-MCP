@@ -83,8 +83,7 @@ class AdminData:
 def _ini(text: str) -> dict[str, dict[str, str]]:
     sections: dict[str, dict[str, str]] = {}
     current = None
-    for line in text.splitlines():
-        line = line.strip()
+    for line in map(str.strip, text.splitlines()):
         if line.startswith("[") and line.endswith("]"):
             current = sections.setdefault(line[1:-1].strip().lower(), {})
         elif current is not None and "=" in line:
@@ -215,36 +214,50 @@ def _account_policy(check: Any, data: AdminData) -> tuple[pscompare.Result, bool
     return data.net[index].rsplit(":", 1)[1].strip(), False
 
 
-def result(check: Any, data: AdminData) -> tuple[pscompare.Result, bool] | None:
-    """(the value HardeningKitty would compare, whether it is the list's default), or None when
-    the data for it was not read."""
-    if check.method == "auditpol":
-        if data.audit is None:
-            return None
-        return data.audit.get(check.argument.strip().upper(), ""), False
-    if check.method == "secedit":
-        return _secedit(check, data)
-    if check.method == "accesschk":
-        return _rights(check, data)
-    if check.method == "accountpolicy":
-        return _account_policy(check, data)
-    if check.method == "localaccount":
-        if data.accounts is None:
-            return None  # Get-LocalUser failed: unread, never the default (it could retire a finding)
-        account = data.accounts.get(check.argument.strip())
-        if account is None or not ("account status" in check.name or "Rename" in check.name):
-            return check.default, True  # as upstream: no such account, or another kind of check
-        return (str(account["enabled"]) if "account status" in check.name else account["name"]), False
-    if check.method == "MpPreferenceAsr":
-        if data.asr is None:
-            return check.default, True  # Defender not readable: HardeningKitty's catch gives the default
-        ids, actions = data.asr
-        for index, rule in enumerate(ids):
-            if rule.lower() == check.argument.lower() and index < len(actions):
-                action = actions[index]
-                return (action if isinstance(action, int) else str(action)), False
-        return check.default, False
+def _auditpol(check: Any, data: AdminData) -> tuple[pscompare.Result, bool] | None:
+    if data.audit is None:
+        return None
+    return data.audit.get(check.argument.strip().upper(), ""), False
+
+
+def _local_account(check: Any, data: AdminData) -> tuple[pscompare.Result, bool] | None:
+    if data.accounts is None:
+        return None  # Get-LocalUser failed: unread, never the default (it could retire a finding)
+    account = data.accounts.get(check.argument.strip())
+    if account is None or not ("account status" in check.name or "Rename" in check.name):
+        return check.default, True  # as upstream: no such account, or another kind of check
+    return (str(account["enabled"]) if "account status" in check.name else account["name"]), False
+
+
+def _asr_rule(check: Any, data: AdminData) -> tuple[pscompare.Result, bool]:
+    if data.asr is None:
+        return check.default, True  # Defender not readable: HardeningKitty's catch gives the default
+    ids, actions = data.asr
+    for index, rule in enumerate(ids):
+        if rule.lower() == check.argument.lower() and index < len(actions):
+            action = actions[index]
+            return (action if isinstance(action, int) else str(action)), False
+    return check.default, False
+
+
+def _service(check: Any, data: AdminData) -> tuple[pscompare.Result, bool]:
     service = data.services.get(check.argument.lower())
     if service is None or service["type"] < 16:
         return check.default, True
     return service["start"], False
+
+
+_READERS = {
+    "auditpol": _auditpol,
+    "secedit": _secedit,
+    "accesschk": _rights,
+    "accountpolicy": _account_policy,
+    "localaccount": _local_account,
+    "MpPreferenceAsr": _asr_rule,
+}
+
+
+def result(check: Any, data: AdminData) -> tuple[pscompare.Result, bool] | None:
+    """(the value HardeningKitty would compare, whether it is the list's default), or None when
+    the data for it was not read; any other method is a service's start type."""
+    return _READERS.get(check.method, _service)(check, data)

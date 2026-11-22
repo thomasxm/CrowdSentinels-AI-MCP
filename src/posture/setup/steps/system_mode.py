@@ -136,7 +136,7 @@ class SystemPreflight(Step):
             raise StepError("; ".join(problems))
         return ()
 
-    def describe(self, ctx: SetupContext) -> str:
+    def describe(self, _ctx: SetupContext) -> str:
         return f"root on Linux, Python {python_version()}, installing from {checkout_root()}"
 
 

@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import ipaddress
 import re
-import xml.etree.ElementTree as ET  # noqa: S405 - the only DTD allowed is nmap's own, without entities
+import xml.etree.ElementTree as ET  # the only DTD allowed is nmap's own, without entities
 from typing import Any
 
 LAYER = "network"
@@ -49,7 +49,7 @@ def parse(xml: bytes) -> dict[str, dict[str, Any]]:
         except ValueError:
             continue
         status = host.find("status")
-        ports = []
+        ports: list[dict[str, Any]] = []
         for port in host.iter("port"):
             state = port.find("state")
             if state is None or state.get("state") != "open":

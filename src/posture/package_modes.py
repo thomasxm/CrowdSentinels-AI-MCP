@@ -26,6 +26,7 @@ from __future__ import annotations
 import bz2
 import gzip
 import hashlib
+import io
 import json
 import lzma
 import re
@@ -35,9 +36,10 @@ import tarfile
 import tempfile
 import time
 import zlib
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import IO
+from typing import IO, Any
 
 from src.posture.home import PostureHome, ensure_private_dir
 from src.posture.setup.files import atomic_write
@@ -167,7 +169,8 @@ def _members(handle: IO[bytes], size: int) -> dict[str, tuple[int, int]]:
     """The ar archive's members: name -> (offset, size). Malformed headers stop it, never loop."""
     if handle.read(8) != b"!<arch>\n":
         raise PackageError("not a Debian package")
-    found, offset = {}, 8
+    found: dict[str, tuple[int, int]] = {}
+    offset = 8
     while offset + 60 <= size and len(found) < 16:
         handle.seek(offset)
         header = handle.read(60)
@@ -182,7 +185,7 @@ def _members(handle: IO[bytes], size: int) -> dict[str, tuple[int, int]]:
     return found
 
 
-def _copy(source: IO[bytes], out: IO[bytes], limit: int, deadline: float) -> None:
+def _copy(source: IO[bytes] | io.BufferedIOBase, out: IO[bytes], limit: int, deadline: float) -> None:
     total = 0
     while chunk := source.read(1 << 20):
         total += len(chunk)
@@ -199,7 +202,7 @@ def _decompressed(raw: Path, name: str, scratch: Path, limit: int) -> Path:
     if name.endswith(".zst"):
         if not shutil.which("zstd"):
             raise PackageError("the package is compressed with zstd and the controller has no zstd program")
-        process = subprocess.Popen(["zstd", "-dcq", "--", str(raw)], stdout=subprocess.PIPE,  # noqa: S603, S607
+        process = subprocess.Popen(["zstd", "-dcq", "--", str(raw)], stdout=subprocess.PIPE,
                                    stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)  # fmt: skip
         try:
             with target.open("wb") as out:
@@ -211,7 +214,8 @@ def _decompressed(raw: Path, name: str, scratch: Path, limit: int) -> Path:
                 process.kill()
                 process.wait()
         return target
-    opener = {".gz": gzip.open, ".xz": lzma.open, ".bz2": bz2.open}.get(Path(name).suffix)
+    openers: dict[str, Callable[..., io.BufferedIOBase]] = {".gz": gzip.open, ".xz": lzma.open, ".bz2": bz2.open}
+    opener = openers.get(Path(name).suffix)
     if opener is None and not name.endswith(".tar"):
         raise PackageError(f"unknown package compression ({name[:40]})")
     with opener(raw, "rb") if opener else raw.open("rb") as source, target.open("wb") as out:
@@ -290,7 +294,8 @@ def read_modes(deb: Path, scratch: Path) -> tuple[dict[str, str], dict[str, int]
         for count, member in enumerate(archive):
             if count >= MAX_MEMBERS:
                 raise PackageError("the package lists more files than posture reads")
-            archive.members = []  # what was read is not kept: one entry at a time
+            # what was read is not kept: one entry at a time (TarFile.members, which typeshed leaves out)
+            archive.members = []  # type: ignore[attr-defined]
             path = "/" + member.name.removeprefix("./").lstrip("/")
             if member.isfile() or member.isdir():
                 modes[path.rstrip("/") or "/"] = member.mode & 0o7777
@@ -372,7 +377,8 @@ def modes(home: PostureHome, facts: Facts, distro: str, archives: list[str], fla
 
 def parse_facts(lines: list[str]) -> tuple[str, dict[str, Facts]]:
     """(distribution id, {package: Facts}) from the owner lookup's O/P/F/H/M lines."""
-    distro, raw = "", {}
+    distro = ""
+    raw: dict[str, dict[str, Any]] = {}
     for line in lines:
         parts = line.split("\t")
         if parts[0] == "O" and len(parts) == 2:

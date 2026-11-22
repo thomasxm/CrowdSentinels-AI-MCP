@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import io
 import re
-import xml.etree.ElementTree as ET  # noqa: S405 - DTDs are refused before parsing
+import xml.etree.ElementTree as ET  # DTDs are refused before parsing
 from pathlib import Path
 from typing import Any
 
@@ -117,7 +117,7 @@ def index_datastream(path: Path) -> dict[str, dict[str, Any]]:
     in_rule = 0
     parser = ET.XMLParser(encoding="utf-8")  # noqa: S314 - UTF-8 only, no DTD, size capped
     try:
-        for event, element in ET.iterparse(io.BytesIO(data), events=("start", "end"), parser=parser):
+        for event, element in ET.iterparse(io.BytesIO(data), events=("start", "end"), parser=parser):  # noqa: S314 - the parser above: UTF-8 only, no DTD, size capped
             if event == "start":
                 stack.append(element)
                 in_rule += element.tag == RULE_TAG

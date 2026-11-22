@@ -183,7 +183,7 @@ class LockedLedger:
         records = self.entries()  # never extend a damaged chain
         if not records and not head_path(self._path).exists():
             _write_head(self._path, 0, GENESIS)  # anchor first: a crash mid-way through is recognisable
-        body = {
+        body: dict[str, Any] = {
             "ts": datetime.now(timezone.utc).isoformat(),
             "actor": actor,
             "action": action,

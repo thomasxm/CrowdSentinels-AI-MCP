@@ -48,8 +48,7 @@ def _known(ctx: ServiceContext) -> set[str]:
     """Every address any inventory host has, admitted by the scope or not."""
     result = _select(ctx, "all").result
     known = set()
-    for entry in [*result.admitted, *result.refused]:
-        host = entry.host
+    for host in [*(a.host for a in result.admitted), *(r.host for r in result.refused)]:
         for value in (host.connect_target, *host.addresses, *host.resolved_addresses):
             if address := canonical_ip(value or ""):
                 known.add(str(address))
@@ -64,7 +63,7 @@ def _sweep(nets: list, excluded: tuple[str, ...], rate: int) -> bytes:
     argv += ["--exclude", ",".join(excluded)] if excluded else []
     argv += ["--", *(str(n) for n in nets)]
     try:
-        done = subprocess.run(argv, capture_output=True, timeout=3600, check=False)  # noqa: S603 - fixed argv
+        done = subprocess.run(argv, capture_output=True, timeout=3600, check=False)
     except subprocess.TimeoutExpired as exc:
         raise PostureError("nmap did not finish in time") from exc
     if done.returncode != 0:
@@ -96,7 +95,7 @@ def discover(ctx: ServiceContext, actor: str) -> dict[str, Any]:
         raise PostureError("no network.discovery_cidrs in posture.yaml: nothing to sweep")
     nets = _networks(scope, config.network.discovery_cidrs)
     for name, behind in segments.jump_networks(config.segments):
-        hit = next((n for n in nets if n.version == behind.version and n.overlaps(behind)), None)  # type: ignore[arg-type]
+        hit = next((n for n in nets if n.version == behind.version and n.overlaps(behind)), None)
         if hit is not None:
             raise PostureError(f"discovery network {hit} overlaps segment {name} ({behind}), reached only through a "
                                "jump host: a sweep from here cannot see it, and would retire its gaps wrongly")  # fmt: skip

@@ -69,9 +69,7 @@ class TestTransactions:
 
     def test_anything_after_the_notes_is_still_refused(self):
         found = transactions.parse_apt(
-            "Inst a [1] (2 x [amd64]) [n:amd64 ] ; rm -rf /\n"
-            "Inst b [1] (2 x [amd64]) [n:amd64 ]]\n"
-            "Remv c [1] trailing"
+            "Inst a [1] (2 x [amd64]) [n:amd64 ] ; rm -rf /\nInst b [1] (2 x [amd64]) [n:amd64 ]]\nRemv c [1] trailing"
         )
         assert not found.upgrades and not found.removals and found.unparsed == 3
 

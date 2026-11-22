@@ -43,7 +43,7 @@ def _tools(call: Callable[[str, dict[str, Any]], Any]) -> dict[str, Callable[...
         """Fleet's policies (yes/no compliance checks) with pass/fail host counts."""
         return await call("get_policies", {})
 
-    async def get_endpoints(fleet: Text = None, label: Text = None, platform: Text = None, status: Text = None,
+    async def get_endpoints(fleet: Text = None, label: Text = None, platform: Text = None, status: Text = None,  # noqa: PLR0913 - an MCP tool (fleet-mcp's): its parameters are the tool's input schema
                             query: Text = None, policy_id: Text = None, policy_response: Text = None,
                             per_page: Text = None) -> dict[str, Any]:  # fmt: skip
         """Hosts, filtered by fleet, label, platform, status (online, offline, new, missing, mia),
@@ -60,7 +60,7 @@ def _tools(call: Callable[[str, dict[str, Any]], Any]) -> dict[str, Callable[...
         """Every policy's result on one host (pass, fail, not run)."""
         return await call("get_host_policies", {"host_id": host_id, "identifier": identifier, "response": response})
 
-    async def get_software(host_id: Text = None, host_identifier: Text = None, fleet: Text = None,
+    async def get_software(host_id: Text = None, host_identifier: Text = None, fleet: Text = None,  # noqa: PLR0913 - an MCP tool (fleet-mcp's): its parameters are the tool's input schema
                            platform: Text = None, vulnerable: Text = None, query: Text = None, source: Text = None,
                            extension_for: Text = None, per_page: Text = None) -> dict[str, Any]:  # fmt: skip
         """Software from Fleet's stored inventory: one host's packages with their CVEs, or titles
@@ -73,7 +73,7 @@ def _tools(call: Callable[[str, dict[str, Any]], Any]) -> dict[str, Callable[...
         """One policy's pass/fail counts, across Fleet or for one fleet."""
         return await call("get_policy_compliance", {"policy_id": policy_id, "fleet": fleet})
 
-    async def get_policy_hosts(policy_id: str, response: Text = None, fleet: Text = None, label: Text = None,
+    async def get_policy_hosts(policy_id: str, response: Text = None, fleet: Text = None, label: Text = None,  # noqa: PLR0913 - an MCP tool (fleet-mcp's): its parameters are the tool's input schema
                                platform: Text = None, status: Text = None, query: Text = None,
                                per_page: Text = None) -> dict[str, Any]:  # fmt: skip
         """The hosts passing or failing one policy."""

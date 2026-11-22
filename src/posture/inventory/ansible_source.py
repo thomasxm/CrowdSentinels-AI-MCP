@@ -46,7 +46,7 @@ def _run(command: list[str], timeout: int, workdir: Path | None, ansible_config:
     if ansible_config is not None:
         env["ANSIBLE_CONFIG"] = str(ansible_config)
     try:
-        completed = subprocess.run(  # noqa: S603 - fixed argv, no shell
+        completed = subprocess.run(  # fixed argv, no shell
             command, capture_output=True, text=True, timeout=timeout, check=False, env=env, cwd=workdir
         )
     except subprocess.TimeoutExpired as exc:
@@ -172,7 +172,7 @@ CONNECT_VARS = ("ansible_user", "ansible_port", "ansible_python_interpreter", "a
 
 def _connect_vars(hostvars: Mapping[str, Any]) -> tuple[tuple[str, Any], ...]:
     """The allowlisted, non-secret connection settings (scalars only) an external executor needs."""
-    found = []
+    found: list[tuple[str, Any]] = []
     for name in CONNECT_VARS:
         value = hostvars.get(name)
         if isinstance(value, str) and name == "ansible_port" and value.strip().isdigit():
@@ -279,7 +279,7 @@ def _ad_domain(value: Any) -> str | None:
     return text if len(text) <= 253 and _AD_DOMAIN.fullmatch(text) else None
 
 
-def _windows_or_posix_user(hostvars: dict[str, Any]) -> str | None:
+def _windows_or_posix_user(hostvars: Mapping[str, Any]) -> str | None:
     """posture_patch_user: a Windows account name on a Windows host (PSRP/WinRM), else a POSIX one."""
     windows = _connection(hostvars.get("ansible_connection")) in {"psrp", "winrm"} or str(
         hostvars.get("ansible_shell_type") or ""

@@ -153,7 +153,8 @@ class SetupState:
         data = self._load()
         found = data.get("managed_files")
         managed = found if isinstance(found, dict) else {}
-        digests = [d for d in self._digests(data, path) if d != digest][-(KEPT_DIGESTS - 1) :] + [digest]
+        kept = [d for d in self._digests(data, path) if d != digest][-(KEPT_DIGESTS - 1) :]
+        digests = [*kept, digest]
         updated = {"setup_state_version": STATE_VERSION, "managed_files": {**managed, str(path): digests}}
         atomic_write(self._path, json.dumps(updated, indent=2, sort_keys=True).encode() + b"\n")
 

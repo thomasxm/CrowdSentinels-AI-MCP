@@ -226,7 +226,7 @@ def unit_changes(systemd: Systemd, path: Path, content: str, owner: int | None =
     return changes
 
 
-def apply_unit(systemd: Systemd, changes: tuple[Change, ...], write) -> None:  # noqa: ANN001 - writer callable
+def apply_unit(systemd: Systemd, changes: tuple[Change, ...], write) -> None:
     actions = {change.action for change in changes}
     if "write_unit" in actions:
         write()
@@ -237,7 +237,7 @@ def apply_unit(systemd: Systemd, changes: tuple[Change, ...], write) -> None:  #
         systemd.must("restart" if "write_unit" in actions else "start", unit)
 
 
-def user_manager_problem(ctx: SetupContext, systemd: Systemd, directory: Path) -> str | None:
+def user_manager_problem(systemd: Systemd, directory: Path) -> str | None:
     """Why user units written to `directory` would not be seen by this user manager (setup run
     with another HOME than the user's session, as tests do), or None."""
     reads = systemd.unit_dir()
@@ -276,7 +276,7 @@ class ServiceStep(Step):
         if not pins_honoured():  # a system-mode home: root installs the system unit
             return tuple(changes)
         systemd = Systemd(ctx, user=True)
-        problem = None if not systemd.reachable() else user_manager_problem(ctx, systemd, user_unit_file(ctx).parent)
+        problem = None if not systemd.reachable() else user_manager_problem(systemd, user_unit_file(ctx).parent)
         if not systemd.reachable() or problem:
             command = f"{ENV_HOME}={ctx.home.root} {server_command()} --transport streamable-http"
             reason = problem or "no systemd user manager"
@@ -312,7 +312,7 @@ class RemoveUserUnitStep(Step):
     def apply(self, ctx: SetupContext, changes: tuple[Change, ...]) -> None:
         systemd = Systemd(ctx, user=True)
         path = user_unit_file(ctx)
-        reachable = systemd.reachable() and user_manager_problem(ctx, systemd, path.parent) is None
+        reachable = systemd.reachable() and user_manager_problem(systemd, path.parent) is None
         if reachable:  # only the manager that reads this unit: never the session's own one
             systemd.run("disable", "--now", unit_name(ctx.home))  # absent or stopped already: nothing to undo
         for change in changes:

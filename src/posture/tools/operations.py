@@ -44,7 +44,15 @@ def _setup_check(ctx: ServiceContext, answers_path: str | None, steps: list[str]
     return report
 
 
-def register_operation_tools(mcp: FastMCP, ctx: ServiceContext) -> None:  # noqa: C901 - one closure per tool
+def register_operation_tools(mcp: FastMCP, ctx: ServiceContext) -> None:
+    _register_access_tools(mcp, ctx)
+    _register_integration_tools(mcp, ctx)
+    _register_data_tools(mcp, ctx)
+    _register_setup_tools(mcp, ctx)
+
+
+def _register_access_tools(mcp: FastMCP, ctx: ServiceContext) -> None:
+    """Reaching hosts, IR holds and the pinned tools."""
     from src.posture import service
 
     @mcp.tool(name="posture_check_access", annotations=LOCAL_STATE, tags=TAGS)
@@ -75,6 +83,10 @@ def register_operation_tools(mcp: FastMCP, ctx: ServiceContext) -> None:  # noqa
         """The pinned scanners and content packs (Trivy, Grype, OSV-Scanner, Nuclei, checksec,
         HardeningKitty lists, Lynis, ...): version, licence, and installed, missing or tampered."""
         return _guarded(lambda: service.tools_status(ctx))
+
+
+def _register_integration_tools(mcp: FastMCP, ctx: ServiceContext) -> None:
+    """Offline bundles, the Semaphore executor, webhooks and jump-host segments."""
 
     @mcp.tool(name="posture_bundle_build", annotations=LOCAL_STATE, tags=TAGS)
     def posture_bundle_build(
@@ -146,6 +158,10 @@ def register_operation_tools(mcp: FastMCP, ctx: ServiceContext) -> None:  # noqa
 
         return _guarded(lambda: segments.status(ctx))
 
+
+def _register_data_tools(mcp: FastMCP, ctx: ServiceContext) -> None:
+    """Installing tools, vulnerability data, stored SBOMs, network discovery and findings sync."""
+
     @mcp.tool(name="posture_tools_install", annotations=LOCAL_STATE, tags=TAGS)
     def posture_tools_install(tools: list[str]) -> dict[str, Any]:
         """Install pinned tools or content packs by name (from `posture_tools_list`): downloaded
@@ -200,6 +216,10 @@ def register_operation_tools(mcp: FastMCP, ctx: ServiceContext) -> None:  # noqa
         """Send findings to the configured Elasticsearch store (changed ones; `full` resends all).
         Runs as a job."""
         return _guarded(lambda: _queue(ctx, "findings_sync", full=full))
+
+
+def _register_setup_tools(mcp: FastMCP, ctx: ServiceContext) -> None:
+    """Setup in check mode, and this caller's approval requests."""
 
     @mcp.tool(name="posture_setup_check", annotations=LOCAL_READ, tags=TAGS)
     def posture_setup_check(answers_path: str | None = None, steps: list[str] | None = None) -> dict[str, Any]:

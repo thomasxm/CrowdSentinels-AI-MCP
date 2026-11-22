@@ -27,7 +27,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 from src.posture.config.models import ElasticsearchStoreConfig, _store_url
 from src.posture.errors import StoreError
@@ -141,7 +141,9 @@ class EsClient:
         opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=self._context()), _NoRedirect)
         failures = []
         for host in self.hosts:
-            request = urllib.request.Request(host + path, data=data, method=method, headers=headers)
+            if urlsplit(host).scheme not in {"https", "http"}:  # urllib would open file: and ftp: URLs too
+                raise StoreError(f"Elasticsearch host {printable(host)[:200]} is not an http(s) URL")
+            request = urllib.request.Request(host + path, data=data, method=method, headers=headers)  # noqa: S310 - http(s) only, checked above
             try:
                 with opener.open(request, timeout=self.timeout) as reply:
                     return Response(reply.status, _json(reply.read(MAX_RESPONSE_BYTES + 1)))

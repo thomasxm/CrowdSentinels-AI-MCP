@@ -19,6 +19,7 @@ import re
 import ssl
 import stat
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -86,7 +87,7 @@ def signature(key: str, method: str, path: str, when: str, body: bytes) -> str:
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *args: Any, **kwargs: Any) -> None:  # a signed request is never replayed elsewhere
+    def redirect_request(self, *_args: Any, **_kwargs: Any) -> None:  # a signed request is never replayed elsewhere
         return None
 
 
@@ -103,6 +104,8 @@ def _message(raw: bytes) -> str:
 
 class Client:
     def __init__(self, url: str, token: Token, ca_cert: str | None, timeout: int) -> None:
+        if urllib.parse.urlsplit(url).scheme not in ("https", "http"):  # the opener would read file: and ftp: too
+            raise BloodHoundError("the BloodHound URL is not an http(s) URL")
         self.base = url.rstrip("/")
         self.token = token
         self.timeout = timeout
@@ -128,7 +131,7 @@ class Client:
             "Content-Type": content_type,
             "Accept": "application/json",
         }
-        request = urllib.request.Request(self.base + path, data=data or None, method=method, headers=headers)
+        request = urllib.request.Request(self.base + path, data=data or None, method=method, headers=headers)  # noqa: S310 - http(s) only (__init__)
         try:
             with self._opener.open(request, timeout=self.timeout) as reply:
                 raw = reply.read(MAX_REPLY_BYTES + 1)

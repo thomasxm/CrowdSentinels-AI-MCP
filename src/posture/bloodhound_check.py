@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import io
 import json
+import math
 import re
 import resource
 import signal
@@ -116,7 +117,7 @@ def _bounded_int(text: str) -> int:
 
 def _finite(text: str) -> float:
     value = float(text)
-    if value != value or value in (float("inf"), float("-inf")):
+    if not math.isfinite(value):  # NaN or an infinity
         raise CollectionRefused("it holds a number BloodHound's reader refuses")
     return value
 
@@ -258,7 +259,7 @@ def parse_collection(data: bytes, domain: str) -> Collection:
     domains = documents["domains"]["data"]
     if len(domains) != 1 or not isinstance(domains[0], dict):
         raise CollectionRefused("its domains file does not hold exactly one domain")
-    props = domains[0].get("Properties") if isinstance(domains[0].get("Properties"), dict) else {}
+    props = given if isinstance(given := domains[0].get("Properties"), dict) else {}
     sid = _as_written(domains[0].get("ObjectIdentifier")) or ""
     if _as_written(props.get("name")) != domain or not _DOMAIN_SID.fullmatch(sid):
         raise CollectionRefused("it describes another domain")
@@ -339,7 +340,7 @@ def _node(node: Any) -> tuple[str, str]:
     could hide the binding being checked)."""
     if not isinstance(node, dict):
         raise CollectionRefused("BloodHound's answer about it could not be read")
-    props = node.get("properties") if isinstance(node.get("properties"), dict) else {}
+    props = given if isinstance(given := node.get("properties"), dict) else {}
     return _held_text(props.get("name")), _held_text(node.get("objectId"))
 
 
@@ -456,7 +457,7 @@ def check_isolated(data: bytes, domain: str) -> tuple[Collection, bytes]:
 def _run_check(work: Path, domain: str) -> subprocess.CompletedProcess[bytes]:
     args = [str(work / n) for n in ("in.zip", "out.zip", "out.json")]
     try:
-        done = subprocess.run(  # noqa: S603 - posture's own interpreter and module, fixed arguments
+        done = subprocess.run(
             [sys.executable, "-I", "-c", _CHILD, args[0], domain, args[1], args[2], str(CHECK_MEMORY),
              str(int(CHECK_TIMEOUT))], cwd=work,
             env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "PYTHONDONTWRITEBYTECODE": "1"},

@@ -29,12 +29,15 @@ def installed_collections(
         # A read-only probe: Ansible's scratch and Galaxy cache go to a throwaway directory instead
         # of creating ~/.ansible (doctor and `setup --check` must change nothing).
         with tempfile.TemporaryDirectory(prefix="posture-galaxy-") as scratch:
-            scratch_env = {"ANSIBLE_LOCAL_TEMP": f"{scratch}/tmp", "ANSIBLE_GALAXY_CACHE_DIR": f"{scratch}/cache"}
+            scratch_env = {
+                "ANSIBLE_LOCAL_TEMP": str(Path(scratch, "tmp")),
+                "ANSIBLE_GALAXY_CACHE_DIR": str(Path(scratch, "cache")),
+            }
             if not (Path.home() / ".ansible").exists():
                 # Ansible creates its home on startup. With none yet, it holds no collections, so
                 # pointing it at the scratch directory changes nothing that the listing could find.
                 scratch_env["ANSIBLE_HOME"] = scratch
-            completed = subprocess.run(  # noqa: S603 - fixed argv, no shell
+            completed = subprocess.run(
                 [binary, "collection", "list", "--format", "json"],
                 capture_output=True,
                 text=True,

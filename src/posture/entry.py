@@ -17,7 +17,8 @@ def main() -> int | None:
 
         print(f"posture unavailable ({exc}): {EXTRA_HINT}", file=sys.stderr)
         return EXIT_UNAVAILABLE
-    return server_main()
+    server_main()
+    return None
 
 
 if __name__ == "__main__":

@@ -133,7 +133,7 @@ def register_readonly_tools(mcp: FastMCP, ctx: ServiceContext) -> None:
         return _guarded(lambda: fleet.vuln_lookup(ctx, cve))
 
     @mcp.tool(name="posture_findings_query", annotations=LOCAL_READ, tags=TAGS)
-    def posture_findings_query(
+    def posture_findings_query(  # noqa: PLR0913 - an MCP tool: its parameters are the tool's input schema
         host: list[str] | None = None,
         layer: list[str] | None = None,
         state: list[str] | None = None,

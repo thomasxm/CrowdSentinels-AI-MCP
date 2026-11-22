@@ -124,7 +124,7 @@ def _data_ready(
     return {"ready": not stale, "stale": stale}
 
 
-def prepare(
+def prepare(  # noqa: PLR0913 - the MCP posture_scan_prepare tool passes its parameters (tools/scan.py)
     ctx: ServiceContext,
     selector: str,
     actor: str,
@@ -283,7 +283,7 @@ def queue_remediation(ctx: ServiceContext, kind: str, actor: str, **request: Any
     if len(str(request.get("selector", ""))) > 256:
         raise JobError("selector too long")
     job_id = _new_run_id(ctx)
-    job = {"job_id": job_id, "kind": kind, "status": QUEUED, "actor": actor, "queued_at": ctx.now().isoformat(),
+    job: dict[str, Any] = {"job_id": job_id, "kind": kind, "status": QUEUED, "actor": actor, "queued_at": ctx.now().isoformat(),
            "request": request, "hosts": [], "selector": request.get("selector") or request.get("plan_id")}  # fmt: skip
     _write(_dir(ctx) / f"{job_id}.json", job)
     (_dir(ctx, "queued") / job_id).touch(mode=0o600)
@@ -482,8 +482,8 @@ def kick(ctx: ServiceContext) -> str:
     if load_posture_config(ctx.home).config.service.transport == "streamable-http" and _worker_active(unit):
         return f"worker unit ({unit})"
     log = ensure_private_dir(ctx.home.root / "logs") / "jobs.log"
-    with open(log, "ab") as out:  # noqa: PTH123 - an fd for the child
-        subprocess.Popen(  # noqa: S603 - fixed argv
+    with open(log, "ab") as out:
+        subprocess.Popen(
             [*_cli(), "jobs", "run-queue"],
             stdin=subprocess.DEVNULL,
             stdout=out,
@@ -500,7 +500,7 @@ def _worker_active(unit: str = WORKER_UNIT) -> bool:
 
     scope = ["--user"] if pins_honoured() else []
     try:
-        result = subprocess.run(  # noqa: S603 - fixed argv
+        result = subprocess.run(
             ["systemctl", *scope, "is-active", unit], capture_output=True, text=True, timeout=10, check=False
         )
     except (OSError, subprocess.TimeoutExpired):
@@ -560,7 +560,7 @@ def _run_child(ctx: ServiceContext, job_id: str) -> dict[str, Any]:
         if job["status"] not in {QUEUED, RUNNING} or orphan:  # cancelled, done, or still running from a dead worker
             marker.unlink(missing_ok=True)
             return {"job_id": job_id, "exit": None, "detail": job["status"]}
-        child = subprocess.Popen(  # noqa: S603 - fixed argv; its own session, so cancel can find its tree
+        child = subprocess.Popen(
             [*_cli(), "jobs", "run-one", job_id],
             stdin=subprocess.DEVNULL,
             start_new_session=True,

@@ -107,10 +107,9 @@ def _mode_findings(host_id: str, outputs: dict[str, Any], references: dict[str, 
     }  # rpm -V
     found = []
     for path, writable in [(p, False) for p in _suid_paths(outputs)] + [(p, True) for p in _writable(outputs)]:
-        entry = _owner(known, path, alias)
-        if entry is None or entry[0] is None:
+        mode, package = _owner(known, path, alias) or (None, "")
+        if mode is None:
             continue  # never looked up, or gone: gaps() says the host is partial
-        mode, package = entry
         if writable and not mode & 0o002:
             continue  # the host listed it, but its mode (read by posture) does not let everyone write
         if not writable and not mode & 0o6000:

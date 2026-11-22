@@ -150,8 +150,9 @@ def _round(ctx: ServiceContext, selection: Any, hosts: tuple[Host, ...], actor: 
     try:
         if outcome.status == "scope_violation" or outcome.unexpected_hosts:
             return outcome.summary(), "the run touched hosts outside the selection: nothing it collected is used", rows
-        for host in (h for h in hosts if h.name in {r.host for r in outcome.hosts if r.status == "ok"}):
-            rows.append(_host_row(ctx, host, outcome.outputs.get(host.name, {}), collected, prepared["version"]))
+        answered = {r.host for r in outcome.hosts if r.status == "ok"}
+        rows += [_host_row(ctx, host, outcome.outputs.get(host.name, {}), collected, prepared["version"])
+                 for host in hosts if host.name in answered]  # fmt: skip
     finally:
         shutil.rmtree(collected, ignore_errors=True)
     return outcome.summary(), warning, rows
@@ -185,7 +186,8 @@ def scan_bloodhound(
 
     prepared["extravars"] = {"posture_collect_max_bytes": bloodhound.MAX_UPLOAD_BYTES,
                              "posture_collection_dir": load_posture_config(ctx.home).config.bloodhound.collection_dir}  # fmt: skip
-    summaries, warnings, done, stopped = [], [], set(), ""
+    summaries: list[dict[str, Any]] = []
+    warnings, done, stopped = [], set(), ""
     for _ in range(ROUNDS):
         batch = tuple(q.pop(0) for d, q in sorted(queues.items()) if q and d not in done)
         if not batch:

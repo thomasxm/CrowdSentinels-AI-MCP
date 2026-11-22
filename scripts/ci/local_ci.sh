@@ -95,7 +95,8 @@ job_posture_static() {  # ci.yml posture-static
     docker run --rm -v "${WORK}/posture-ps:/ps:ro" mcr.microsoft.com/powershell:7.4-ubuntu-22.04 \
       pwsh -NoProfile -Command "${analyze}" || return 1
   fi
-  shellcheck setup.sh scripts/posture/acceptance/*.sh
+  shellcheck setup.sh scripts/posture/acceptance/*.sh || return 1
+  uv run --no-project --with pyyaml python scripts/ci/check_posture_shell.py  # the shell inside the playbooks
 }
 
 job_sast() {  # ci.yml sast: bandit HIGH and semgrep ERROR fail

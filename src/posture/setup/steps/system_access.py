@@ -58,8 +58,9 @@ class AccessStep(Step):
                 changes.append(Change("create", str(path), oct(mode)))
             elif current != content.encode() or current_mode != mode:
                 changes.append(Change("update", str(path), oct(mode)))
-            for stale in _stale_temps(path):
-                changes.append(Change("remove_temp", str(stale), "left by an interrupted setup run"))
+            changes.extend(
+                Change("remove_temp", str(stale), "left by an interrupted setup run") for stale in _stale_temps(path)
+            )
         return tuple(changes)
 
     def _install(self, ctx: SetupContext, path: Path, content: str, mode: int) -> None:
@@ -175,7 +176,7 @@ class ServiceHomeStep(Step):
             raise StepError(f"the service account or {layout.admin_entry} is missing")
         return delegated_changes(*self._delegate(ctx, check=True), layout.account)
 
-    def apply(self, ctx: SetupContext, changes: tuple[Change, ...]) -> None:
+    def apply(self, ctx: SetupContext, _changes: tuple[Change, ...]) -> None:
         code, report, stderr = self._delegate(ctx, check=False)
         if code not in {0, 4}:
             delegated_changes(code, report, stderr, ctx.settings.layout.account)  # raises with the details
@@ -217,7 +218,7 @@ class RemoveAccessStep(Step):
                 changes.append(Change("remove", str(path), "not created by setup: left in place", manual=True))
         return tuple(changes)
 
-    def apply(self, ctx: SetupContext, changes: tuple[Change, ...]) -> None:
+    def apply(self, _ctx: SetupContext, changes: tuple[Change, ...]) -> None:
         for change in changes:
             Path(change.target).unlink(missing_ok=True)
 
@@ -235,7 +236,7 @@ class RemoveVenvStep(Step):
             raise StepError(f"refusing to remove {prefix}: not posture's install prefix")
         return (Change("remove", str(prefix), "venv, Python and entry points"),)
 
-    def apply(self, ctx: SetupContext, changes: tuple[Change, ...]) -> None:
+    def apply(self, _ctx: SetupContext, changes: tuple[Change, ...]) -> None:
         for change in changes:
             shutil.rmtree(change.target)
 

@@ -8,6 +8,7 @@ can only be read with the admin key, so they are probed only when one is given.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any
 
 from src.posture.config.models import ElasticsearchStoreConfig
 from src.posture.errors import StoreError
@@ -109,7 +110,7 @@ def mapping_gaps(config: ElasticsearchStoreConfig, client: EsClient) -> dict[str
         reply = client.request("GET", path(index, "_mapping"))
         if not reply.ok or not isinstance(reply.body, dict):
             raise StoreError(f"cannot read the mapping of {index}: {reply.reason()}")
-        body = reply.body.get(index) or next(iter(reply.body.values()), {})
+        body: Any = reply.body.get(index) or next(iter(reply.body.values()), {})
         properties = ((body or {}).get("mappings") or {}).get("properties") or {}
         missing = wanted - field_paths(properties)
         if missing:

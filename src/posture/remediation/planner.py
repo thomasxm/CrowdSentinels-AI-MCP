@@ -177,7 +177,7 @@ def _size_problems(transaction: transactions.Transaction) -> list[str]:
 def _apply_specs(pkg_mgr: str, transaction: transactions.Transaction) -> list[str]:
     changes = transaction.upgrades + transaction.installs
     if pkg_mgr == "apt":
-        return sorted(f"{c.name}:{c.arch}={c.new}" if c.arch not in {"all"} else f"{c.name}={c.new}" for c in changes)
+        return sorted(f"{c.name}:{c.arch}={c.new}" if c.arch != "all" else f"{c.name}={c.new}" for c in changes)
     return sorted(f"{c.name}-{c.new}.{c.arch}" for c in changes)
 
 
