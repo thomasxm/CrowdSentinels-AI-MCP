@@ -281,6 +281,17 @@ MAX_LINE = (
 _SHELL_RUNNERS = frozenset({"exec", "builtin"})
 
 
+def _to_shell(name: str, options: list[str]) -> bool:
+    """Whether a launcher hands the rest of its words to a shell, where exec and builtin are the
+    shell's own again: RHEL's command wrapper, `sudo -s` or `-i` ($SHELL -c), watch without -x."""
+    shorts = "".join(o[1:] for o in options if o.startswith("-") and not o.startswith("--"))
+    if name == "sudo":
+        return bool({"s", "i"} & set(shorts)) or bool({"--shell", "--login"} & set(options))
+    if name == "watch":
+        return "x" not in shorts and "--exec" not in options
+    return name == "command"
+
+
 def _walk(words: list[str], keywords: bool = True) -> tuple[list[str], list[str]]:
     """The words of a command from its program on (shell keywords, variable assignments and
     launchers with their options and arguments skipped), and the command strings launchers carry
@@ -297,9 +308,10 @@ def _walk(words: list[str], keywords: bool = True) -> tuple[list[str], list[str]
         if name not in RUNNERS or (launched and name in _SHELL_RUNNERS):
             return words[i:], inner  # past a launcher, the shell's own words are programs it execs (`env exec`)
         launched = launched or name not in (*_SHELL_RUNNERS, "command")  # command runs its words in a shell
-        i += 1
+        i, options = i + 1, []
         while i < n and words[i].startswith("-"):
             option = words[i]
+            options.append(option)
             if name == "env" and option in ("-S", "--split-string") and i + 1 < n:
                 inner.append(words[i + 1])
             elif name == "env" and option.startswith("--split-string="):
@@ -307,6 +319,7 @@ def _walk(words: list[str], keywords: bool = True) -> tuple[list[str], list[str]
             elif name == "env" and option.startswith("-S") and len(option) > 2:  # -SCOMMAND
                 inner.append(option[2:])
             i += 2 if option in _RUNNER_ARGS.get(name, set()) else 1
+        launched = launched and not _to_shell(name, options)
         if name in ("timeout", "chroot", "flock", "chrt", "taskset") and i < n:
             i += 1  # the duration, the new root, the lock file, the priority, the CPU mask
         if name == "flock" and i < n and words[i] in ("-c", "--command"):  # flock FILE -c COMMAND

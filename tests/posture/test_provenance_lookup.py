@@ -743,6 +743,10 @@ class TestTwelfthReview:
         assert _program(["env", "exec", "foo"]) == ["exec", "foo"]
         assert _program(["sudo", "-n", "command", "x"]) == ["x"], "RHEL's /usr/bin/command runs its arguments"
         assert _program(["env", "builtin", "foo"]) == ["builtin", "foo"]
+        for shell in (["sudo", "-s"], ["sudo", "-i"], ["sudo", "--login"], ["sudo", "-u", "root", "-s"], ["watch"],
+                      ["env", "command"], ["nice", "command", "-p"], ["watch", "-n", "5"]):  # fmt: skip
+            assert _program([*shell, "exec", "/tmp/x"]) == ["/tmp/x"], f"{shell} hands its words to a shell"
+        assert _program(["watch", "-x", "exec", "/tmp/x"]) == ["exec", "/tmp/x"], "watch -x execs them itself"
         assert _program(["exec", "nice", "foo"]) == ["foo"], "the shell's own exec still launches"
         assert _program(["command", "exec", "foo"]) == ["foo"]
         assert any(
