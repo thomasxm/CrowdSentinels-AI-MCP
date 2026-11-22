@@ -44,7 +44,10 @@ def register_scan_tools(mcp: FastMCP, ctx: ServiceContext) -> None:
     ) -> dict[str, Any]:
         """Prepare a read-only scan of in-scope hosts (Linux over SSH; Windows over PSRP or OpenSSH for
         os_packages and config; FreeBSD over SSH for os_packages only). `layers`: `os_packages` (default: OS package
-        vulnerabilities, Trivy and Grype matching on the controller; on Windows hosts the missing Microsoft
+        vulnerabilities, Trivy and Grype matching on the controller; on Linux hosts also the full software
+        inventory, posture's pinned Syft run from a temporary directory it removes, never on a host under an IR
+        hold, matched into the `app_dependencies` layer with each finding's lockfile, jar or binary path;
+        on Windows hosts the missing Microsoft
         security updates; on FreeBSD hosts the base system and packages against FreeBSD's VuXML) and/or `integrity`
         (unowned SUID files, package files that differ from the package database, unsigned
         package sources, world-writable directories, MAC status) and/or `config` (OpenSCAP
@@ -61,7 +64,7 @@ def register_scan_tools(mcp: FastMCP, ctx: ServiceContext) -> None:
         `bloodhound` (posture's pinned SharpHound CE run with DCOnly as the scan identity from a private
         temporary directory on one Windows host per domain, removed afterwards, and its collection
         uploaded to the organisation's BloodHound; no findings of its own: `posture_bloodhound_assess`
-        files them; lynis and bloodhound are the layers that place files on a host) and/or `triage`
+        files them; lynis, bloodhound and the Linux os_packages inventory are what place files on a host) and/or `triage`
         (exercise mode, seconds per host: accounts with user id 0, keys that log in as root, sudo
         for everything without a password, cron jobs that download and run code, risky file
         capabilities, as IR leads; every authorized key, admin group member and listening socket,
@@ -93,7 +96,8 @@ def register_scan_tools(mcp: FastMCP, ctx: ServiceContext) -> None:
         """Start the scan a `posture_scan_prepare` call described. Refused if the scope changed
         or a prepared host is no longer runnable (prepare again). Returns a `job_id`; follow it with
         `posture_run_status`. The scan reads OS identity files and the package database from each
-        host; it changes nothing on them."""
+        host, and on Linux hosts takes the software inventory from a temporary directory it removes; it
+        changes nothing else on them."""
         return _guarded(lambda: jobs.start(ctx, prepare_token, mcp_actor()))
 
     @mcp.tool(name="posture_run_status", annotations=LOCAL_READ, tags=TAGS)

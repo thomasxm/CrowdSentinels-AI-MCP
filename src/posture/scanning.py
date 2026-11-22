@@ -28,7 +28,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from src.posture import host_attributes, sboms
+from src.posture import app_inventory, host_attributes, sboms
 from src.posture.config.loader import load_posture_config
 from src.posture.data.vulndb import SCANNER_TOOLS, VulnDb
 from src.posture.executors import eligibility
@@ -37,7 +37,7 @@ from src.posture.executors.runner import HostResult, RunOutcome
 from src.posture.findings.store import Filters, FindingsStore
 from src.posture.home import ensure_private_dir
 from src.posture.inventory.models import Host
-from src.posture.scanners import os_packages
+from src.posture.scanners import applications, os_packages
 from src.posture.service import (
     PostureError,
     ServiceContext,
@@ -60,7 +60,7 @@ SHRINK_LIMIT = 0.5  # a package list below half of the last one is not trusted t
 @dataclass
 class _Analysis:
     observations: dict[str, list[dict[str, Any]]] = field(default_factory=lambda: {t: [] for t in SCANNER_TOOLS})
-    covered: dict[str, list[tuple[str, str, bool]]] = field(default_factory=lambda: {t: [] for t in SCANNER_TOOLS})
+    covered: dict[str, list[os_packages.Covered]] = field(default_factory=lambda: {t: [] for t in SCANNER_TOOLS})
     rows: list[dict[str, Any]] = field(default_factory=list)
     observed_at: datetime | None = None  # one time for a scan's batches and its stored inventories
 
@@ -73,6 +73,7 @@ class _Job:
     scanners: tuple[str, ...]
     observed_at: datetime
     parity: dict[str, bool] = field(default_factory=dict)  # per OS, this run: Grype's SBOM re-matches exactly
+    inventory: app_inventory.Collected = field(default_factory=app_inventory.Collected)  # Syft's, per host
 
 
 def _previous_packages(ctx: ServiceContext, host: Host) -> int | None:
@@ -168,7 +169,13 @@ def _analyse_host(job: _Job, host: Host, rootfs: Path, analysis: _Analysis) -> N
         analysis.observations[tool] += observed
         analysis.covered[tool].append((host.host_id, host.fqdn or host.name, complete))
         counts[tool] = len(observed)
-    _store_inventory(job, host, found, complete, stored, exact, problems)
+    apps = app_inventory.analyse_host(job.inventory, job.binaries, job.scanners, host, scratch, job.ctx.home)
+    for tool, observed in apps.observations.items():
+        analysis.observations[tool] += observed
+        analysis.covered[tool].append((host.host_id, host.fqdn or host.name, apps.complete, applications.LAYER))
+    stored.update({"applications": apps.sbom} if apps.sbom else {})
+    problems += apps.notes
+    _store_inventory(job, host, found, complete, stored, exact, problems, apps)
     status = "scanned" if len(counts) == len(job.scanners) and complete else ("partial" if counts else "failed")
     analysis.rows.append(
         {"host": host.name, "status": status, "detail": "; ".join(problems) or None, "findings": counts}
@@ -183,11 +190,13 @@ def _store_inventory(
     stored: dict[str, bytes],
     exact: dict[str, bool],
     problems: list[str],
+    apps: app_inventory.HostApps,
 ) -> None:
     name = host.fqdn or host.name
     record = sboms.HostInventory(
-        host.host_id, name, job.observed_at, job.run_id, found.os or "", found.packages, complete, exact=exact
-    )
+        host.host_id, name, job.observed_at, job.run_id, found.os or "", found.packages, complete, exact=exact,
+        applications=apps.components, applications_complete=apps.complete, applications_baseline=apps.baseline,
+    )  # fmt: skip
     try:
         sboms.save(job.ctx.home, record, stored)
     except (OSError, sboms.SbomError) as exc:
@@ -206,8 +215,14 @@ def _reason(exc: BaseException) -> str:
     return str(exc)
 
 
-def _analyse(ctx: ServiceContext, run_id: str, hosts: list[Host], scanners: tuple[str, ...]) -> _Analysis:
-    collected = ctx.home.runs_dir / run_id / "collected"
+def _analyse(
+    ctx: ServiceContext,
+    run_id: str,
+    hosts: list[Host],
+    scanners: tuple[str, ...],
+    inventory: app_inventory.Collected | None = None,
+) -> _Analysis:
+    collected, inventory = ctx.home.runs_dir / run_id / "collected", inventory or app_inventory.Collected()
     try:
         config = load_posture_config(ctx.home).config
         store = ToolStore(ctx.home, active_lock(ctx), config.tool_store)
@@ -216,12 +231,37 @@ def _analyse(ctx: ServiceContext, run_id: str, hosts: list[Host], scanners: tupl
         with tempfile.TemporaryDirectory(prefix="posture-scan-") as scratch:
             needed = tuple(dict.fromkeys(("trivy", *scanners)))  # trivy always: the SBOM is the inventory
             binaries = {tool: store.materialize(tool, ensure_private_dir(Path(scratch) / tool)) for tool in needed}
-            job = _Job(ctx, run_id, binaries, scanners, observed_at)
+            job = _Job(ctx, run_id, binaries, scanners, observed_at, inventory=inventory)
             for host in hosts:
                 _analyse_host(job, host, collected / host.name, analysis)
         return analysis
     finally:
         shutil.rmtree(collected, ignore_errors=True)  # package databases are large; the SBOMs are stored
+        if inventory.folder is not None:
+            shutil.rmtree(inventory.folder, ignore_errors=True)
+
+
+APP_HOSTS_PER_BATCH = 8  # with the per-host caps (app_inventory), far below a batch's size and count limits
+
+
+def _parts(analysis: _Analysis, tool: str) -> list[tuple[str | None, list[Any], list[dict[str, Any]]]]:
+    """A scanner's batches: (part, coverage, observations). The OS findings are one batch, as
+    before; application findings go in batches of their own, a few hosts each, so no host's
+    inventory can get the OS findings, or more than a handful of hosts' findings, refused."""
+    covered, observed = analysis.covered[tool], analysis.observations[tool]
+    os_cover = [c for c in covered if len(c) == 3]
+    app_cover = [c for c in covered if len(c) == 4]
+    parts: list[tuple[str | None, list[Any], list[dict[str, Any]]]] = []
+    if os_cover:
+        parts.append((None, os_cover, [o for o in observed if o.get("layer") != applications.LAYER]))
+    by_host: dict[str, list[dict[str, Any]]] = {}
+    for observation in observed:
+        if observation.get("layer") == applications.LAYER:
+            by_host.setdefault(observation["host_id"], []).append(observation)
+    for n in range(0, len(app_cover), APP_HOSTS_PER_BATCH):
+        chunk = app_cover[n : n + APP_HOSTS_PER_BATCH]
+        parts.append((f"apps{n // APP_HOSTS_PER_BATCH + 1}", chunk, [o for c in chunk for o in by_host.get(c[0], [])]))
+    return parts
 
 
 def _ingest(
@@ -233,32 +273,59 @@ def _ingest(
     label: str = "posture scan",
 ) -> dict:
     lock, ingested = active_lock(ctx), {}
+    observed_at = analysis.observed_at or ctx.now()
     for tool in scanners:
-        if not analysis.covered[tool]:
-            continue
-        observed_at = analysis.observed_at or ctx.now()
-        content = os_packages.batch(
-            run_id, tool, lock.tools[tool].version, observed_at, analysis.covered[tool], analysis.observations[tool]
-        )
-        try:
-            row = ingest_batch(ctx, content, f"{label} {run_id} ({tool})", actor, sync=False)
-        except PostureError as exc:  # the other scanner's batch still counts
-            ingested[tool] = {"status": "failed", "counts": {}, "warning": str(exc)}
-            continue
-        ingested[tool] = {"status": row["status"], "counts": row["counts"], "warning": row["warning"]}
+        for part, covered, observed in _parts(analysis, tool):
+            key = tool if part is None else f"{tool} applications"
+            content = os_packages.batch(run_id, tool, lock.tools[tool].version, observed_at, covered, observed, part)
+            source = f"{label} {run_id} ({tool})" if part is None else f"{label} {run_id} ({tool} {part})"
+            try:
+                row = ingest_batch(ctx, content, source, actor, sync=False)
+                result = {"status": row["status"], "counts": row["counts"], "warning": row["warning"]}
+            except PostureError as exc:  # the other batches still count
+                result = {"status": "failed", "counts": {}, "warning": str(exc)}
+            ingested[key] = _combined(ingested.get(key), result)
     return ingested
+
+
+def combined_status(before: str | None, now: str) -> str:
+    """Two batch statuses as one: failed only when both failed, partial when either failed (or was
+    partial), else ingested if either was."""
+    if before is None:
+        return now
+    statuses = (before, now)
+    if all(status == "failed" for status in statuses):
+        return "failed"
+    if any(status in ("failed", "partial") for status in statuses):
+        return "partial"
+    return "ingested" if "ingested" in statuses else before
+
+
+def _combined(before: dict[str, Any] | None, row: dict[str, Any]) -> dict[str, Any]:
+    """One summary for a scanner's application batches."""
+    if before is None:
+        return row
+    counts = {k: before["counts"].get(k, 0) + row["counts"].get(k, 0) for k in {*before["counts"], *row["counts"]}}
+    warning = "; ".join(w for w in (before["warning"], row["warning"]) if w) or None
+    return {"status": combined_status(before["status"], row["status"]), "counts": counts, "warning": warning}
+
+
+def _covered_hosts(analysis: _Analysis) -> tuple[str, ...]:
+    """Every host any scanner covered, in any layer (entries are (id, name, complete[, layer]))."""
+    return tuple(sorted({entry[0] for covered in analysis.covered.values() for entry in covered}))
 
 
 def _standing(ctx: ServiceContext, analysis: _Analysis) -> dict[str, Any]:
     """Active findings of the covered hosts once every scanner's batch is in: the per-batch
     counts are interim (the first batch can see a disagreement the second one settles)."""
-    hosts = tuple(sorted({h for covered in analysis.covered.values() for h, _, _ in covered}))
+    hosts = _covered_hosts(analysis)
     if not hosts:
         return {}
     tenant = load_posture_config(ctx.home).config.tenant
     store = FindingsStore(ctx.home.findings_db)
-    active = store.query(tenant, Filters(hosts=hosts, layers=(os_packages.LAYER,), limit=1))
-    conflicts = store.query(tenant, Filters(hosts=hosts, layers=(os_packages.LAYER,), conflict_only=True, limit=1))
+    layers = (os_packages.LAYER, applications.LAYER)
+    active = store.query(tenant, Filters(hosts=hosts, layers=layers, limit=1))
+    conflicts = store.query(tenant, Filters(hosts=hosts, layers=layers, conflict_only=True, limit=1))
     return {"hosts": len(hosts), **active["counts"], "active": active["total"], "conflicts": conflicts["total"]}
 
 
@@ -284,8 +351,11 @@ def _collect_and_analyse(
     if outcome.status == "scope_violation" or outcome.unexpected_hosts:
         shutil.rmtree(run_dir / "collected", ignore_errors=True)
         return outcome, "the run touched hosts outside the selection: nothing it collected is used", rows, _Analysis()
-    reached = {r.host for r in outcome.hosts if r.status == "ok"}
-    analysis = _analyse(ctx, outcome.run_id, [h for h in posix if h.name in reached], scanners)
+    reached = [h for h in posix if h.name in {r.host for r in outcome.hosts if r.status == "ok"}]
+    held = frozenset(_acknowledged(selection, tuple(reached)))  # Syft runs a program and reads every file
+    inventory = app_inventory.collect(ctx, selection, reached, actor, _recorded_run, active_lock, held)
+    analysis = _analyse(ctx, outcome.run_id, reached, scanners, inventory)
+    warning = "; ".join(w for w in (warning, inventory.warning) if w) or None
     return outcome, warning, rows + analysis.rows, analysis
 
 

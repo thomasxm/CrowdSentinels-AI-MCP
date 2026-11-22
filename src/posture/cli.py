@@ -249,7 +249,8 @@ def _register_scan(commands: Any, output_parent: argparse.ArgumentParser) -> Non
             "bloodhound",
             "triage",
         ],
-        help="os_packages (CVEs), integrity (integrity and hardening checks) and/or config (OpenSCAP benchmark"
+        help="os_packages (CVEs; on Linux also the full software inventory: posture's pinned Syft, run from a"
+        " temporary directory it removes, matched here into app_dependencies), integrity (integrity and hardening checks) and/or config (OpenSCAP benchmark"
         " with the host's own SCAP Security Guide content; on Windows hosts HardeningKitty's Microsoft security"
         " baseline or CIS list for the release, from registry values read here) and/or network (nmap from here, if the scope allows"
         " network scanning) and/or kernel (kernel-hardening-checker on what the host's kernel reports)"

@@ -39,6 +39,25 @@ tools:
         sha256: b7815598d48da78bfd16f5b98ef28e1bb09c03d34fc8c3e350f99b6ccb3c7cba
         format: tar.gz
         member: grype
+  syft:
+    version: 1.56.0
+    license: Apache-2.0
+    distribution: bundled
+    binary: syft
+    provenance:
+      checksums_url: https://github.com/anchore/syft/releases/download/v1.56.0/syft_1.56.0_checksums.txt
+      signature_bundle_url: https://github.com/anchore/syft/releases/download/v1.56.0/syft_1.56.0_checksums.txt.sigstore.json
+    artifacts:
+      linux-x86_64:
+        url: https://github.com/anchore/syft/releases/download/v1.56.0/syft_1.56.0_linux_amd64.tar.gz
+        sha256: 1c2493cfcf52d3367d6cb25780d9190c111c2219c34c820574c43e8bae15c528
+        format: tar.gz
+        member: syft
+      linux-aarch64:
+        url: https://github.com/anchore/syft/releases/download/v1.56.0/syft_1.56.0_linux_arm64.tar.gz
+        sha256: ace61b9397ae28189c674ae332d67a8074dafd71e87724dfb8b22412d8253bb5
+        format: tar.gz
+        member: syft
   nuclei:
     version: 3.11.1
     license: MIT

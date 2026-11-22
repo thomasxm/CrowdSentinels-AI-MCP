@@ -417,6 +417,7 @@ class TestSecondReviewFixes:
             "collect_systemd.yml",
             "collect_checksec.yml",
             "collect_lynis.yml",
+            "collect_inventory.yml",
             "collect_windows_os.yml",
             "collect_windows_config.yml",
             "audit_windows_config.yml",

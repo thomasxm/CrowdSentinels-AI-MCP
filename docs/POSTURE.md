@@ -25,7 +25,11 @@ refuses more than it allows.
 - **Incident response comes first.** Hosts on an IR hold are never scanned or changed without a
   person's acknowledgement: with approver keys set, a signed grant for that selector that expires;
   without them, the investigation ids typed again at a terminal (see below).
-- **Scans read; plans are checked first.** Scans only read. A remediation plan is a check-mode
+- **Scans read; plans are checked first.** Scans only read the hosts' files. Three steps also run
+  one of posture's own pinned, hash-checked programs from a private temporary directory that they
+  remove: Lynis (`--layer lynis`), SharpHound (`--layer bloodhound`), and Syft for the software
+  inventory that Linux `os_packages` scans take (`software_inventory.enabled: false` turns it off;
+  never on a host under an IR hold). A remediation plan is a check-mode
   run, its SHA-256 is pinned when it is approved, and apply re-checks it. Rollout can go ring by
   ring with a soak period, and rollback plans need approval too.
 - **Host output is untrusted.** What hosts return is bounded, parsed defensively and escaped before
@@ -350,7 +354,26 @@ Every command takes `-o json|table|summary`.
 
 **Scan layers** (`--layer`, repeatable):
 - `os_packages`: missing security updates. Trivy and Grype on Linux, Microsoft's security updates on
-  Windows, VuXML on FreeBSD.
+  Windows, VuXML on FreeBSD. On Linux the same scan also takes a full software inventory with
+  posture's pinned Syft (install it once: `crowdsentinel posture tools install syft`). Syft is copied to
+  a temporary directory on the host, run there without network, and removed. It lists what the
+  package database does not: npm, pip, gem, Composer and Maven dependencies (including jars inside
+  jars), and the modules built into Go and Rust binaries. Trivy and Grype match that inventory on the
+  controller, and the vulnerabilities land in the `app_dependencies` layer, one finding per lockfile,
+  jar or binary they were found in. Components inside files an OS package installed are left to the
+  OS scan, as Trivy and Grype do in their own file system scans. The inventory is kept with the host's
+  other SBOMs in the posture home (never anywhere else), so `posture sbom rematch` checks it again
+  when the vulnerability data changes. Only an inventory taken as root is complete: from an
+  unprivileged identity it misses what that identity cannot read, so it never marks a finding fixed,
+  and application findings found that way stay open until a scan as root confirms they are gone. An
+  inventory that is malformed, truncated, or far smaller than the last one marks nothing fixed
+  either. Settings (`posture.yaml`): `software_inventory.enabled` (default true) and
+  `software_inventory.timeout_seconds` (per host, default 1800, enforced on the host).
+
+  Limits: Syft is installed for the controller's own CPU type only, so hosts of another CPU type
+  are reported as not inventoried. Components inside a file an OS package installed are left to the
+  OS scan even when the package comes from a third-party repository whose packages the
+  distribution's vulnerability data does not cover.
 - `integrity`: package files whose content changed, and SUID/SGID files no package owns (leads for IR),
   plus host hardening checks.
 - `config`: OpenSCAP on Linux; HardeningKitty's Microsoft baselines or CIS lists on Windows.

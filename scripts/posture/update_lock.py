@@ -75,6 +75,20 @@ TOOLS: dict[str, dict] = {
             "linux-aarch64": ("grype_{v}_linux_arm64.tar.gz", "tar.gz", "grype"),
         },
     },
+    "syft": {
+        # runs on the scanned host (copied there for the scan, then removed): builds the full
+        # software inventory (OS, language and binary packages) without any vulnerability data
+        "repo": "anchore/syft",
+        "version": "1.56.0",
+        "license": "Apache-2.0",
+        "binary": "syft",
+        "checksums": "syft_{v}_checksums.txt",
+        "signature_bundle": "syft_{v}_checksums.txt.sigstore.json",
+        "artifacts": {
+            "linux-x86_64": ("syft_{v}_linux_amd64.tar.gz", "tar.gz", "syft"),
+            "linux-aarch64": ("syft_{v}_linux_arm64.tar.gz", "tar.gz", "syft"),
+        },
+    },
     "nuclei": {
         "repo": "projectdiscovery/nuclei",
         "version": "3.11.1",
