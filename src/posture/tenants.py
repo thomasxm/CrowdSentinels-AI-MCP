@@ -1,4 +1,4 @@
-"""Several teams on one controller (exercise mode): each team works in its own posture
+"""Several teams on one controller: each team works in its own posture
 home, `<home>/tenants/<name>`, chosen with `crowdsentinel posture --tenant NAME` (or
 CROWDSENTINEL_POSTURE_TENANT). Each home keeps its own:
 - scope and inventory;

@@ -1,7 +1,7 @@
 """P3: OS end-of-life status (src/posture/lifecycle.py) and the endoflife feed. The endoflife.date
 rows below are as the API returned them on 2026-11-14 (Debian 12: regular support ended
 2026-07-11, security support until 2028-06-30), trimmed to the fields posture reads; rows marked
-synthetic exercise value forms the API uses for other products. The live run is in the commit."""
+synthetic cover value forms the API uses for other products. The live run is in the commit."""
 
 from __future__ import annotations
 

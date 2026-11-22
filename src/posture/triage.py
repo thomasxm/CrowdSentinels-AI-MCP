@@ -1,5 +1,5 @@
-"""The `triage` layer of `posture scan` (exercise mode): in seconds per host, read-only,
-what an attacker changes first. Run it first in an exercise (`posture scan all --layer triage
+"""The `triage` layer of `posture scan`: in seconds per host, read-only, what an attacker
+changes first. Run it first when hosts may be compromised (`posture scan all --layer triage
 --layer integrity`), then the full layers.
 
 collect_triage.yml (scan identity) reads accounts, groups, authorized SSH keys, sudo rules, cron,

@@ -562,10 +562,10 @@ moves it to the end of the ledger, and the ledger records what was skipped.
 
 MCP: `posture_webhooks_status`, `posture_webhooks_deliver` and `posture_webhook_test`.
 
-## Exercise triage
+## Triage first
 
-In a cyber exercise, assume the hosts are already compromised and look first at what an attacker
-changes first. The `triage` layer reads it in seconds per host, read-only, as the scan identity:
+When hosts may already be compromised, look first at what an attacker changes
+first. The `triage` layer reads it in seconds per host, read-only, as the scan identity:
 
 ```sh
 crowdsentinel posture scan all --layer triage --layer integrity   # first
@@ -631,7 +631,7 @@ when the collector found no `/etc/ssh/sshd_config`.
 
 ## Several teams on one controller
 
-For exercises and shared controllers, each team (tenant) works in its own posture home, under
+On a shared controller, each team (tenant) works in its own posture home, under
 the controller's: `<posture home>/tenants/<name>`.
 
 ```sh

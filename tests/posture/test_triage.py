@@ -1,4 +1,4 @@
-"""Exercise triage: accounts, keys, sudo, cron, capabilities, sockets and sshd, read in
+"""Triage: accounts, keys, sudo, cron, capabilities, sockets and sshd, read in
 seconds; attacker-style changes become IR leads (src/posture/scanners/triage.py, src/posture/triage.py)."""
 
 from __future__ import annotations

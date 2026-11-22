@@ -402,7 +402,7 @@ SCAN_LAYERS = (
     "ad",
     "bloodhound",
     "triage",
-)  # `triage` reports the integrity, triage and hardening layers (exercise mode); `integrity`, `kernel`, `systemd`, `binaries` and `lynis` report the hardening findings layer; `ad` the
+)  # `triage` reports the integrity, triage and hardening layers (fast triage); `integrity`, `kernel`, `systemd`, `binaries` and `lynis` report the hardening findings layer; `ad` the
 # active_directory layer, from Windows domain hosts; `bloodhound` collects the domain for BloodHound
 # CE (SharpHound, DCOnly) and uploads it: no findings of its own
 

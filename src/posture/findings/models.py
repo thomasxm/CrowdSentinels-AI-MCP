@@ -33,7 +33,7 @@ LAYERS = (
     "integrity",  # modified package files, unknown repos/keys, unexpected accounts
     "active_directory",
     "network",
-    "triage",  # exercise triage: what is there now (keys, admin group members, listening sockets)
+    "triage",  # triage first: what is there now (keys, admin group members, listening sockets)
 )
 SEVERITIES = ("critical", "high", "medium", "low", "info", "unknown")
 SEVERITY_RANK = {name: rank for rank, name in enumerate(reversed(SEVERITIES))}

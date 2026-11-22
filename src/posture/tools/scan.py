@@ -73,7 +73,7 @@ def _register_run_tools(mcp: FastMCP, ctx: ServiceContext) -> None:
         temporary directory on one Windows host per domain, removed afterwards, and its collection
         uploaded to the organisation's BloodHound; no findings of its own: `posture_bloodhound_assess`
         files them; lynis, bloodhound and the Linux os_packages inventory are what place files on a host) and/or `triage`
-        (exercise mode, seconds per host: accounts with user id 0, keys that log in as root, sudo
+        (fast triage, seconds per host: accounts with user id 0, keys that log in as root, sudo
         for everything without a password, cron jobs that download and run code, risky file
         capabilities, as IR leads; every authorized key, admin group member and listening socket,
         so a new one shows as new; sshd allowing root or password logins) and/or `ad`
