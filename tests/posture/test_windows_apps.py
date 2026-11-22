@@ -28,8 +28,12 @@ SQL17_CU, SQL17_GDR = (
 OFFICE = "Microsoft Office LTSC 2021 for 64-bit editions"
 
 
+_IDS = iter(range(100, 100_000))
+
+
 def _row(product, cve, kb, fixed, month="2026-Nov"):
-    return ("1", product, cve, kb, 0, 0, fixed, "high", 8.8, "CVSS:3.1/AV:N", month, msrc.month_ord(month))
+    """A row; each its own product id, so no two rows collapse under the table's key."""
+    return (str(next(_IDS)), product, cve, kb, 0, 0, fixed, "high", 8.8, "CVSS:3.1/AV:N", month, msrc.month_ord(month))
 
 
 @pytest.fixture
@@ -85,6 +89,62 @@ class TestLines:
                                           "office": ("16.0.19000.20000", "O365ProPlusRetail", "x64")})  # fmt: skip
         assert [m.product for m in found] == [SQL19_CU]
         assert unlisted == ["Exchange Server 15.02.1544.014"], "Microsoft 365 Apps: channel releases, not judged"
+
+
+class TestReview:
+    """The review of 6502da3: SQL Server 2025's CU builds passed a thousand, a CVE listed twice in one
+    release, 2016 SP3's version, and the Windows patch plan."""
+
+    @pytest.fixture
+    def sql(self):
+        rows = [_row("Microsoft SQL Server 2025 for x64-based Systems (GDR)", "CVE-2026-1001", "5130001", "17.0.1155.3"),
+                _row("Microsoft SQL Server 2025 for x64-based Systems (CU9)", "CVE-2026-1001", "5130002", "17.0.5015.4"),
+                _row("Microsoft SQL Server 2025 for x64-based Systems CU10", "CVE-2026-1001", "5130003", "17.0.5045.3"),
+                _row("Microsoft SQL Server 2022 for x64-based Systems (GDR)", "CVE-2026-32176", "5120001", "16.0.1175.1",
+                     "2026-Apr"),
+                _row("Microsoft SQL Server 2022 for x64-based Systems (GDR)", "CVE-2026-32176", "5120002", "16.0.1225.2",
+                     "2026-Apr"),
+                _row("Microsoft SQL Server 2016 for x64-based Systems Service Pack 3 (GDR)", "CVE-2026-1002", "5130004",
+                     "13.0.6455.2")]  # fmt: skip
+        connection = sqlite3.connect(":memory:")
+        connection.execute(msrc.SCHEMA)
+        connection.executemany("INSERT OR REPLACE INTO data VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+        yield connection
+        connection.close()
+
+    @pytest.mark.parametrize(("version", "kb"), [("17.0.4085.5", "5130003"), ("17.0.5015.4", "5130003"),
+                                                 ("17.0.1100.1", "5130001"), ("17.0.1000.7", "5130001")])  # fmt: skip
+    def test_the_line_is_microsofts_own_not_the_thousands(self, sql, version, kb):
+        assert [f["kb"] for f in apps.sql_server(sql, version).fixes] == [kb]
+
+    def test_patched_on_either_line(self, sql):
+        assert apps.sql_server(sql, "17.0.5045.3").fixes == [] and apps.sql_server(sql, "17.0.1155.3").fixes == []
+
+    def test_a_cve_listed_twice_in_one_release_needs_the_higher_fix(self, sql):
+        assert [f["fixed_build"] for f in apps.sql_server(sql, "16.0.1200.5").fixes] == ["16.0.1225.2"]
+
+    def test_2016_sp3_reports_its_service_pack_in_the_minor(self, sql):
+        assert [f["kb"] for f in apps.sql_server(sql, "13.3.6300.2").fixes] == ["5130004"]
+        assert apps.sql_server(sql, "13.3.6455.2").fixes == []
+
+    def test_a_document_listing_one_fix_twice_under_one_key_keeps_the_higher(self, tmp_path):
+        document = _document([("CVE-2026-10003", "21", "Release Notes", "16.0.14334.21048"),
+                              ("CVE-2026-10003", "21", "Release Notes", "16.0.14334.20900")], {"21": OFFICE})  # fmt: skip
+        path = tmp_path / "doc.json"
+        path.write_text(json.dumps(document))
+        assert [r[6] for r in msrc.parse_document(path, "2026-Nov")] == ["16.0.14334.21048"]
+
+    def test_the_windows_patch_plan_takes_windows_findings_only(self):
+        from src.posture.remediation import windows_plan
+
+        found: dict = {}
+        finding = {"host": {"id": "w1"}, "package": {"name": SQL19_CU},
+                   "posture": {"fix": {"state": "fixed", "version": "15.0.4510.2"}, "fingerprint": "f" * 64,
+                               "control_refs": ["KB5132745"]}}  # fmt: skip
+        host = type("H", (), {"host_id": "w1"})()
+        windows_plan._take(found, finding, {"w1": host}, windows_plan.Criteria() if hasattr(windows_plan, "Criteria")
+                           else None)  # fmt: skip
+        assert found == {}, "a SQL Server fix is not a Windows update"
 
 
 class TestData:

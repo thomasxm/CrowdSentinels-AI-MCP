@@ -6,14 +6,15 @@ Each product numbers its builds its own way, and the fix that applies is the one
 - Exchange: `15.<minor>.<build>.<revision>`; the build names the cumulative update, and Microsoft
   ships a security update for each supported cumulative update: the fix on the host's line is
   the one with the same major, minor and build;
-- SQL Server: `<major>.0.<build>.<revision>`; an instance is on the GDR line (security fixes only)
-  or the CU line (cumulative updates), told apart by the thousands of its build (2019: GDR 2xxx,
-  CU 4xxx). An instance on neither line yet (RTM) needs the lowest one's fix;
+- SQL Server: `<major>.<minor>.<build>.<revision>` (2016 SP3 reports minor 3: only major, build and
+  revision are compared); Microsoft names each fix's line in its product name, GDR (security
+  fixes only) or CU. An instance is on the GDR line while its build is at most the newest GDR fix
+  of its major version (RTM is too), else on the CU line, whose newest cumulative update it needs;
 - Office LTSC (Click-to-Run): the edition from its product release ids (`...2021Volume`), the
   platform from its configuration; its version against the fix for that edition and platform.
 
-Per CVE the newest release that lists it on the host's line decides (a re-released CVE names a
-later fix). A product whose line the data does not list (an old cumulative update, a version
+Per CVE the newest release that lists it on the host's line decides, and within that release the
+highest fix (a re-released CVE names a later fix, sometimes beside the earlier one). A product whose line the data does not list (an old cumulative update, a version
 older than the data's window) is said, not judged: the host's coverage is then partial.
 
 Host data only: versions are validated by the caller (scanners/windows_os.py) and compared as
@@ -26,8 +27,6 @@ import re
 import sqlite3
 from dataclasses import dataclass
 from typing import Any
-
-_THOUSANDS = 1000
 
 
 @dataclass(frozen=True)
@@ -49,17 +48,27 @@ def _rows(db: sqlite3.Connection, where: str, value: str) -> list[tuple]:
     ).fetchall()
 
 
-def _missing(rows: list[tuple], version: str) -> Matched | None:
-    """Per CVE the newest row (rows are newest first), kept when the version is below its fix."""
+def _missing(rows: list[tuple], version: str, key: Any = ints) -> Matched | None:
+    """Per CVE the newest release's highest fix, kept when the version is below it (`key`: how
+    versions compare)."""
     if not rows:
         return None
     newest: dict[str, tuple] = {}
-    for row in rows:
-        newest.setdefault(row[1], row)
-    have = ints(version)
+    for row in rows:  # (month, fix) decides: the newest release, then its highest fix
+        best = newest.get(row[1])
+        if best is None or (row[7], key(row[3])) > (best[7], key(best[3])):
+            newest[row[1]] = row
+    have = key(version)
     fixes = [{"cve": r[1], "kb": r[2], "fixed_build": r[3], "severity": r[4], "cvss": r[5], "vector": r[6]}
-             for r in newest.values() if have < ints(r[3])]  # fmt: skip
-    return Matched(rows[0][0], version, sorted(fixes, key=lambda f: f["cve"]))
+             for r in newest.values() if have < key(r[3])]  # fmt: skip
+    label = max(rows, key=lambda r: (r[7], key(r[3])))[0]  # the newest line's product name
+    return Matched(label, version, sorted(fixes, key=lambda f: f["cve"]))
+
+
+def _sql_key(version: str) -> tuple[int, ...]:
+    """Major, build and revision: 2016 SP3 reports 13.3.x where Microsoft lists 13.0.x."""
+    parts = ints(version)
+    return (parts[0], *parts[2:])
 
 
 def exchange(db: sqlite3.Connection, version: str) -> Matched | None:
@@ -71,15 +80,14 @@ def exchange(db: sqlite3.Connection, version: str) -> Matched | None:
 
 def sql_server(db: sqlite3.Connection, version: str) -> Matched | None:
     """SQL Server: the fixes on the instance's line (GDR or CU, by the thousands of the build)."""
-    have = ints(version)
-    rows = [r for r in _rows(db, "product LIKE ?", "Microsoft SQL Server %") if ints(r[3])[0] == have[0]]
+    have = _sql_key(version)
+    rows = [r for r in _rows(db, "product LIKE ?", "Microsoft SQL Server %") if _sql_key(r[3])[0] == have[0]]
     if not rows:
         return None
-    line = [r for r in rows if ints(r[3])[2] // _THOUSANDS == have[2] // _THOUSANDS]
-    lowest = min(ints(r[3])[2] for r in rows)
-    if not line and have[2] < lowest:  # RTM, or older than either line: the lowest line's fix
-        line = [r for r in rows if ints(r[3])[2] // _THOUSANDS == lowest // _THOUSANDS]
-    return _missing(line, version)
+    gdr = [r for r in rows if "(GDR)" in r[0]]
+    newest_gdr = max((_sql_key(r[3]) for r in gdr), default=None)
+    on_gdr = newest_gdr is not None and (have <= newest_gdr or len(gdr) == len(rows))
+    return _missing(gdr if on_gdr else [r for r in rows if "(GDR)" not in r[0]], version, _sql_key)
 
 
 def office(db: sqlite3.Connection, version: str, releases: str, platform: str) -> Matched | None:

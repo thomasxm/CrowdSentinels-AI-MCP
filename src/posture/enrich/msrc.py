@@ -195,12 +195,19 @@ def parse_document(path: Path, month: str) -> list[tuple]:
     vulnerabilities = document.get("Vulnerability") if isinstance(document, dict) else None
     if not isinstance(vulnerabilities, list) or len(vulnerabilities) > MAX_VULNERABILITIES:
         raise MsrcError(f"{month}: the CVRF document has no usable vulnerability list")
-    products, rows = _windows_products(document), []
+    products, rows = _windows_products(document), {}
     for item in vulnerabilities:
-        rows += _rows(item, products, month) if isinstance(item, dict) else []
+        for row in _rows(item, products, month) if isinstance(item, dict) else []:
+            key = (row[0], row[2], row[3])  # the table's key: a CVE listed twice keeps its higher fix
+            if key not in rows or _version(row[6]) > _version(rows[key][6]):
+                rows[key] = row
         if len(rows) > MAX_DOCUMENT_ROWS:
             raise MsrcError(f"{month}: more Windows fix records than a monthly release has")
-    return rows
+    return list(rows.values())
+
+
+def _version(fixed: str) -> tuple[int, ...]:
+    return tuple(int(part) for part in fixed.split(".") if part.isdigit())
 
 
 def _limit() -> None:
