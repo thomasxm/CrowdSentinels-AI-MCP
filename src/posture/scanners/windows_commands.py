@@ -346,13 +346,13 @@ def _regsvr(args: list[str], found: _Found) -> None:
 
 
 def _cmd(rest: str, found: _Found, depth: int) -> None:
-    match = re.search(r"(?i)(?:^|\s)/[ck]\s*(.*)$", rest)
+    match = re.search(r"(?i)(?:^|\s)/[ck]", rest)  # linear: the text after it is taken by index
     if match is None:
         return  # an interactive cmd: it runs only what someone types
-    inner = match[1].strip()
+    inner = rest[match.end() :].strip()
     if len(inner) >= 2 and inner.startswith('"') and inner.endswith('"'):
         inner = inner[1:-1]
-    for part in re.split(r"\s*(?:&&|\|\||&|\|)\s*", inner):
+    for part in re.split(r"&&|\|\||[&|]", inner):  # the separators alone (blanks around: stripped per part)
         command = _cmd_builtin(part)
         if command:
             _read(command, found, depth + 1)

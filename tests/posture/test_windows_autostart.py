@@ -791,3 +791,13 @@ class TestCmdStartAndCall:
     @pytest.mark.parametrize("line", ["cmd /c call :label", "cmd /c start", 'cmd /c start "title only"'])
     def test_nothing_runs(self, line):
         assert wc.runs(line, ENV).files[1:] == (), line
+
+
+def test_cmd_lines_with_long_blank_runs_cost_linear_time():
+    """The review of dc8a6cc: _cmd's split and its /c search backtracked over runs of blanks."""
+    import time
+
+    start = time.process_time()
+    for line in ("cmd /c a" + " " * 8000 + "b", "cmd" + " /c" * 2000 + "\nx", "cmd /c x" + " &" * 3000):
+        wc.runs(line, ENV)
+    assert time.process_time() - start < 1
