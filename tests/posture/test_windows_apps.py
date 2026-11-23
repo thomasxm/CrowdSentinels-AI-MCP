@@ -135,7 +135,9 @@ class TestReview:
         row = _row("Microsoft SQL Server 2019 for x64-based Systems (CU32)", "CVE-2026-2001", "5140001", "15.0.4440.1")
         connection.execute("INSERT OR REPLACE INTO data VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", row)
         found = apps.sql_server(connection, "15.0.4430.1")
-        assert found is not None and [f["kb"] for f in found.fixes] == ["5140001"] and "(CU line)" in found.product
+        connection.close()
+        assert found is not None and [f["kb"] for f in found.fixes] == ["5140001"]
+        assert found.product == "Microsoft SQL Server 2019 for x64-based Systems (CU line)"
 
     def test_patched_on_either_line(self, sql):
         assert apps.sql_server(sql, "17.0.5045.3").fixes == [] and apps.sql_server(sql, "17.0.1155.3").fixes == []

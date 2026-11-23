@@ -9,8 +9,9 @@ Each product numbers its builds its own way, and the fix that applies is the one
 - SQL Server: `<major>.<minor>.<build>.<revision>` (2016 SP3 reports minor 3: only major, build and
   revision are compared); Microsoft names each fix's line in its product name, GDR (security
   fixes only) or CU. An instance is on the GDR line while its build is at most the newest GDR fix
-  of its major version (RTM is too), or nearer that fix than the lowest CU-line fix (a GDR newer
-  than the data); else on the CU line, whose newest cumulative update it needs. Its findings are
+  of its major version (RTM is too), or nearer that fix than the lowest CU-line fix by build number
+  (a GDR newer than the data); else on the CU line, whose newest cumulative update it needs. When
+  the data lists only one line for the major, every instance is on that line. Its findings are
   named for the line ("... (CU line)"), not Microsoft's monthly CU product name;
 - Office LTSC (Click-to-Run): the edition from its product release ids (`...2021Volume`), the
   platform from its configuration; its version against the fix for that edition and platform.
