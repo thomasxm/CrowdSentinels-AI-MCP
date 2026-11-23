@@ -1,0 +1,22 @@
+---
+# Windows autostart entries: read-only, as the scan identity (src/posture/windows_autostart.py,
+# src/posture/scanners/windows_autostart.py). Everything Windows starts by itself, as registered:
+# services and drivers (with each service key's and each service's security descriptor), Run and
+# RunOnce keys (the machine's, and the loaded hives the identity may read), Winlogon, the
+# logon-screen programs, Image File Execution Options, AppInit and AppCert DLLs, LSA packages, print
+# monitors, Session Manager programs, netsh helpers, time providers, Active Setup, the command
+# processor's AutoRun, startup scripts, the startup folders (shortcuts read with WScript.Shell),
+# scheduled tasks (Schedule.Service, as the identity may read them; the task cache for those it may
+# not), WMI event subscriptions, .NET profilers and the machine PATH. Values are sent as stored
+# (environment names unexpanded): the controller reads them with Windows' own rules. Plus the
+# executables in the system folders that carry no valid signature. Whatever the identity may not
+# read is named in `gaps`. Nothing is written on the host and nothing third-party runs.
+- name: Posture Windows autostart entries (read-only)
+  hosts: all
+  gather_facts: false
+  pre_tasks:
+    - name: Posture scope pin
+      ansible.builtin.import_tasks: scope_pin.yml
+  tasks:
+    - name: Posture Windows autostart collector
+      ansible.builtin.import_tasks: windows_autostart_tasks.yml
