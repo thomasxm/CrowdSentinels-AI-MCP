@@ -287,7 +287,7 @@ _NAMES = {"persistence.unowned_autorun": "Autostart entry or program no package 
           "persistence.namespaced_listener": "Listening program in another mount namespace",
           "persistence.untraced_listener": "Listening interpreter whose code posture cannot name",
           "persistence.untraced_autorun": "Autostart entry whose code posture cannot name",
-          "access.passwordless_login": "A login service lets someone in with no password",
+          "access.passwordless_login": "A login service lets someone in with no password",  # pragma: allowlist secret
           "access.host_trust": "A trust file lets someone log in with no password"}  # fmt: skip
 _INFO = ("persistence.namespaced_listener", "persistence.untraced_listener", "persistence.untraced_autorun")
 _RANK = {"info": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
