@@ -562,8 +562,7 @@ def test_the_quarantine_folders_are_made_closed_and_hold_only_posture_s_files():
 def test_an_entry_windows_resolves_to_another_program_is_never_changed():
     """Run `ctfmon.exe` starts System32's copy; an unsigned ctfmon.exe later in the search order is
     moved, the entry stays."""
-    run = [{"m": "run", "k": "HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run", "n": "ctf",
-            "c": "ctfmon.exe"}]  # fmt: skip
+    run = [{"m": "run", "k": RUN_KEY, "n": "ctf", "c": "ctfmon.exe"}]
     planted = "C:\\Windows\\ctfmon.exe"
 
     def facts(r):

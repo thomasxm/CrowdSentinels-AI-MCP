@@ -106,7 +106,7 @@ class _Plan:
         self.verdict: dict[str, str] = {}  # a flagged file: move, protected, valid, gone
         self.missing: set[str] = set()  # paths the facts say are not there
         self.kept: set[str] = set()  # flagged files an entry needs and posture cannot change: they stay
-        self._starts: dict[str, list[we.Entry]] | None = None
+        self._starts: dict[str, list[tuple[we.Entry, tuple[str, ...]]]] | None = None
 
     def ask(self, request: dict[str, str]) -> int:
         key = json.dumps(request, sort_keys=True)
