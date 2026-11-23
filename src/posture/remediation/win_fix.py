@@ -152,6 +152,8 @@ def _intents(plan: _Plan, finding: dict[str, Any]) -> list[dict[str, Any]]:
             asks = [plan.ask({"t": "file", "p": c}) for c in earlier if _WINDOWS_PATH.fullmatch(c)][:MAX_EARLIER]
             if len(asks) < len(earlier):
                 plan.note(f"{entry.m} {entry.label()}", f"Windows may start another program before {path}: left alone")
+                if entry.m in SEPARATORS:
+                    plan.kept.add(path.lower())  # it may be what logon needs: the program stays
                 continue
             intents += [{**i, "earlier": asks} for i in _entry_off(plan, fp, entry, path)]
     return intents
@@ -392,13 +394,13 @@ def _merge(steps: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return sorted(merged.values(), key=lambda s: order[s["op"]])[:MAX_STEPS]
 
 
-def _reached(intent: dict[str, Any], answers: list[Any]) -> bool:
+def _reached(intent: dict[str, Any], answers: list[Any]) -> bool | None:
     """Windows reaches the flagged program for this entry: every path it tries first is missing (a
-    folder of that name is no program); one not read counts as there."""
+    folder of that name is no program); False when one is there, None when one was not read."""
     for ask in intent.get("earlier", []):
         fact = answers[ask] if ask < len(answers) else None
         if not isinstance(fact, dict) or fact.get("ok") is not True:
-            return False
+            return None
         if fact.get("exists") is True and fact.get("folder") is not True:
             return False
     return True
@@ -406,15 +408,28 @@ def _reached(intent: dict[str, Any], answers: list[Any]) -> bool:
 
 def _host_steps(plan: _Plan, intents: list[dict[str, Any]], answers: list[Any]) -> None:
     for intent in sorted(intents, key=lambda i: _ORDER.get(i["op"], 9)):
-        if not _reached(intent, answers):
+        reached = _reached(intent, answers)
+        if reached is not True:
             plan.note(str(intent.get("name") or intent.get("value") or intent.get("path")),
-                      f"Windows starts another program before {intent['for']} for it: left alone")  # fmt: skip
+                      f"Windows starts another program before {intent['for']} for it, or posture cannot tell: left alone")  # fmt: skip
+            entry = intent.get("entry")
+            if reached is None and entry is not None and entry.m in SEPARATORS:
+                plan.kept.add(intent["for"].lower())  # it may be what logon needs: the program stays
             continue
         fact = answers[intent["ask"]] if intent["ask"] < len(answers) else {"ok": False, "why": "no answer"}
         _step(plan, intent, fact)
     if plan.kept:  # a program an entry needs and posture cannot change: neither it nor its other entries change
         plan.steps = [s for s in plan.steps if str(s.get("for") or s.get("path") or "").lower() not in plan.kept
                       or (s["op"] not in ("quarantine", "sfc") and "for" not in s)]  # fmt: skip
+    moved = {st["path"].lower(): i for i, st in enumerate(plan.steps) if st["op"] == "quarantine"}
+    if moved:  # a file that moves needs no narrowing: its undo puts its own descriptor back, and its findings
+        # of who may change it are settled by the move
+        credit: dict[int, list[str]] = {i: [] for i in moved.values()}
+        for st in plan.steps:
+            if st["op"] == "acl" and st["kind"] == "file" and st["path"].lower() in moved:
+                credit[moved[st["path"].lower()]] += st["findings"]
+        plan.steps = [{**st, "findings": sorted({*st["findings"], *credit.get(i, [])})} for i, st in enumerate(plan.steps)
+                      if not (st["op"] == "acl" and st["kind"] == "file" and st["path"].lower() in moved)]  # fmt: skip
 
 
 def _entry(

@@ -424,6 +424,7 @@ ACL_STUBS = r"""
 function Get-Acl { $o = [pscustomobject]@{ Sddl = 'O:BAD:(A;;FA;;;BA)' }
     $o | Add-Member -MemberType ScriptMethod -Name SetSecurityDescriptorSddlForm -Value { param($a, $b) } -PassThru }
 function Set-Acl { }
+function Set-Dacl { }
 """
 
 
@@ -556,7 +557,7 @@ def test_the_quarantine_folders_are_made_closed_and_hold_only_posture_s_files():
     make = fix[fix.index("function Make-Quarantine") :]
     assert make.index("Closed-Folder $d") < make.index("icacls.exe $d /setowner") and "Ours-Inside $Q" in make
     assert "(Ours-Inside $Q)" in undo.split("\n", 200)[-1] or "-not (Ours-Inside $Q)" in undo
-    assert "O:BAG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)" in fix
+    assert "O:BAG:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)" in fix
 
 
 def test_an_entry_windows_resolves_to_another_program_is_never_changed():
@@ -580,3 +581,43 @@ def test_the_undo_trusts_only_its_own_records_never_a_kept_file_s_owner():
     body = head[: head.index("\n}\n")]
     assert "@('done', 'manifest')" in body and "Get-ChildItem" not in body
     assert "WindowsIdentity]::GetCurrent().User.Value" in undo, "a client edition makes the creator the owner"
+
+
+def test_only_the_dacl_is_written_never_an_owner_windows_refuses():
+    fix, undo = scripts("plan-20261123T000000Z-0000abcd", "h1", STEPS)
+    assert "Set-Acl" not in fix and "Set-Acl" not in undo
+    assert "GetAccessControl('Access')" in fix and "Set-Dacl " in undo
+
+
+def test_a_shell_program_posture_cannot_tell_windows_reaches_is_kept():
+    kiosk = "C:\\Program Files\\Kiosk App\\kiosk.exe"
+    shell = [{"m": "winlogon", "k": WINLOGON, "n": "Shell", "c": kiosk}]
+
+    def facts(r):
+        if r["t"] == "value":
+            return {"ok": True, "exists": True, "kind": "String", "data": _b64(kiosk)}
+        if r["t"] == "file" and r["p"] == "C:\\Program.exe":
+            return {"ok": False, "why": "not read"}
+        if r["t"] == "file" and r["p"] == "C:\\Program Files\\Kiosk.exe":
+            return {"ok": True, "exists": False}
+        return _facts(r)
+
+    plan = _plan_with(shell, [_finding("persistence.unsigned_autorun", kiosk)], facts)
+    assert plan.steps == [], "neither the value nor the program: logon may need it"
+
+
+def test_a_file_that_moves_is_not_also_narrowed():
+    """Narrowing a file that then moves out leaves the undo nothing to put back (seen live): the move
+    settles who may change it, and its undo puts its own descriptor back."""
+    plan = _plan_with(ENTRIES, [_finding("persistence.unsigned_autorun", TOOL), _finding("persistence.hijackable_autorun", TOOL)],
+                      lambda r: {**_facts(r), "sddl": USERS_MODIFY} if r["t"] == "file" else _facts(r))  # fmt: skip
+    files = [s for s in plan.steps if s.get("path") == TOOL]
+    assert [s["op"] for s in files] == ["quarantine"] and len(files[0]["findings"]) == 2
+
+
+def test_the_undo_sets_the_descriptor_again_once_the_file_is_back_in_its_folder():
+    """Inherited entries come from the folder a file is in: set in quarantine only, a System32 file came
+    back with the quarantine's admin-only entries (seen live)."""
+    _fix, undo = scripts("plan-20261123T000000Z-0000abcd", "h1", [STEPS[-2]])
+    line = next(line for line in undo.splitlines() if line.startswith("try {") and "Report 1 " in line)
+    assert line.index("Move-Item -LiteralPath (Join-Path $Q '1') -Destination $p; Set-Dacl $p") > 0

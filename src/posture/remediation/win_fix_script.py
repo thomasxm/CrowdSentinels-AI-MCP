@@ -62,6 +62,13 @@ function Owner-Ok([string]$P) {{
     # Administrators, SYSTEM, or the administrator running this (a client edition makes the creator the owner)
     return @('S-1-5-32-544', 'S-1-5-18', [Security.Principal.WindowsIdentity]::GetCurrent().User.Value) -contains $owner
 }}
+function Set-Dacl([string]$P, [string]$Sddl) {{  # only the DACL is written: PowerShell's ACL cmdlet writes back
+    # the owner it read too, which Windows refuses when that owner is another account (a user's file, TrustedInstaller)
+    $item = Get-Item -LiteralPath $P -Force
+    $a = $item.GetAccessControl('Access')
+    $a.SetSecurityDescriptorSddlForm($Sddl, 'Access')
+    $item.SetAccessControl($a)
+}}
 function Linked([string]$P) {{ ([IO.File]::GetAttributes($P) -band [IO.FileAttributes]::ReparsePoint) -ne 0 }}
 function No-Junction([string]$P) {{  # no folder from the drive down to P is a link or junction
     $d = [IO.Path]::GetDirectoryName($P)
@@ -100,7 +107,7 @@ function Admins-Only([string]$P) {{  # its owner and every entry of its DACL: SY
 function Closed-Folder([string]$D) {{  # created already closed: owned by Administrators, open to SYSTEM and
     # Administrators only (no moment where it inherits ProgramData's "Users may add" entries)
     $sec = New-Object Security.AccessControl.DirectorySecurity
-    $sec.SetSecurityDescriptorSddlForm('O:BAG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)')
+    $sec.SetSecurityDescriptorSddlForm('O:BAG:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)')
     [void][IO.Directory]::CreateDirectory($D, $sec)
 }}
 function Ours-Inside([string]$D) {{  # the records the undo trusts (done, manifest) are posture's own; a kept
@@ -197,7 +204,7 @@ def _fix(n: int, s: dict[str, Any]) -> str:
                 f"else {{ Report {n} skipped \"$p changed since the plan\" }} }} catch {{ Fail {n} $p $_ }}")  # fmt: skip
     if op == "acl":
         return (f"try {{ $p = {_t(s['path'])}; $a = Get-Acl -LiteralPath $p; if ($a.Sddl -eq {_t(s['sddl'])}) {{ "
-                f"$a.SetSecurityDescriptorSddlForm({_t(s['new'])}, 'Access'); Set-Acl -LiteralPath $p -AclObject $a; "
+                f"Set-Dacl $p {_t(s['new'])}; "
                 f"Mark {n} (Get-Acl -LiteralPath $p).Sddl; Report {n} done $p }} "
                 f"else {{ Report {n} skipped \"$p changed since the plan\" }} }} catch {{ Fail {n} $p $_ }}")  # fmt: skip
     if op == "service_sd":
@@ -217,14 +224,14 @@ def _undo(n: int, s: dict[str, Any]) -> str:
                     f"if (-not ((Left {n}) -and (Test-Path -LiteralPath {kept}) -and (Sha {kept}) -eq (Left {n}) -and [IO.Directory]::Exists($f) "
                     f"-and -not (Test-Path -LiteralPath $p))) {{ Report {n} skipped \"$p is not as the fix left it\" }} else {{ try {{ "
                     f"$pin = Pin $f; if ($null -eq $pin -or -not (No-Junction $p) -or (Linked $f)) {{ Report {n} skipped \"$($p): a folder above it is a link now\" }} "
-                    f"else {{ $a = Get-Acl -LiteralPath {kept}; $a.SetSecurityDescriptorSddlForm({_t(s['sddl'])}, 'Access'); "
-                    f"Set-Acl -LiteralPath {kept} -AclObject $a; Move-Item -LiteralPath {kept} -Destination $p; Report {n} done $p }} }} "
+                    f"else {{ Set-Dacl {kept} {_t(s['sddl'])}; "
+                    f"Move-Item -LiteralPath {kept} -Destination $p; Set-Dacl $p {_t(s['sddl'])}; Report {n} done $p }} }} "
                     f"finally {{ if ($pin) {{ $pin.Dispose() }} }} }} }} catch {{ Fail {n} $p $_ }}")  # fmt: skip
         else:
             check = f"(Left {n}) -and (Test-Path -LiteralPath {kept}) -and (Sha $p) -eq (Left {n})"
             back = (f"& takeown.exe /f $p | Out-Null; & icacls.exe $p /grant '*S-1-5-32-544:F' | Out-Null; "
                     f"Copy-Item -LiteralPath {kept} -Destination $p -Force; & icacls.exe $p /setowner 'NT SERVICE\\TrustedInstaller' | Out-Null; "
-                    f"$a = Get-Acl -LiteralPath $p; $a.SetSecurityDescriptorSddlForm({_t(s['sddl'])}, 'Access'); Set-Acl -LiteralPath $p -AclObject $a")  # fmt: skip
+                    f"Set-Dacl $p {_t(s['sddl'])}")  # fmt: skip
         return (f"try {{ $p = {_t(s['path'])}; if ({check}) {{ {back}; Report {n} done $p }} "
                 f"else {{ Report {n} skipped \"$p is not as the fix left it\" }} }} catch {{ Fail {n} $p $_ }}")  # fmt: skip
     if op == "service_off":
@@ -258,7 +265,7 @@ def _undo(n: int, s: dict[str, Any]) -> str:
                 f"else {{ Report {n} skipped \"$p is not as the fix left it\" }} }} catch {{ Fail {n} $p $_ }}")  # fmt: skip
     if op == "acl":
         return (f"try {{ $p = {_t(s['path'])}; $a = Get-Acl -LiteralPath $p; if ((Left {n}) -and $a.Sddl -eq (Left {n})) {{ "
-                f"$a.SetSecurityDescriptorSddlForm({_t(s['sddl'])}, 'Access'); Set-Acl -LiteralPath $p -AclObject $a; "
+                f"Set-Dacl $p {_t(s['sddl'])}; "
                 f"Report {n} done $p }} else {{ Report {n} skipped \"$p is not as the fix left it\" }} }} catch {{ Fail {n} $p $_ }}")  # fmt: skip
     if op == "service_sd":
         return (f"try {{ $n = {_t(s['name'])}; if ((Left {n}) -and ((& sc.exe sdshow $n | Where-Object {{ $_ -match '^[DOGS]:' }}) -join '') -eq (Left {n})) {{ "
