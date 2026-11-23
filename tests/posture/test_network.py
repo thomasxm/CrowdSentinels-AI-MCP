@@ -552,7 +552,8 @@ class TestEveryPortAtScale:
 
         monkeypatch.setattr(layer, "_nmap", fake_nmap)
         hosts = tuple(_host(f"h{n}", f"192.0.2.{20 + n}") for n in range(9))
-        _, warning, rows, _ = layer.scan_network(ctx, None, hosts, "t")
+        summary, warning, rows, _ = layer.scan_network(ctx, None, hosts, "t")
+        assert summary["status"] == "partial"
         assert [len(c) for c in calls] == [layer.HOST_GROUP, layer.HOST_GROUP, 1]
         by_host = {r["host"]: r["status"] for r in rows}
         assert [by_host[f"h{n}"] for n in range(9)] == ["scanned"] * 4 + ["failed"] * 4 + ["scanned"]

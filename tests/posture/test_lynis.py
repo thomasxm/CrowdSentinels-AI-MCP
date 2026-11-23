@@ -135,8 +135,20 @@ class TestLayer:
         skipped = b"tests_executed=PKGS-7392|AUTH-9230|\n" + REPORT.replace(
             b"suggestion[]=KRNL-6000|Another kernel suggestion|-|-|\n", b"")  # fmt: skip
         row, ingested, _ = self._run(monkeypatch, skipped, {"failed": False}, run=2, uid="1001")
-        assert row["status"] == "partial" and "only root runs stay open" in row["detail"]
+        assert row["status"] == "partial" and "only a root run may close stay open" in row["detail"]
         assert ingested["lynis"]["counts"]["fixed"] == 0
+
+    def test_a_test_that_runs_without_root_but_sees_nothing_never_closes_a_root_finding(
+        self, configured_home, monkeypatch
+    ):
+        """sshd -T prints nothing to an ordinary account: SSH-7408 runs and finds no setting."""
+        ssh = b"suggestion[]=SSH-7408|Consider hardening SSH configuration|MaxAuthTries (6 --> 3)|-|\n"
+        self._run(monkeypatch, REPORT + ssh, {"failed": False})  # as root
+        ran = b"tests_executed=PKGS-7392|AUTH-9230|KRNL-6000|SSH-7408|\n"
+        row, ingested, _ = self._run(monkeypatch, ran + REPORT, {"failed": False}, run=2, uid="1001")
+        assert row["status"] == "partial" and ingested["lynis"]["counts"]["fixed"] == 0, "the root run's finding stays"
+        row, ingested, _ = self._run(monkeypatch, REPORT, {"failed": False}, run=3)  # as root again: it is gone
+        assert row["status"] == "scanned" and ingested["lynis"]["counts"]["fixed"] == 1
 
     def test_an_unfinished_report_is_partial(self, configured_home, monkeypatch):
         row, _, _ = self._run(monkeypatch, REPORT.replace(b"report_datetime_end", b"x"), {"failed": False})

@@ -179,7 +179,7 @@ def scan_network(
     by_address = {a: hs for a, hs in by_address.items() if a not in failed}
     findings, coverage, reached = _scanned(by_address, results)
     rows = [*rows, *reached]
-    summary = {**summary, "status": "successful"}
+    summary = {**summary, "status": "partial" if failed else "successful"}
     if not coverage:
         return summary, None, rows, {}
     batch = {"batch_version": 1, "run_id": f"{run_id}-nmap", "scanner": {"name": SCANNER, "version": "system"},
