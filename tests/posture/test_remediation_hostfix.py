@@ -1016,9 +1016,26 @@ class TestRoundSix:
         files = {**TestRoundFive.BASE, "/etc/pam.d/sshd": sshd}
         assert linux_edits.pam(files, "/lib/x86_64-linux-gnu/security/pam_tacplus.so", PLAN) is None
 
-    def test_a_module_beside_a_working_account_stack_goes(self):
-        sshd = b"@include common-auth\n@include common-account\naccount required pam_tacplus.so server=x\n"
-        files = {**TestRoundFive.BASE, "/etc/pam.d/sshd": sshd}
+    def test_only_an_optional_account_module_goes_by_itself(self):
+        """An optional module never decides a stack that has another that does; a required or sufficient
+        one may be the account check itself: by hand."""
+        optional = b"@include common-auth\n@include common-account\naccount optional pam_tacplus.so server=x\n"
+        files = {**TestRoundFive.BASE, "/etc/pam.d/sshd": optional}
         assert list(linux_edits.pam(files, "/lib/x86_64-linux-gnu/security/pam_tacplus.so", PLAN)) == [
             "/etc/pam.d/sshd"
         ]
+        required = {**files, "/etc/pam.d/sshd": optional.replace(b"optional", b"required")}
+        assert linux_edits.pam(required, "/lib/x86_64-linux-gnu/security/pam_tacplus.so", PLAN) is None
+
+    def test_a_line_of_no_known_type_is_an_auth_line_only_and_sssd_never_stands_in(self):
+        typo = b"@include common-auth\naccount optional pam_vendor.so\nsesion required pam_limits.so\n"
+        files = {**TestRoundFive.BASE, "/etc/pam.d/sshd": typo}
+        assert linux_edits.pam(files, "/lib/x86_64-linux-gnu/security/pam_vendor.so", PLAN) is None, (
+            "libpam keeps the typo line with auth: the account stack passed before, and would not after"
+        )
+        sss = (b"@include common-auth\naccount optional pam_vendor.so\n"
+               b"account [default=bad success=ok user_unknown=ignore] pam_sss.so\n")  # fmt: skip
+        assert (
+            linux_edits.pam({**files, "/etc/pam.d/sshd": sss}, "/lib/x86_64-linux-gnu/security/pam_vendor.so", PLAN)
+            is None
+        )

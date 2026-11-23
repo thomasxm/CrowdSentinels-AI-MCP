@@ -421,8 +421,10 @@ def _pam_edit(plan: _Plan, action: dict[str, Any], new: dict[str, bytes]) -> dic
         return changed
     changed = linux_edits.pam(files, action["path"], plan.plan_id)
     if changed is None:
-        plan.note(action["path"], "disabling the PAM lines that load it would let someone in with no password: "
-                                  "take it out of the PAM files by hand")  # fmt: skip
+        plan.note(action["path"], "disabling the PAM lines that load it could open a way in with no password, lock "
+                                  "out someone a password or a directory lets in, or leave a service's account, "
+                                  "session or password check deciding nothing (a required or sufficient line there): "
+                                  "take it out of the PAM files by hand, then plan again")  # fmt: skip
         return None
     plan.pam_moves.append(action)  # quarantined after its lines are out (and only if none loads it then)
     return changed

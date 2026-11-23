@@ -189,7 +189,7 @@ def _spend(reading: _Reading, text: str) -> bool:
     return reading.left >= 0 and reading.total[0] >= 0 and reading.chars[0] >= 0
 
 
-def _expand(reading: _Reading, name: str, depth: int, level: int) -> list[Line] | None:
+def _expand(reading: _Reading, name: str, depth: int, level: int) -> list[Line] | None:  # noqa: C901 - pam_handlers.c's parser, case for case
     if name not in reading.parsed:
         reading.parsed[name] = _logical(reading.files[name])
     lines, broken = reading.parsed[name]
@@ -211,7 +211,8 @@ def _expand(reading: _Reading, name: str, depth: int, level: int) -> list[Line] 
             continue
         control = _control(tokens[1]) if len(tokens) > 1 else ({}, "bad")
         if kind not in _TYPES or len(tokens) < 2:  # an illegal type is an auth line that fails (the most sensitive)
-            found.append(_fails(name, number, level, control))
+            if kind in _TYPES or reading.kind == "auth":  # libpam keeps a line of no known type with auth only
+                found.append(_fails(name, number, level, control))
             continue
         if control is None:
             inner = _included(reading, tokens[2:3], name, number, depth, level, tokens[1].lower() == "substack")

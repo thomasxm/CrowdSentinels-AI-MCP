@@ -253,12 +253,10 @@ def pam(files: dict[str, bytes], target: str, plan_id: str) -> dict[str, bytes] 
     changed: dict[str, bytes] = {}
     for path, content in files.items():
         lines = _lines(content)
-        hits = {
-            n
-            for i, line in enumerate(lines)
-            if _loads(_text(line), target)
-            for n in _continued(lines, _start(lines, i))
-        }
+        starts = {_start(lines, i) for i, line in enumerate(lines) if _loads(_text(line), target)}
+        if any(not _may_go(_text(lines[i])) for i in starts):
+            return None  # an account, session or password line that may decide its stack: by hand
+        hits = {n for i in starts for n in _continued(lines, i)}
         if hits:
             changed[path] = _disable_pam(lines, hits, plan_id)
     if not changed:
@@ -267,6 +265,19 @@ def pam(files: dict[str, bytes], target: str, plan_id: str) -> dict[str, bytes] 
     if any(_loads(_text(line), target) for content in after.values() for line in _lines(content)):
         return None
     return changed if _safe(files, after) and _other_types_kept(files, after) else None
+
+
+_TYPED = re.compile(r"\s*-?(\w+)\s+(\S+)")
+
+
+def _may_go(text: str) -> bool:
+    """An auth line (judged with posture's login model), or an optional account, session or password
+    line: an optional module never decides a stack that has another module that does (and a stack
+    it alone decided is caught by `_other_types_kept`)."""
+    typed = _TYPED.match(text)
+    if typed is None or typed[1].lower() not in ("account", "session", "password"):
+        return True
+    return typed[2].lower() == "optional"
 
 
 def _start(lines: list[bytes], index: int) -> int:
@@ -283,25 +294,31 @@ def _passes(files: dict[str, bytes], kind: str) -> set[tuple[str, str]] | None:
     nologin file), and every other module once passes ("success") and once does nothing ("ignore").
     None: posture cannot tell."""
     stacks = logins.services({p.rsplit("/", 1)[-1]: _text(c).split("\n") for p, c in files.items()}, kind)
+    used = sorted(
+        {line.module for stack in stacks.values() if stack for line in stack if line.module in logins.SECRETS}
+    )
     steps, found = [logins.MAX_STEPS], set()
     for service, stack in stacks.items():
         if stack is None:
             return None
-        for other in ("success", "ignore"):
-            codes = tuple(_through(line, other) for line in stack)
-            try:
-                if logins._run(stack, codes, steps)[0]:
-                    found.add((service, other))
-            except logins.Spent:
-                return None
+        for who in [*used, "-"]:  # each directory or password module knowing the account in turn (sssd does
+            for other in ("success", "ignore"):  # not know a local one), and none of them
+                codes = tuple(_through(line, other, who) for line in stack)
+                try:
+                    if logins._run(stack, codes, steps)[0]:
+                        found.add((service, f"{who}/{other}"))
+                except logins.Spent:
+                    return None
     return found
 
 
-def _through(line: logins.Line, other: str) -> str:
+def _through(line: logins.Line, other: str, who: str = "-") -> str:
     if line.header:
         return "-"
     if not line.module:
         return logins.MUST_FAIL
+    if line.module in logins.SECRETS:
+        return "success" if line.module == who else "user_unknown"
     if line.module == "pam_deny.so":
         return "perm_denied"
     if line.module == "pam_permit.so":
