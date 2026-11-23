@@ -1083,8 +1083,11 @@ reported are planned: an imported batch never chooses what posture changes on a 
     password, every login a password module grants still works (each module judged on its own:
     a local account is not sssd's), and every service that let someone in with a secret still
     does; otherwise (a control that jumps over `pam_deny` on every return, for one) a person
-    changes it. A PAM module's lines are disabled under the same rule, and a stack the judge
-    cannot follow is never changed.
+    changes it. A PAM module's lines are disabled under the same rule (an account, session or
+    password line only when it is optional, and only while every service's account, session and
+    password stacks still let someone through, read as libpam runs them), and a stack the judge
+    cannot follow is never changed. A disabled PAM line is followed by a counted no-op
+    (`[default=ignore] pam_permit.so`), so every jump over it still lands where it did.
   - A PAM module or program no package installed: the PAM lines that load or run it are disabled
     first, then it is quarantined. Posture's own login judge reads the PAM stacks before and after:
     an edit that would let anyone in without a password where they could not before (a jump that
@@ -1135,7 +1138,10 @@ reported are planned: an imported batch never chooses what posture changes on a 
     checked by device:inode, so an account that owns a folder above cannot send the move
     elsewhere.
   - A PAM module is moved only when no PAM line loads it any more, by any name or link; a
-    package is reinstalled at its installed version.
+    package is reinstalled at its installed version, or, when the archive no longer offers that
+    version, at the version it offers (the plan says so, and the undo then leaves the newer
+    package). Capabilities are dropped with `setcap` on the file named from inside its checked
+    folder.
   - Edits run first (a PAM line comes out before its module moves), then mode changes (before an
     account change rewrites `/etc/passwd`), then moves and package copies, then accounts, then
     units and processes.
@@ -1185,6 +1191,12 @@ host's Windows patch identity, never deleting, with an undo for every change:
   `C:\ProgramData\CrowdSentinel\Quarantine\<plan>`, owned by Administrators and open only to
   SYSTEM and Administrators (refused when another account owns it or it is a link), with its
   descriptor recorded.
+- **Whose entries change.** An entry is changed only when Windows reaches the flagged program
+  for it (the paths it tries first are missing on the host). A program that is one account's own
+  logon shell stays when only that account's registry starts it; a program any other entry starts
+  is fixed, and the plan says that account's Shell value needs fixing by hand. Only a descriptor's
+  DACL is ever written (never its owner, which Windows refuses to set to another account), and a
+  file put back gets it again in its own folder, so its inherited entries come from there.
 - **Something an account that is not an administrator may change** (a program, its folder, a
   folder of the machine PATH or a startup folder, a service's registry key or its own
   descriptor): write is taken from those accounts and read and run stay. The new descriptor is
