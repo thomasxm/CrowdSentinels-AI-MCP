@@ -5,11 +5,11 @@ collect_lynis.yml runs posture's pinned Lynis from a private temporary directory
 `--pentest`, the unprivileged tests), and fetches its report;
 src/posture/scanners/lynis.py turns warnings and suggestions into findings (scanner `lynis`, layer
 `hardening`). The archive is the content pack's verified bytes, passed as a run input. Coverage is
-complete when Lynis finished its report as root. A run without root is complete only when no active
-Lynis finding of the host was raised by a root run (kept in the state folder) and each is from a
-test it ran (the report's `tests_executed`): a test it runs may still see nothing without root
-(sshd -T prints nothing to an ordinary account), so a root run's finding closes only from a root
-run.
+complete when Lynis finished its report. A root run's findings are ruleset `lynis-root`: a run
+without root carries them forward as still present (a test it runs may still see nothing without
+root: sshd -T prints nothing to an ordinary account), with those of tests it did not run (the
+report's `tests_executed`), and closes the rest; it is partial when its report does not say which
+tests ran.
 """
 
 from __future__ import annotations
@@ -26,7 +26,6 @@ from src.posture.inventory.models import Host
 from src.posture.regular import SAFE_READ, fdopen_regular
 from src.posture.scanners import lynis
 from src.posture.service import PostureError, ServiceContext, _recorded_run, content_store, ingest_batch
-from src.posture.setup.files import atomic_write
 
 PLAYBOOK = "collect_lynis.yml"
 SCANNER = "lynis"
@@ -52,49 +51,43 @@ def _report(collected: Path, host: Host, outputs: dict[str, Any]) -> bytes | Non
         return handle.read(lynis.MAX_REPORT_BYTES + 1)
 
 
-ROOT_FILE = "lynis-root-findings.json"  # {host_id: [rule ids a root run raised and still sees]}
-
-
-def _held(ctx: ServiceContext, host: Host) -> frozenset[str]:
-    """The rule ids of the host's active Lynis findings (every page)."""
+def _held(ctx: ServiceContext, host: Host) -> list[dict[str, Any]]:
+    """The host's active Lynis findings (every page)."""
     store = FindingsStore(ctx.home.findings_db)
     if not store.exists():
-        return frozenset()
+        return []
     tenant = load_posture_config(ctx.home).config.tenant
-    held: set[str] = set()
+    held: list[dict[str, Any]] = []
     offset = 0
     while True:
         page = store.query(tenant, Filters(hosts=(host.host_id,), layers=(lynis.LAYER,), scanner=SCANNER,
                                            states=ACTIVE_STATES, limit=500, offset=offset))  # fmt: skip
-        held |= {str((f.get("rule") or {}).get("id") or "") for f in page["findings"]}
+        held += page["findings"]
         offset += page["returned"]
         if not page["returned"] or offset >= page["total"]:
-            return frozenset(held - {""})
+            return held
 
 
-def _root_raised(ctx: ServiceContext) -> dict[str, list[str]]:
-    """{host_id: the rule ids its last finished root run reported}: a run without root never closes
-    one (a test it runs may still see nothing without root: sshd -T prints nothing to an ordinary
-    account, so SSH-7408 runs and finds no setting)."""
-    try:
-        data = json.loads((ctx.home.state_dir / ROOT_FILE).read_text())
-    except (OSError, ValueError):
-        return {}
-    if not isinstance(data, dict):
-        return {}
-    return {str(k): [str(r) for r in v] for k, v in data.items() if isinstance(v, list)}
+def _carried(host: Host, held: list[dict[str, Any]], executed: frozenset[str], seen: set[str]) -> list[dict[str, Any]]:
+    """The active findings a run without root cannot judge, carried forward as still present: those a
+    root run raised (a test it runs may still see nothing without root: sshd -T prints nothing to an
+    ordinary account) and those of a test it did not run. The rest close as usual."""
+    carried = []
+    for finding in held:
+        rule = finding.get("rule") or {}
+        rule_id = str(rule.get("id") or "")
+        test = rule_id.removeprefix("lynis.").split(":")[0]
+        if not rule_id or rule_id in seen or (rule.get("ruleset") != lynis.ROOT_RULESET and test in executed):
+            continue
+        carried.append({"host_id": host.host_id, "layer": lynis.LAYER, "confidence": "medium",
+                        "rule": {k: rule[k] for k in ("id", "name", "ruleset", "severity", "reference") if k in rule},
+                        "title": str(finding.get("title") or rule.get("name") or rule_id)[:300]})  # fmt: skip
+    return carried
 
 
-def _remember_root(ctx: ServiceContext, raised: dict[str, list[str]]) -> None:
-    if raised:
-        atomic_write(
-            ctx.home.state_dir / ROOT_FILE, json.dumps({**_root_raised(ctx), **raised}, sort_keys=True).encode()
-        )
-
-
-def _judge(host: Host, outputs: dict[str, Any], collected: Path, held: frozenset[str] = frozenset(),
-           rooted: frozenset[str] = frozenset()) -> tuple[dict, list, dict | None, str | None]:  # fmt: skip
-    """`held`: the rule ids of the host's active Lynis findings; `rooted`: those a root run raised."""
+def _judge(host: Host, outputs: dict[str, Any], collected: Path,
+           held: list[dict[str, Any]] | None = None) -> tuple[dict, list, dict | None, str | None]:  # fmt: skip
+    """`held`: the host's active Lynis findings (a run without root carries forward what it cannot judge)."""
     data = _report(collected, host, outputs)
     if data is None:
         audit = outputs.get("audit") or {}
@@ -104,20 +97,21 @@ def _judge(host: Host, outputs: dict[str, Any], collected: Path, held: frozenset
         report = lynis.parse(data)
     except lynis.LynisError as exc:
         return _row(host, "failed", str(exc)), [], None, None
-    found = lynis.findings(host.host_id, report["items"])
+    full = str((outputs.get("uid") or {}).get("stdout") or "").strip() == "0"  # root: every test, not --pentest
+    found = lynis.findings(host.host_id, report["items"], root=full)
     warnings = sum(1 for item in report["items"] if item["kind"] == "warning")
     index = f", hardening index {report['hardening_index']}" if report["hardening_index"] is not None else ""
-    full = str((outputs.get("uid") or {}).get("stdout") or "").strip() == "0"  # root: every test, not --pentest
-    executed = report["executed"] or frozenset()
-    # without root: never a finding a root run raised, nor one of a test this run did not run
-    kept = set() if full else {r for r in held if r in rooted or r.removeprefix("lynis.").split(":")[0] not in executed}
-    complete = report["finished"] and (full or (report["executed"] is not None and not kept))
-    note = ("" if report["finished"] else "; partial: Lynis did not finish its report") + (
-        f"; partial: run without root (--pentest): {len(kept)} findings only a root run may close stay open"
-        if report["finished"] and not full and (kept or report["executed"] is None)
-        else ""
+    carried = (
+        [] if full else _carried(host, held or [], report["executed"] or frozenset(), {f["rule"]["id"] for f in found})
     )
+    complete = report["finished"] and (full or report["executed"] is not None)
+    note = ("" if report["finished"] else "; partial: Lynis did not finish its report") + (
+        "" if full or not report["finished"] else
+        "; partial: run without root (--pentest) and the report does not say which tests ran" if report["executed"] is None else
+        f"; run without root (--pentest): {len(carried)} findings only a root run may close kept open" if carried else ""
+    )  # fmt: skip
     detail = f"{warnings} warnings, {len(found) - warnings} suggestions{index}{note}"
+    found = found + carried
     coverage = {"host_id": host.host_id, "host_name": host.fqdn or host.name, "layer": "hardening",
                 "complete": complete}  # fmt: skip
     return (
@@ -153,21 +147,15 @@ def scan_lynis(
                 {},
             )
         findings, coverage = [], []
-        rooted, raised = _root_raised(ctx), {}
         for host in (h for h in hosts if h.name in {r.host for r in outcome.hosts if r.status == "ok"}):
-            outputs = outcome.outputs.get(host.name, {})
-            row, found, covered, _ = _judge(host, outputs, collected, _held(ctx, host),
-                                            frozenset(rooted.get(host.host_id, ())))  # fmt: skip
+            row, found, covered, _ = _judge(host, outcome.outputs.get(host.name, {}), collected, _held(ctx, host))
             rows.append(row)
             findings += found
             coverage += [covered] if covered else []
-            if covered and covered["complete"] and str((outputs.get("uid") or {}).get("stdout") or "").strip() == "0":
-                raised[host.host_id] = sorted(f["rule"]["id"] for f in found)  # a finished root run: what it sees now
     finally:
         shutil.rmtree(collected, ignore_errors=True)
     if not coverage:
         return outcome.summary(), warning, rows, {}
-    _remember_root(ctx, raised)
     batch = {"batch_version": 1, "run_id": f"{outcome.run_id}-lynis", "scanner": {"name": SCANNER, "version": pack.version},
              "observed_at": ctx.now().isoformat(), "coverage": coverage, "findings": findings}  # fmt: skip
     try:

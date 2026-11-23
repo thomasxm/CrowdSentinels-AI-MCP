@@ -82,7 +82,12 @@ def parse(data: bytes) -> dict[str, Any]:
     return report
 
 
-def findings(host_id: str, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+ROOT_RULESET = "lynis-root"  # a finding a root run raised: only a root run may close it
+
+
+def findings(host_id: str, items: list[dict[str, Any]], root: bool = False) -> list[dict[str, Any]]:
+    """The findings of one report; `root`: from a run as root (ruleset `lynis-root`), whose findings a
+    run without root never closes (a test it runs may still see nothing without root)."""
     found, seen = [], set()
     for item in items:
         digest = hashlib.sha256(f"{item['test']}\0{item['message']}".encode()).hexdigest()[:8]
@@ -94,7 +99,7 @@ def findings(host_id: str, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
         details = f" ({observed})" if observed else ""
         found.append({
             "host_id": host_id, "layer": LAYER, "confidence": "medium",
-            "rule": {"id": rule_id, "name": item["message"][:200], "ruleset": "lynis",
+            "rule": {"id": rule_id, "name": item["message"][:200], "ruleset": ROOT_RULESET if root else "lynis",
                      "severity": SEVERITY[f"{item['kind']}[]"],
                      "reference": f"https://cisofy.com/lynis/controls/{item['test']}/"},
             **({"advice": item["solution"]} if item["solution"] and item["solution"] != "-" else {}),
