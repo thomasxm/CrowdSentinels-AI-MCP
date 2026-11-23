@@ -153,6 +153,28 @@ class TestLayer:
         row, ingested, _ = self._run(monkeypatch, REPORT, {"failed": False}, run=4)  # as root again
         assert ingested["lynis"]["counts"]["fixed"] == 1, "the SSH finding closes only from a root run"
 
+    def test_through_the_store_a_root_finding_seen_the_same_without_root_closes_once_fixed(
+        self, configured_home, monkeypatch
+    ):
+        """KRNL-5830 raised by a root scan before onboarding: runs without root see it the same, so they
+        take it over and close it after the reboot (the store keeps titles under posture.untrusted)."""
+        from src.posture import lynis as layer
+        from src.posture.findings.store import Filters, FindingsStore
+        from src.posture.service import ServiceContext
+
+        reboot = b"warning[]=KRNL-5830|Reboot of system is most likely needed|-|-|\n"
+        ran = b"tests_executed=PKGS-7392|AUTH-9230|KRNL-6000|KRNL-5830|\n"
+        self._run(monkeypatch, REPORT + reboot, {"failed": False})  # as root
+        self._run(monkeypatch, ran + REPORT + reboot, {"failed": False}, run=2, uid="1001")  # the same, without root
+        ctx = ServiceContext.from_env()
+        tenant = layer.load_posture_config(ctx.home).config.tenant
+        stored = FindingsStore(ctx.home.findings_db).query(tenant, Filters(hosts=("h1",), limit=50))["findings"]
+        krnl = next(f for f in stored if f["rule"]["id"].startswith("lynis.KRNL-5830"))
+        assert krnl["rule"]["ruleset"] == "lynis", "taken over by the run that saw it the same"
+        assert layer._stored(krnl, "title").startswith("Lynis KRNL-5830: Reboot")
+        row, ingested, _ = self._run(monkeypatch, ran + REPORT, {"failed": False}, run=3, uid="1001")  # rebooted
+        assert row["status"] == "scanned" and ingested["lynis"]["counts"]["fixed"] == 1
+
     def test_an_unfinished_report_is_partial(self, configured_home, monkeypatch):
         row, _, _ = self._run(monkeypatch, REPORT.replace(b"report_datetime_end", b"x"), {"failed": False})
         assert row["status"] == "partial" and "did not finish" in row["detail"]

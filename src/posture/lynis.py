@@ -71,12 +71,18 @@ def _held(ctx: ServiceContext, host: Host) -> list[dict[str, Any]]:
 CARRIED = " (kept: only a root run may close it)"
 
 
+def _stored(finding: dict[str, Any], key: str) -> str:
+    """A stored finding's untrusted text (`title`, `advice`): the store keeps it under posture.untrusted."""
+    untrusted = (finding.get("posture") or {}).get("untrusted") or finding.get("untrusted") or {}
+    return str(untrusted.get(key) or finding.get(key) or "")
+
+
 def _sticky(found: list[dict[str, Any]], held: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """A root run's finding that a run without root sees again becomes that run's only when it reports
     exactly what the root run did (its title carries the details): one test may report objects only
     root can check beside ones anyone can (FILE-7524's permissions, KRNL-6000's sysctl keys), and a
     run without root that sees fewer must never be the one to close it."""
-    rooted = {str((f.get("rule") or {}).get("id")): str(f.get("title") or "").removesuffix(CARRIED)
+    rooted = {str((f.get("rule") or {}).get("id")): _stored(f, "title").removesuffix(CARRIED)
               for f in held if (f.get("rule") or {}).get("ruleset") == lynis.ROOT_RULESET}  # fmt: skip
     return [{**f, "rule": {**f["rule"], "ruleset": lynis.ROOT_RULESET}}
             if f["rule"]["id"] in rooted and rooted[f["rule"]["id"]] != f.get("title") else f for f in found]  # fmt: skip
@@ -93,8 +99,8 @@ def _carried(host: Host, held: list[dict[str, Any]], executed: frozenset[str], s
         test = rule_id.removeprefix("lynis.").split(":")[0]
         if not rule_id or rule_id in seen or (rule.get("ruleset") != lynis.ROOT_RULESET and test in executed):
             continue
-        title = str(finding.get("title") or rule.get("name") or rule_id).removesuffix(CARRIED)
-        advice = (finding.get("untrusted") or {}).get("advice") or finding.get("advice")
+        title = (_stored(finding, "title") or str(rule.get("name") or rule_id)).removesuffix(CARRIED)
+        advice = _stored(finding, "advice")
         carried.append({"host_id": host.host_id, "layer": lynis.LAYER, "confidence": "medium",
                         "rule": {k: rule[k] for k in ("id", "name", "ruleset", "severity", "reference") if k in rule},
                         **({"advice": str(advice)[:200]} if advice else {}),
