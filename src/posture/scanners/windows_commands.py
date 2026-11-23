@@ -83,11 +83,21 @@ def _lowered(env: dict[str, str]) -> dict[str, str]:
 
 
 def expand(text: str, env: dict[str, str]) -> str:
-    """%NAME% replaced by the host's value of it (names are case-insensitive); an unknown one stays."""
+    """%NAME% replaced by the host's value of it (names are case-insensitive); an unknown one stays.
+    One pass, at most MAX_COMMAND characters (what posture reads of a command line): however often
+    a value names another, or a line repeats one, the result stays within that."""
     if "%" not in text:
-        return text
+        return text[:MAX_COMMAND]
     lowered = _lowered(env)
-    return _ENV.sub(lambda m: lowered.get(m[1].lower(), m[0]), text)
+    pieces, size, at = [], 0, 0
+    for match in _ENV.finditer(text):
+        piece = text[at : match.start()] + lowered.get(match[1].lower(), match[0])
+        pieces.append(piece)
+        size, at = size + len(piece), match.end()
+        if size >= MAX_COMMAND:
+            return "".join(pieces)[:MAX_COMMAND]
+    pieces.append(text[at:])
+    return "".join(pieces)[:MAX_COMMAND]
 
 
 def windows_path(path: str, env: dict[str, str]) -> str:
@@ -192,11 +202,17 @@ def program(command: str, found: _Found) -> tuple[tuple[str, ...], str]:
         name = windows_path(text[1:end], found.env)
         if not name:
             return (), text[end + 1 :]  # no program named
+        if len(name) > MAX_CANDIDATE:
+            found.notes.append("its program path is longer than posture looks up")
+            return (), text[end + 1 :]
         return ((_with_extension(name),) if absolute(name) else _bare(name, found)), text[end + 1 :]
     first, _, rest = text.partition(" ")
     if first.startswith(("/", "-")):
         return (), text  # an option where a program belongs: no program named
     if "\\" not in first and ":" not in first:  # a name without a folder: its first word
+        if len(first) > MAX_CANDIDATE:
+            found.notes.append("its program name is longer than posture looks up")
+            return (), rest
         return _bare(first, found), rest
     pieces = text.split(" ")
     candidates, at = [], 0
@@ -218,7 +234,9 @@ def _file(word: str, found: _Found) -> None:
     path = windows_path(word.strip('"'), found.env)
     if path and not absolute(path) and absolute(found.cwd) and not path.startswith("\\"):
         path = windows_path(f"{found.cwd}\\{path}", found.env)
-    if absolute(path):
+    if len(path) > MAX_CANDIDATE:
+        found.notes.append("it runs a file whose path is longer than posture looks up")
+    elif absolute(path):
         found.files.append((path,))
     elif path:
         found.notes.append(f"it runs {path[:100]!r}, relative to a folder posture does not know")
@@ -247,9 +265,10 @@ def _abbrev(arg: str, full: str, shortest: str) -> bool:
     return len(arg) >= len(shortest) and full.startswith(arg)
 
 
-def _powershell(args: list[str], found: _Found) -> None:
+def _powershell(args: list[str], found: _Found, windows_powershell: bool = True) -> None:
     """powershell/pwsh: the script it runs (-File, or a first operand that is a script), and code
-    it is given on its command line (-EncodedCommand, -Command), which is said."""
+    it is given on its command line (-EncodedCommand, -Command), which is said. Windows PowerShell
+    5.1 runs a first plain operand, and what follows it, as -Command (pwsh 7: as -File)."""
     i = 0
     while i < len(args):
         word = args[i]
@@ -274,6 +293,8 @@ def _powershell(args: list[str], found: _Found) -> None:
         if re.search(r"(?i)\.ps1$", word) or "\\" in word:
             _file(word, found)  # its script (pwsh: -File by default; powershell 5.1 runs it as a command)
         else:
+            for script in _scripts(" ".join(args[i:])) if windows_powershell else ():
+                _file(script, found)  # 5.1: the operands are a command (`powershell.exe -File x.ps1`, `& 'x.ps1'`)
             found.notes.append("it runs a PowerShell command given on its command line, which posture does not read")
         return
 
@@ -320,7 +341,7 @@ def _cmd(rest: str, found: _Found, depth: int) -> None:
 def _interpreter(name: str, rest: str, found: _Found, depth: int) -> None:
     args = split_args(rest)
     if name in ("powershell.exe", "pwsh.exe"):
-        _powershell(args, found)
+        _powershell(args, found, windows_powershell=name == "powershell.exe")
     elif name == "cmd.exe":
         _cmd(rest, found, depth)
     elif name in ("wscript.exe", "cscript.exe"):

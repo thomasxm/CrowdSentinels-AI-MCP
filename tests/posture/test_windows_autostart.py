@@ -652,3 +652,29 @@ class TestFourthReview:
         notes = we.starts(we.Entry(m="wmi", k="r", n="X", c="cscript.exe //B C:\\u\\x.vbs",
                                    tg="C:\\Windows\\System32\\cscript.exe"), ENV).notes  # fmt: skip
         assert not any("relative to a folder" in n for n in notes)
+
+
+class TestFifthReview:
+    """The re-review of 17de451: expansion bounded, overlong paths said, and Windows PowerShell's
+    first plain operand read as a command."""
+
+    def test_an_expansion_never_grows_past_a_command_line(self):
+        import time
+
+        env = {**ENV, "a": "%a%" * 1365, "Path": ";".join(f"C:\\Vendor{i}\\bin" for i in range(150))}
+        start = time.process_time()
+        for line in ('"' + "%a%" * 1365, "%Path%" * 681, "x" + "%a%" * 1364):
+            found = wc.runs(line, env)
+            assert all(len(c) <= wc.MAX_CANDIDATE for files in found.files for c in files)
+        assert len(wc.expand("%a%" * 1365, env)) <= wc.MAX_COMMAND and time.process_time() - start < 2
+
+    def test_an_overlong_program_path_is_said_not_looked_up(self):
+        found = wc.runs('"C:\\' + "a" * 2000 + '.exe"', ENV)
+        assert found.files == () and any("longer than posture looks up" in n for n in found.notes)
+
+    def test_windows_powershell_runs_a_first_plain_operand_as_a_command(self):
+        found = wc.runs("powershell.exe powershell.exe -File C:\\u\\e.ps1", ENV)
+        assert ("C:\\u\\e.ps1",) in found.files
+        found = wc.runs("powershell.exe & 'C:\\u\\x.ps1'", ENV)
+        assert ("C:\\u\\x.ps1",) in found.files
+        assert ("C:\\u\\e.ps1",) not in wc.runs("pwsh.exe pwsh.exe -File C:\\u\\e.ps1", ENV).files, "pwsh: -File"
