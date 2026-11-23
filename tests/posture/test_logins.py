@@ -339,3 +339,52 @@ class TestSecondReview:
                                                  ("2147483648", False), ("0", False), ("9" * 5000, False)])  # fmt: skip
     def test_jumps_up_to_int_max(self, jump, valid):
         assert (logins._control(f"[success=ok default={jump}]")[1] != "bad") is valid
+
+
+class TestThirdReview:
+    """The re-review of a5c92f7: a zero-padded jump run, the expansion cache neutral to the budgets,
+    flags worked out once per line, trust readers once per file, routes grouped in one pass."""
+
+    def test_a_zero_padded_jump_runs(self):
+        jump = "0" * 4300 + "1"
+        stacks = logins.services({"svc": [f"auth [success={jump} default=ignore] pam_permit.so",
+                                          "auth required pam_deny.so", "auth sufficient pam_permit.so"]})  # fmt: skip
+        assert logins.lets_in(stacks["svc"], True, False, NO_FILES) is not None, "the jump skips pam_deny"
+
+    def test_a_service_cut_short_never_spoils_the_files_it_includes(self):
+        common = DEBIAN_COMMON_AUTH.split("\n")
+        long_one = ["auth required pam_deny.so"] * 1023 + ["@include common-auth"]
+        for name in ("aaa", "zzz"):  # before and after sshd
+            stacks = logins.services({"common-auth": common, name: long_one,
+                                      "sshd": ["auth sufficient pam_permit.so", "@include common-auth"]})  # fmt: skip
+            assert stacks[name] is None and stacks["sshd"] is not None
+
+    def test_a_hit_costs_what_reading_afresh_costs(self):
+        shared = ["auth substack missing"] * 600
+        stacks = logins.services({"shared": shared, "svc-a": ["@include shared"], "svc-b": ["@include shared"]})
+        assert stacks["svc-a"] is not None and stacks["svc-b"] is not None
+        assert len(stacks["svc-a"]) == len(stacks["svc-b"])
+
+    def test_flags_are_read_once_per_line(self):
+        (line,) = logins.services({"svc": ["auth sufficient pam_unix.so nullok try_first_pass"]})["svc"]
+        assert line.marks == frozenset({"nullok"})
+        (line,) = logins.services({"svc": ["auth optional pam_nologin.so file=/x successok"]})["svc"]
+        assert line.marks == frozenset({"file=", "successok"})
+
+    def test_trust_readers_are_one_shared_tuple_per_kind(self):
+        stacks = logins.services({f"s{i}": ["auth sufficient pam_rhosts.so"] for i in range(50)})
+        found = logins.Trusts(own={f"u{i}": [logins.Trust(f"/home/u{i}/.rhosts", True, ())] for i in range(500)})
+        _routes, readers, _problems = logins.judge(stacks, found, NO_FILES)
+        assert len(readers) == 500 and len({id(v) for v in readers.values()}) == 1
+        assert list(readers["/home/u0/.rhosts"]) == sorted(f"s{i}" for i in range(50))
+
+    def test_without_a_trust_file_or_pam_rhosts_the_trusted_run_is_not_repeated(self, monkeypatch):
+        calls = []
+        real = logins.lets_in
+        monkeypatch.setattr(logins, "lets_in", lambda *a, **k: calls.append(a[2]) or real(*a, **k))
+        stacks = logins.services({"svc": ["auth sufficient pam_permit.so"]})
+        logins.judge(stacks, logins.Trusts(), NO_FILES)
+        assert calls == [False, False], "root and another account, untrusted only"
+        calls.clear()
+        logins.judge(stacks, logins.Trusts(own={"u": [logins.Trust("/home/u/.rhosts", True, ())]}), NO_FILES)
+        assert calls == [False, False], "no pam_rhosts line: the trusted run is the same run"
