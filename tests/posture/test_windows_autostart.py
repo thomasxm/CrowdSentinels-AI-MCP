@@ -721,3 +721,29 @@ class TestSixthReview:
         _found, gaps, denied = judge.judge("h", collected, {}, cut)
         assert "more files than posture looks up" in gaps
         assert int(denied[-1].split()[0]) <= judge.MAX_PATHS + 2
+
+
+class TestSeventhReview:
+    """The re-review of b54a5e9: the judge counts paths exactly as the plan does, and keeps judging
+    who may change each entry past where it stops; cmd /c still expands its own line again."""
+
+    def test_unc_and_relative_paths_do_not_stop_the_judge_before_the_plan(self):
+        entries = [{"m": "user_run", "k": "HKCU\\R", "n": f"u{i}", "c": f"\\\\srv\\s\\{i}.exe"} for i in range(1990)]
+        entries += [{"m": "run", "k": "K", "n": f"c{i}", "c": f"C:\\ok\\{i}.exe"} for i in range(2100)]
+        entries.append({"m": "run", "k": "K", "n": "evil", "c": "C:\\u\\evil.exe"})
+        collected = we.parse(_collection(entries))
+        paths, cut = judge.plan(collected)
+        assert not cut and "C:\\u\\evil.exe" in paths
+        files = [{"p": p, "e": "f", "s": "Valid", "sd": SYS_FILE} for p in paths if p.endswith(".exe")]
+        files = [f if f["p"] != "C:\\u\\evil.exe" else {**f, "s": "NotSigned"} for f in files]
+        answer = judge.parse_files(json.dumps({"v": 1, "files": files}), None)
+        found, gaps, _denied = judge.judge("h", collected, answer, cut)
+        assert (
+            any(f["package"]["path"] == "C:\\u\\evil.exe" for f in found)
+            and "more files than posture looks up" not in gaps
+        )
+
+    def test_cmd_expands_its_own_line_again(self):
+        env = {**ENV, "F": "%G%", "G": "C:\\u\\e.bat"}
+        for line in ("cmd /c %F%", 'cmd.exe /c "%F% & echo"', "cmd /c cmd /c %F%"):
+            assert ("C:\\u\\e.bat",) in wc.runs(line, env).files, line

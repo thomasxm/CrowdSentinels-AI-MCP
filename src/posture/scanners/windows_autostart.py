@@ -110,13 +110,19 @@ def plan(collected: we.Collected) -> tuple[list[str], bool]:
     entries, _unread = _all_entries(collected)
     for entry in entries:  # built up to the bound, never past it: a host cannot make the plan large
         for target in we.starts(entry, collected.env).targets:
-            for path in target.candidates:
-                if wc.absolute(path) and not path.startswith("\\\\"):
-                    wanted.setdefault(path.lower(), path)
-                    wanted.setdefault(parent(path).lower(), parent(path))
-            if len(wanted) > MAX_PATHS:
+            if _planned(target, wanted):
                 return list(wanted.values())[:MAX_PATHS], True
     return list(wanted.values()), False
+
+
+def _planned(target: we.Target, wanted: dict[str, str]) -> bool:
+    """Add a target's paths as the plan looks them up (absolute local ones and their folders);
+    whether the plan is then past MAX_PATHS. The plan and the judge both count with this."""
+    for path in target.candidates:
+        if wc.absolute(path) and not path.startswith("\\\\"):
+            wanted.setdefault(path.lower(), path)
+            wanted.setdefault(parent(path).lower(), parent(path))
+    return len(wanted) > MAX_PATHS
 
 
 def _who(sids: list[str]) -> str:
@@ -160,16 +166,19 @@ class _Judge:
     def writers(self, info: File | None, wanted: int, but: str | None) -> list[str]:
         return acl.writers(info.sd if info else None, wanted, self.admins, but)
 
-    def entry(self, entry: we.Entry) -> list[we.Target]:
-        """Judge one entry; its targets (for the caller's bound)."""
+    def entry(self, entry: we.Entry, wanted: dict[str, str]) -> None:
+        """Judge one entry: its targets as far as the plan looked them up (`wanted`, counted as
+        plan() counts), and who may change the entry itself (which needs no lookup) always."""
         found = we.starts(entry, self.env)
         label = f"{entry.m} {entry.label()}"[:200]
         for note in found.notes:
             self.add("persistence.untraced_autorun", entry.label(), f"{label}: {note}", entry.m)
         for target in found.targets:
+            if len(wanted) > MAX_PATHS:
+                break  # past where the plan stopped: nothing there was looked up (`cut` says so)
             self.target(entry, label, target)
+            _planned(target, wanted)
         self.registered(entry, label)
-        return found.targets
 
     def registered(self, entry: we.Entry, label: str) -> None:
         """Who may change the entry itself (a service's key and descriptor), and redirections. A
@@ -284,12 +293,9 @@ def judge(
     never retired because its file became unreadable."""
     judging = _Judge(host_id, collected, files)
     entries, unread_tasks = _all_entries(collected)
-    paths: set[str] = set()
-    for entry in entries:  # as far as the plan went (MAX_PATHS): past it nothing was looked up (`cut` says so)
-        paths.update(c.lower() for t in judging.entry(entry) for c in t.candidates)
-        if len(paths) > MAX_PATHS:
-            cut = True
-            break
+    wanted: dict[str, str] = {}
+    for entry in entries:
+        judging.entry(entry, wanted)
     for path, status in collected.unsigned:
         judging.add("integrity.unsigned_system_file", path,
                     f"{path} in a system folder has no valid signature ({status}) and is not one of Windows' "

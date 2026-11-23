@@ -197,7 +197,7 @@ def search_path(env: dict[str, str]) -> list[str]:
     folders = [f"{root}\\System32", root]
     for entry in str(lowered.get("path") or "").split(";")[:MAX_SEARCH]:
         folder = windows_path(entry.strip().strip('"'), env)
-        if absolute(folder):
+        if absolute(folder) and len(folder) < MAX_CANDIDATE:  # a longer one holds no path posture looks up
             folders.append(folder)
     unique: dict[str, str] = {}  # Windows' names ignore case
     for folder in folders:
