@@ -31,6 +31,11 @@ MAX_APPS = 2000
 _PRODUCT = re.compile(r"Windows [A-Za-z0-9 ().,-]{1,100}", re.ASCII)
 _VERSION = re.compile(r"[0-9]{2}H[0-9]|[0-9]{4}", re.ASCII)
 INSTALLATION_TYPES = {"Server", "Server Core", "Client"}
+# versions the products themselves report (anything else is not read)
+_EXCHANGE = re.compile(r"15\.0?[0-2]\.[0-9]{3,5}\.[0-9]{1,5}", re.ASCII)
+_SQL = re.compile(r"1[0-9]\.[0-9]{1,2}\.[0-9]{3,5}\.[0-9]{1,5}", re.ASCII)
+_OFFICE = re.compile(r"16\.0\.[0-9]{4,5}\.[0-9]{4,5}", re.ASCII)
+MAX_INSTANCES = 50
 ARCHITECTURES = {"AMD64", "ARM64", "x86"}
 
 
@@ -48,6 +53,24 @@ def _apps(value: Any) -> list[dict[str, str]]:
     return [{"name": _text(a.get("name"), 200), "version": _text(a.get("version"), 64),
              "publisher": _text(a.get("publisher"), 128)}
             for a in value[:MAX_APPS] if isinstance(a, dict) and _text(a.get("name"), 200)]  # fmt: skip
+
+
+def _products(data: dict[str, Any]) -> dict[str, Any]:
+    """Exchange's, each SQL Server instance's and Office Click-to-Run's versions, where valid."""
+    exchange = _text(data.get("exchange"), 32)
+    raw_sql, raw_office = data.get("sql"), data.get("office")
+    sql: list[Any] = raw_sql if isinstance(raw_sql, list) else [raw_sql] if raw_sql else []  # one instance: an object
+    instances = [(_text(i.get("name"), 64), _text(i.get("version"), 32)) for i in sql[:MAX_INSTANCES]
+                 if isinstance(i, dict)]  # fmt: skip
+    office: dict[str, Any] = raw_office if isinstance(raw_office, dict) else {}
+    version = _text(office.get("version"), 32)
+    return {
+        "exchange": exchange if _EXCHANGE.fullmatch(exchange) else None,
+        "sql": [(name, v) for name, v in instances if name and _SQL.fullmatch(v)],
+        "office": (version, _text(office.get("releases"), 512), _text(office.get("platform"), 8))
+        if _OFFICE.fullmatch(version)
+        else None,
+    }
 
 
 def parse_inventory(stdout: str) -> dict[str, Any]:
@@ -74,7 +97,8 @@ def parse_inventory(stdout: str) -> dict[str, Any]:
     if problems:
         raise WindowsInventoryError(f"unusable inventory fields: {', '.join(problems)}")
     return {"product_name": product, "installation_type": kind, "build": int(build), "ubr": int(ubr),
-            "display_version": version, "architecture": arch, "apps": _apps(data.get("apps"))}  # fmt: skip
+            "display_version": version, "architecture": arch, "apps": _apps(data.get("apps")),
+            "products": _products(data)}  # fmt: skip
 
 
 def missing_fixes(db: sqlite3.Connection, product: str, build: int, ubr: int) -> list[dict[str, Any]]:
@@ -122,6 +146,7 @@ def _severity(fix: dict[str, Any]) -> str:
 
 
 def findings(host_id: str, product: str, version: str, fixes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """One finding per fix the product lacks (a fix without a KB, as Office's: no KB control)."""
     found = []
     for fix in fixes:
         vulnerability = {"id": fix["cve"], "severity": _severity(fix),
@@ -132,8 +157,9 @@ def findings(host_id: str, product: str, version: str, fixes: list[dict[str, Any
             "host_id": host_id, "layer": LAYER, "confidence": "high", "vulnerability": vulnerability,
             "package": {"name": product, "version": version, "type": "windows"},
             "fix": {"available": True, "version": fix["fixed_build"], "state": "fixed"},
-            "control_refs": [f"KB{fix['kb']}"],
-            "title": f"{fix['cve']}: {product} {version} lacks KB{fix['kb']} (fixed in {fix['fixed_build']})"[:300],
+            "control_refs": [f"KB{fix['kb']}"] if fix["kb"] else [],
+            "title": (f"{fix['cve']}: {product} {version} lacks " + (f"KB{fix['kb']}" if fix["kb"] else "its fix")
+                      + f" (fixed in {fix['fixed_build']})")[:300],
         })  # fmt: skip
     return found
 
