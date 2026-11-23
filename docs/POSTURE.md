@@ -450,9 +450,15 @@ Every command takes `-o json|table|summary`.
     program) is reported too.
   - Known limit: a program that runs a command it is given as an argument runs code posture does
     not read. Examples are awk's `system()`, sed's `e`, `tar -I`, make, git aliases, `find -exec {}`
-    and run-parts. Posture names that program and judges it (whether a package installed it,
-    whether another account may change it), but not the command inside its arguments. A shell,
-    `env -S`, `su -c`, `flock -c`, `watch` and the other launchers posture knows are read through.
+    and `run-parts` on a folder of its own. Posture names that program and judges it (whether a
+    package installed it, whether another account may change it), but not the command inside its
+    arguments.
+    - These are read through: a shell's `-c`, `env -S`, `su -c`, `flock -c`, `sudo`, `nice`,
+      `timeout` and the other launchers posture knows, and `watch` given a program and its
+      arguments.
+    - A command given to `watch` as one quoted string (`watch 'a; b'`) is not read.
+    - The cron folders (`/etc/cron.hourly`, `/etc/cron.daily` and so on) are collected and read in
+      their own right.
 
   On Debian and Ubuntu, whose package database records no file modes, posture reads them from the
   installed version's package file:
