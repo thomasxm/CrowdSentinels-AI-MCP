@@ -32,6 +32,7 @@ Host data only: whatever the hosts sent gives findings and gaps, never an except
 
 from __future__ import annotations
 
+import itertools
 import json
 from dataclasses import dataclass
 from typing import Any
@@ -174,10 +175,15 @@ class _Judge:
         for note in found.notes:
             self.add("persistence.untraced_autorun", entry.label(), f"{label}: {note}", entry.m)
         for target in found.targets:
-            if len(wanted) > MAX_PATHS:
-                break  # past where the plan stopped: nothing there was looked up (`cut` says so)
-            self.target(entry, label, target)
-            _planned(target, wanted)
+            if len(wanted) <= MAX_PATHS:
+                self.target(entry, label, target)
+                _planned(target, wanted)
+                continue
+            # past where the plan stopped (`cut` says so): only what an earlier entry had looked up, in
+            # order, as far as the answer goes (Windows uses the first that is there)
+            known = tuple(itertools.takewhile(lambda c: c.lower() in self.files, target.candidates))
+            if known:
+                self.target(entry, label, we.Target(target.kind, known))
         self.registered(entry, label)
 
     def registered(self, entry: we.Entry, label: str) -> None:

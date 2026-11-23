@@ -747,3 +747,20 @@ class TestSeventhReview:
         env = {**ENV, "F": "%G%", "G": "C:\\u\\e.bat"}
         for line in ("cmd /c %F%", 'cmd.exe /c "%F% & echo"', "cmd /c cmd /c %F%"):
             assert ("C:\\u\\e.bat",) in wc.runs(line, env).files, line
+
+
+def test_past_the_cut_what_was_looked_up_is_still_judged():
+    """The re-review of 5b6f22e: a machine PATH folder looked up for an earlier entry is judged
+    even when the plan was cut before the PATH entry itself."""
+    entries = [{"m": "run", "k": "K", "n": "a7", "c": "C:\\A7\\x.exe"}]
+    entries += [{"m": "run", "k": "K", "n": f"v{i}", "c": f"C:\\A0\\p{i}.exe"} for i in range(4000)]
+    entries.append({"m": "path", "k": "environment", "n": "Path", "d": "C:\\A7"})
+    collected = we.parse(_collection(entries))
+    paths, cut = judge.plan(collected)
+    assert cut and "C:\\A7" in paths
+    open_folder = "O:BAD:AI(A;;FA;;;BA)(A;;FA;;;SY)(A;OICIID;0x1301bf;;;AU)"
+    files = [{"p": p, "e": "f", "s": "Valid", "sd": SYS_FILE} if p.lower().endswith(".exe") else
+             {"p": p, "e": "d", "sd": open_folder if p.lower() == "c:\\a7" else SYS_DIR} for p in paths]  # fmt: skip
+    answer = judge.parse_files(json.dumps({"v": 1, "files": files}), None)
+    found, _gaps, _denied = judge.judge("h", collected, answer, cut)
+    assert any(f["package"]["path"] == "C:\\A7" and "machine PATH" in f["title"] for f in found)
