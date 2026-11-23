@@ -330,12 +330,23 @@ def _through(line: logins.Line, other: str, who: str = "-") -> str:
 
 def _other_types_kept(before: dict[str, bytes], after: dict[str, bytes]) -> bool:
     """Every service whose account, session or password stack lets someone through still does, in
-    the same reading (posture's login judge reads auth stacks only: sshd runs the account stack for a
-    key login too, and libpam refuses everyone when that stack lets no one through)."""
+    the same reading (posture's login judge reads auth stacks only: sshd runs the account and
+    session stacks for a key login too, and libpam refuses everyone when one lets no one through);
+    and a stack the edit changes that let someone through still does with every module posture does
+    not know doing nothing (pam_motd ignores: the removed module may have been its only success)."""
     for kind in ("account", "session", "password"):
         was, now = _passes(before, kind), _passes(after, kind)
         if was is None or now is None or not was <= now:
             return False
+        read = {p.rsplit("/", 1)[-1]: _text(c).split("\n") for p, c in before.items()}
+        stacks_before = logins.services(read, kind)
+        stacks_after = logins.services({p.rsplit("/", 1)[-1]: _text(c).split("\n") for p, c in after.items()}, kind)
+        changed = {name for name, stack in stacks_before.items() if stack != stacks_after.get(name)}
+        for name in changed:
+            if any(service == name for service, _reading in was) and not any(
+                service == name and reading.endswith("/ignore") for service, reading in now
+            ):
+                return False
     return True
 
 

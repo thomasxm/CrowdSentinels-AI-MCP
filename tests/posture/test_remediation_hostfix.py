@@ -1039,3 +1039,15 @@ class TestRoundSix:
             linux_edits.pam({**files, "/etc/pam.d/sshd": sss}, "/lib/x86_64-linux-gnu/security/pam_vendor.so", PLAN)
             is None
         )
+
+
+class TestRoundEight:
+    def test_a_stack_whose_only_success_was_the_removed_module_is_kept(self):
+        """pam_motd ignores: with the removed module gone, sshd's session stack would open for no one."""
+        sshd = b"@include common-auth\n@include common-account\nsession optional pam_vendor.so\nsession optional pam_motd.so motd=/run/motd.dynamic\n"
+        files = {**TestRoundFive.BASE, "/etc/pam.d/sshd": sshd}
+        assert linux_edits.pam(files, "/lib/x86_64-linux-gnu/security/pam_vendor.so", PLAN) is None
+        beside = {**files, "/etc/pam.d/sshd": sshd + b"@include common-session\n"}
+        assert list(linux_edits.pam(beside, "/lib/x86_64-linux-gnu/security/pam_vendor.so", PLAN)) == [
+            "/etc/pam.d/sshd"
+        ]
