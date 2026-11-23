@@ -635,7 +635,8 @@ def test_one_account_s_own_logon_shell_is_kept():
 
 def test_an_account_cannot_shield_a_service_s_program_by_naming_it_its_shell():
     updater = "C:\\ProgramData\\Updater\\updater.exe"
-    entries = [{"m": "service", "k": "HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\Updater", "n": "Updater",
+    service_key = "HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\Updater"  # pragma: allowlist secret
+    entries = [{"m": "service", "k": service_key, "n": "Updater",
                 "c": updater, "t": 16, "s": 2},
                {"m": "user_run", "k": "HKEY_USERS\\S-1-5-21-1-2-3-1001\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon",
                 "n": "Shell", "c": f'cmd.exe /c start explorer.exe & start "" "{updater}"'}]  # fmt: skip
