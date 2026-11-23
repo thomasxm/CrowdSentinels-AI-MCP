@@ -47,6 +47,7 @@ from src.posture.scanners.provenance_paths import (  # the names other modules u
     _abs,
     _found,
     _ref,
+    direct_program,
 )
 from src.posture.scanners.provenance_shell import commands_run, note, shell
 from src.posture.scanners.provenance_state import entry_budget
@@ -81,11 +82,21 @@ def _exec(value: str) -> list[Ref]:
         prefix = words[0][: len(words[0]) - len(words[0].lstrip("@-:+!|"))]
         skip = 2 if "@" in prefix else 1
         argv, marks = [words[0][len(prefix) :], *words[skip:]], [filled[0], *filled[skip:]]
-        found += shell(shlex.join(argv)) if argv[0] else []
+        found += (shell(shlex.join(argv)) + direct_program(argv[0], PATH_DIRS)) if argv[0] else []
         if _fills_what_runs(argv, marks):
             found.append(note(f"it runs {shlex.join(argv)[:100]!r}, which systemd fills in from the environment "
                               "or the unit's name"))  # fmt: skip
     return found
+
+
+def _direct(command: str, dirs: tuple[str, ...]) -> list[Ref]:
+    """A command a service executes itself (no shell): read as the shell reads it, and its first
+    word also looked up as a program where a shell would take it for its own (`eval`, `if`)."""
+    try:
+        first = shlex.split(command)[:1]
+    except ValueError:
+        first = command.split()[:1]
+    return shell(command, dirs) + (direct_program(first[0], dirs) if first else [])
 
 
 def _fills_what_runs(argv: list[str], marks: list[bool]) -> bool:
@@ -278,10 +289,12 @@ def _service_line(path: str, stripped: str, words: list[str], folders: tuple[str
         dirs = (*folders, *TRUSTED_LIB_DIRS)
         return [_ref(RUN, word=f"libnss_{w}.so.2", dirs=dirs) for w in words[1:] if not w.startswith("[")]
     if name == "inetd.conf" and len(words) >= 6:
-        return shell(" ".join(shlex.quote(w) for w in words[5:]))
+        return _direct(" ".join(shlex.quote(w) for w in words[5:]), PATH_DIRS)
     if "/xinetd" in path and len(words) >= 3 and words[0] == "server" and words[1] == "=":
         return _found(words[2], ())
-    if re.match(r"^(?:Exec|action)\s*=", stripped):
+    if re.match(r"^Exec\s*=", stripped):  # desktop and D-Bus entries: executed without a shell
+        return _direct(stripped.split("=", 1)[1], PATH_DIRS)
+    if re.match(r"^action\s*=", stripped):  # acpid runs its action with /bin/sh -c
         return shell(stripped.split("=", 1)[1])
     return None
 
@@ -377,7 +390,7 @@ def _preload(entry: _Entry) -> list[Ref]:
 def _udev(entry: _Entry) -> list[Ref]:
     """RUN and PROGRAM run a program unless marked {builtin}; IMPORT only {program}."""
     return [r for key, kind, value in _UDEV.findall(entry.text)
-            if kind in ("", "{program}") and (key != "IMPORT" or kind == "{program}") for r in shell(value, UDEV_DIRS)]  # fmt: skip
+            if kind in ("", "{program}") and (key != "IMPORT" or kind == "{program}") for r in _direct(value, UDEV_DIRS)]  # fmt: skip
 
 
 def _script_entry(entry: _Entry) -> list[Ref]:
