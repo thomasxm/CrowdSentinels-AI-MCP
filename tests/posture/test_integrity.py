@@ -369,6 +369,22 @@ class TestOrchestrator:
         assert by_host["full"]["status"] == "scanned" and by_host["partial"]["status"] == "failed"
         assert "ValueError" in by_host["partial"]["detail"] and ingested["posture-integrity"]["counts"]["new"] == 1
 
+    def test_posture_own_errors_are_not_taken_for_a_hosts(self, configured_home, monkeypatch):
+        from src.posture import integrity as layer
+        from src.posture.errors import ConfigError
+        from src.posture.service import ServiceContext
+
+        ctx = ServiceContext.from_env()
+        outcome = self._outcome({"full": self._complete()})
+        monkeypatch.setattr(layer, "_recorded_run", lambda *a, **k: (outcome, None))
+
+        def held(*_a):
+            raise ConfigError("posture.yaml: not readable")
+
+        monkeypatch.setattr(layer, "_held", held)
+        with pytest.raises(ConfigError):
+            layer.scan_integrity(ctx, None, self._hosts(), "tester")
+
     def test_a_run_that_left_its_selection_is_not_used(self, configured_home, monkeypatch):
         from src.posture import integrity as layer
         from src.posture.service import ServiceContext

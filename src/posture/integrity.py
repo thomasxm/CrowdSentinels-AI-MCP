@@ -9,6 +9,7 @@ where a collector did not report is covered partially, so nothing is retired on 
 from __future__ import annotations
 
 import json
+import logging
 import time
 from typing import Any
 
@@ -100,6 +101,7 @@ def _lookups(
 
 
 _HOST_ERRORS = (ValueError, TypeError, KeyError, IndexError, AttributeError, RecursionError, ArithmeticError)
+logger = logging.getLogger(__name__)
 
 
 def _row(host: Host, found: list[dict[str, Any]], missing: list[str], notes: list[str] | None = None) -> dict[str, Any]:
@@ -140,7 +142,10 @@ def scan_integrity(
             autostart, autostart_gaps = provenance.judge(host.host_id, outputs)
             found += package_truth.findings(host.host_id, outputs, references) + autostart
             missing += package_truth.gaps(outputs) + autostart_gaps
+        except PostureError:
+            raise  # posture's own (a configuration it cannot read): said once, not as every host's
         except _HOST_ERRORS as exc:
+            logger.exception("integrity: the answer of %s could not be judged", host.name)
             rows.append({"host": host.name, "layer": "integrity", "status": "failed",
                          "detail": f"its answer could not be judged ({type(exc).__name__})", "findings": {}})  # fmt: skip
             continue
