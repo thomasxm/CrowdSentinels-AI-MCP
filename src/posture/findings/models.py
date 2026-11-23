@@ -159,6 +159,9 @@ class Observation(_Strict):
     package: Package | None = None
     fix: Fix | None = None
     title: Text | None = Field(default=None, max_length=300)
+    # the reporting tool's own advice on fixing it (Lynis's solution, a Nuclei template's
+    # remediation): text a person reads, never run; kept under `posture.untrusted`
+    advice: Text | None = Field(default=None, max_length=600)
     control_refs: tuple[Annotated[Text, Field(max_length=128)], ...] = Field(default=(), max_length=64)
     confidence: Literal["high", "medium", "low"] = "medium"
 

@@ -27,6 +27,12 @@ def plan(
         from src.posture.remediation.windows_plan import make_windows_plan
 
         return make_windows_plan(ctx, selector, actor, criteria, acknowledged)
+    if (
+        layer == "integrity"
+    ):  # disable or quarantine what the integrity layer found (src/posture/remediation/host_fix.py)
+        from src.posture.remediation.host_fix import make_host_fix_plan
+
+        return make_host_fix_plan(ctx, selector, actor, criteria, acknowledged)
     if layer == "onboard":  # prepare targets: accounts, keys, sudo rules (src/posture/onboarding.py)
         from src.posture.onboarding import make_plan as make_onboard_plan
 

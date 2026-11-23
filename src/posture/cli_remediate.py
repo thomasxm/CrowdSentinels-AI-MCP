@@ -11,6 +11,18 @@ from typing import Any
 from src.posture.output_remediation import printable  # one escape for every display (re-exported)
 
 SEVERITIES = ["critical", "high", "medium", "low", "unknown"]
+LAYERS = [
+    "os_packages",
+    "os_patches",
+    "app_dependencies",
+    "config",
+    "hardening",
+    "local_weakness",
+    "integrity",
+    "active_directory",
+    "network",
+    "triage",
+]  # the findings layers (src/posture/findings/models.py)
 
 
 def _commands() -> Any:
@@ -55,12 +67,17 @@ def register(commands: Any, output_parent: argparse.ArgumentParser) -> None:
     guidance = sub.add_parser(
         "guidance",
         parents=[output_parent],
-        help="Active Directory fixes to review and run yourself (posture never writes AD)",
+        help="The fix for each finding: the change, the commands to run on the host, and the posture plan that "
+        "makes it",
     )
-    guidance.add_argument(
-        "--host", action="append", default=[], metavar="ad:DOMAIN", help="(repeatable) e.g. ad:corp.example"
-    )
-    guidance.add_argument("--severity", action="append", default=[], choices=SEVERITIES, help="(repeatable)")
+    guidance.add_argument("--host", action="append", default=[], metavar="HOST", help="(repeatable) host id or name, "
+                          "or ad:DOMAIN")  # fmt: skip
+    guidance.add_argument("--layer", action="append", default=[], choices=LAYERS, help="(repeatable)")
+    guidance.add_argument("--severity", action="append", default=[], choices=[*SEVERITIES, "info"], help="(repeatable)")
+    guidance.add_argument("--finding", action="append", default=[], metavar="FINGERPRINT", help="(repeatable; >= 8 "
+                          "chars) exactly these findings")  # fmt: skip
+    guidance.add_argument("--limit", type=int, default=100, help="findings per page (most severe first; max 500)")
+    guidance.add_argument("--offset", type=int, default=0)
     guidance.set_defaults(func=_cmd_guidance)
     status = sub.add_parser(
         "status", parents=[output_parent], help="A plan's state and, once applied, each host's outcome"
@@ -87,10 +104,12 @@ def _register_plan(sub: Any, output_parent: argparse.ArgumentParser) -> None:
     plan.add_argument("selector", help="all | group:<name> | host:<name> | handoff:<id> (an IR handoff's hosts)")
     plan.add_argument(
         "--layer",
-        choices=["os_packages", "os_patches", "config", "onboard"],
+        choices=["os_packages", "os_patches", "config", "integrity", "onboard"],
         default="os_packages",
-        help="os_packages (package updates, default), config (fix failed OpenSCAP rules with the host's bash fixes) "
-        "or onboard (prepare targets: scan and patch accounts, keys, sudo rules; as posture_onboard_user)",
+        help="os_packages (package updates, default), os_patches (Windows updates), config (fix failed OpenSCAP "
+        "rules with the host's bash fixes), integrity (fix what posture's own Linux checks found: quarantine, "
+        "restore from the package, disable lines, lock accounts; with an undo) or onboard (prepare targets: scan "
+        "and patch accounts, keys, sudo rules; as posture_onboard_user)",
     )
     plan.add_argument("--kev", action="store_true", help="only findings in CISA KEV")
     plan.add_argument("--decision", action="append", default=[], metavar="SSVC", help="act | attend | track* | track")
@@ -158,6 +177,9 @@ def _scripts(document: dict[str, Any], only: str | None = None) -> str:
             head = printable(f"=== {entry['name']}: {len(entry['script'].splitlines())} lines, "
                              f"sha256 {entry['script_sha256']}")  # fmt: skip
             parts.append(f"{head}\n{numbered(entry['script'])}")
+            if entry.get("undo"):  # a host-fix plan: what its rollback would run, read with it
+                parts.append(printable(f"=== {entry['name']}: undo, sha256 {entry['undo_sha256']}") + "\n"
+                             + numbered(entry["undo"]))  # fmt: skip
     return "\n\n".join(parts)
 
 
@@ -222,7 +244,7 @@ def _cmd_approve(args: argparse.Namespace) -> int:
         if commands._policy(ctx).approval_backend == "itsm_webhook":  # before asking anyone to confirm
             raise plans.PlanError(plans.ITSM_ONLY)
         document, _ = plans.load(ctx.home, args.plan_id)
-        if document.get("kind") in ("config", "onboard"):  # the approver sees exactly what will run as root
+        if document.get("kind") in ("config", "hostfix", "onboard"):  # the approver sees exactly what will run as root
             print(_scripts(document), file=sys.stderr)
         if not commands.needs_key(ctx):
             _confirm_at_terminal(args.plan_id, args.sha256)
@@ -248,10 +270,13 @@ def _cmd_status(args: argparse.Namespace) -> int:
 
 def _cmd_guidance(args: argparse.Namespace) -> int:
     from src.posture.cli import _run
-    from src.posture.remediation.ad_guidance import guidance
+    from src.posture.remediation.guidance import guidance
 
-    action = lambda _svc, ctx: guidance(ctx, tuple(args.host), tuple(args.severity))  # noqa: E731
-    return _run(args, "remediate_guidance", action, lambda _data: True)
+    def action(_svc: Any, ctx: Any) -> dict[str, Any]:
+        return guidance(ctx, hosts=tuple(args.host), layers=tuple(args.layer), severities=tuple(args.severity),
+                        fingerprints=tuple(args.finding), limit=args.limit, offset=args.offset)  # fmt: skip
+
+    return _run(args, "remediate_fix_guidance", action, lambda _data: True)
 
 
 def _cmd_ticket(args: argparse.Namespace) -> int:

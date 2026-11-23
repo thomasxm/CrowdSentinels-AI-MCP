@@ -131,7 +131,8 @@ def _host_problem(
         return host.health_problem
     if (
         snapshots is not None
-        and kind not in ("config", "rollback", "windows")  # LVM snapshots are Linux; a rollback takes none
+        and kind
+        not in ("config", "hostfix", "rollback", "windows")  # snapshots are for package changes; a rollback takes none
         and host.criticality in snapshots.for_criticality
         and not snapshots.lvm
     ):
@@ -281,7 +282,7 @@ def _batch_run(
         }
         inputs = {f"{e['name']}.sh": e["script"].encode() for e in entries}
         return ONBOARD_PLAYBOOK, extravars, inputs | _benchmark_inputs(ctx, list(content.values()))
-    if kind != "config":
+    if kind not in ("config", "hostfix"):  # both run their approved script with remediate_config_apply.yml
         return PLAYBOOK, _batch_extravars(entries, hosts, kind == "rollback", plan_id, snapshots), {}
     extravars = {
         "posture_remediate_script_sha256": {e["name"]: e["script_sha256"] for e in entries},
@@ -342,6 +343,10 @@ def _start(ctx: ServiceContext, plan_id: str, digest: str, actor: str, names: li
     append_entry(ctx.home.ledger_file, actor=actor, action="apply_started", subject=plan_id, detail=started)
 
 
+JUDGES = {"config": _config_result, "hostfix": _config_result, "onboard": _onboard_result,
+          "windows": windows_apply.result}  # fmt: skip
+
+
 def _batches(ctx: ServiceContext, plan: dict[str, Any], hosts: tuple[Host, ...], actor: str, state: dict) -> None:
     """Run the batches, appending to state["results"] / state["runs"]; sets state["halted"]."""
     config = load_posture_config(ctx.home).config
@@ -365,9 +370,7 @@ def _batches(ctx: ServiceContext, plan: dict[str, Any], hosts: tuple[Host, ...],
         outcome, warning = _recorded_run(
             ctx, selection, playbook, batch, actor, extravars, identity=identity, inputs=inputs, timeouts=timeouts
         )
-        judge = {"config": _config_result, "onboard": _onboard_result, "windows": windows_apply.result}.get(
-            plan["kind"], _host_result
-        )
+        judge = JUDGES.get(plan["kind"], _host_result)
         state["runs"].append({"run_id": outcome.run_id, "hosts": batch_names, "warning": warning})
         statuses = {r.host: r.status for r in outcome.hosts}
         for name in batch_names:

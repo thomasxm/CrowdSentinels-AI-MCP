@@ -45,6 +45,10 @@ class Host:
     # inventory needs besides the pinned target; never a password, key file or ssh argument
     connect_vars: tuple[tuple[str, Any], ...] = ()
     ad_domain: str | None = None  # posture_ad_domain: the AD domain this host may speak for (the `ad` layer)
+    # the SSH keys posture logs in with (fingerprints of the `.pub` beside each key file the
+    # inventory names; never the key file itself): a host fix never disables one of them.
+    # None: posture cannot tell (a key file with no `.pub` beside it, or no key file named)
+    login_keys: tuple[str, ...] | None = None
 
     @property
     def has_audit_identity(self) -> bool:

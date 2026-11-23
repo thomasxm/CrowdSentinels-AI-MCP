@@ -1,0 +1,161 @@
+---
+# Host fix planning (src/posture/remediation/host_fix.py): what each target of the fixes is now,
+# as the patch identity (root, to read what root runs). Changes nothing. The requests arrive on
+# stdin (posture_remediate_targets: this host's file in the run's inputs), one per line, fields
+# split by tabs, the first naming the kind; each is answered by its line number n:
+#   F path          T n type(f d l -) mode uid gid device:inode sha256(or -) packaged(yes no)
+#                     enabled active (a unit's state, or -) package (dpkg:<name> or rpm:<name>, or -)
+#   R path          R n base64(path) sha256 device:inode mode uid gid base64(content)   (a file's bytes)
+#   D folder        R lines for each regular file in it (sudo's own folder: its rules)
+#   A account       A n uid gid shell locked(yes no) expiry(days or -) base64(home)
+#   K account       the A line, then R lines for its authorized_keys files
+#   G account group G n primary-gid group-gid member(yes no) users-gid(or -)
+#   P path          P n capabilities(or -) device:inode sha256
+#   U proto port    U n unit enabled active program   (one line per unit serving the port: socket first)
+#   M n (not there)    X n (cannot be read, or over the byte budget)    Q count
+# A value reaches a command only as "$p" after `--`; file contents and paths go back in base64.
+- name: Posture host fix plan (what each target is now)
+  hosts: all
+  gather_facts: false
+  pre_tasks:
+    - name: Posture scope pin
+      ansible.builtin.import_tasks: scope_pin.yml
+    - name: Posture patch identity
+      ansible.builtin.import_tasks: patch_identity.yml
+  tasks:
+    - name: "collect: targets"
+      vars:
+        script: |
+          budget=8388608   # bytes of file content sent back per host
+          per_file=1048576
+          b64() { base64 -w0 2>/dev/null || base64 | tr -d '\n'; }
+          owner() {  # the package that installed "$1", or -
+            pkg=-
+            if command -v dpkg-query >/dev/null 2>&1; then
+              line=$(dpkg-query -S -- "$1" 2>/dev/null | grep -v '^diversion ' | grep -F -- ": $1" | head -n 1)
+              [ -n "$line" ] && pkg=${line%%: /*} && pkg=dpkg:${pkg%%,*}
+            elif command -v rpm >/dev/null 2>&1; then
+              pkg=$(rpm -qf --qf '%{NAME}\n' -- "$1" 2>/dev/null | head -n 1)
+              case "$pkg" in ''|*" "*) pkg=- ;; *) pkg=rpm:$pkg ;; esac
+            fi
+            printf '%s' "$pkg" | tr -c 'A-Za-z0-9+.:~_-' '_'
+          }
+          file_line() {  # F
+            if [ ! -e "$2" ] && [ ! -L "$2" ]; then printf 'M\t%s\n' "$1"; return; fi
+            st=$(stat -c '%F|%a|%u|%g|%d:%i|%s' -- "$2" 2>/dev/null) || { printf 'X\t%s\n' "$1"; return; }
+            IFS='|' read -r kind mode uid gid inode size <<EOT
+          $st
+          EOT
+            case "$kind" in regular*) t=f ;; directory) t=d ;; symbolic*) t=l ;; *) t=- ;; esac
+            sha=-
+            if [ "$t" = f ] && [ "$size" -le 1073741824 ]; then sha=$(sha256sum < "$2" 2>/dev/null | cut -c1-64); fi
+            pkg=$(owner "$2"); owned=no; [ "$pkg" = - ] || owned=yes
+            en=-; ac=-
+            case "$2" in
+              /etc/systemd/*/*.service|/usr/lib/systemd/*/*.service|/lib/systemd/*/*.service|/run/systemd/*/*.service|\
+              /etc/systemd/*/*.timer|/usr/lib/systemd/*/*.timer|/etc/systemd/*/*.socket|/usr/lib/systemd/*/*.socket)
+                unit=${2##*/}
+                en=$(systemctl is-enabled -- "$unit" 2>/dev/null | head -n 1 | tr -c 'a-z-\n' '_'); en=${en:--}
+                ac=$(systemctl is-active -- "$unit" 2>/dev/null | head -n 1 | tr -c 'a-z-\n' '_'); ac=${ac:--} ;;
+            esac
+            printf 'T\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$t" "$mode" "$uid" "$gid" "$inode" "$sha" "$owned" "$en" "$ac" "$pkg"
+          }
+          read_line() {  # R: a regular file's bytes, within the budget
+            if [ ! -e "$2" ] && [ ! -L "$2" ]; then printf 'M\t%s\n' "$1"; return; fi
+            st=$(stat -c '%F|%a|%u|%g|%d:%i|%s' -- "$2" 2>/dev/null) || { printf 'X\t%s\n' "$1"; return; }
+            IFS='|' read -r kind mode uid gid inode size <<EOT
+          $st
+          EOT
+            case "$kind" in regular*) ;; *) printf 'X\t%s\n' "$1"; return ;; esac
+            if [ "$size" -gt "$per_file" ] || [ "$size" -gt "$budget" ]; then printf 'X\t%s\n' "$1"; return; fi
+            budget=$((budget - size))
+            content=$(head -c "$per_file" -- "$2" | b64)
+            sha=$(sha256sum < "$2" 2>/dev/null | cut -c1-64)
+            printf 'R\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$(printf '%s' "$2" | b64)" "$sha" "$inode" "$mode" "$uid" "$gid" "$content"
+          }
+          account_line() {  # A
+            entry=$(getent passwd -- "$2" 2>/dev/null | head -n 1)
+            [ -n "$entry" ] || { printf 'M\t%s\n' "$1"; return 1; }
+            IFS=: read -r _name _pw uid gid _gecos home shell <<EOT
+          $entry
+          EOT
+            shadow=$(getent shadow -- "$2" 2>/dev/null | head -n 1)
+            IFS=: read -r _s hash _c _mi _ma _w _i expire _r <<EOT
+          $shadow
+          EOT
+            locked=no; case "$hash" in '!'*) locked=yes ;; esac
+            printf 'A\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$uid" "$gid" "$(printf '%s' "$shell" | tr -c 'A-Za-z0-9/._-' '_')" "$locked" "${expire:--}" "$(printf '%s' "$home" | b64)"
+            HOME_OF=$home
+          }
+          n=0
+          while IFS= read -r request; do
+            [ -n "$request" ] || continue
+            n=$((n + 1))
+            IFS=$(printf '\t') read -r kind a b <<EOT
+          $request
+          EOT
+            case "$kind" in
+              F) file_line "$n" "$a" ;;
+              R) read_line "$n" "$a" ;;
+              D)
+                count=0
+                for f in "$a"/*; do
+                  [ -f "$f" ] && [ ! -L "$f" ] || continue
+                  count=$((count + 1)); [ "$count" -le 256 ] || break
+                  read_line "$n" "$f"
+                done ;;
+              A) account_line "$n" "$a" ;;
+              K)
+                HOME_OF=
+                if account_line "$n" "$a" && [ -n "$HOME_OF" ]; then
+                  for f in "$HOME_OF/.ssh/authorized_keys" "$HOME_OF/.ssh/authorized_keys2"; do
+                    [ -e "$f" ] && read_line "$n" "$f"
+                  done
+                fi ;;
+              G)
+                primary=$(getent passwd -- "$a" 2>/dev/null | head -n 1 | cut -d: -f4)
+                entry=$(getent group -- "$b" 2>/dev/null | head -n 1)
+                users=$(getent group users 2>/dev/null | head -n 1 | cut -d: -f3)
+                if [ -z "$primary" ] || [ -z "$entry" ]; then printf 'M\t%s\n' "$n"; continue; fi
+                member=no
+                case ",$(printf '%s' "$entry" | cut -d: -f4)," in *",$a,"*) member=yes ;; esac
+                printf 'G\t%s\t%s\t%s\t%s\t%s\n' "$n" "$primary" "$(printf '%s' "$entry" | cut -d: -f3)" "$member" "${users:--}" ;;
+              P)
+                st=$(stat -c '%d:%i' -- "$a" 2>/dev/null) || { printf 'M\t%s\n' "$n"; continue; }
+                caps=$(getcap -- "$a" 2>/dev/null | head -n 1)
+                caps=${caps#"$a"}; caps=${caps#*= }; caps=$(printf '%s' "$caps" | tr -d ' ')
+                sha=$(sha256sum < "$a" 2>/dev/null | cut -c1-64)
+                printf 'P\t%s\t%s\t%s\t%s\n' "$n" "${caps:--}" "$st" "${sha:--}" ;;
+              U)
+                found=0
+                listen=$(systemctl list-sockets --all --no-legend --no-pager 2>/dev/null | awk -v p=":$b" '$1 ~ p"$" {print $2}' | head -n 4)
+                for unit in $listen; do
+                  found=1
+                  printf 'U\t%s\t%s\t%s\t%s\t-\n' "$n" "$unit" \
+                    "$(systemctl is-enabled -- "$unit" 2>/dev/null | head -n 1 | tr -c 'a-z-\n' '_')" \
+                    "$(systemctl is-active -- "$unit" 2>/dev/null | head -n 1 | tr -c 'a-z-\n' '_')"
+                done
+                for pid in $(ss -Hlnp "( sport = :$b )" 2>/dev/null | grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u | head -n 8); do
+                  unit=$(sed -n 's#^0::.*/\([^/]*\.service\)$#\1#p' "/proc/$pid/cgroup" 2>/dev/null | head -n 1)
+                  exe=$(readlink "/proc/$pid/exe" 2>/dev/null); exe=$(printf '%s' "$exe" | tr -c 'A-Za-z0-9/._+-' '_')
+                  [ -n "$unit" ] || unit=-
+                  found=1
+                  printf 'U\t%s\t%s\t%s\t%s\t%s\n' "$n" "$unit" \
+                    "$(systemctl is-enabled -- "$unit" 2>/dev/null | head -n 1 | tr -c 'a-z-\n' '_')" \
+                    "$(systemctl is-active -- "$unit" 2>/dev/null | head -n 1 | tr -c 'a-z-\n' '_')" "${exe:--}"
+                done
+                [ "$found" = 1 ] || printf 'M\t%s\n' "$n" ;;
+              *) printf 'X\t%s\n' "$n" ;;
+            esac
+          done
+          printf 'Q\t%s\n' "$n"
+      ansible.builtin.command:
+        argv: [/bin/bash, -c, "{{ script }}", posture-hostfix-check]
+        stdin: "{{ lookup('ansible.builtin.file', posture_run_dir ~ '/inputs/' ~ posture_remediate_targets[inventory_hostname], rstrip=False) }}"
+      environment:
+        LC_ALL: C
+        PATH: /usr/bin:/bin:/usr/sbin:/sbin
+      when: inventory_hostname in posture_remediate_targets
+      changed_when: false
+      failed_when: false
+      timeout: "{{ posture_remediate_timeout | int }}"

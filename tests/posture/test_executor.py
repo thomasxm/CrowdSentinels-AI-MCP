@@ -407,6 +407,7 @@ class TestSecondReviewFixes:
             "collect_integrity.yml",
             "collect_openscap.yml",
             "collect_provenance.yml",
+            "remediate_hostfix_check.yml",
             "remediate_check.yml",
             "remediate_apply.yml",
             "collect_health.yml",

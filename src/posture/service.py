@@ -903,3 +903,12 @@ def findings_show(ctx: ServiceContext, fingerprint_prefix: str) -> dict[str, Any
 
     config = load_posture_config(ctx.home).config
     return views.show(ctx.home, config, store.get(config.tenant, prefix), ctx.now())
+
+
+def finding_with_fix(ctx: ServiceContext, fingerprint_prefix: str) -> dict[str, Any]:
+    """`findings show`: the finding and its fix (src/posture/remediation/guidance.py)."""
+    from src.posture.remediation.guidance import advise
+
+    finding = findings_show(ctx, fingerprint_prefix)
+    fix = advise(finding)
+    return {**finding, "remediation": {k: fix[k] for k in ("change", "commands", "plan", "why_by_hand")}}

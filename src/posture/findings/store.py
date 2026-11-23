@@ -696,6 +696,7 @@ def to_ecs(row: sqlite3.Row, sources: list[dict[str, Any]]) -> dict[str, Any]:
         for key, value in (
             ("title", observation.get("title")),
             ("description", (vulnerability or {}).get("description")),
+            ("advice", observation.get("advice")),
         )
         if value
     }

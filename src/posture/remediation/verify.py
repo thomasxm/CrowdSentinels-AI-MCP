@@ -38,8 +38,8 @@ def verify_plan(ctx: ServiceContext, plan_id: str, actor: str) -> dict[str, Any]
         raise PostureError(f"plan {plan_id} is being applied right now: verify when it has finished")
     changed = [r["host"] for r in outcome["hosts"] if r["status"] in CHANGED]
     # Windows updates: the os_packages scan reads Windows hosts too (its findings are the os_patches layer)
-    layer = "config" if plan.get("kind") == "config" else "os_packages"
-    scans = {host: _rescan(ctx, host, actor, layer) for host in changed}
+    layers = tuple(plan.get("scan_layers") or ()) or ({"config": "config"}.get(str(plan.get("kind")), "os_packages"),)
+    scans = {host: _rescan(ctx, host, actor, layers) for host in changed}
     tenant = load_posture_config(ctx.home).config.tenant
     store = FindingsStore(ctx.home.findings_db)
     hosts = []
@@ -61,7 +61,7 @@ def verify_plan(ctx: ServiceContext, plan_id: str, actor: str) -> dict[str, Any]
         )
     elif not all(h["scanned"] for h in hosts):
         status = "not verified: a rescan did not complete (states may be from before the apply)"
-    elif plan.get("kind") == "rollback" or not total:
+    elif plan.get("kind") == "rollback" or plan.get("mode") == "undo" or not total:
         status = "rescanned: this plan addressed no findings (a rollback reopens what the original plan fixed)"
     else:
         status = "verified" if hosts and fixed == total else "partly fixed" if fixed else "not fixed"
@@ -73,14 +73,16 @@ def _same_profile(ctx: ServiceContext, plan: dict[str, Any]) -> bool:
     return all(e.get("profile") in configured for e in plan["hosts"] if e.get("script"))
 
 
-def _rescan(ctx: ServiceContext, host: str, actor: str, layer: str = "os_packages") -> dict[str, Any]:
-    """{scanned, detail}: a full OS-package rescan of one host; a refusal (stale data, scope) is a
-    result, never an exception that would hide the hosts already rescanned."""
+def _rescan(ctx: ServiceContext, host: str, actor: str, layers: tuple[str, ...] | str = ("os_packages",)) -> dict[str, Any]:
+    """{scanned, detail}: a full rescan of one host's layers (a host-fix plan names the ones that
+    report what it changed); a refusal (stale data, scope) is a result, never an exception that
+    would hide the hosts already rescanned."""
+    layers = (layers,) if isinstance(layers, str) else tuple(layers)
     try:
-        result = scanning.scan(ctx, f"host:{host}", actor, layers=(layer,))
+        result = scanning.scan(ctx, f"host:{host}", actor, layers=layers)
     except PostureError as exc:
         return {"scanned": False, "detail": f"scan refused: {str(exc)[:200]}"}
-    rows = [r for r in result["results"] if r.get("layer", "os_packages") == layer]
+    rows = [r for r in result["results"] if r.get("layer", "os_packages") in layers]
     scanned = bool(rows) and all(r["status"] == "scanned" for r in rows)
     return {
         "scanned": scanned,

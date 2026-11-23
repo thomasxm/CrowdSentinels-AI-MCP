@@ -134,6 +134,12 @@ class TestParse:
         assert found == []
         assert triage.capabilities("h", "nonsense\n\n") == [] and triage.accounts("h", "a:b\n") == []
 
+    def test_a_commented_key_line_is_no_key(self):
+        """sshd ignores a line that starts with `#`, even after blanks: so does posture."""
+        lines = [f"# ssh-ed25519 {KEY} old", f"   #ssh-ed25519 {KEY} old", f"ssh-ed25519 {KEY} live"]
+        found = triage.keys("h", [("/root/.ssh/authorized_keys", "0", "600", lines)], PASSWD)
+        assert len(found) == 1
+
 
 def _host(name):
     from src.posture.inventory.models import Host
