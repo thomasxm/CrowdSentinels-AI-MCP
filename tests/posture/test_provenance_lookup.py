@@ -797,3 +797,6 @@ def test_a_huge_exec_line_is_read_in_linear_time():
     assert time.process_time() - start < 10
     found = refs.references("config", "/etc/xdg/autostart/b.desktop", "[Desktop Entry]\nExec=/opt/v/app --x\n", ())
     assert any("/opt/v/app" in r.candidates for r in found), "an ordinary line is read as before"
+    for line in ('Exec="eval" "' + "z" * 9000 + '"', "Exec='exec' '" + "z" * 9000 + "'"):
+        found = refs.references("config", "/etc/xdg/autostart/c.desktop", f"[Desktop Entry]\n{line}\n", ())
+        assert any(c.endswith(("/eval", "/exec")) for r in found for c in r.candidates), "a quote open at the cut"

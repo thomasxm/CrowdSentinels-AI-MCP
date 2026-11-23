@@ -92,16 +92,53 @@ def _exec(value: str) -> list[Ref]:
 _PATH_MAX = 4096  # Linux's longest path: a longer first word names no program
 
 
+def _first_word(command: str) -> list[str]:  # noqa: C901, PLR0912 - shlex's POSIX rules, case by case
+    """The first word as shlex.split reads it (POSIX: blanks split words, quotes are removed, a
+    backslash escapes the next character, inside "..." only a quote or a backslash), in one linear
+    pass; [] for no word. Like shlex.split, a quote or escape left open anywhere in the line refuses
+    it, and the line's first blank-separated word is taken instead, as before."""
+    word: list[str] = []
+    words, quote, started, i, n = 0, "", False, 0, len(command)
+    while i < n:
+        c = command[i]
+        keep = None
+        if quote == "'":
+            quote, keep = ("", None) if c == "'" else (quote, c)
+        elif quote == '"':
+            if c == '"':
+                quote = ""
+            elif c == "\\" and i + 1 < n and command[i + 1] in '"\\':
+                i, keep = i + 1, command[i + 1]
+            else:
+                keep = c
+        elif c in " \t\r\n":
+            words += started
+            started = False
+        elif c in "'\"":
+            quote, started = c, True
+        elif c == "\\":
+            if i + 1 >= n:
+                return command.split()[:1]  # nothing left to escape: shlex refuses the line
+            i, keep = i + 1, command[i + 1]
+        else:
+            keep = c
+        if keep is not None:
+            started = True
+            if not words and len(word) <= _PATH_MAX:
+                word.append(keep)
+        i += 1
+    if quote:
+        return command.split()[:1]
+    if not words and not started:
+        return []
+    return ["".join(word)] if len(word) <= _PATH_MAX else []  # longer than a path can be: no program
+
+
 def _direct(command: str, dirs: tuple[str, ...]) -> list[Ref]:
     """A command a service executes itself (no shell): read as the shell reads it, and its first
-    word also looked up as a program where a shell would take it for its own (`eval`, `if`). Only
-    the line's start is split for that word (shlex takes time with the square of a word's length)."""
-    head = command[: 2 * _PATH_MAX]
-    try:
-        first = shlex.split(head)[:1]
-    except ValueError:  # the head may end inside a quote
-        first = head.split()[:1]
-    first = [word for word in first if len(word) <= _PATH_MAX]
+    word also looked up as a program where a shell would take it for its own (`eval`, `if`). The
+    first word is read in one pass (shlex takes time with the square of a word's length)."""
+    first = _first_word(command)
     return shell(command, dirs) + (direct_program(first[0], dirs) if first else [])
 
 
