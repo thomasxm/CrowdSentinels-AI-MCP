@@ -1080,8 +1080,11 @@ reported are planned: an imported batch never chooses what posture changes on a 
     packaged unit runs on); a systemd drop-in makes systemd reload.
   - A PAM file that lets someone in with no password loses only the line that does (other PAM
     files may include it), and only when posture's login judge then finds no way in with no
-    password and everyone with the right password still gets in on every service; otherwise
-    (a control that jumps over `pam_deny` on every return, for one) a person changes it.
+    password, every login a password module grants still works (each module judged on its own:
+    a local account is not sssd's), and every service that let someone in with a secret still
+    does; otherwise (a control that jumps over `pam_deny` on every return, for one) a person
+    changes it. A PAM module's lines are disabled under the same rule, and a stack the judge
+    cannot follow is never changed.
   - A PAM module or program no package installed: the PAM lines that load or run it are disabled
     first, then it is quarantined. Posture's own login judge reads the PAM stacks before and after:
     an edit that would let anyone in without a password where they could not before (a jump that
@@ -1196,9 +1199,11 @@ every entry (as an administrator, so every task and WMI subscription too), the c
 which entries start what each finding names, and a second run reads each target as it is now (a
 file's SHA-256, descriptor and protection; a value's data; a service's start type and descriptor; a
 task's state). Each step on the host first checks its target is still what the plan saw; the
-scripts are ASCII only (host values travel in base64); a file is held open from its hash to its
-move, and goes back only while posture holds a file of its own open in its folder (NTFS lets no
-folder above an open file be renamed or replaced); the undo acts only on steps the fix recorded,
+scripts are ASCII only (host values travel in base64); a file moves out of, and back into, its
+folder only while posture holds a file of its own open there (NTFS lets no folder above an open
+file be renamed or replaced), and a file moved that is not the one the plan saw stays in
+quarantine for an administrator; the quarantine folders are created already closed, and only
+SYSTEM's and Administrators' files in them are trusted; the undo acts only on steps the fix recorded,
 while the target is still as the fix left it, never through a junction. Entries
 posture does not change (WMI subscriptions, startup scripts, LSA packages ...) are named in the
 plan's notes with what to do. The scripts are PowerShell; `remediate rollback` makes the undo a plan
@@ -1221,8 +1226,9 @@ only) fixes what the pfSense check found, through pfSense's own configuration co
 identity:
 
 - a WAN rule that passes any source to anything is disabled (kept, as the GUI disables it), but
-  never when posture's own SSH session comes in on that rule's interface, or when that cannot be
-  told;
+  never when posture's own SSH session comes in on that rule's interface or through a tunnel
+  (OpenVPN, WireGuard, IPsec and the like, whose own traffic may come in by that rule), or when
+  that cannot be told;
 - the web interface moves to HTTPS when a certificate is configured (not on its default port with
   the anti-lockout rule off, where 443 may not be let in), and the filter reloads with it;
 - SNMP with the community `public` is turned off;
@@ -1236,7 +1242,7 @@ byte for byte what the plan saw and has the same tracker in the live configurati
 step under `/cf/conf` before it changes anything (no record, no change), saves with
 `write_config()` (pfSense keeps the previous revision in its own history), reads each change back
 from the saved `config.xml` and reloads what changed. The undo acts only on recorded steps, and
-only while each setting is still as the fix left it.
+only while each setting is still as the fix left it, and clears the records it acted on.
 
 Left to a person, with the steps: an account that accepts the factory password (posture never
 chooses a password), a WAN rule that opens the firewall's own web interface or SSH (how it is
