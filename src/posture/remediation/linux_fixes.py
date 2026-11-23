@@ -53,6 +53,7 @@ MODES = {
     "hardening.world_writable_dir": "add_sticky",
 }
 OPT_IN = {"integrity.unowned_program"}  # fixed only when picked by fingerprint: may be an admin's own tool
+_INTERPRETER = re.compile(r"(?:python|perl|ruby|php|node|lua)[0-9.]*|(?:ba|da|z|k)?sh")  # runs a script it is given
 _PROGRAM = "its program "  # posture's own wording for a listener whose program file is the problem
 BY_HAND_DIVERSION = (
     "a local dpkg diversion put it there: `dpkg-divert --list` names it; remove the diversion "
@@ -115,13 +116,18 @@ def _file_action(finding: dict[str, Any], rule: str, picked: bool) -> tuple[dict
 
 def _moved(finding: dict[str, Any], rule: str, path: str, title: str, picked: bool) -> tuple[dict | None, str | None]:
     """Files no package installed: quarantined; repositories: their options edited."""
-    if rule in ("access.host_trust", "persistence.unowned_autorun", "access.passwordless_login"):
+    if rule == "access.passwordless_login":  # its lines that let someone in are disabled (others may include it)
+        return _base(finding, "edit_file", edit="pam_route", path=path), None
+    if rule in ("access.host_trust", "persistence.unowned_autorun"):
         return _base(finding, "quarantine", path=path), None
     if rule == "persistence.unowned_listener":
-        if _PROGRAM not in title:  # a packaged program runs what no package installed: stop the listener
+        if _PROGRAM not in title:  # a packaged program serves it: stopped only when it is an interpreter
             port = _path(finding).rpartition(":")[2]
             if not port.isdigit() or not 0 < int(port) < 65536:
                 return None, _ODD
+            if not _INTERPRETER.fullmatch(path.rsplit("/", 1)[-1]):
+                return None, ("a packaged service serves this port: its unit's own finding fixes it, or stop the "
+                              "service by hand if it is not wanted")  # fmt: skip
             return _base(finding, "stop_listener", path=path, port=int(port)), None
         return _base(finding, "quarantine_running", path=path), None
     if rule in OPT_IN:

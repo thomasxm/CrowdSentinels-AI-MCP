@@ -27,7 +27,6 @@ from __future__ import annotations
 import base64
 import binascii
 import configparser
-import difflib
 import hashlib
 import re
 from datetime import date, timedelta
@@ -48,11 +47,12 @@ LAYERS = ("integrity", "hardening", "triage", "network")
 MAX_ACTIONS = 500  # per host
 MAX_PLAN_BYTES = 12 << 20  # all hosts' scripts together, under the plan store's 16 MB
 MAX_DIFF_LINES = 200
+_MARK = "# disabled by CrowdSentinel posture ("
 _UNIT = re.compile(
     r"/(?:etc|run|usr/lib|lib|usr/local/lib)/systemd/(?:system|user)/[^/]+\.(?:service|timer|socket|path|mount)"
 )
 _PACKAGE = re.compile(r"(dpkg|rpm):([A-Za-z0-9][A-Za-z0-9+._~-]{0,127}(?::[a-z0-9]{1,16})?)")
-_CAPS = re.compile(r"[a-z_0-9,+=-]{1,512}")
+_CAPS = re.compile(r"[a-z_0-9,+=-]{1,128}(?: [a-z_0-9,+=-]{1,128}){0,15}")  # libcap's text, clauses split by a space
 _UNIT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9@._:-]{0,127}\.(?:service|socket)")
 _INETD = re.compile(r"(?:openbsd-|x)?inetd\.service|inetutils-inetd\.service")
 _EDITS = {"repo", "cron", "key", "sshd", "sudo"}
@@ -126,6 +126,8 @@ def _requests(action: dict[str, Any]) -> list[str]:
             return ["R\t/etc/sudoers", "D\t/etc/sudoers.d"]
         if edit == "pam":
             return ["D\t/etc/pam.d", f"F\t{action['path']}"]
+        if edit == "pam_route":
+            return ["D\t/etc/pam.d"]
         if edit == "repo" and action["path"].endswith(".repo"):
             return [f"R\t{action['path']}", "R\t/etc/dnf/dnf.conf", "R\t/etc/yum.conf"]
         return [f"R\t{action['path']}"]
@@ -147,8 +149,9 @@ def _answers(stdout: str) -> dict[int, list[dict[str, Any]]]:
 
 def _record(parts: list[str]) -> dict[str, Any] | None:
     kind = parts[0]
-    if kind == "T" and len(parts) == 12 and re.fullmatch(r"[0-7]{1,5}", parts[3]):
-        keys = ("type", "mode", "uid", "gid", "inode", "sha256", "packaged", "enabled", "active", "package")
+    if kind == "T" and len(parts) == 14 and re.fullmatch(r"[0-7]{1,5}", parts[3]):
+        keys = ("type", "mode", "uid", "gid", "inode", "sha256", "packaged", "enabled", "active", "package", "parent",
+                "shadows")  # fmt: skip
         return {"kind": "T", **dict(zip(keys, parts[2:], strict=True))}
     if kind == "R" and len(parts) == 9 and re.fullmatch(r"[0-7]{1,5}", parts[5]):
         try:
@@ -232,8 +235,16 @@ def _file_step(plan: _Plan, action: dict[str, Any], seen: dict[str, Any]) -> Non
         return
     unit = path.rsplit("/", 1)[-1] if _UNIT.fullmatch(path) else "-"
     running = "exe" if kind == "quarantine_running" and seen["type"] == "f" else "-"
-    plan.step({"op": "quarantine", "path": path, "unit": unit, "running": running, **_file(seen),
-               "enabled": seen["enabled"], "active": seen["active"]}, action["finding"], rule=action["rule"])  # fmt: skip
+    how = "shadow" if unit != "-" and seen.get("shadows") == "yes" else "stop"  # a packaged unit of that name runs on
+    pam = _pam_name(path) if action.get("edit") == "pam" else "-"
+    plan.step({"op": "quarantine", "path": path, "unit": unit, "running": running, **_file(seen), "how": how,
+               "folder": seen.get("parent") or "-", "pam": pam, "enabled": seen["enabled"], "active": seen["active"]},
+              action["finding"], rule=action["rule"])  # fmt: skip
+
+
+def _pam_name(path: str) -> str:
+    """What a PAM line names a module or program by: a module of a PAM folder by its file name."""
+    return path.rsplit("/", 1)[-1] if "/security/" in path else path
 
 
 def _file(seen: dict[str, Any]) -> dict[str, Any]:
@@ -357,27 +368,14 @@ def _edit_steps(plan: _Plan, actions: list[dict[str, Any]], answers: dict[int, l
 
 
 def _edit(plan: _Plan, action: dict[str, Any], new: dict[str, bytes]) -> dict[str, bytes] | None:
-    edit, plan_id = action["edit"], plan.plan_id
+    edit = action["edit"]
     if edit == "sudo":
-        sudo_files = {p: c for p, c in new.items() if p == "/etc/sudoers" or p.startswith("/etc/sudoers.d/")}
-        changed = linux_edits.sudo(sudo_files, action["principal"], action["digest"], plan_id)
-        if changed is None:
-            plan.note(f"sudo rule for {action['principal']}", "posture could not find its line in /etc/sudoers or "
-                      "/etc/sudoers.d (an alias or an include elsewhere): `visudo` it by hand")  # fmt: skip
-        return changed
+        return _sudo_edit(plan, action, new)
     if edit == "key":
         return _key_edit(plan, action, new)
-    if edit == "pam":
-        changed = linux_edits.pam(
-            {p: c for p, c in new.items() if p.startswith("/etc/pam.d/")}, action["path"], plan_id
-        )
-        if changed is None:
-            plan.note(action["path"], "disabling the PAM lines that load it would let someone in with no password: "
-                                      "take it out of the PAM files by hand")  # fmt: skip
-            return None
-        plan.pam_moves.append(action)  # quarantined after its lines are out
-        return changed
-    path = action["path"]
+    if edit in ("pam", "pam_route"):
+        return _pam_edit(plan, action, new)
+    path, plan_id = action["path"], plan.plan_id
     if path not in new:
         plan.note(path, "not read by the check (gone, not a plain file, or over 1 MiB); left alone")
         return None
@@ -394,6 +392,33 @@ def _edit(plan: _Plan, action: dict[str, Any], new: dict[str, bytes]) -> dict[st
         plan.note(path, "posture could not compute an edit its own check accepts: fix it by hand")
         return None
     return {path: content}
+
+
+def _sudo_edit(plan: _Plan, action: dict[str, Any], new: dict[str, bytes]) -> dict[str, bytes] | None:
+    sudo_files = {p: c for p, c in new.items() if p == "/etc/sudoers" or p.startswith("/etc/sudoers.d/")}
+    changed = linux_edits.sudo(sudo_files, action["principal"], action["digest"], plan.plan_id, plan.host.patch_user)
+    if changed is None:
+        plan.note(f"sudo rule for {action['principal']}", "posture could not disable it alone: its line is not in "
+                  "/etc/sudoers or /etc/sudoers.d, it reads through more aliases than posture follows, or the same "
+                  "line gives posture's own patch account root: `visudo` it by hand")  # fmt: skip
+    return changed
+
+
+def _pam_edit(plan: _Plan, action: dict[str, Any], new: dict[str, bytes]) -> dict[str, bytes] | None:
+    files = {p: c for p, c in new.items() if p.startswith("/etc/pam.d/")}
+    if action["edit"] == "pam_route":
+        changed = linux_edits.pam_route(files, action["path"], plan.plan_id)
+        if changed is None:
+            plan.note(action["path"], "posture could not disable its no-password lines without opening another way "
+                      "in: edit it by hand")  # fmt: skip
+        return changed
+    changed = linux_edits.pam(files, action["path"], plan.plan_id)
+    if changed is None:
+        plan.note(action["path"], "disabling the PAM lines that load it would let someone in with no password: "
+                                  "take it out of the PAM files by hand")  # fmt: skip
+        return None
+    plan.pam_moves.append(action)  # quarantined after its lines are out (and only if none loads it then)
+    return changed
 
 
 def _key_edit(plan: _Plan, action: dict[str, Any], new: dict[str, bytes]) -> dict[str, bytes] | None:
@@ -431,12 +456,29 @@ def _main_gpgcheck(new: dict[str, bytes]) -> bool:
 
 
 def _diff(path: str, old: bytes, new: bytes) -> str:
-    lines = list(difflib.unified_diff(old.decode("utf-8", "replace").split("\n"),
-                                      new.decode("utf-8", "replace").split("\n"), f"{path} (now)", f"{path} (fixed)",
-                                      lineterm="", n=1))  # fmt: skip
-    if len(lines) > MAX_DIFF_LINES:
-        lines = [*lines[:MAX_DIFF_LINES], f"... {len(lines) - MAX_DIFF_LINES} more lines"]
-    return "\n".join(lines)
+    """The edit for the approver, in linear time: the edits only disable lines (same count, each
+    changed line shown) or add lines (sshd's first value, a dnf setting), shown as added."""
+    before, after = old.decode("utf-8", "replace").split("\n"), new.decode("utf-8", "replace").split("\n")
+    shown = [f"--- {path} (now)", f"+++ {path} (fixed)"]
+    if len(before) == len(after):
+        for n, (a, b) in enumerate(zip(before, after, strict=True), 1):
+            if a != b:
+                shown += [f"@@ line {n} @@", f"-{a}", f"+{b}"]
+    else:
+        i = j = 0
+        while j < len(after) and len(shown) < MAX_DIFF_LINES + 2:
+            if i < len(before) and before[i] == after[j]:
+                i, j = i + 1, j + 1
+                continue
+            if i < len(before) and after[j].startswith(_MARK) and after[j].endswith(before[i]):
+                shown += [f"@@ line {i + 1} @@", f"-{before[i]}", f"+{after[j]}"]
+                i, j = i + 1, j + 1
+                continue
+            shown += [f"@@ added before line {i + 1} @@", f"+{after[j]}"]
+            j += 1
+    if len(shown) > MAX_DIFF_LINES + 2:
+        shown = [*shown[: MAX_DIFF_LINES + 2], f"... {len(shown) - MAX_DIFF_LINES - 2} more lines"]
+    return "\n".join(shown)
 
 
 def _steps(plan: _Plan, wanted: dict[str, Any], stdout: str, numbers: dict[str, int]) -> None:
@@ -521,7 +563,11 @@ def _entry(plan_id: str, host: Host, wanted: dict[str, Any], outputs: dict[str, 
     if not ok or check.get("rc") != 0:
         return {**base, "status": "failed", "reasons": ["the check did not run"], "notes": [], "rules": []}
     plan = _Plan(plan_id, host)
-    _steps(plan, wanted, str(check.get("stdout") or ""), numbers)
+    try:  # whatever the host sent, a row for it and never an exception that stops the other hosts
+        _steps(plan, wanted, str(check.get("stdout") or ""), numbers)
+    except (KeyError, TypeError, ValueError, IndexError, AttributeError, RecursionError, UnicodeError) as exc:
+        return {**base, "status": "failed", "reasons": [f"the check's answer could not be read ({type(exc).__name__})"],
+                "notes": [], "rules": []}  # fmt: skip
     if not plan.steps:
         return {**base, "status": "nothing_to_do", "reasons": [], "notes": plan.notes, "rules": []}
     fix, undo = scripts(plan_id, host.name, plan.steps)

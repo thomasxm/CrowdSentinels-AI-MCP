@@ -616,8 +616,8 @@ def _finding_summary(data: dict[str, Any]) -> str:
     posture = data["posture"]
     sources = ", ".join(s["scanner"] for s in posture["sources"] if s["present"]) or "none present"
     fix = data.get("remediation") or {}
-    how = (f"\n  fix: {fix.get('change')}" + "".join(f"\n    $ {c}" for c in fix.get("commands") or [])
-           + (f"\n  posture does it: {fix['plan']['cli']}" if fix.get("plan") else "")) if fix else ""  # fmt: skip
+    how = (f"\n  fix: {_printable(str(fix.get('change')))}" + "".join(f"\n    $ {_printable(c)}" for c in fix.get("commands") or [])
+           + (f"\n  posture does it: {_printable(fix['plan']['cli'])}" if fix.get("plan") else "")) if fix else ""  # fmt: skip
     return (
         f"{_severity(data)} {_issue(data)} on {data['host']['name']} ({posture['layer']}): {posture['state']}, "
         f"first seen {posture['first_seen']}, sources: {sources}; risk: {_risk_cell(data)}"
@@ -629,8 +629,16 @@ def _fix_lines(fix: dict[str, Any] | None) -> list[tuple[str, Any]]:
     if not fix:
         return []
     plan = fix.get("plan")
-    return [("how to fix", fix.get("change") or ""), ("fix commands", list(fix.get("commands") or [])),
-            ("posture plan", plan["cli"] if plan else f"none: {fix.get('why_by_hand') or ''}")]  # fmt: skip
+    return [("how to fix", _printable(str(fix.get("change") or ""))),
+            ("fix commands", [_printable(c) for c in fix.get("commands") or []]),
+            ("posture plan", _printable(plan["cli"] if plan else f"none: {fix.get('why_by_hand') or ''}"))]  # fmt: skip
+
+
+def _printable(text: str) -> str:
+    """Host text for a terminal: control, format and separator characters shown as escapes."""
+    from src.posture.output_remediation import printable
+
+    return printable(text)
 
 
 _SETUP_MARK = {

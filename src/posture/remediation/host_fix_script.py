@@ -1,9 +1,18 @@
 """The two scripts of a Linux host-fix plan (src/posture/remediation/host_fix.py): the fix, and the
 undo that reverses it. Both are written here from fixed text, every value from the plan quoted
-(`shlex.quote`); file contents travel in base64. Each step first checks that its target is still
-exactly what the plan saw (inode and SHA-256, an account's id, a unit's state); a target that
-changed is skipped and named. Nothing is deleted: files move into a root-only quarantine folder
-with their mode and owner recorded, and the undo puts them back.
+(`shlex.quote`); file contents travel in base64.
+
+On the host, a file is changed only through a descriptor opened on it and checked to be exactly
+what the plan saw (device:inode and SHA-256): a path swapped for a link or another file in between
+changes nothing (`chmod` and `setcap` act on /proc/self/fd/N, the opened file itself). New bytes
+are staged in the root-only quarantine folder, given the owner and mode the plan saw there, and
+moved over the path (`mv -T` replaces the name; it never follows a link at the destination).
+
+Each step the fix completes is recorded in the quarantine folder (`done`, with what the target is
+after it). The undo acts only on steps recorded there, only on the very file the fix left (its
+device:inode or SHA-256 now), and gives rights back (set-id, write for others, capabilities)
+only where every folder above the file is root's own and no other account may write it: where
+another account could have swapped the file, the undo says so and changes nothing.
 """
 
 from __future__ import annotations
@@ -13,107 +22,157 @@ from typing import Any
 
 QUARANTINE = "/var/lib/crowdsentinel-quarantine"
 
-SCRIPT_HEAD = """#!/bin/bash
+COMMON = """export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+Q={folder}
+failed=0; reload=0
+report() {{ printf 'posture: %s %s %s\\n' "$1" "$2" "$3"; }}
+sha() {{ sha256sum < "$1" 2>/dev/null | cut -c1-64; }}
+id_of() {{ stat -c %d:%i -- "$1" 2>/dev/null; }}
+opened() {{  # <path> <device:inode> <sha256 or ->: open it on fd OPENED, only if it is exactly that file
+  exec {{OPENED}}< "$1" 2>/dev/null || return 1
+  if [ "$(stat -L -c %d:%i /proc/self/fd/$OPENED 2>/dev/null)" = "$2" ] && {{ [ "$3" = - ] || [ "$(sha /proc/self/fd/$OPENED)" = "$3" ]; }}; then
+    return 0
+  fi
+  exec {{OPENED}}<&-; return 1
+}}
+closed() {{ exec {{OPENED}}<&- 2>/dev/null; return 0; }}
+same_dir() {{  # <path> <device:inode>: the folder at path is exactly that one (never a link)
+  [ -d "$1" ] && [ ! -L "$1" ] && [ "$(id_of "$1")" = "$2" ]
+}}
+root_only() {{  # <path>: every folder above it is root's and no other account may write it
+  local d u m
+  d=$(dirname -- "$1")
+  while :; do
+    [ -L "$d" ] && return 1
+    read -r u m <<EOT
+$(stat -c '%u %a' -- "$d" 2>/dev/null)
+EOT
+    [ "$u" = 0 ] || return 1
+    [ $(( 8#${{m:-777}} & 8#022 )) -eq 0 ] || return 1
+    [ "$d" = / ] && return 0
+    d=$(dirname -- "$d")
+  done
+}}
+mark() {{ printf '%s|%s\\n' "$1" "$2" >> "$Q/done"; }}  # <n> <what the target is after the step>
+"""
+
+SCRIPT_HEAD = (
+    """#!/bin/bash
 # CrowdSentinel posture host fixes (plan {plan}) for {host}: run as root, once approved.
 # Nothing is deleted: files move into {folder}, with their mode and owner kept in its manifest.
 set -uo pipefail
 umask 077
-export PATH=/usr/sbin:/usr/bin:/sbin:/bin
-Q={folder}
-for d in {root} "$Q"; do  # root's own folders, never a link
+"""
+    + COMMON
+    + """for d in {root} "$Q"; do  # root's own folders, never a link
   if [ -L "$d" ] || {{ [ -e "$d" ] && {{ [ ! -d "$d" ] || [ "$(stat -c %u "$d")" != 0 ]; }}; }}; then
     echo "posture: $d is not a folder of root's own; nothing changed" >&2; exit 3
   fi
   install -d -m 0700 -o root -g root "$d"
 done
-failed=0; reload=0
-report() {{ printf 'posture: %s %s %s\\n' "$1" "$2" "$3"; }}
-sha() {{ sha256sum < "$1" 2>/dev/null | cut -c1-64; }}
-same() {{  # <path> <device:inode> <sha256 or ->: still exactly what the plan saw
-  [ "$(stat -c %d:%i -- "$1" 2>/dev/null)" = "$2" ] || return 1
-  [ "$3" = - ] || [ "$(sha "$1")" = "$3" ]
+stage() {{  # <n> <base64 bytes> <sha256> <mode> <uid> <gid>: the new bytes in the quarantine folder, as the path's
+  printf '%s' "$2" | base64 -d > "$Q/$1.new" 2>/dev/null && [ "$(sha "$Q/$1.new")" = "$3" ] &&
+    chown "$5:$6" -- "$Q/$1.new" && chmod "$4" -- "$Q/$1.new"
+}}
+put() {{  # <staged file> <path>: over the path, replacing its name (a link there is replaced, never followed)
+  mv -fT -- "$1" "$2"
 }}
 chmod_if() {{  # <n> <path> <inode> <sha256> <chmod change>
-  same "$2" "$3" "$4" || {{ report "$1" skipped "$2 changed since the plan"; return; }}
-  if chmod "$5" -- "$2"; then report "$1" done "$2"; else failed=1; report "$1" failed "$2"; fi
+  if [ -d "$2" ] && [ ! -L "$2" ]; then  # a folder: checked, then changed (only ever narrowed)
+    [ "$(id_of "$2")" = "$3" ] || {{ report "$1" skipped "$2 changed since the plan"; return; }}
+    if chmod "$5" -- "$2"; then mark "$1" "$(id_of "$2")"; report "$1" done "$2"; else failed=1; report "$1" failed "$2"; fi
+    return
+  fi
+  opened "$2" "$3" "$4" || {{ report "$1" skipped "$2 changed since the plan"; return; }}
+  if chmod "$5" "/proc/self/fd/$OPENED"; then mark "$1" "$3"; report "$1" done "$2"; else failed=1; report "$1" failed "$2"; fi
+  closed
 }}
 stop_running() {{  # <inode>: every process running exactly that file
   for p in /proc/[0-9]*; do
     [ "$(stat -L -c %d:%i "$p/exe" 2>/dev/null)" = "$1" ] && kill -TERM "${{p#/proc/}}" 2>/dev/null
   done; return 0
 }}
-quarantine() {{  # <n> <path> <inode> <sha256> <unit or -> <exe: stop processes running it, or ->
-  same "$2" "$3" "$4" || {{ report "$1" skipped "$2 changed since the plan"; return; }}
-  if [ "$5" != - ]; then systemctl stop -- "$5" 2>/dev/null; systemctl disable -- "$5" 2>/dev/null; reload=1; fi
-  case "$2" in */systemd/*) reload=1 ;; esac  # a unit's drop-in: systemd reads it again
+pam_unused() {{  # <name>: no PAM line names it now (comments aside)
+  ! grep -h -v -E '^[[:space:]]*#' /etc/pam.d/* 2>/dev/null | grep -q -F -- "$1"
+}}
+quarantine() {{  # <n> <path> <inode> <sha256> <unit or -> <exe: stop processes running it, or -> <how: stop shadow -> <pam name or ->
+  [ "$8" = - ] || pam_unused "$8" || {{ report "$1" skipped "$2: a PAM line still loads it"; return; }}
+  same_target "$2" "$3" "$4" || {{ report "$1" skipped "$2 changed since the plan"; return; }}
+  if [ "$5" != - ] && [ "$7" = stop ]; then systemctl stop -- "$5" 2>/dev/null; systemctl disable -- "$5" 2>/dev/null; fi
+  case "$2" in */systemd/*) reload=1 ;; esac  # a unit or its drop-in: systemd reads them again
   [ "$6" = exe ] && stop_running "$3"
   stat -c '%n|%a|%u|%g' -- "$2" >> "$Q/manifest" 2>/dev/null
   if mv -fT -- "$2" "$Q/$1"; then
     [ -L "$Q/$1" ] || chmod 000 "$Q/$1"
-    report "$1" done "$2"
+    mark "$1" "$(id_of "$Q/$1")"; report "$1" done "$2"
+    if [ "$5" != - ] && [ "$7" = shadow ]; then  # the packaged unit of that name runs again, as it shipped
+      systemctl daemon-reload; reload=0; systemctl try-restart -- "$5" 2>/dev/null
+    fi
   else failed=1; report "$1" failed "$2"; fi
 }}
-restore_pkg() {{  # <n> <path> <inode> <sha256> <dpkg|rpm> <package>: put the package's own file back
-  same "$2" "$3" "$4" || {{ report "$1" skipped "$2 changed since the plan"; return; }}
+same_target() {{  # <path> <inode> <sha256>: a link is judged as itself, a file by its content too
+  [ "$(id_of "$1")" = "$2" ] || return 1
+  [ -L "$1" ] || [ "$3" = - ] || {{ opened "$1" "$2" "$3" && closed; }}
+}}
+restore_pkg() {{  # <n> <path> <inode> <sha256> <dpkg|rpm> <package> <mode>: the package's own file back
+  opened "$2" "$3" "$4" || {{ report "$1" skipped "$2 changed since the plan"; return; }}
+  cat "/proc/self/fd/$OPENED" > "$Q/$1" && chmod 000 "$Q/$1" || {{ closed; failed=1; report "$1" failed "$2: no copy kept"; return; }}
+  closed
   stat -c '%n|%a|%u|%g' -- "$2" >> "$Q/manifest" 2>/dev/null
-  case "$2" in  # a configuration file is put back only when it is missing: move it aside
-    /etc/*) mv -fT -- "$2" "$Q/$1" || {{ failed=1; report "$1" failed "$2: not moved aside"; return; }} ;;
-    *) cp -p -- "$2" "$Q/$1" || {{ failed=1; report "$1" failed "$2: no copy kept"; return; }} ;;
+  case "$2" in  # a configuration file is put back only when it is missing: moved aside (the copy is kept)
+    /etc/*) mv -fT -- "$2" "$Q/$1.aside" || {{ failed=1; report "$1" failed "$2: not moved aside"; return; }} ;;
   esac
-  chmod 000 "$Q/$1"
   if [ "$5" = dpkg ]; then
+    ver=$(dpkg-query -W -f='${{Version}}' -- "$6" 2>/dev/null)
     DEBIAN_FRONTEND=noninteractive apt-get install --reinstall -y -q -o Dpkg::Options::=--force-confmiss \\
-      -o Dpkg::Options::=--force-confold "$6" > "$Q/$1.log" 2>&1
+      -o Dpkg::Options::=--force-confold "$6=$ver" > "$Q/$1.log" 2>&1  # exactly the installed version
   else
     dnf reinstall -y -q "$6" > "$Q/$1.log" 2>&1
   fi
   if [ $? -ne 0 ] || [ ! -e "$2" ] || [ "$(sha "$2")" = "$4" ]; then
-    [ -e "$2" ] || {{ cp -p -- "$Q/$1" "$2"; chmod "$7" -- "$2"; }}
+    [ -e "$2" ] || {{ [ -e "$Q/$1.aside" ] && mv -fT -- "$Q/$1.aside" "$2"; }}
     failed=1; report "$1" failed "$2: $6 could not be reinstalled (see $Q/$1.log)"; return
   fi
-  report "$1" done "$2"
+  mark "$1" "$(sha "$2")"; report "$1" done "$2"
 }}
-edit_file() {{  # <n> <path> <inode> <sha256> <new sha256> <check: none visudo sshd> <base64 of the new bytes>
-  same "$2" "$3" "$4" || {{ report "$1" skipped "$2 changed since the plan"; return; }}
-  printf '%s' "$7" | base64 -d > "$Q/$1.new" 2>/dev/null
-  [ "$(sha "$Q/$1.new")" = "$5" ] || {{ failed=1; report "$1" failed "$2: the new content did not decode"; return; }}
+edit_file() {{  # <n> <path> <inode> <sha256> <new sha256> <check: none visudo sshd> <base64 of the new bytes> <mode> <uid> <gid>
+  opened "$2" "$3" "$4" || {{ report "$1" skipped "$2 changed since the plan"; return; }}
+  cat "/proc/self/fd/$OPENED" > "$Q/$1" || {{ closed; failed=1; report "$1" failed "$2: no copy kept"; return; }}
+  closed
+  stage "$1" "$7" "$5" "$8" "$9" "${{10}}" || {{ failed=1; report "$1" failed "$2: the new content did not decode"; return; }}
   case "$6" in
     visudo) visudo -cqf "$Q/$1.new" > /dev/null 2>&1 || {{ failed=1; report "$1" failed "$2: visudo refuses it"; return; }} ;;
     sshd) sshd -t -f "$Q/$1.new" > /dev/null 2>&1 || {{ failed=1; report "$1" failed "$2: sshd -t refuses it"; return; }} ;;
   esac
-  cp -p -- "$2" "$Q/$1" || {{ failed=1; report "$1" failed "$2: no copy kept"; return; }}
   stat -c '%n|%a|%u|%g' -- "$2" >> "$Q/manifest" 2>/dev/null
-  tmp=$(mktemp -- "$(dirname -- "$2")/.posture.XXXXXX") || {{ failed=1; report "$1" failed "$2"; return; }}
-  cat -- "$Q/$1.new" > "$tmp" && chown --reference="$2" -- "$tmp" && chmod --reference="$2" -- "$tmp" \\
-    && mv -fT -- "$tmp" "$2" || {{ rm -f -- "$tmp"; failed=1; report "$1" failed "$2"; return; }}
+  put "$Q/$1.new" "$2" || {{ failed=1; report "$1" failed "$2"; return; }}
   case "$6" in  # the whole policy as the service reads it now; the old bytes back if it refuses
-    visudo) visudo -cq > /dev/null 2>&1 || {{ put "$Q/$1" "$2"; failed=1; report "$1" failed "$2: sudo refused the policy; restored"; return; }} ;;
-    sshd) if ! sshd -t > /dev/null 2>&1; then put "$Q/$1" "$2"; failed=1; report "$1" failed "$2: sshd refused; restored"; return; fi
+    visudo) if ! visudo -cq > /dev/null 2>&1; then back_now "$1" "$2" "$8" "$9" "${{10}}"; failed=1; report "$1" failed "$2: sudo refused the policy; restored"; return; fi ;;
+    sshd) if ! sshd -t > /dev/null 2>&1; then back_now "$1" "$2" "$8" "$9" "${{10}}"; failed=1; report "$1" failed "$2: sshd refused; restored"; return; fi
           systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || true ;;
   esac
   case "$2" in /var/spool/cron/*) touch -- "$(dirname -- "$2")" ;; esac
-  report "$1" done "$2"
+  mark "$1" "$5"; report "$1" done "$2"
 }}
-put() {{  # <kept copy> <path>: the kept bytes back, keeping the path's owner and mode
-  tmp=$(mktemp -- "$(dirname -- "$2")/.posture.XXXXXX") || return 1
-  cat -- "$1" > "$tmp" && chown --reference="$2" -- "$tmp" 2>/dev/null; chmod --reference="$2" -- "$tmp" 2>/dev/null
-  mv -fT -- "$tmp" "$2"
+back_now() {{  # <n> <path> <mode> <uid> <gid>: the kept old bytes back at once (a refused edit)
+  cp -- "$Q/$1" "$Q/$1.back" && chown "$4:$5" -- "$Q/$1.back" && chmod "$3" -- "$Q/$1.back" && put "$Q/$1.back" "$2"
 }}
 lock_account() {{  # <n> <account> <uid>
   [ "$(id -u -- "$2" 2>/dev/null)" = "$3" ] || {{ report "$1" skipped "$2 is not the account the plan saw"; return; }}
-  if usermod -L -- "$2" && usermod -e 1 -- "$2"; then report "$1" done "$2"; else failed=1; report "$1" failed "$2"; fi
+  if usermod -L -- "$2" && usermod -e 1 -- "$2"; then mark "$1" "$3"; report "$1" done "$2"; else failed=1; report "$1" failed "$2"; fi
 }}
 primary_group() {{  # <n> <account> <old gid> <new gid>
   [ "$(id -g -- "$2" 2>/dev/null)" = "$3" ] || {{ report "$1" skipped "$2's primary group changed since the plan"; return; }}
-  if usermod -g "$4" -- "$2"; then report "$1" done "$2"; else failed=1; report "$1" failed "$2"; fi
+  if usermod -g "$4" -- "$2"; then mark "$1" "$4"; report "$1" done "$2"; else failed=1; report "$1" failed "$2"; fi
 }}
 leave_group() {{  # <n> <account> <group> <member: yes no> <primary gid to change, or -> <new gid>
   [ "$4" = no ] || gpasswd -d "$2" "$3" > /dev/null || {{ failed=1; report "$1" failed "$2 in $3"; return; }}
-  if [ "$5" != - ]; then primary_group "$1" "$2" "$5" "$6"; else report "$1" done "$2 in $3"; fi
+  if [ "$5" != - ]; then primary_group "$1" "$2" "$5" "$6"; else mark "$1" "$3"; report "$1" done "$2 in $3"; fi
 }}
 drop_caps() {{  # <n> <path> <inode> <sha256>
-  same "$2" "$3" "$4" || {{ report "$1" skipped "$2 changed since the plan"; return; }}
-  if setcap -r "$2"; then report "$1" done "$2"; else failed=1; report "$1" failed "$2"; fi  # no `--`: an absolute path
+  opened "$2" "$3" "$4" || {{ report "$1" skipped "$2 changed since the plan"; return; }}
+  if setcap -r "/proc/self/fd/$OPENED"; then mark "$1" "$3"; report "$1" done "$2"; else failed=1; report "$1" failed "$2"; fi
+  closed
 }}
 stop_listener() {{  # <n> <port> <program>: the processes of exactly that program listening there
   stopped=0
@@ -123,9 +182,10 @@ stop_listener() {{  # <n> <port> <program>: the processes of exactly that progra
   report "$1" done "$3 on tcp/$2 (stopped: $stopped)"
 }}
 disable_unit() {{  # <n> <unit>
-  if systemctl disable --now -- "$2" > /dev/null 2>&1; then report "$1" done "$2"; else failed=1; report "$1" failed "$2"; fi
+  if systemctl disable --now -- "$2" > /dev/null 2>&1; then mark "$1" "$2"; report "$1" done "$2"; else failed=1; report "$1" failed "$2"; fi
 }}
 """
+)
 
 SCRIPT_TAIL = """
 [ "$reload" = 0 ] || systemctl daemon-reload
@@ -133,28 +193,36 @@ SCRIPT_TAIL = """
 echo "posture: host fixes done"
 """
 
-UNDO_HEAD = """#!/bin/bash
+UNDO_HEAD = (
+    """#!/bin/bash
 # CrowdSentinel posture: undo of the host fixes of plan {plan} for {host}, run as root once approved.
+# Each step acts only when the fix recorded it as done, on the very file the fix left.
 set -uo pipefail
-export PATH=/usr/sbin:/usr/bin:/sbin:/bin
-Q={folder}
-failed=0; reload=0
-report() {{ printf 'posture: %s %s %s\\n' "$1" "$2" "$3"; }}
-sha() {{ sha256sum < "$1" 2>/dev/null | cut -c1-64; }}
-put() {{  # <kept copy> <path> <mode> <uid> <gid>
-  tmp=$(mktemp -- "$(dirname -- "$2")/.posture.XXXXXX") || return 1
-  cat -- "$1" > "$tmp" && chown "$4:$5" -- "$tmp" && chmod "$3" -- "$tmp" && mv -fT -- "$tmp" "$2"
+umask 077
+"""
+    + COMMON
+    + """[ -d "$Q" ] && [ ! -L "$Q" ] && [ "$(stat -c %u "$Q")" = 0 ] || {{ echo "posture: no fix of this plan was kept here" >&2; exit 3; }}
+left() {{ grep "^$1|" "$Q/done" 2>/dev/null | tail -n 1 | cut -d'|' -f2-; }}  # what the fix left, or nothing
+ours() {{  # <n> <path>: the fix did this step, and the path is still the file it left
+  local was; was=$(left "$1"); [ -n "$was" ] && [ "$(id_of "$2")" = "$was" ]
 }}
 mode_back() {{  # <n> <path> <mode>
-  if chmod "$3" -- "$2"; then report "$1" done "$2"; else failed=1; report "$1" failed "$2"; fi
+  ours "$1" "$2" || {{ report "$1" skipped "$2 is not what the fix left"; return; }}
+  if [ -d "$2" ] && [ ! -L "$2" ]; then
+    root_only "$2" || {{ report "$1" skipped "$2: another account may write a folder above it: set its mode by hand"; return; }}
+    if chmod "$3" -- "$2"; then report "$1" done "$2"; else failed=1; report "$1" failed "$2"; fi; return
+  fi
+  root_only "$2" || {{ report "$1" skipped "$2: another account may write a folder above it: set its mode by hand"; return; }}
+  opened "$2" "$(left "$1")" - || {{ report "$1" skipped "$2 is not what the fix left"; return; }}
+  if chmod "$3" "/proc/self/fd/$OPENED"; then report "$1" done "$2"; else failed=1; report "$1" failed "$2"; fi
+  closed
 }}
-put_back() {{  # <n> <path> <mode> <uid> <gid> <unit or -> <enabled> <active>
-  [ -e "$Q/$1" ] || [ -L "$Q/$1" ] || {{ report "$1" skipped "nothing in quarantine for $2"; return; }}
+put_back() {{  # <n> <path> <mode> <uid> <gid> <unit or -> <enabled> <active> <folder device:inode>
+  [ -n "$(left "$1")" ] && {{ [ -e "$Q/$1" ] || [ -L "$Q/$1" ]; }} || {{ report "$1" skipped "nothing in quarantine for $2"; return; }}
   if [ -e "$2" ] || [ -L "$2" ]; then report "$1" skipped "something is at $2 again"; return; fi
-  if mv -fT -- "$Q/$1" "$2"; then
-    [ -L "$2" ] || {{ chown "$4:$5" -- "$2"; chmod "$3" -- "$2"; }}
-    report "$1" done "$2"
-  else failed=1; report "$1" failed "$2"; return; fi
+  same_dir "$(dirname -- "$2")" "$9" || {{ report "$1" skipped "$2: its folder is not the one the fix left"; return; }}
+  [ -L "$Q/$1" ] || {{ chown "$4:$5" -- "$Q/$1" && chmod "$3" -- "$Q/$1"; }} || {{ failed=1; report "$1" failed "$2"; return; }}
+  if mv -fT -- "$Q/$1" "$2"; then report "$1" done "$2"; else failed=1; report "$1" failed "$2"; return; fi
   if [ "$6" != - ]; then
     systemctl daemon-reload; reload=1
     [ "$7" = enabled ] && systemctl enable -- "$6"
@@ -162,43 +230,53 @@ put_back() {{  # <n> <path> <mode> <uid> <gid> <unit or -> <enabled> <active>
   fi
   return 0
 }}
-content_back() {{  # <n> <path> <sha256 the fix left, or -> <mode> <uid> <gid>: the kept bytes back
-  [ -e "$Q/$1" ] || {{ report "$1" skipped "no kept copy of $2"; return; }}
-  if [ "$3" != - ] && [ -e "$2" ] && [ "$(sha "$2")" != "$3" ]; then report "$1" skipped "$2 changed since the fix"; return; fi
-  if put "$Q/$1" "$2" "$4" "$5" "$6"; then report "$1" done "$2"; else failed=1; report "$1" failed "$2"; fi
+content_back() {{  # <n> <path> <mode> <uid> <gid>: the kept bytes back, over the very content the fix left
+  local was; was=$(left "$1")
+  [ -n "$was" ] && [ -e "$Q/$1" ] || {{ report "$1" skipped "the fix did not change $2"; return; }}
+  [ -f "$2" ] && [ ! -L "$2" ] && [ "$(sha "$2")" = "$was" ] || {{ report "$1" skipped "$2 changed since the fix"; return; }}
+  cp -- "$Q/$1" "$Q/$1.back" && chown "$4:$5" -- "$Q/$1.back" && chmod "$3" -- "$Q/$1.back" && mv -fT -- "$Q/$1.back" "$2" \\
+    && report "$1" done "$2" || {{ failed=1; report "$1" failed "$2"; }}
   case "$2" in /etc/ssh/sshd_config) systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || true ;; esac
 }}
 unlock_account() {{  # <n> <account> <uid> <was locked: yes no> <expiry date or ->
-  [ "$(id -u -- "$2" 2>/dev/null)" = "$3" ] || {{ report "$1" skipped "$2 is not the account the plan saw"; return; }}
+  [ "$(left "$1")" = "$3" ] && [ "$(id -u -- "$2" 2>/dev/null)" = "$3" ] || {{ report "$1" skipped "$2: not the account the fix locked"; return; }}
   [ "$4" = yes ] || usermod -U -- "$2" || failed=1
   if [ "$5" = - ]; then usermod -e '' -- "$2" || failed=1; else usermod -e "$5" -- "$2" || failed=1; fi
   report "$1" done "$2"
 }}
 group_back() {{  # <n> <account> <gid>
+  [ -n "$(left "$1")" ] && [ "$(id -g -- "$2" 2>/dev/null)" = "$(left "$1")" ] || {{ report "$1" skipped "$2: not as the fix left it"; return; }}
   if usermod -g "$3" -- "$2"; then report "$1" done "$2"; else failed=1; report "$1" failed "$2"; fi
 }}
 join_back() {{  # <n> <account> <group> <was member: yes no> <old primary gid, or ->
+  [ -n "$(left "$1")" ] || {{ report "$1" skipped "the fix did not change $2"; return; }}
   [ "$4" = no ] || gpasswd -a "$2" "$3" > /dev/null || failed=1
   [ "$5" = - ] || usermod -g "$5" -- "$2" || failed=1
   report "$1" done "$2 in $3"
 }}
 caps_back() {{  # <n> <path> <capabilities>
-  if setcap "$3" "$2"; then report "$1" done "$2"; else failed=1; report "$1" failed "$2"; fi  # an absolute path
-}}
-not_back() {{  # <n> <what>: a stopped process is not started again here
-  report "$1" skipped "$2: started again by whatever starts it (its unit or cron line, if put back)"
+  ours "$1" "$2" || {{ report "$1" skipped "$2 is not what the fix left"; return; }}
+  root_only "$2" || {{ report "$1" skipped "$2: another account may write a folder above it: set its capabilities by hand"; return; }}
+  opened "$2" "$(left "$1")" - || {{ report "$1" skipped "$2 is not what the fix left"; return; }}
+  if setcap "$3" "/proc/self/fd/$OPENED"; then report "$1" done "$2"; else failed=1; report "$1" failed "$2"; fi
+  closed
 }}
 unit_back() {{  # <n> <unit> <enabled> <active>
+  [ -n "$(left "$1")" ] || {{ report "$1" skipped "the fix did not change $2"; return; }}
   [ "$3" = enabled ] && {{ systemctl enable -- "$2" > /dev/null 2>&1 || failed=1; }}
   [ "$4" = active ] && {{ systemctl start -- "$2" > /dev/null 2>&1 || failed=1; }}
   report "$1" done "$2"
 }}
+not_back() {{  # <n> <what>: a stopped process is not started again here
+  report "$1" skipped "$2: started again by whatever starts it (its unit or cron line, if put back)"
+}}
 """
+)
 
 UNDO_TAIL = """
 [ "$reload" = 0 ] || systemctl daemon-reload
 [ "$failed" = 0 ] || {{ echo "posture: some undos failed" >&2; exit 1; }}
-echo "posture: host fixes done"
+echo "posture: undo done"
 """
 
 CHMOD = {"drop_setid": ("u-s,g-s", None), "drop_world_write": ("o-w", None), "drop_others_write": ("go-w", None),
@@ -212,21 +290,21 @@ def _q(text: Any) -> str:
 def _lines(n: int, step: dict[str, Any]) -> tuple[str, str]:
     """(the fix line, the undo line) of step number n."""
     op, s = step["op"], step
+    owner = f"{_q(s.get('mode'))} {_q(s.get('uid'))} {_q(s.get('gid'))}"
     if op == "chmod":
         return (f"chmod_if {n} {_q(s['path'])} {_q(s['inode'])} {_q(s['sha256'])} {s['change']}",
                 f"mode_back {n} {_q(s['path'])} {_q(s['mode'])}")  # fmt: skip
     if op == "quarantine":
-        return (f"quarantine {n} {_q(s['path'])} {_q(s['inode'])} {_q(s['sha256'])} {_q(s['unit'])} {s['running']}",
-                f"put_back {n} {_q(s['path'])} {_q(s['mode'])} {_q(s['uid'])} {_q(s['gid'])} {_q(s['unit'])} "
-                f"{_q(s['enabled'])} {_q(s['active'])}")  # fmt: skip
+        return (f"quarantine {n} {_q(s['path'])} {_q(s['inode'])} {_q(s['sha256'])} {_q(s['unit'])} {s['running']} "
+                f"{s.get('how', 'stop')} {_q(s.get('pam') or '-')}",
+                f"put_back {n} {_q(s['path'])} {owner} {_q(s['unit'])} {_q(s['enabled'])} {_q(s['active'])} "
+                f"{_q(s.get('folder') or '-')}")  # fmt: skip
     if op == "restore_pkg":
         return (f"restore_pkg {n} {_q(s['path'])} {_q(s['inode'])} {_q(s['sha256'])} {s['manager']} {_q(s['package'])} "
-                f"{_q(s['mode'])}",
-                f"content_back {n} {_q(s['path'])} - {_q(s['mode'])} {_q(s['uid'])} {_q(s['gid'])}")  # fmt: skip
+                f"{_q(s['mode'])}", f"content_back {n} {_q(s['path'])} {owner}")  # fmt: skip
     if op == "edit":
         return (f"edit_file {n} {_q(s['path'])} {_q(s['inode'])} {_q(s['sha256'])} {_q(s['new_sha256'])} {s['check']} "
-                f"{_q(s['new_base64'])}",
-                f"content_back {n} {_q(s['path'])} {_q(s['new_sha256'])} {_q(s['mode'])} {_q(s['uid'])} {_q(s['gid'])}")  # fmt: skip
+                f"{_q(s['new_base64'])} {owner}", f"content_back {n} {_q(s['path'])} {owner}")  # fmt: skip
     if op == "lock":
         return (f"lock_account {n} {_q(s['account'])} {_q(s['uid'])}",
                 f"unlock_account {n} {_q(s['account'])} {_q(s['uid'])} {s['locked']} {_q(s['expiry'])}")  # fmt: skip

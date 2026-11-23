@@ -47,11 +47,13 @@ def _seen(path: Path, kind: str = "f", package: str = "-") -> dict:
     sha = hashlib.sha256(path.read_bytes()).hexdigest() if kind == "f" else "-"
     return {"kind": "T", "type": kind, "mode": f"{stat.S_IMODE(info.st_mode):o}", "uid": str(info.st_uid),
             "gid": str(info.st_gid), "inode": f"{info.st_dev}:{info.st_ino}", "sha256": sha,
-            "packaged": "no" if package == "-" else "yes", "enabled": "-", "active": "-", "package": package}  # fmt: skip
+            "packaged": "no" if package == "-" else "yes", "enabled": "-", "active": "-", "package": package,
+            "parent": f"{os.lstat(path.parent).st_dev}:{os.lstat(path.parent).st_ino}", "shadows": "no"}  # fmt: skip
 
 
 def _t_line(n: int, seen: dict) -> str:
-    keys = ("type", "mode", "uid", "gid", "inode", "sha256", "packaged", "enabled", "active", "package")
+    keys = ("type", "mode", "uid", "gid", "inode", "sha256", "packaged", "enabled", "active", "package", "parent",
+            "shadows")  # fmt: skip
     return "\t".join(["T", str(n), *(seen[k] for k in keys)])
 
 
@@ -96,7 +98,7 @@ class TestRouting:
             _finding("network.cleartext.ftp.21", scanner="nmap"),
         )  # fmt: skip
         assert [a["action"] for a in wanted["actions"]] == [
-            "drop_setid", "quarantine", "quarantine", "quarantine", "restore_package_file", "restore_package_file",
+            "drop_setid", "quarantine", "quarantine", "edit_file", "restore_package_file", "restore_package_file",
             "restore_package_file", "add_sticky", "lock_account", "edit_file", "drop_caps", "edit_file", "edit_file",
             "primary_group_users", "disable_port_unit"]  # fmt: skip
         assert wanted["manual"] == []
@@ -140,6 +142,11 @@ class TestRouting:
         picked = Criteria(fingerprints=(finding["posture"]["fingerprint"][:12],))
         assert [a["action"] for a in self._wanted(finding, criteria=picked)["actions"]] == ["quarantine"]
 
+    def test_only_an_interpreter_serving_a_port_has_its_processes_stopped(self):
+        unit = "port 22 is served by /usr/sbin/sshd (ssh.service): its unit ssh.service, which no package installed"
+        action, why = linux_fixes.action(_finding("persistence.unowned_listener", "/usr/sbin/sshd:22", unit))
+        assert action is None and "its unit's own finding fixes it" in why
+
     def test_odd_targets_go_to_a_person(self):
         for finding in (_finding("triage.uid0_account", name="a;b"), _finding("triage.root_ssh_key", name="root", version="x"),
                         _finding("integrity.unowned_suid", "/tmp/a\nb")):  # fmt: skip
@@ -174,9 +181,11 @@ class TestEdits:
         content = b"Include /etc/ssh/sshd_config.d/*.conf\nPermitEmptyPasswords yes\nMatch User x\n  PermitEmptyPasswords yes\n"
         first = linux_edits.sshd(content, "PermitEmptyPasswords", "no", False, PLAN)
         assert first.split(b"\n")[1] == b"PermitEmptyPasswords no" and first.endswith(content)
-        matched = linux_edits.sshd(content, "PermitEmptyPasswords", "no", True, PLAN)
-        assert matched.split(b"\n")[1] == b"PermitEmptyPasswords yes"
-        assert matched.split(b"\n")[3].startswith(linux_edits.mark(PLAN))
+        matched = linux_edits.sshd(content, "PermitEmptyPasswords", "no", True, PLAN).split(b"\n")
+        assert matched[1] == b"PermitEmptyPasswords yes", "the global line is the first value's job, not this edit's"
+        assert matched[3].startswith(linux_edits.mark(PLAN)) and matched[4] == b"  PermitEmptyPasswords no", (
+            "set in the block"
+        )
 
     def test_a_sudo_rule_is_found_through_aliases_and_continuations_and_only_its_lines_change(self):
         main = (b"Defaults env_reset\nUser_Alias OPS = alice, bob\nroot ALL=(ALL:ALL) ALL\n"
@@ -218,6 +227,38 @@ class TestEdits:
         }
         assert linux_edits._routes(files) == set()
         assert linux_edits.pam(files, "/usr/lib/x86_64-linux-gnu/security/pam_gate.so", PLAN) is None
+
+    def test_a_sudo_edit_never_takes_root_from_posture_s_own_patch_account(self):
+        files = {"/etc/sudoers": b"alice, posture-patch ALL=(ALL) NOPASSWD: ALL\n",
+                 "/etc/sudoers.d/x": b"%admins ALL=(ALL) NOPASSWD: ALL\n"}  # fmt: skip
+        reading = privilege.parse([(p, "0", "440", c.decode().split("\n")) for p, c in files.items()])
+        alice = next(r for r in reading.rules if "alice" in r.principals)
+        assert linux_edits.sudo(files, "alice", linux_edits._digest(alice), PLAN, "posture-patch") is None
+        own = {**files, "/etc/sudoers.d/crowdsentinel-patch": b"posture-patch ALL=(ALL) NOPASSWD: ALL\n"}
+        assert list(linux_edits.sudo(own, "alice", linux_edits._digest(alice), PLAN, "posture-patch")) == [
+            "/etc/sudoers"
+        ]
+
+    def test_reading_sudo_files_stays_linear_in_their_aliases(self):
+        import time
+
+        aliases = "".join(f"User_Alias A{i} = u{i}\n" for i in range(2000))
+        rules = "".join(f"u{i} ALL=(root) /usr/bin/true{i}\n" for i in range(2000))
+        files = {"/etc/sudoers": (aliases + rules + "bob ALL=(root) NOPASSWD: /usr/bin/vi\n").encode()}
+        reading = privilege.parse([(p, "0", "440", c.decode().split("\n")) for p, c in files.items()])
+        bob = next(r for r in reading.rules if "bob" in r.principals)
+        started = time.monotonic()
+        assert list(linux_edits.sudo(files, "bob", linux_edits._digest(bob), PLAN)) == ["/etc/sudoers"]
+        assert time.monotonic() - started < 5
+
+    def test_a_no_password_pam_file_loses_only_the_lines_that_let_someone_in(self):
+        files = {"/etc/pam.d/rlogin": b"auth sufficient pam_permit.so\n@include common-auth\n",
+                 "/etc/pam.d/common-auth": b"auth [success=1 default=ignore] pam_unix.so\nauth requisite pam_deny.so\n"
+                                           b"auth required pam_permit.so\n"}  # fmt: skip
+        changed = linux_edits.pam_route(files, "/etc/pam.d/rlogin", PLAN)
+        assert list(changed) == ["/etc/pam.d/rlogin"]
+        assert changed["/etc/pam.d/rlogin"].split(b"\n")[0].startswith(linux_edits.mark(PLAN))
+        assert changed["/etc/pam.d/rlogin"].split(b"\n")[1] == b"@include common-auth"
 
     def test_apt_sources_lose_their_insecure_options_both_styles(self):
         one = b"deb [trusted=yes arch=amd64] http://198.51.100.9/repo stable main\ndeb http://deb.debian.org/debian bookworm main\n"
@@ -312,8 +353,12 @@ def _stubs(tmp_path: Path) -> Path:
     return stubs
 
 
-def _run(script: str, tmp_path: Path, restore: Path | None = None, **override: str) -> subprocess.CompletedProcess:
+def _run(script: str, tmp_path: Path, restore: Path | None = None, *, rooted: bool = False,
+         **override: str) -> subprocess.CompletedProcess:  # fmt: skip
+    """The script in the sandbox; `rooted`: its folders count as root's own (the sandbox is no root)."""
     stubs = _stubs(tmp_path)
+    if rooted:
+        script = script.replace("root_only() {", "root_only() { return 0; }\nroot_only_on_a_host() {", 1)
     for tool, body in override.items():
         (stubs / tool.replace("_", "-")).write_text(body)
     env = {"PATH": f"{stubs}:/usr/bin:/bin", "LOG": str(tmp_path / "tools.log"), "HOME": str(tmp_path),
@@ -324,7 +369,8 @@ def _run(script: str, tmp_path: Path, restore: Path | None = None, **override: s
 
 def _file_step(op: str, path: Path, **extra) -> dict:
     seen = _seen(path)
-    return {"op": op, "path": str(path), **{k: seen[k] for k in ("inode", "sha256", "mode", "uid", "gid")}, **extra}
+    return {"op": op, "path": str(path), **{k: seen[k] for k in ("inode", "sha256", "mode", "uid", "gid")},
+            "folder": seen["parent"], **extra}  # fmt: skip
 
 
 class TestOnTheHost:
@@ -357,10 +403,58 @@ class TestOnTheHost:
         assert stat.S_IMODE(kept.stat().st_mode) == 0, "kept, never deleted, and no one may run it"
         kept.chmod(0o600)  # root reads it anyway; this sandbox is not root
         assert kept.read_bytes() == b"payload"
-        ran = _run(undo, tmp_path)
+        ran = _run(undo, tmp_path, rooted=True)
         assert ran.returncode == 0, ran.stdout + ran.stderr
         assert stat.S_IMODE(suid.stat().st_mode) == 0o4755 and odd.read_text() == "payload"
         assert stat.S_IMODE(odd.stat().st_mode) == 0o755 and cron.read_text() == "* * * * * root /tmp/x\n"
+
+    def test_the_undo_never_gives_rights_back_to_a_swapped_file_or_where_another_account_writes(self, tmp_path):
+        work = tmp_path / "home"
+        work.mkdir()
+        tool, target = work / "x", tmp_path / "bash-like"
+        tool.write_text("x")
+        tool.chmod(0o4755)
+        target.write_text("y")
+        target.chmod(0o755)
+        fix, undo = scripts(
+            "plan-s", "h1", [_file_step("chmod", tool, change="u-s,g-s")], folder_root=str(tmp_path / "q")
+        )
+        assert _run(fix, tmp_path).returncode == 0 and stat.S_IMODE(tool.stat().st_mode) == 0o755
+        tool.unlink()
+        tool.symlink_to(target)  # the user swaps the fixed file for a link to another program
+        ran = _run(undo, tmp_path, rooted=True)
+        assert "is not what the fix left" in ran.stdout and stat.S_IMODE(target.stat().st_mode) == 0o755
+        tool.unlink()
+        tool.write_text("x")  # a new file in the user's folder (the old inode number may come back): never trusted
+        ran = _run(undo, tmp_path)
+        assert (
+            "another account may write a folder above it" in ran.stdout and stat.S_IMODE(tool.stat().st_mode) != 0o4755
+        )
+
+    def test_the_undo_gives_set_id_back_only_under_root_s_own_folders(self, tmp_path):
+        tool = tmp_path / "x"
+        tool.write_text("x")
+        tool.chmod(0o4755)
+        fix, undo = scripts(
+            "plan-r", "h1", [_file_step("chmod", tool, change="u-s,g-s")], folder_root=str(tmp_path / "q")
+        )
+        assert _run(fix, tmp_path).returncode == 0
+        ran = _run(undo, tmp_path)  # the sandbox's folders are not root's own
+        assert (
+            "another account may write a folder above it" in ran.stdout and stat.S_IMODE(tool.stat().st_mode) == 0o755
+        )
+
+    def test_the_undo_skips_a_step_the_fix_never_did(self, tmp_path):
+        crontab = tmp_path / "crontab"
+        crontab.write_text("old\n")
+        new = b"new\n"
+        step = _file_step("edit", crontab, check="none", new_sha256=hashlib.sha256(new).hexdigest(),
+                          new_base64=base64.b64encode(new).decode())  # fmt: skip
+        crontab.write_text("changed by an admin\n")  # after the plan: the fix skips it
+        fix, undo = scripts("plan-k", "h1", [step], folder_root=str(tmp_path / "q"))
+        assert "skipped" in _run(fix, tmp_path).stdout
+        assert "the fix did not change" in _run(undo, tmp_path, rooted=True).stdout
+        assert crontab.read_text() == "changed by an admin\n"
 
     def test_a_file_changed_since_the_plan_is_left_alone(self, tmp_path):
         target = tmp_path / "tool"
@@ -417,16 +511,39 @@ class TestOnTheHost:
                  _file_step("caps", tool, caps="cap_setuid=ep"),
                  {"op": "unit", "unit": "vsftpd.service", "enabled": "enabled", "active": "active"}]  # fmt: skip
         fix, undo = scripts("plan-a", "h1", steps, folder_root=str(tmp_path / "q"))
-        assert _run(fix, tmp_path).returncode == 0
+        state = tmp_path / "gid"  # the stubs keep the primary group usermod sets, as the host would
+        accounts = {"usermod": f'#!/bin/sh\necho "usermod $*" >> "$LOG"\n[ "$1" = -g ] && echo "$2" > {state}\nexit 0\n',
+                    "id": f'#!/bin/sh\n[ "$1" = -u ] && echo 1234\n[ "$1" = -g ] && {{ cat {state} 2>/dev/null || echo 27; }}\nexit 0\n'}  # fmt: skip
+        assert _run(fix, tmp_path, **accounts).returncode == 0
         log = (tmp_path / "tools.log").read_text().splitlines()
         assert log == ["usermod -L -- toor", "usermod -e 1 -- toor", "usermod -g 100 -- ops", "gpasswd -d svc sudo",
-                       f"setcap -r {tool}", "systemctl disable --now -- vsftpd.service"]  # fmt: skip
+                       "setcap -r /proc/self/fd/10", "systemctl disable --now -- vsftpd.service"]  # fmt: skip
         (tmp_path / "tools.log").unlink()
-        assert _run(undo, tmp_path).returncode == 0
+        assert _run(undo, tmp_path, rooted=True, **accounts).returncode == 0
         log = (tmp_path / "tools.log").read_text().splitlines()
         assert log == ["systemctl enable -- vsftpd.service", "systemctl start -- vsftpd.service",
-                       f"setcap cap_setuid=ep {tool}", "gpasswd -a svc sudo", "usermod -g 27 -- ops",
+                       "setcap cap_setuid=ep /proc/self/fd/10", "gpasswd -a svc sudo", "usermod -g 27 -- ops",
                        "usermod -U -- toor", "usermod -e  -- toor"]  # fmt: skip
+
+    def test_a_pam_module_still_loaded_is_not_moved(self, tmp_path):
+        module = tmp_path / "pam_x.so"
+        module.write_text("elf")
+        step = _file_step("quarantine", module, unit="-", running="-", enabled="-", active="-", pam="pam_x.so")
+        fix, _ = scripts("plan-m", "h1", [step], folder_root=str(tmp_path / "q"))
+        ran = _run(fix.replace("/etc/pam.d/*", f"{tmp_path}/pamd/*"), tmp_path)
+        assert ran.returncode == 0 and not module.exists(), "no PAM folder here: nothing loads it"
+        module.write_text("elf")
+        (tmp_path / "pamd").mkdir()
+        (tmp_path / "pamd" / "login").write_text("auth required pam_x.so\n")
+        step = _file_step("quarantine", module, unit="-", running="-", enabled="-", active="-", pam="pam_x.so")
+        fix, _ = scripts("plan-n", "h1", [step], folder_root=str(tmp_path / "q"))
+        ran = _run(fix.replace("/etc/pam.d/*", f"{tmp_path}/pamd/*"), tmp_path)
+        assert "a PAM line still loads it" in ran.stdout and module.exists()
+
+    def test_a_package_is_reinstalled_at_its_installed_version(self):
+        fix, _ = scripts("plan-v", "h1", [{"op": "restore_pkg", "path": "/usr/lib/x.so", "inode": "1:2", "sha256": "a" * 64,
+                                            "manager": "dpkg", "package": "libx", "mode": "644", "uid": "0", "gid": "0"}])  # fmt: skip
+        assert '"$6=$ver"' in fix and "dpkg-query -W -f='${Version}'" in fix
 
     def test_a_quarantine_folder_that_is_not_roots_own_stops_everything(self, tmp_path):
         target = tmp_path / "tool"
@@ -455,7 +572,7 @@ class TestSteps:
                    {"action": "drop_world_write", "path": "/l", "finding": "f2", "rule": "integrity.writable_file"},
                    {"action": "quarantine", "path": "/gone", "finding": "f3", "rule": "persistence.unowned_autorun"}]  # fmt: skip
         stdout = "\n".join([_t_line(1, _seen(target, package="dpkg:x")),
-                            "\t".join(["T", "2", "l", "777", "0", "0", "1:2", "-", "yes", "-", "-", "dpkg:y"]), "M\t3"])  # fmt: skip
+                            "\t".join(["T", "2", "l", "777", "0", "0", "1:2", "-", "yes", "-", "-", "dpkg:y", "1:1", "no"]), "M\t3"])  # fmt: skip
         plan = self._plan(actions, stdout)
         assert plan.steps == [] and any("never quarantines a package's file" in n for n in plan.notes)
         assert any("a link" in n for n in plan.notes) and any("no longer there" in n for n in plan.notes)
@@ -517,6 +634,25 @@ class TestSteps:
                    {"action": "drop_world_write", "path": str(passwd), "finding": "f2", "rule": "integrity.mode_drift"}]  # fmt: skip
         stdout = "G\t1\t27\t27\tno\t100\n" + _t_line(2, _seen(passwd))
         assert [s["op"] for s in self._plan(actions, stdout).steps] == ["chmod", "primary"]
+
+    def test_a_unit_file_over_a_packaged_unit_is_moved_and_the_packaged_unit_runs_on(self, tmp_path):
+        unit = tmp_path / "ssh.service"
+        unit.write_text("[Service]\n")
+        seen = {**_seen(unit), "shadows": "yes"}
+        actions = [{"action": "quarantine", "path": f"/etc/systemd/system/{unit.name}", "finding": "f1",
+                    "rule": "persistence.unowned_autorun"}]  # fmt: skip
+        (step,) = self._plan(actions, _t_line(1, seen)).steps
+        assert step["how"] == "shadow" and step["unit"] == "ssh.service"
+
+    def test_the_approver_s_diff_is_linear(self, tmp_path):
+        import time
+
+        lines = [f"# {i}" if i % 2 else "* * * * * root /tmp/x" for i in range(60000)]
+        old = "\n".join(lines).encode()
+        new = linux_edits.cron(old, "/etc/crontab", hashlib.sha256(b"* * * * * root /tmp/x").hexdigest()[:16], PLAN)
+        started = time.monotonic()
+        shown = host_fix._diff("/etc/crontab", old, new)
+        assert time.monotonic() - started < 2 and "more lines" in shown
 
     def test_edits_of_one_file_are_one_step_with_a_diff(self, tmp_path):
         crontab = tmp_path / "crontab"

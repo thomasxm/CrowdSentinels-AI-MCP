@@ -5,6 +5,7 @@
 # split by tabs, the first naming the kind; each is answered by its line number n:
 #   F path          T n type(f d l -) mode uid gid device:inode sha256(or -) packaged(yes no)
 #                     enabled active (a unit's state, or -) package (dpkg:<name> or rpm:<name>, or -)
+#                     its folder's device:inode, shadows (yes: a unit file over a packaged unit's name)
 #   R path          R n base64(path) sha256 device:inode mode uid gid base64(content)   (a file's bytes)
 #   D folder        R lines for each regular file in it (sudo's own folder: its rules)
 #   A account       A n uid gid shell locked(yes no) expiry(days or -) base64(home)
@@ -58,7 +59,14 @@
                 en=$(systemctl is-enabled -- "$unit" 2>/dev/null | head -n 1 | tr -c 'a-z-\n' '_'); en=${en:--}
                 ac=$(systemctl is-active -- "$unit" 2>/dev/null | head -n 1 | tr -c 'a-z-\n' '_'); ac=${ac:--} ;;
             esac
-            printf 'T\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$t" "$mode" "$uid" "$gid" "$inode" "$sha" "$owned" "$en" "$ac" "$pkg"
+            parent=$(stat -c %d:%i -- "$(dirname -- "$2")" 2>/dev/null); parent=${parent:--}
+            shadows=no  # a unit file of /etc or /run over a packaged unit of the same name
+            case "$2" in /etc/systemd/*|/run/systemd/*)
+              for u in "/usr/lib/systemd/system/${2##*/}" "/lib/systemd/system/${2##*/}"; do
+                [ -f "$u" ] && [ "$(owner "$u")" != - ] && shadows=yes
+              done ;;
+            esac
+            printf 'T\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$t" "$mode" "$uid" "$gid" "$inode" "$sha" "$owned" "$en" "$ac" "$pkg" "$parent" "$shadows"
           }
           read_line() {  # R: a regular file's bytes, within the budget
             if [ ! -e "$2" ] && [ ! -L "$2" ]; then printf 'M\t%s\n' "$1"; return; fi
@@ -123,7 +131,7 @@
               P)
                 st=$(stat -c '%d:%i' -- "$a" 2>/dev/null) || { printf 'M\t%s\n' "$n"; continue; }
                 caps=$(getcap -- "$a" 2>/dev/null | head -n 1)
-                caps=${caps#"$a"}; caps=${caps#*= }; caps=$(printf '%s' "$caps" | tr -d ' ')
+                caps=${caps#"$a"}; caps=${caps#" = "}; caps=${caps#" "}; caps=$(printf '%s' "$caps" | tr -d '\t')
                 sha=$(sha256sum < "$a" 2>/dev/null | cut -c1-64)
                 printf 'P\t%s\t%s\t%s\t%s\n' "$n" "${caps:--}" "$st" "${sha:--}" ;;
               U)

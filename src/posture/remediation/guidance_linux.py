@@ -46,10 +46,10 @@ def commands(action: dict[str, Any]) -> tuple[str, list[str]]:  # noqa: C901, PL
     if kind == "restore_package_file":
         aside = f"mv -- {p} {p}.posture-aside && " if action.get("path", "").startswith("/etc/") else ""
         return ("Put the package's own copy back (it differs from what its package installed).", [
-            f"pkg=$(dpkg-query -S -- {p} | grep -v '^diversion' | head -n 1 | cut -d: -f1 | cut -d, -f1) && {aside}"
+            f"pkg=$(dpkg-query -S -- {p} | grep -v '^diversion' | head -n 1 | cut -d: -f1 | cut -d, -f1) && [ -n \"$pkg\" ] && {aside}"
             "apt-get install --reinstall -o Dpkg::Options::=--force-confmiss -o Dpkg::Options::=--force-confold \"$pkg\""
             "    # Debian, Ubuntu",
-            f"pkg=$(rpm -qf --qf '%{{NAME}}' -- {p}) && {aside}dnf reinstall -y \"$pkg\"    # RHEL, Fedora, SUSE (zypper in -f)"])  # fmt: skip
+            f"pkg=$(rpm -qf --qf '%{{NAME}}' -- {p}) && [ -n \"$pkg\" ] && {aside}dnf reinstall -y \"$pkg\"    # RHEL, Fedora, SUSE (zypper in -f)"])  # fmt: skip
     if kind == "lock_account":
         return "Lock the account (password and expiry): nobody logs in with it.", [
             f"usermod -L -e 1 -- {_q(action['account'])}"
@@ -98,6 +98,10 @@ def _edit(action: dict[str, Any]) -> tuple[str, list[str]]:
         return (f"Disable the sudo rule that grants {who} root.",
                 [f"grep -rn -E {pattern} /etc/sudoers /etc/sudoers.d    # the rule's file and line",
                  "visudo    # `#` the line it showed (a file in /etc/sudoers.d: visudo -f that file)"])  # fmt: skip
+    if edit == "pam_route":
+        return ("Disable the lines of this PAM file that let someone log in with no password (the finding names "
+                "the line); the plan finds them with posture's login judge.",
+                [f"grep -n . {_q(action['path'])}", f"${{EDITOR:-vi}} {_q(action['path'])}    # then `#` the line the finding names"])  # fmt: skip
     if edit == "pam":
         name = action["path"].rsplit("/", 1)[-1]
         return ("Take its lines out of the PAM files, then move it into quarantine.",

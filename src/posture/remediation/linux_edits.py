@@ -72,55 +72,69 @@ _MATCH = re.compile(rb"^\s*match\s", re.IGNORECASE)
 
 def sshd(content: bytes, keyword: str, value: str, in_match: bool, plan_id: str) -> bytes | None:
     """sshd_config with `keyword value` first (sshd takes the first value it reads, so it wins over
-    the file's own line and any included file), or, for a value set in a Match block, those
-    lines disabled. sshd itself checks the result on the host (`sshd -t`, then `sshd -T`)."""
+    the file's own line and any included file), or, for a value set in a Match block, that line
+    disabled and the safe value set in its place, in the block (so the block still decides for its
+    connections, never falling back to a stricter global value). sshd checks the result on the
+    host (`sshd -t`)."""
     lines = _lines(content)
     wanted = keyword.lower().encode()
     if not in_match:
         head = f"# set by CrowdSentinel posture ({plan_id})\n{keyword} {value}\n".encode()
         return head + content
-    inside, hits = False, set()
-    for index, line in enumerate(lines):
+    inside, out, hit = False, [], False
+    for line in lines:
         inside = inside or bool(_MATCH.match(line))
         words = line.strip().replace(b"=", b" ").split()
         if inside and len(words) >= 2 and words[0].lower() == wanted and words[1].lower() == b"yes":
-            hits.add(index)
-    return _disable(lines, hits, plan_id) if hits else None
+            indent = line[: len(line) - len(line.lstrip())]
+            out += [mark(plan_id) + line, indent + f"{keyword} {value}".encode()]  # the safe value, in the block
+            hit = True
+            continue
+        out.append(line)
+    return b"\n".join(out) if hit else None
 
 
-def sudo(files: dict[str, bytes], principal: str, digest: str, plan_id: str) -> dict[str, bytes] | None:
+def sudo(files: dict[str, bytes], principal: str, digest: str, plan_id: str,
+         keep: str | None = None) -> dict[str, bytes] | None:  # fmt: skip
     """{path: new content} for the sudo files whose rules grant `principal` the rule of this digest,
-    those rules' lines disabled; None when no line does, or posture's reading still finds it."""
+    those rules' lines disabled; None when no line does, posture's reading still finds it, or the
+    edit would take root from `keep` (posture's own patch account: its NOPASSWD ALL rule must stay).
+    The aliases are read once for all the files, and one budget of expanded items is shared."""
     listed: list[tuple[str, str, str, list[str] | None]] = [
         (path, "0", "440", _text(content).split("\n")) for path, content in files.items()
     ]
-    aliases = [line for _p, _u, _m, lines in listed for line in triage._sudo_lines(lines or [])
-               if privilege._ALIAS_LINE.match(line)]  # fmt: skip
+    aliases = privilege._aliases([line for _p, _u, _m, lines in listed for line in triage._sudo_lines(lines or [])])
+    budget = [privilege.MAX_EXPANDED]
     changed: dict[str, bytes] = {}
     for path, content in files.items():
         lines = _lines(content)
-        hits = {n for start, end, logical in _logical(lines) if _grants(path, aliases, logical, principal, digest)
-                for n in range(start, end + 1)}  # fmt: skip
+        hits: set[int] = set()
+        for start, end, logical in _logical(lines):
+            rules = privilege.line_rules(path, logical, aliases, budget)
+            if any(principal in rule.principals and _digest(rule) == digest for rule in rules):
+                hits.update(range(start, end + 1))
         if hits:
             changed[path] = _disable(lines, hits, plan_id)
-    if not changed:
-        return None
+    if not changed or budget[0] <= 0:
+        return None  # nothing to disable, or more aliases than posture follows: never a guess
     after = {**files, **changed}
     after_listed: list[tuple[str, str, str, list[str] | None]] = [
         (p, "0", "440", _text(c).split("\n")) for p, c in after.items()
     ]
     reading = privilege.parse(after_listed)
     still = any(principal in rule.principals and _digest(rule) == digest for rule in reading.rules)
-    return None if still else changed
+    if still or (keep and not _root_for(keep, reading)):
+        return None
+    return changed
+
+
+def _root_for(account: str, reading: privilege.Sudoers) -> bool:
+    """`account` may still run everything as root without a password, by a rule naming it."""
+    return any(account in rule.principals and rule.nopasswd and "ALL" in rule.commands for rule in reading.rules)
 
 
 def _digest(rule: privilege.Rule) -> str:
     return hashlib.sha256(f"{rule.nopasswd}\0{', '.join(rule.commands)}".encode()).hexdigest()[:12]
-
-
-def _grants(path: str, aliases: list[str], logical: str, principal: str, digest: str) -> bool:
-    reading = privilege.parse([(path, "0", "440", [*aliases, logical])])
-    return any(principal in rule.principals and _digest(rule) == digest for rule in reading.rules)
 
 
 def _logical(lines: list[bytes]) -> list[tuple[int, int, str]]:
@@ -236,6 +250,42 @@ def _loads(line: str, target: str) -> bool:
 
 def _routes(files: dict[str, bytes]) -> set[tuple[str, str, tuple[str, ...]]]:
     """Every way in with no password the PAM stacks give (file, who, services)."""
+    return {(r.file, r.who, r.services) for r in _judged(files)}
+
+
+def pam_route(files: dict[str, bytes], path: str, plan_id: str) -> dict[str, bytes] | None:
+    """{path: new content}: the lines of this PAM file that let someone in with no password (as
+    posture's login judge finds them) disabled; None when there are none, or when the stacks after
+    the edit would let anyone in where they could not before, or still through this file."""
+    name = path.rsplit("/", 1)[-1]
+    content = files.get(path)
+    if content is None:
+        return None
+    lines = _lines(content)
+    starts = {route.number for route in _judged(files) if route.file == name}
+    hits = {n for start in starts for n in _continued(lines, start - 1)}
+    if not hits:
+        return None
+    changed = {path: _disable(lines, hits, plan_id)}
+    after = {**files, **changed}
+    if any(route.file == name for route in _judged(after)) or not _routes(after) <= _routes(files):
+        return None
+    return changed
+
+
+def _judged(files: dict[str, bytes]) -> list[logins.Route]:
     stacks = logins.services({p.rsplit("/", 1)[-1]: _text(c).split("\n") for p, c in files.items()})
-    routes, _readers, _problems = logins.judge(stacks, logins.Trusts(), logins.Facts())
-    return {(r.file, r.who, r.services) for r in routes}
+    return logins.judge(stacks, logins.Trusts(), logins.Facts())[0]
+
+
+def _continued(lines: list[bytes], index: int) -> list[int]:
+    """The physical lines (0-based) of the logical PAM line starting at `index`, as libpam joins
+    them: a line ending in a backslash, with no `#`, continues onto the next."""
+    found = []
+    while 0 <= index < len(lines):
+        found.append(index)
+        raw = _text(lines[index])
+        if "#" in raw or not raw.rstrip(" \t\r\n").endswith("\\"):
+            break
+        index += 1
+    return found

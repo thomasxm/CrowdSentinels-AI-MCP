@@ -216,19 +216,27 @@ def parse(listed: list[tuple[str, str, str, list[str] | None]]) -> Sudoers:
                     partial="sudo's own reader (cvtsudoers) gave nothing: read by posture's simpler reader")  # fmt: skip
     budget = [MAX_EXPANDED]
     for path, line in every:
-        if _INCLUDE.match(line) or _DEFAULTS.match(line) or _ALIAS_LINE.match(line):
-            continue
-        spec = _SPEC.match(re.sub(r"(?<!\\),\s+", ",", line))
-        if not spec:
-            continue
-        principals = tuple(_expand(_items(spec["users"]), aliases["User"], budget=budget))
-        for group in _GROUPS.split(spec["rest"]):
-            commands = _commands(group.partition("=")[2], aliases)
-            for nopasswd in (True, False):
-                names = tuple(c for root, np, c in commands if root and np is nopasswd)
-                if names and principals:
-                    found.rules.append(Rule(path, principals, names, nopasswd))
+        found.rules.extend(line_rules(path, line, aliases, budget))
     return found
+
+
+def line_rules(path: str, line: str, aliases: dict[str, dict[str, list[str]]], budget: list[int]) -> list[Rule]:
+    """The root rules one logical sudoers line gives, with the policy's aliases (`aliases`, read once
+    for all its files) and a budget of expanded items shared by the caller."""
+    if _INCLUDE.match(line) or _DEFAULTS.match(line) or _ALIAS_LINE.match(line):
+        return []
+    spec = _SPEC.match(re.sub(r"(?<!\\),\s+", ",", line))
+    if not spec:
+        return []
+    principals = tuple(_expand(_items(spec["users"]), aliases["User"], budget=budget))
+    rules = []
+    for group in _GROUPS.split(spec["rest"]):
+        commands = _commands(group.partition("=")[2], aliases)
+        for nopasswd in (True, False):
+            names = tuple(c for root, np, c in commands if root and np is nopasswd)
+            if names and principals:
+                rules.append(Rule(path, principals, names, nopasswd))
+    return rules
 
 
 def _value(value: Any) -> str:
