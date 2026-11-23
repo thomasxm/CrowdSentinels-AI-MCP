@@ -101,7 +101,7 @@ def _lookups(
 
 
 _HOST_ERRORS = (ValueError, TypeError, KeyError, IndexError, AttributeError, RecursionError, ArithmeticError)
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("crowdsentinel-posture.integrity")  # posture's own log, as the server's
 
 
 def _row(host: Host, found: list[dict[str, Any]], missing: list[str], notes: list[str] | None = None) -> dict[str, Any]:

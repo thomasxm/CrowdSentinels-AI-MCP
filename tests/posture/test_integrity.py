@@ -369,7 +369,7 @@ class TestOrchestrator:
         assert by_host["full"]["status"] == "scanned" and by_host["partial"]["status"] == "failed"
         assert "ValueError" in by_host["partial"]["detail"] and ingested["posture-integrity"]["counts"]["new"] == 1
 
-    def test_posture_own_errors_are_not_taken_for_a_hosts(self, configured_home, monkeypatch):
+    def test_posture_own_errors_are_not_taken_for_a_hosts_own(self, configured_home, monkeypatch):
         from src.posture import integrity as layer
         from src.posture.errors import ConfigError
         from src.posture.service import ServiceContext

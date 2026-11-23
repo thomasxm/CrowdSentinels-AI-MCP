@@ -89,13 +89,19 @@ def _exec(value: str) -> list[Ref]:
     return found
 
 
+_PATH_MAX = 4096  # Linux's longest path: a longer first word names no program
+
+
 def _direct(command: str, dirs: tuple[str, ...]) -> list[Ref]:
     """A command a service executes itself (no shell): read as the shell reads it, and its first
-    word also looked up as a program where a shell would take it for its own (`eval`, `if`)."""
+    word also looked up as a program where a shell would take it for its own (`eval`, `if`). Only
+    the line's start is split for that word (shlex takes time with the square of a word's length)."""
+    head = command[: 2 * _PATH_MAX]
     try:
-        first = shlex.split(command)[:1]
-    except ValueError:
-        first = command.split()[:1]
+        first = shlex.split(head)[:1]
+    except ValueError:  # the head may end inside a quote
+        first = head.split()[:1]
+    first = [word for word in first if len(word) <= _PATH_MAX]
     return shell(command, dirs) + (direct_program(first[0], dirs) if first else [])
 
 

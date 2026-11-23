@@ -284,8 +284,8 @@ _SHELL_RUNNERS = frozenset({"exec", "builtin"})
 # short options whose value follows them (attached, or for some the next word): sudo's, and watch's
 # from procps-ng's own option string `+bCced::ghq:n:prtwvx` (-d's value is optional, attached only)
 _VALUE_LETTERS = {"sudo": set("acugChprtUDRT"), "watch": set("dqn")}
-# of those, the ones whose value is the next word when none is attached (sudo's +Aa:BbC:c:D:Eeg:Hh::...
-# and watch's d:: and h:: take theirs attached only)
+# of those, the ones whose value is the next word when none is attached (sudo's h:: and watch's d::
+# take theirs attached only: sudo's option string +Aa:BbC:c:D:Eeg:Hh::..., watch's +bCced::ghq:n:...)
 _NEXT_VALUE = {"sudo": set("acugCprtUDRT"), "watch": set("qn")}
 
 

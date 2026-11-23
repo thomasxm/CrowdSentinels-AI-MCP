@@ -785,3 +785,15 @@ class TestTwelfthReview:
             assert triage._runs_from_temp(line), line
             found = refs.references("cron", "/etc/crontab", f"* * * * * root {line}\n", ())
             assert any(r.how == refs.RUN and "/tmp/x" in r.candidates for r in found), line
+
+
+def test_a_huge_exec_line_is_read_in_linear_time():
+    """The review of PR #41: shlex took time with the square of one huge word (a desktop Exec= line)."""
+    import time
+
+    start = time.process_time()
+    refs.references("config", "/etc/xdg/autostart/a.desktop", "[Desktop Entry]\nExec=watch -" + "t" * (1 << 20)
+                    + "xn 5 /tmp/x\n", ())  # fmt: skip
+    assert time.process_time() - start < 10
+    found = refs.references("config", "/etc/xdg/autostart/b.desktop", "[Desktop Entry]\nExec=/opt/v/app --x\n", ())
+    assert any("/opt/v/app" in r.candidates for r in found), "an ordinary line is read as before"
