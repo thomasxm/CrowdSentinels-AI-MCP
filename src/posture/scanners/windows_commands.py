@@ -310,10 +310,10 @@ def _powershell(args: list[str], found: _Found, windows_powershell: bool = True)
             i += 1
             continue
         if re.search(r"(?i)\.ps1$", word) or "\\" in word:
-            _file(word, found)  # its script (pwsh: -File by default; powershell 5.1 runs it as a command)
-        else:
-            for script in _scripts(" ".join(args[i:])) if windows_powershell else ():
-                _file(script, found)  # 5.1: the operands are a command (`powershell.exe -File x.ps1`, `& 'x.ps1'`)
+            _file(word, found)  # its script (pwsh: -File by default)
+        for script in _scripts(" ".join(args[i:])) if windows_powershell else ():
+            _file(script, found)  # 5.1: its operands are a command (`& 'C:\\x.ps1' -Arg`, `-File x.ps1`, a script)
+        if not re.search(r"(?i)\.ps1$", word):
             found.notes.append("it runs a PowerShell command given on its command line, which posture does not read")
         return
 
@@ -346,15 +346,76 @@ def _regsvr(args: list[str], found: _Found) -> None:
 
 
 def _cmd(rest: str, found: _Found, depth: int) -> None:
-    match = re.search(r"(?i)(?:^|\s)/[ck]\s*(.*)$", rest)
+    match = re.search(r"(?i)(?:^|\s)/[ck]", rest)  # linear: the text after it is taken by index
     if match is None:
         return  # an interactive cmd: it runs only what someone types
-    inner = match[1].strip()
+    inner = rest[match.end() :].strip()
     if len(inner) >= 2 and inner.startswith('"') and inner.endswith('"'):
         inner = inner[1:-1]
-    for part in re.split(r"\s*(?:&&|\|\||&|\|)\s*", inner):
-        if part.strip():
-            _read(part, found, depth + 1)
+    for part in re.split(r"&&|\|\||[&|]", inner):  # the separators alone (blanks around: stripped per part)
+        command = _cmd_builtin(part)
+        if command:
+            _read(command, found, depth + 1)
+
+
+_START_VALUES = ("node", "affinity", "machine")  # start's options that take a value (and /D, its folder)
+_BUILTIN = re.compile(r"(?i)(start|call)(?=[\s/\"]|$)")
+
+
+def _cmd_builtin(part: str) -> str | None:
+    """What cmd runs for one of its commands: after `start` (its window title, the first quoted
+    word among its switches, and its options skipped) or `call` (a label runs nothing), the
+    command they are given; any other command itself. None: nothing runs (`start` alone opens an
+    interactive cmd). `call start x` is read through: one pass over the text, however nested."""
+    text = part.strip().lstrip("@").strip()
+    while (match := _BUILTIN.match(text)) is not None:
+        rest = text[match.end() :].strip()
+        if match[1].lower() == "call":
+            if not rest or rest.startswith(":"):
+                return None
+            text = rest
+            continue
+        text = _after_start(rest)
+        if not text:
+            return None
+    return text or None
+
+
+def _after_start(rest: str) -> str:
+    """start's command: its switches (/MIN, /D path, /NODE n ...) and its title skipped (by index)."""
+    i, n, titled = 0, len(rest), False
+    while i < n:
+        while i < n and rest[i].isspace():
+            i += 1
+        if i < n and rest[i] == '"' and not titled:  # the title: the first quoted word among the switches
+            end = rest.find('"', i + 1)
+            if end < 0:
+                return ""  # an unbalanced title: nothing cmd can run
+            i, titled = end + 1, True
+            continue
+        if i >= n or rest[i] != "/":
+            return rest[i:]
+        if rest[i + 1 : i + 2].lower() == "d":  # /D path, /Dpath or /D"path with blanks"
+            i = _value_end(rest, i + 2)
+            continue
+        j = i + 1
+        while j < n and rest[j].isalpha():
+            j += 1
+        i = _value_end(rest, j) if rest[i + 1 : j].lower() in _START_VALUES else j
+    return ""
+
+
+def _value_end(rest: str, i: int) -> int:
+    """Where one option value ends: attached or after blanks, quoted or not."""
+    n = len(rest)
+    while i < n and rest[i].isspace():
+        i += 1
+    if i < n and rest[i] == '"':
+        end = rest.find('"', i + 1)
+        return end + 1 if end > 0 else n
+    while i < n and not rest[i].isspace():
+        i += 1
+    return i
 
 
 def _interpreter(name: str, rest: str, found: _Found, depth: int) -> None:
