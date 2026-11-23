@@ -71,7 +71,7 @@ def route(finding: dict[str, Any], checks: dict | None = None) -> tuple[str, lis
     if rule == "persistence.replaced_program":
         return ("Put Windows' own copy back (System File Checker restores it from the component store); a copy "
                 "of a program that is not Windows' own is moved aside and what starts it disabled.",
-                [f"sfc /scanfile={path}"], layer, why)  # fmt: skip
+                [f"sfc.exe /scanfile={quoted(path)}"], layer, why)  # fmt: skip
     if rule in ("persistence.unsigned_autorun", "integrity.unsigned_system_file"):
         return ("Disable what starts it, then move the unsigned program into a folder only SYSTEM and "
                 "Administrators may open (kept, not deleted). A file Windows protects is restored instead.",

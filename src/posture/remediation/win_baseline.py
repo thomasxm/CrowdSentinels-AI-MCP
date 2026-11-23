@@ -12,7 +12,7 @@ rules, Defender exclusions) are never written. The administrator checks (audit p
 rights, ...) are left to a person with the reason.
 
 One read-only run as the Windows patch identity reads each value as it is now
-(remediate_winfix_facts.yml); the apply is the Windows host-fix apply (a `winfix` plan).
+(remediate_windows_fix_facts.yml); the apply is the Windows host-fix apply (a `winfix` plan).
 """
 
 from __future__ import annotations
@@ -29,28 +29,43 @@ from src.posture.findings.store import ACTIVE_STATES, Filters
 from src.posture.inventory.models import Host
 from src.posture.remediation import plans, win_fix
 from src.posture.remediation.planner import Criteria, require_policy
-from src.posture.remediation.win_fix_script import scripts
+from src.posture.remediation.win_fix_script import NotAscii, scripts
 from src.posture.scanners import hardeningkitty as hk
+from src.posture.scanners import pscompare
 from src.posture.service import ServiceContext, _new_run_id, _sha256, findings_query, read_limited
 
 STRING_ITEMS = {"mitigationoptions_fontbocking", "retention", "allocatedasd", "scremoveoption", "autoadminlogon"}
 LEFT_TO_INTUNE = {"asrrules", "asronlyexclusions", "excludedextensions", "excludedpaths", "excludedprocesses"}
-KINDS = {"DWord", "String", "MultiString"}
+KINDS = {"DWord", "QWord", "String", "ExpandString", "MultiString"}  # what posture writes back on an undo
+_B64 = re.compile(r"[A-Za-z0-9+/]*={0,2}")
 
 
 def value_of(check: hk.Check) -> tuple[str, str] | None:
     """(registry kind, data as the facts read it: a multi-string joined with NUL), as HailMary
-    writes the list's recommended value; None for what HardeningKitty never writes."""
+    writes the list's recommended value; None for what HardeningKitty never writes, and for a
+    check its own recommended value does not pass (`notcontains`, `!=`: no value to write)."""
     item = check.item.lower()
     if item in LEFT_TO_INTUNE:
         return None
     if item in STRING_ITEMS:
-        return "String", check.recommended
-    if item in hk.JOINED:
-        return "MultiString", "\0".join(check.recommended.split(";"))
-    if re.fullmatch(r"\d+", check.recommended):
-        return "DWord", check.recommended
-    return "String", check.recommended
+        written: tuple[str, str] = ("String", check.recommended)
+    elif item in hk.JOINED:
+        written = ("MultiString", "\0".join(check.recommended.split(";")))
+    elif re.fullmatch(r"\d+", check.recommended):
+        written = ("DWord", check.recommended)
+    else:
+        written = ("String", check.recommended)
+    return written if _passes(check, *written) else None
+
+
+def _passes(check: hk.Check, kind: str, data: str) -> bool:
+    """The check, as the scan judges it, passes on this value: proved, never assumed."""
+    value: object = int(data) if kind == "DWord" else data.split("\0") if kind == "MultiString" else data
+    typed = hk._typed(kind, value)
+    if typed is None:
+        return False
+    result, _default = hk._result(check, hk.Read("value", typed))
+    return pscompare.passes(check.operator, *hk._compared(check, result))
 
 
 def _checks(ctx: ServiceContext) -> dict[tuple[str, str], hk.Check]:
@@ -93,7 +108,8 @@ def _intents(findings: list[dict[str, Any]], checks: dict, notes: list[str]) -> 
             continue
         wanted = value_of(check)
         if wanted is None:
-            notes.append(f"{check.name[:80]}: HardeningKitty leaves this setting to Intune")
+            notes.append(f"{check.name[:80]}: HardeningKitty leaves it to Intune, or the list's value cannot pass its "
+                         f"own check ({check.operator} {check.recommended[:40]}): set it by hand")  # fmt: skip
             continue
         request = {"t": "value", "k": f"HKEY_LOCAL_MACHINE\\{check.path}", "n": check.item}
         if request not in requests:
@@ -117,11 +133,16 @@ def _steps(intents: list[dict], answers: list[Any], notes: list[str]) -> list[di
         if key in steps:  # two checks of one value: the first list row decides, both findings count
             steps[key]["findings"].append(intent["fp"])
             continue
-        old_kind = str(fact.get("kind") or "String") if fact.get("exists") else intent["kind"]
+        exists = fact.get("exists") is True
+        old_kind, old_data = (
+            (str(fact.get("kind") or ""), str(fact.get("data") or "")) if exists else (intent["kind"], "")
+        )
+        if exists and (old_kind not in KINDS or not _B64.fullmatch(old_data)):
+            notes.append(f"{key[0]}\\{key[1]}: its value now is of a kind posture cannot write back: set it by hand")
+            continue
         steps[key] = {"op": "reg_set", "key": key[0], "value": key[1], "kind": intent["kind"],
-                      "new": base64.b64encode(intent["data"].encode()).decode(),
-                      "old_exists": bool(fact.get("exists")), "old_kind": old_kind if old_kind in KINDS else "String",
-                      "old_data": str(fact.get("data") or ""), "findings": [intent["fp"]]}  # fmt: skip
+                      "new": base64.b64encode(intent["data"].encode()).decode(), "old_exists": exists,
+                      "old_kind": old_kind, "old_data": old_data, "findings": [intent["fp"]]}  # fmt: skip
     return list(steps.values())[: win_fix.MAX_STEPS]
 
 
@@ -184,10 +205,17 @@ def _entry(plan_id: str, host: Host, findings: list, asked: tuple, answers: Any)
     if not isinstance(answers, list):
         return {**base, "status": "failed", "reasons": [str(answers or "the facts run failed")], "notes": notes,
                 "rules": []}  # fmt: skip
-    steps = _steps(intents, answers, notes)
+    try:  # whatever the host sent, a row for it and never an exception that stops the others
+        steps = _steps(intents, answers, notes)
+    except win_fix.MAX_HOST_ERRORS as exc:
+        return {**base, "status": "failed", "reasons": [f"the host's answer could not be read ({type(exc).__name__})"],
+                "notes": notes, "rules": []}  # fmt: skip
     if not steps:
         return {**base, "status": "nothing_to_do", "reasons": [], "notes": notes, "rules": []}
-    fix, undo = scripts(plan_id, host.name, steps)
+    try:
+        fix, undo = scripts(plan_id, host.name, steps)
+    except NotAscii as exc:
+        return {**base, "status": "refused", "reasons": [str(exc)], "notes": notes, "rules": []}
     return {**base, "status": "ready", "reasons": [], "notes": notes, "actions": steps,
             "rules": [f"set {s['key']}\\{s['value']} ({s['kind']})" for s in steps],
             "findings": sorted({f for s in steps for f in s["findings"]}),

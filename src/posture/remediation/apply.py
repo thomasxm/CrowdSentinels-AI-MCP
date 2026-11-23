@@ -42,9 +42,9 @@ from src.posture.service import PostureError, ServiceContext, _recorded_run, _sh
 
 PLAYBOOK = "remediate_apply.yml"
 CONFIG_PLAYBOOK = "remediate_config_apply.yml"
-WINDOWS_PLAYBOOK = "remediate_windows_apply.yml"
-WINFIX_PLAYBOOK = "remediate_winfix_apply.yml"  # a `winfix` plan (src/posture/remediation/win_fix.py)
-PFSENSE_PLAYBOOK = "remediate_pfsense_apply.yml"  # a `pfsensefix` plan (src/posture/remediation/pfsense_fix.py)  # a `windows` plan (src/posture/remediation/windows_plan.py)
+WINDOWS_PLAYBOOK = "remediate_windows_apply.yml"  # a `windows` plan (src/posture/remediation/windows_plan.py)
+WINFIX_PLAYBOOK = "remediate_windows_fix_apply.yml"  # a `winfix` plan (src/posture/remediation/win_fix.py)
+PFSENSE_PLAYBOOK = "remediate_pfsense_apply.yml"  # a `pfsensefix` plan (src/posture/remediation/pfsense_fix.py)
 ONBOARD_PLAYBOOK = "onboard_apply.yml"  # an `onboard` plan (src/posture/onboarding.py), as the onboard identity
 APPLY_TIMEOUT = 540  # per task (an install), under the run's idle timeout
 STRICT_CRITICALITY = ("high", "critical")  # these need health checks
@@ -155,7 +155,9 @@ def _current(ctx: ServiceContext, plan: dict[str, Any], names: list[str]) -> tup
     """(selection, {name: host as the inventory has it now}, problems) for these plan hosts."""
     selection = scanning._select(ctx, plan["selector"], frozenset())
     windows, freebsd = plan.get("kind") in ("windows", "winfix"), plan.get("kind") == "pfsensefix"
-    runnable, _ = scanning.scan_plan(ctx, selection, frozenset(), windows=windows, freebsd=freebsd)
+    runnable, _ = scanning.scan_plan(
+        ctx, selection, frozenset(), windows=windows, **({"freebsd": True} if freebsd else {})
+    )
     by_name = {h.name: h for h in runnable if h.is_windows == windows and h.is_freebsd == freebsd}  # its own kind only
     entries = {e["name"]: e for e in plan["hosts"]}
     snapshots = load_posture_config(ctx.home).config.remediation.snapshots
@@ -369,10 +371,14 @@ def _winfix_result(entry: dict[str, Any], outputs: dict[str, Any], run_status: s
         return {**base, "status": "untouched" if matched is None or matched.get("failed") else "unknown",
                 "reasons": [why]}  # fmt: skip
     said = str(fix.get("stdout") or "")
-    failed = [line.removeprefix("posture: ")[:200] for line in said.splitlines() if " failed " in line][:20]
-    if fix.get("rc") != 0 or "posture: host fixes done" not in said:
-        return {**base, "status": "failed", "reasons": failed or [f"the script exited {fix.get('rc')}"]}
-    return {**base, "status": "applied", "reasons": [], "installed": len(entry.get("actions") or [])}
+    lines = [line.removeprefix("posture: ")[:200] for line in said.splitlines() if line.startswith("posture: ")]
+    failed = [line for line in lines if " failed " in line][:20]
+    skipped = [line for line in lines if " skipped " in line][:20]
+    done = sum(1 for line in lines if " done " in line)
+    if fix.get("rc") != 0 or not any(line in ("host fixes done", "undo done") for line in lines):
+        return {**base, "status": "failed", "reasons": failed or [f"the script exited {fix.get('rc')}"],
+                "skipped": skipped, "installed": done}  # fmt: skip
+    return {**base, "status": "applied", "reasons": [], "skipped": skipped, "installed": done}
 
 
 JUDGES = {"config": _config_result, "hostfix": _config_result, "onboard": _onboard_result,

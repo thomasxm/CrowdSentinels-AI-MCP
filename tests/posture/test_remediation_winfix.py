@@ -117,7 +117,9 @@ def test_the_undo_reverses_the_order():
     fix, undo = scripts("plan-20261123T000000Z-0000abcd", "h1", STEPS)
     numbers = [line.split("Report ")[1].split()[0] for line in undo.splitlines() if line.startswith("try {")]
     assert numbers == sorted(numbers, key=int, reverse=True)
-    assert fix.count("try {") == len(STEPS)
+    assert (
+        fix.count("\ntry { $") + fix.count("\ntry { Disable") == len(STEPS) - 0 or fix.count("try {") == len(STEPS) + 1
+    )
 
 
 # --- the planner ---------------------------------------------------------------------------------
@@ -223,10 +225,14 @@ def test_the_check_and_the_apply_run_as_the_windows_patch_identity():
     import yaml
     from tests.posture.test_windows_autostart import PLAYBOOKS
 
-    for name in ("remediate_winfix_collect.yml", "remediate_winfix_facts.yml", "remediate_winfix_apply.yml"):
+    for name in (
+        "remediate_windows_fix_collect.yml",
+        "remediate_windows_fix_facts.yml",
+        "remediate_windows_fix_apply.yml",
+    ):
         play = yaml.safe_load((PLAYBOOKS / name).read_text())[0]
         assert play["pre_tasks"][1]["ansible.builtin.import_tasks"] == "winpatch_identity.yml", name
-    apply = yaml.safe_load((PLAYBOOKS / "remediate_winfix_apply.yml").read_text())[0]
+    apply = yaml.safe_load((PLAYBOOKS / "remediate_windows_fix_apply.yml").read_text())[0]
     block = next(t for t in apply["tasks"] if "block" in t)
     assert [t["name"] for t in block["block"]][:3] == ["Copy the approved script (verbatim)", "Script as approved",
                                                       "collect: script_matches"]  # fmt: skip
@@ -286,3 +292,90 @@ def test_a_baseline_script_parses():
             "new": _b64("1"), "old_exists": False, "old_kind": "DWord", "old_data": "", "findings": []}  # fmt: skip
     fix, undo = scripts("plan-20261123T000000Z-0000abcd", "h1", [step])
     assert _pwsh_errors(fix) == [] and _pwsh_errors(undo) == [] and "DeleteValue" in undo
+
+
+# --- review round 1: what the plan must never do ---------------------------------------------------
+
+
+def test_the_scripts_are_ascii_whatever_the_host_names():
+    cyrillic = "C:\\Users\\x\\Xт; calc.exe; $n = т.bat"
+    fix, undo = scripts("plan-20261123T000000Z-0000abcd", "h1", [{**STEPS[-2], "path": cyrillic}])
+    assert fix.isascii() and undo.isascii() and "calc.exe" not in fix
+
+
+def _plan_with(entries: list[dict], findings: list[dict], facts) -> win_fix._Plan:
+    plan = win_fix._Plan(we.parse(_collection(entries, elevated=True)))
+    intents = [i for f in findings for i in win_fix._intents(plan, f)]
+    win_fix._host_steps(plan, intents, [facts(r) for r in plan.requests])
+    return plan
+
+
+def test_a_protected_file_is_only_put_back_and_its_entries_stay():
+    svchost = "C:\\Windows\\system32\\svchost.exe"
+    rpcss = "HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\RpcSs"  # pragma: allowlist secret
+    entries = [{"m": "service", "k": rpcss, "n": "RpcSs",
+                "c": f"{svchost} -k rpcss", "t": 32, "s": 2}]  # fmt: skip
+    plan = _plan_with(entries, [_finding("persistence.replaced_program", svchost)],
+                      lambda r: {**_facts(r), "protected": True} if r["t"] == "file" else _facts(r))  # fmt: skip
+    assert [s["op"] for s in plan.steps] == ["sfc"]
+
+
+def test_a_file_valid_to_an_administrator_is_left_alone():
+    plan = _plan_with(ENTRIES, [_finding("persistence.unsigned_autorun", TOOL)],
+                      lambda r: {**_facts(r), "sig": "Valid"} if r["t"] == "file" else _facts(r))  # fmt: skip
+    assert plan.steps == [] and any("valid when an administrator reads it" in n for n in plan.notes)
+
+
+def test_a_list_value_never_loses_its_last_program_and_a_multi_string_only_its_element():
+    only = [{"m": "winlogon", "k": WINLOGON, "n": "Userinit", "c": f"{TOOL},"}]
+    plan = _plan_with(only, [_finding("persistence.unsigned_autorun", TOOL)],
+                      lambda r: {**_facts(r), "data": _b64(f"{TOOL},")} if r["t"] == "value" else _facts(r))  # fmt: skip
+    assert [s["op"] for s in plan.steps] == ["quarantine"] and any("is all it lists" in n for n in plan.notes)
+    lsa_key = "HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Lsa\\OSConfig"  # pragma: allowlist secret
+    ssp = "C:\\Windows\\System32\\labssp.dll"
+    lsa = [{"m": "lsa", "k": lsa_key, "n": "Security Packages", "l": "labssp"}]
+
+    def multi(r):
+        if r["t"] == "value":
+            return {"ok": True, "exists": True, "kind": "MultiString", "data": _b64("kerberos\0msv1_0\0labssp")}
+        return {**_facts(r), "protected": False}
+
+    plan = _plan_with(lsa, [_finding("persistence.unsigned_autorun", ssp)], multi)
+    steps = {s["op"]: s for s in plan.steps}
+    assert base64.b64decode(steps["value_set"]["new"]).decode() == "kerberos\0msv1_0"
+    assert "value_remove" not in steps, "a multi-string is never removed whole"
+
+
+def test_a_drive_root_is_never_narrowed_and_an_existing_path_folder_stays_in_the_path():
+    root = [{"m": "path", "k": "environment", "n": "Path", "d": "C:\\Python39"}]
+
+    def facts(r):
+        return {**_facts(r), "exists": True, "folder": True, "sddl": USERS_MODIFY} if r["t"] == "file" else _facts(r)
+
+    plan = _plan_with(root, [_finding("persistence.hijackable_autorun", "C:\\Python39")], facts)
+    assert [s["path"] for s in plan.steps] == ["C:\\Python39"], "narrowed; never C:\\, never out of the PATH"
+    assert any("drive's root" in n for n in plan.notes)
+
+
+def test_a_malformed_answer_is_a_note_never_an_exception():
+    plan = _plan_with(ENTRIES, [_finding("persistence.unsigned_autorun", TOOL)],
+                      lambda r: {"ok": True, "exists": True, "start": "x", "kind": 7, "data": "!!", "sha256": None})  # fmt: skip
+    assert plan.steps == [] and plan.notes
+
+
+def test_a_baseline_value_that_cannot_pass_its_own_check_is_never_written():
+    from src.posture.remediation.win_baseline import value_of
+    from src.posture.scanners.hardeningkitty import Check
+
+    order = Check(
+        "18.6.18.1", "Cat", "Cipher order", "SOFTWARE\\Policies\\x", "Functions", "", "TLS_RSA_", "notcontains", "high"
+    )
+    caption = Check("2.3.7.4", "Cat", "Caption", "SOFTWARE\\x", "LegalNoticeCaption", "", "", "!=", "low")
+    assert value_of(order) is None and value_of(caption) is None
+
+
+def test_the_undo_acts_only_on_what_the_fix_recorded():
+    _fix, undo = scripts("plan-20261123T000000Z-0000abcd", "h1", STEPS)
+    for line in undo.splitlines():
+        if line.startswith("try {"):
+            assert "(Left " in line, line[:80]

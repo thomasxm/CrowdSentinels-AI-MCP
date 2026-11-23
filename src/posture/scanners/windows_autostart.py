@@ -68,6 +68,12 @@ class File:
     up: str | None = None  # a missing path's nearest folder
 
 
+# signature states that say Windows could not check, not that the file is unsigned: UnknownError is
+# what Get-AuthenticodeSignature gives when the catalog check fails for the identity (a domain
+# account on a domain controller, for Windows' own catalog-signed tools)
+UNCHECKED = (None, "unreadable", "error", "UnknownError")
+
+
 def parent(path: str) -> str:
     head = path.rstrip("\\").rsplit("\\", 1)[0]
     return f"{head}\\" if len(head) == 2 and head[1] == ":" else head
@@ -280,7 +286,7 @@ class _Judge:
                      entry.m)  # fmt: skip
         if info.status == "Valid" or info.component:
             return  # a publisher's valid signature, or Windows' own file (a component-store link)
-        if info.status in (None, "unreadable", "error"):
+        if info.status in UNCHECKED:
             self.unread.add(path.lower())  # its signature was not read: said, never taken as unsigned
             self.add("persistence.untraced_autorun", path, f"{label} {verb} {path}, whose content the scan identity "
                      "may not read", entry.m)  # fmt: skip
@@ -303,6 +309,10 @@ def judge(
     for entry in entries:
         judging.entry(entry, wanted)
     for path, status in collected.unsigned:
+        if status in UNCHECKED:  # Windows could not check it as this identity: named, never taken as unsigned
+            judging.add("persistence.untraced_autorun", path, f"{path} in a system folder: its signature could not "
+                        f"be checked as the scan identity ({status})", "system folder")  # fmt: skip
+            continue
         judging.add("integrity.unsigned_system_file", path,
                     f"{path} in a system folder has no valid signature ({status}) and is not one of Windows' "
                     "own files", "system folder")  # fmt: skip

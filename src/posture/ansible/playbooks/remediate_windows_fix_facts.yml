@@ -63,7 +63,7 @@
                           if ($null -eq $sub) { [ordered]@{ ok = $false; why = 'not an HKLM key' }; break }
                           $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($sub)
                           if ($null -eq $key) { [ordered]@{ ok = $true; exists = $false }; break }
-                          [ordered]@{ ok = $true; exists = $true; sddl = (Get-Acl -LiteralPath ('Registry::' + [string]$r.k)).Sddl }
+                          [ordered]@{ ok = $true; exists = $true; sddl = $key.GetAccessControl().GetSecurityDescriptorSddlForm('Access, Owner, Group') }
                       }
                       'svc' {
                           $name = [string]$r.n

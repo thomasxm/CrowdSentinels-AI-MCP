@@ -2,33 +2,39 @@
 found (scanners `windows-autostart` and `windows-autostart-admin`), never deleting, with an undo
 for every change.
 
-- A program without a valid signature, or a system program replaced by a copy of another: the
-  entries that start it are disabled (a service's start type set to disabled and the service
-  stopped; a Run-style value removed, or the one program taken out of a comma-separated list; a
-  scheduled task disabled; a startup-folder file moved aside), then the file itself is moved into a
-  folder only SYSTEM and Administrators may open. A file Windows protects (SfcIsFileProtected) is
-  put back by System File Checker from the component store instead, its replacement kept.
-- Something an account that is not an administrator may change (a program, a folder of the
-  machine PATH or a startup folder, a service's registry key or its own descriptor): write is taken
-  from those accounts (src/posture/remediation/win_acl.py), proved with the check's own ACL code.
-  A missing folder of the machine PATH another account may create is taken out of the PATH.
+- A program without a valid signature, or a system program replaced by a copy of another: when
+  Windows protects the file (SfcIsFileProtected), System File Checker puts Windows' own copy back
+  and nothing else changes; when an administrator finds its signature valid (the scan identity
+  could not check it), nothing changes. Otherwise the entries that start it are disabled (a
+  service's start type and the service stopped; a Run-style value removed, or only that program
+  taken out of a value that lists several, never leaving it empty; a scheduled task disabled; a
+  startup-folder file moved aside), then the file is moved into the quarantine folder.
+- Something an account that is not an administrator may change (a program, its folder, a folder
+  of the machine PATH or a startup folder, a service's registry key or its own descriptor): write
+  is taken from those accounts (src/posture/remediation/win_acl.py), proved with the check's own
+  ACL code. A drive's root is never changed. A folder of the machine PATH that does not exist, and
+  that another account may create, leaves the PATH.
 - A program redirected through Image File Execution Options or silent-exit monitoring: the value
   that redirects it is removed.
 
-Two read-only runs as the host's Windows patch identity: remediate_winfix_collect.yml reads every
-autostart entry with the check's own collector, and the controller works out which entries start
-what each finding names (src/posture/scanners/windows_entries.py, as the check does); then
-remediate_winfix_facts.yml reads each target as it is now. The plan holds the fix and the undo
-(src/posture/remediation/win_fix_script.py), both in its hash; the apply runs the approved script
-as the patch identity (remediate_winfix_apply.yml).
+An entry is changed only when the flagged program is the one Windows starts for it (the first
+path it tries), never when it is a later candidate of a search. Two read-only runs as the host's
+Windows patch identity come first: remediate_windows_fix_collect.yml reads every autostart entry
+with the check's own collector, the controller works out which entries start what each finding
+names (src/posture/scanners/windows_entries.py), and remediate_windows_fix_facts.yml reads each
+target as it is now. Every value the host sends is checked before it is used; a host whose answer
+cannot be read gets a row saying so and never stops the others. The plan holds the fix and the
+undo (src/posture/remediation/win_fix_script.py), both in its hash.
 """
 
 from __future__ import annotations
 
 import base64
+import binascii
 import hashlib
 import json
 import re
+from dataclasses import replace
 from datetime import timedelta
 from typing import Any
 
@@ -38,22 +44,28 @@ from src.posture.findings.store import ACTIVE_STATES, Filters
 from src.posture.inventory.models import Host
 from src.posture.remediation import plans, win_acl
 from src.posture.remediation.planner import Criteria, require_policy
-from src.posture.remediation.win_fix_script import scripts
+from src.posture.remediation.win_fix_script import NotAscii, scripts
 from src.posture.scanners import windows_acl as acl
 from src.posture.scanners import windows_autostart as judge
 from src.posture.scanners import windows_entries as we
 from src.posture.service import ServiceContext, _new_run_id, _recorded_run, _sha256, findings_query, read_limited
 
-COLLECT, FACTS = "remediate_winfix_collect.yml", "remediate_winfix_facts.yml"
+COLLECT, FACTS = "remediate_windows_fix_collect.yml", "remediate_windows_fix_facts.yml"
 SCANNERS = ("windows-autostart", "windows-autostart-admin")
 RULES = ("persistence.unsigned_autorun", "integrity.unsigned_system_file", "persistence.replaced_program",
          "persistence.hijackable_autorun", "persistence.redirected_program")  # fmt: skip
 VALUE_KINDS = {"run", "user_run", "ifeo", "silent_exit", "cmd_autorun", "appinit", "lsa", "netsh", "native",
-               "print_monitor", "time_provider", "profiler"}  # entries that are one registry value  # fmt: skip
-LISTS = {"winlogon": ",", "appinit": " "}  # values holding several programs
+               "print_monitor", "time_provider", "profiler", "winlogon"}  # entries that are a registry value  # fmt: skip
+SEPARATORS = {"winlogon": ",", "appinit": " "}  # values that list several programs in one string
+REGISTRY_KINDS = {"String", "ExpandString", "MultiString", "DWord", "QWord"}
 MAX_STEPS = 300
+MAX_HOST_ERRORS = (KeyError, TypeError, ValueError, IndexError, AttributeError, RecursionError, binascii.Error,
+                   UnicodeError)  # fmt: skip
 PATH_KEY = r"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Session Manager\Environment"
 _WINDOWS_PATH = re.compile(r"[A-Za-z]:\\[^\x00-\x1f\"<>|*?]{0,1000}")
+_DRIVE_ROOT = re.compile(r"[A-Za-z]:\\?")
+_SHA = re.compile(r"[0-9a-f]{64}")
+_B64 = re.compile(r"[A-Za-z0-9+/]*={0,2}")
 
 
 def _own(finding: dict[str, Any]) -> bool:
@@ -86,21 +98,29 @@ class _Plan:
         self.steps: list[dict[str, Any]] = []
         self.notes: list[str] = []
         self.requests: list[dict[str, str]] = []
+        self._asked: dict[str, int] = {}
+        self.verdict: dict[str, str] = {}  # a flagged file: move, protected, valid, gone
+        self.missing: set[str] = set()  # paths the facts say are not there
+        self._starts: dict[str, list[we.Entry]] | None = None
 
     def ask(self, request: dict[str, str]) -> int:
-        if request not in self.requests:
+        key = json.dumps(request, sort_keys=True)
+        if key not in self._asked:
+            self._asked[key] = len(self.requests)
             self.requests.append(request)
-        return self.requests.index(request)
+        return self._asked[key]
 
     def note(self, target: str, why: str) -> None:
         self.notes.append(f"{target[:200]}: {why}")
 
-
-def _starting(collected: we.Collected, path: str) -> list[we.Entry]:
-    """The entries whose targets name `path` (as the check reads them)."""
-    wanted = path.lower()
-    return [e for e in collected.entries
-            if any(wanted in (c.lower() for c in t.candidates) for t in we.starts(e, collected.env).targets)]  # fmt: skip
+    def starting(self, path: str) -> list[we.Entry]:
+        """The entries whose program (the first path Windows tries) is `path`: indexed once."""
+        if self._starts is None:
+            self._starts = {}
+            for entry in self.collected.entries:
+                for target in we.starts(entry, self.collected.env).targets:
+                    self._starts.setdefault(target.candidates[0].lower(), []).append(entry)
+        return list(dict.fromkeys(self._starts.get(path.lower(), [])))
 
 
 def _intents(plan: _Plan, finding: dict[str, Any]) -> list[dict[str, Any]]:
@@ -108,9 +128,8 @@ def _intents(plan: _Plan, finding: dict[str, Any]) -> list[dict[str, Any]]:
     rule, path = finding["rule"]["id"], str((finding.get("package") or {}).get("path") or "")
     fp = finding["posture"]["fingerprint"]
     if rule == "persistence.redirected_program":
-        return [{"op": "value_remove", "fp": fp, "key": k, "value": n, "ask": plan.ask({"t": "value", "k": k, "n": n})}
-                for e in plan.collected.entries if e.label() == path and e.m in ("ifeo", "silent_exit")
-                for k, n in ((e.k, e.n),)]  # fmt: skip
+        return [{"op": "value_remove", "fp": fp, "key": e.k, "value": e.n, "ask": plan.ask({"t": "value", "k": e.k, "n": e.n})}
+                for e in plan.collected.entries if e.label() == path and e.m in ("ifeo", "silent_exit")]  # fmt: skip
     if rule == "persistence.hijackable_autorun" and not _WINDOWS_PATH.fullmatch(path):
         return _service_access(plan, fp, path)
     if not _WINDOWS_PATH.fullmatch(path):
@@ -120,30 +139,25 @@ def _intents(plan: _Plan, finding: dict[str, Any]) -> list[dict[str, Any]]:
         return _file_access(plan, fp, path)
     intents = [{"op": "file", "fp": fp, "path": path, "rule": rule, "ask": plan.ask({"t": "file", "p": path})}]
     if rule != "integrity.unsigned_system_file":
-        intents += [i for e in _starting(plan.collected, path) for i in _entry_off(plan, fp, e, path)]
+        intents += [i for e in plan.starting(path) for i in _entry_off(plan, fp, e, path)]
     return intents
 
 
 def _entry_off(plan: _Plan, fp: str, entry: we.Entry, path: str) -> list[dict[str, Any]]:
+    """Disabling one entry that starts `path` (applied only when the file is moved aside)."""
+    base = {"fp": fp, "for": path}
     if entry.m == "service":
         name = entry.k.rstrip("\\").rsplit("\\", 1)[-1]
-        return [{"op": "service_off", "fp": fp, "name": name, "ask": plan.ask({"t": "svc", "n": name})}]
+        return [{**base, "op": "service_off", "name": name, "ask": plan.ask({"t": "svc", "n": name})}]
     if entry.m == "task":
-        return [
-            {
-                "op": "task_off",
-                "fp": fp,
-                "path": entry.k,
-                "name": entry.n,
-                "ask": plan.ask({"t": "task", "p": entry.k, "n": entry.n}),
-            }
-        ]
+        return [{**base, "op": "task_off", "path": entry.k, "name": entry.n,
+                 "ask": plan.ask({"t": "task", "p": entry.k, "n": entry.n})}]  # fmt: skip
     if entry.m == "startup" and entry.x and _WINDOWS_PATH.fullmatch(entry.x):
         return [
-            {"op": "file", "fp": fp, "path": entry.x, "rule": "startup", "ask": plan.ask({"t": "file", "p": entry.x})}
+            {**base, "op": "file", "path": entry.x, "rule": "startup", "ask": plan.ask({"t": "file", "p": entry.x})}
         ]
-    if (entry.m in VALUE_KINDS or entry.m in LISTS) and entry.k.upper().startswith("HKEY_LOCAL_MACHINE\\"):
-        return [{"op": "value", "fp": fp, "key": entry.k, "value": entry.n, "mechanism": entry.m, "path": path,
+    if entry.m in VALUE_KINDS and entry.k.upper().startswith("HKEY_LOCAL_MACHINE\\"):
+        return [{**base, "op": "value", "key": entry.k, "value": entry.n, "entry": entry,
                  "ask": plan.ask({"t": "value", "k": entry.k, "n": entry.n})}]  # fmt: skip
     plan.note(f"{entry.m} {entry.label()}", f"it starts {path}: disable it by hand (posture does not change this kind)")
     return []
@@ -162,8 +176,8 @@ def _service_access(plan: _Plan, fp: str, label: str) -> list[dict[str, Any]]:
 
 
 def _file_access(plan: _Plan, fp: str, path: str) -> list[dict[str, Any]]:
-    folder = judge.parent(path)
     intents = [{"op": "access", "fp": fp, "path": path, "ask": plan.ask({"t": "file", "p": path})}]
+    folder = judge.parent(path)
     if folder and folder != path:
         intents.append({"op": "access", "fp": fp, "path": folder, "ask": plan.ask({"t": "file", "p": folder})})
     if any(
@@ -177,102 +191,150 @@ def _file_access(plan: _Plan, fp: str, path: str) -> list[dict[str, Any]]:
 
 # --- from what the host says now to the steps ---------------------------------------------------
 
+_ORDER = {"file": 0, "access": 1, "key_access": 1, "service_access": 1, "path_entry": 2, "value_remove": 2,
+          "value": 3, "service_off": 3, "task_off": 3}  # a file's verdict before what depends on it  # fmt: skip
 
-def _step(plan: _Plan, intent: dict[str, Any], fact: dict[str, Any]) -> None:  # noqa: C901 - one branch per step kind
-    op, fp = intent["op"], intent["fp"]
-    if not fact.get("ok"):
-        plan.note(str(intent.get("path") or intent.get("name") or intent.get("key")), f"not read ({fact.get('why')})")
+
+def _step(plan: _Plan, intent: dict[str, Any], fact: dict[str, Any]) -> None:
+    op = intent["op"]
+    target = str(intent.get("path") or intent.get("name") or intent.get("key"))
+    if not isinstance(fact, dict) or fact.get("ok") is not True:
+        plan.note(target, f"not read ({str((fact or {}).get('why') if isinstance(fact, dict) else 'no answer')[:60]})")
         return
-    if not fact.get("exists"):
+    if fact.get("exists") is not True:
+        plan.missing.add(target.lower())
         if op not in ("access", "path_entry"):
-            plan.note(
-                str(intent.get("path") or intent.get("name") or intent.get("key")), "no longer there; nothing to do"
-            )
+            plan.note(target, "no longer there; nothing to do")
+            plan.verdict.setdefault(target.lower(), "gone")
         if op != "path_entry":
             return
-    if op == "file":
-        if fact.get("folder"):
-            plan.note(intent["path"], "a folder, not a program: left alone")
-            return
-        sfc = bool(fact.get("protected")) and intent["rule"] != "startup"
-        plan.steps.append({"op": "sfc" if sfc else "quarantine", "path": intent["path"], "sha256": fact["sha256"],
-                           "sddl": fact.get("sddl") or "", "findings": [fp]})  # fmt: skip
-    elif op == "service_off":
-        if int(fact.get("start", -1)) == 4:
-            plan.note(intent["name"], "already disabled; nothing to do")
-            return
-        plan.steps.append({"op": "service_off", "name": intent["name"], "start": int(fact["start"]),
-                           "running": bool(fact.get("running")), "findings": [fp]})  # fmt: skip
-    elif op == "task_off":
-        plan.steps.append({"op": "task_off", "path": intent["path"], "name": intent["name"],
-                           "enabled": bool(fact.get("enabled")), "findings": [fp]})  # fmt: skip
-    elif op in ("value", "value_remove"):
-        _value_step(plan, intent, fact)
-    elif op == "path_entry":
-        _path_step(plan, intent, fact)
-    elif op in ("access", "key_access", "service_access"):
-        _access_step(plan, intent, fact)
+    if "for" in intent and plan.verdict.get(intent["for"].lower()) != "move":
+        return  # the file is Windows' own (put back by System File Checker), valid, or gone: its entries stay
+    {"file": _file_step, "service_off": _service_step, "task_off": _task_step, "value": _value_step,
+     "value_remove": _value_step, "path_entry": _path_step, "access": _access_step, "key_access": _access_step,
+     "service_access": _access_step}[op](plan, intent, fact)  # fmt: skip
+
+
+def _file_step(plan: _Plan, intent: dict[str, Any], fact: dict[str, Any]) -> None:
+    path = intent["path"]
+    if fact.get("folder") is True:
+        plan.note(path, "a folder, not a program: left alone")
+        return
+    if not _SHA.fullmatch(str(fact.get("sha256") or "")):
+        plan.note(path, "its content was not read; left alone")
+        return
+    if intent["rule"] != "startup" and fact.get("sig") == "Valid":
+        plan.verdict[path.lower()] = "valid"
+        plan.note(path, "its signature is valid when an administrator reads it (the scan identity could not check "
+                        "it): nothing to fix")  # fmt: skip
+        return
+    protected = fact.get("protected") is True and intent["rule"] != "startup"
+    plan.verdict[path.lower()] = "protected" if protected else "move"
+    plan.steps.append({"op": "sfc" if protected else "quarantine", "path": path, "sha256": fact["sha256"],
+                       "sddl": str(fact.get("sddl") or ""), "findings": [intent["fp"]]})  # fmt: skip
+
+
+def _service_step(plan: _Plan, intent: dict[str, Any], fact: dict[str, Any]) -> None:
+    start = fact.get("start")
+    if not isinstance(start, int) or isinstance(start, bool) or not 0 <= start <= 4:
+        plan.note(intent["name"], "its start type was not read; left alone")
+        return
+    if start == 4:
+        plan.note(intent["name"], "already disabled; nothing to do")
+        return
+    plan.steps.append({"op": "service_off", "name": intent["name"], "start": start,
+                       "running": fact.get("running") is True, "findings": [intent["fp"]]})  # fmt: skip
+
+
+def _task_step(plan: _Plan, intent: dict[str, Any], fact: dict[str, Any]) -> None:
+    plan.steps.append({"op": "task_off", "path": intent["path"], "name": intent["name"],
+                       "enabled": fact.get("enabled") is True, "findings": [intent["fp"]]})  # fmt: skip
+
+
+def _registry(fact: dict[str, Any]) -> tuple[str, str] | None:
+    """(kind, data as base64) of a value the facts read, when posture can write it back."""
+    kind, data = str(fact.get("kind") or ""), str(fact.get("data") or "")
+    if kind not in REGISTRY_KINDS or not _B64.fullmatch(data):
+        return None
+    return kind, data
 
 
 def _value_step(plan: _Plan, intent: dict[str, Any], fact: dict[str, Any]) -> None:
-    base = {"key": intent["key"], "value": intent["value"], "kind": fact["kind"], "data": fact["data"],
-            "findings": [intent["fp"]]}  # fmt: skip
-    separator = LISTS.get(intent.get("mechanism", ""))
+    where = f"{intent['key']}\\{intent['value']}"
+    read = _registry(fact)
+    if read is None:
+        plan.note(where, "its value is of a kind posture does not write back; left alone")
+        return
+    kind, data = read
+    base = {"key": intent["key"], "value": intent["value"], "kind": kind, "data": data, "findings": [intent["fp"]]}
+    entry: we.Entry | None = intent.get("entry")
+    separator = "\0" if kind == "MultiString" else SEPARATORS.get(entry.m if entry else "")
     if intent["op"] == "value_remove" or separator is None:
         plan.steps.append({"op": "value_remove", **base})
         return
-    text = base64.b64decode(fact["data"]).decode("utf-8", "replace")
+    text = base64.b64decode(data).decode("utf-8", "replace")
     parts = [p for p in text.split(separator) if p.strip()]
-    kept = [p for p in parts if not _runs(p, intent["path"], plan.collected.env)]
+    kept = [p for p in parts if not _starts(entry, p, intent["for"], plan.collected.env)]
     if len(kept) == len(parts):
-        plan.note(f"{intent['key']}\\{intent['value']}", f"posture could not find which part starts {intent['path']}")
+        plan.note(where, f"posture could not find which part starts {intent['for']}")
         return
-    new = separator.join(kept) + (separator if text.endswith(separator) and kept else "")
+    if not kept:
+        plan.note(where, f"{intent['for']} is all it lists: emptying it could stop the machine starting or anyone "
+                         "logging on: fix it by hand")  # fmt: skip
+        return
+    new = separator.join(kept) + (separator if text.endswith(separator) and separator != "\0" else "")
     plan.steps.append({"op": "value_set", **base, "new": base64.b64encode(new.encode()).decode()})
 
 
-def _runs(part: str, path: str, env: dict[str, str]) -> bool:
-    entry = we.Entry(m="run", k="", n="", c=part)
-    return any(path.lower() in (c.lower() for c in t.candidates) for t in we.starts(entry, env).targets)
+def _starts(entry: we.Entry | None, part: str, path: str, env: dict[str, str]) -> bool:
+    """`part` of a listing value starts `path`, read as the entry's own mechanism reads it."""
+    if entry is None:
+        return False
+    one = replace(entry, c=part) if entry.c is not None else replace(entry, lib=part)
+    return any(t.candidates[0].lower() == path.lower() for t in we.starts(one, env).targets)
 
 
 def _path_step(plan: _Plan, intent: dict[str, Any], fact: dict[str, Any]) -> None:
-    if not fact.get("exists"):
+    if intent["path"].lower() not in plan.missing:
+        return  # a PATH folder that exists keeps its place (its permissions are narrowed instead)
+    read = _registry(fact)
+    if read is None or fact.get("exists") is not True:
         return
-    text = base64.b64decode(fact["data"]).decode("utf-8", "replace")
+    kind, data = read
+    text = base64.b64decode(data).decode("utf-8", "replace")
     parts = text.split(";")
     kept = [p for p in parts if we.wc.windows_path(p, plan.collected.env).rstrip("\\").lower()
             != intent["path"].rstrip("\\").lower()]  # fmt: skip
     if len(kept) == len(parts):
         return
-    new = ";".join(kept)
-    plan.steps.append({"op": "value_set", "key": PATH_KEY, "value": "Path", "kind": fact["kind"], "data": fact["data"],
-                       "new": base64.b64encode(new.encode()).decode(), "findings": [intent["fp"]]})  # fmt: skip
+    plan.steps.append({"op": "value_set", "key": PATH_KEY, "value": "Path", "kind": kind, "data": data,
+                       "new": base64.b64encode(";".join(kept).encode()).decode(), "findings": [intent["fp"]]})  # fmt: skip
 
 
 def _access_step(plan: _Plan, intent: dict[str, Any], fact: dict[str, Any]) -> None:
-    if not fact.get("exists"):
-        return  # a missing path: its folder (asked too) is what decides who may create it
     kind = {"access": "file", "key_access": "key", "service_access": "service"}[intent["op"]]
+    target = str(intent.get("path") or intent.get("key") or intent.get("name"))
+    if kind == "file" and _DRIVE_ROOT.fullmatch(target):
+        plan.note(target, "a drive's root: posture never changes its permissions (they pass to everything on it)")
+        return
     sddl = str(fact.get("sddl") or "")
     descriptor = acl.parse(sddl, plan.collected.domain_sid)
     if not acl.writers(descriptor, win_acl.WANTED[kind], plan.collected.admins):
         return  # only administrators may change it: nothing to narrow
-    target = intent.get("path") or intent.get("key") or intent.get("name")
     try:
         new = win_acl.narrowed(sddl, kind, plan.collected.admins, plan.collected.domain_sid)
     except win_acl.Unfixable as exc:
-        plan.note(str(target), str(exc))
+        plan.note(target, str(exc))
         return
     if kind == "service":
-        plan.steps.append({"op": "service_sd", "name": intent["name"], "sddl": sddl, "new": _keep_owner(sddl, new),
+        plan.steps.append({"op": "service_sd", "name": intent["name"], "sddl": sddl, "new": _keep_sacl(sddl, new),
                            "findings": [intent["fp"]]})  # fmt: skip
     else:
         plan.steps.append({"op": "acl", "kind": kind, "path": target, "sddl": sddl, "new": new,
                            "findings": [intent["fp"]]})  # fmt: skip
 
 
-def _keep_owner(sddl: str, dacl: str) -> str:
+def _keep_sacl(sddl: str, dacl: str) -> str:
     """A service's whole descriptor for `sc.exe sdset`: the new DACL, and its SACL as it was."""
     sacl = re.search(r"S:[A-Z]*(?:\([^()]*\))*", sddl)
     return dacl + (sacl[0] if sacl else "")
@@ -292,18 +354,26 @@ def _merge(steps: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return sorted(merged.values(), key=lambda s: order[s["op"]])[:MAX_STEPS]
 
 
-def _entry(plan_id: str, host: Host, findings: list[dict[str, Any]], collected: Any, facts: Any) -> dict[str, Any]:
+def _host_steps(plan: _Plan, intents: list[dict[str, Any]], answers: list[Any]) -> None:
+    for intent in sorted(intents, key=lambda i: _ORDER.get(i["op"], 9)):
+        fact = answers[intent["ask"]] if intent["ask"] < len(answers) else {"ok": False, "why": "no answer"}
+        _step(plan, intent, fact)
+
+
+def _entry(
+    plan_id: str, host: Host, findings: list[dict[str, Any]], plan: _Plan | None, why: str | None
+) -> dict[str, Any]:
     base = {"name": host.name, "host_id": host.host_id, "connect_target": host.connect_target,
             "findings": sorted(f["posture"]["fingerprint"] for f in findings), "manual": []}  # fmt: skip
-    if isinstance(collected, str):
-        return {**base, "status": "failed", "reasons": [collected], "notes": [], "rules": []}
-    plan, intents = facts
-    if not isinstance(intents, list):
-        return {**base, "status": "failed", "reasons": [str(intents)], "notes": [], "rules": []}
+    if plan is None or why:
+        return {**base, "status": "failed", "reasons": [why or "not read"], "notes": [], "rules": []}
     steps = _merge(plan.steps)
     if not steps:
         return {**base, "status": "nothing_to_do", "reasons": [], "notes": plan.notes, "rules": []}
-    fix, undo = scripts(plan_id, host.name, steps)
+    try:
+        fix, undo = scripts(plan_id, host.name, steps)
+    except NotAscii as exc:
+        return {**base, "status": "refused", "reasons": [str(exc)], "notes": plan.notes, "rules": []}
     return {**base, "status": "ready", "reasons": [], "notes": plan.notes, "actions": steps,
             "rules": [f"{s['op']} {s.get('path') or s.get('name') or (s.get('key', '') + chr(92) + s.get('value', ''))}" for s in steps],
             "findings": sorted({f for s in steps for f in s["findings"]}),
@@ -326,7 +396,7 @@ def _collect(ctx: ServiceContext, selection: Any, hosts: tuple[Host, ...], actor
             continue
         try:
             collected = we.parse(str(answer.get("stdout") or ""))
-        except (we.EntriesError, TypeError, KeyError, AttributeError) as exc:
+        except (we.EntriesError, *MAX_HOST_ERRORS) as exc:
             found[host.name] = f"the host's answer could not be read ({type(exc).__name__})"
             continue
         found[host.name] = collected if collected.elevated else "the patch identity has no elevated token"
@@ -335,7 +405,7 @@ def _collect(ctx: ServiceContext, selection: Any, hosts: tuple[Host, ...], actor
 
 def _facts(ctx: ServiceContext, selection: Any, hosts: tuple[Host, ...], actor: str,
            planned: dict[str, tuple[Any, list]]) -> dict[str, Any]:  # fmt: skip
-    """{host: (plan, intents) with each intent's fact, or why not}: the second read-only run."""
+    """{host: the answers in order, or why not}: the second read-only run."""
     asking = tuple(h for h in hosts if planned[h.name][0].requests)
     if not asking:
         return {}
@@ -346,13 +416,14 @@ def _facts(ctx: ServiceContext, selection: Any, hosts: tuple[Host, ...], actor: 
     statuses = {r.host: r.status for r in run.hosts}
     found: dict[str, Any] = {}
     for host in asking:
+        answers: Any = None
         try:
             answer = json.loads(str(((run.outputs.get(host.name) or {}).get("facts") or {}).get("stdout") or ""))
-            answers = list(answer.get("a") or [])
-        except (ValueError, AttributeError, TypeError):
+            answers = answer.get("a") if isinstance(answer, dict) else None
+        except (ValueError, RecursionError):
             answers = None
-        if run.unexpected_hosts or statuses.get(host.name) != "ok" or answers is None:
-            found[host.name] = "the facts run failed"
+        if run.unexpected_hosts or statuses.get(host.name) != "ok" or not isinstance(answers, list):
+            found[host.name] = "the facts run failed or its answer could not be read"
             continue
         found[host.name] = answers
     return found
@@ -380,31 +451,30 @@ def make_win_fix_plan(ctx: ServiceContext, selector: str, actor: str, criteria: 
     if not hosts:
         return {**base, "plan_id": None, "sha256": None, "status": "nothing to plan"}
     collected = _collect(ctx, selection, hosts, actor)
-    planned: dict[str, tuple[_Plan, list]] = {}
+    planned: dict[str, tuple[Any, list]] = {}
+    failed: dict[str, str] = {}
     for host in hosts:
-        if isinstance(collected[host.name], we.Collected):
-            plan = _Plan(collected[host.name])
+        if not isinstance(collected[host.name], we.Collected):
+            failed[host.name] = str(collected[host.name])
+            continue
+        plan = _Plan(collected[host.name])
+        try:  # whatever the host sent, a row for it and never an exception that stops the others
             planned[host.name] = (plan, [i for f in wanted[host.host_id.lower()] for i in _intents(plan, f)])
+        except MAX_HOST_ERRORS as exc:
+            failed[host.name] = f"the host's entries could not be read ({type(exc).__name__})"
     facts = _facts(ctx, selection, tuple(h for h in hosts if h.name in planned), actor, planned)
     plan_id = f"plan-{_new_run_id(ctx)}"
     entries = []
     for host in hosts:
-        if host.name not in planned:
-            entries.append(_entry(plan_id, host, wanted[host.host_id.lower()], collected[host.name], None))
-            continue
-        plan, intents = planned[host.name]
+        plan_here = planned.get(host.name)
         answers = facts.get(host.name, [])
-        if isinstance(answers, list):
-            for intent in intents:
-                fact = (
-                    answers[intent["ask"]]
-                    if intent["ask"] < len(answers) and isinstance(answers[intent["ask"]], dict)
-                    else {"ok": False, "why": "no answer"}
-                )
-                _step(plan, intent, fact)
-            entries.append(_entry(plan_id, host, wanted[host.host_id.lower()], collected[host.name], (plan, intents)))
-        else:
-            entries.append(_entry(plan_id, host, wanted[host.host_id.lower()], collected[host.name], (plan, answers)))
+        why = failed.get(host.name) or (answers if isinstance(answers, str) else None)
+        if plan_here and why is None:
+            try:
+                _host_steps(plan_here[0], plan_here[1], answers)
+            except MAX_HOST_ERRORS as exc:
+                why = f"the host's answer could not be read ({type(exc).__name__})"
+        entries.append(_entry(plan_id, host, wanted[host.host_id.lower()], plan_here[0] if plan_here else None, why))
     now, policy = ctx.now(), config.remediation
     document = {
         "plan_version": 1, "plan_id": plan_id, "kind": "winfix", "mode": "fix", "created_at": now.isoformat(),
