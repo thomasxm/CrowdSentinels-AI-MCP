@@ -845,6 +845,14 @@ class TestLaunchersReadThrough:
         found = refs.shell("PATH=/opt/bin su - svc -c id\n", ("/usr/bin",))
         assert "/opt/bin/su" in {c for r in found for c in r.candidates}
 
+    def test_after_runuser_u_a_c_is_the_programs_own(self):
+        from src.posture.scanners import triage
+
+        found = refs.shell("runuser -u app -- /usr/bin/gunicorn -c /etc/app/gunicorn.conf.py app:app\n", ("/usr/bin",))
+        assert "/etc/app/gunicorn.conf.py" not in {c for r in found for c in r.candidates}
+        assert not triage._runs_from_temp("runuser -u app -- /usr/bin/app -c /tmp/app.conf")
+        assert triage._runs_from_temp("runuser svc -c /tmp/x"), "su-style runuser still takes -c"
+
     def test_the_cron_temp_check_sees_through_them(self):
         from src.posture.scanners import triage
 

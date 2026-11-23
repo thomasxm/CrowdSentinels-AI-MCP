@@ -524,8 +524,8 @@ def _inner(raw: list[str], *, substitutions: bool = True, interpreters: bool = T
     name = words[0].rsplit("/", 1)[-1] if words else ""
     if name == "eval":
         found.append(" ".join(words[1:]))
-    elif name in ("su", "runuser"):  # runuser's su-style form takes su's -c too
-        found += _su(words)[0]
+    elif name == "su" or (name == "runuser" and not _runuser_user(words, 0)):  # su-style runuser takes su's -c too
+        found += _su(words)[0]  # (after runuser -u USER --, a -c is the program's own option)
     elif name == "script":  # script [options] -c COMMAND (-c may be among other short options: -qc)
         found += [words[k + 1] for k, word in enumerate(words[:-1])
                   if word == "--command" or (word.startswith("-") and not word.startswith("--") and "c" in word)][:1]  # fmt: skip
