@@ -15,6 +15,10 @@ The inventory is stored with the host's other SBOMs (src/posture/sboms.py) in po
 Coverage is complete only when Syft ran as root and finished: an unprivileged identity cannot read
 every directory, so its inventory is partial and retires nothing.
 
+A package Syft records with no package URL (a WordPress plugin, say: its type, name, version and
+CPE only) is kept when it has a CPE, the one way a matcher can name its CVEs; it is keyed by its
+type, name and version, and Grype matches it by that CPE.
+
 Components inside a file an OS package installed (the Go modules in a distribution's own binaries,
 say) are the OS vendor's to fix, through that package: the OS scan covers them, and Trivy and Grype
 skip them in their own file system scans. Syft records that ownership; OWNED_TEMPLATE has it list
@@ -28,6 +32,7 @@ import re
 from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import unquote
 
 from src.posture.scanners.os_packages import OS_PACKAGE_TYPES, PACKAGE_DBS, ScanError
 
@@ -92,10 +97,23 @@ class AppInventory:
     os_owned: int = 0  # components left out: inside files an OS package installed
     problems: tuple[str, ...] = ()  # why this inventory cannot retire findings, even taken as root
 
-    def paths(self, purl: Any) -> tuple[str | None, ...]:
-        """Where a matched component lives; (None,) when the inventory gave no location."""
-        key = purl_key(purl)
-        return self.locations.get(key, (None,)) if key else (None,)
+    def paths(self, ref: Any) -> tuple[str | None, ...]:
+        """Where a matched component lives, by its package URL, or by the {type, name, version} a
+        matcher reports for one without (see local_key); (None,) when the inventory gave none."""
+        key = (
+            local_key(ref.get("type"), ref.get("name"), ref.get("version")) if isinstance(ref, dict) else purl_key(ref)
+        )
+        if key is None:
+            return (None,)
+        if key not in self.locations:  # a matcher's own package URL for one without: percent-encoded
+            key = (key[0], unquote(key[1]), unquote(key[2]))
+        return self.locations.get(key, (None,))
+
+
+def local_key(kind: Any, name: Any, version: Any) -> tuple[str, str, str] | None:
+    """(type, name, version), lowercased, for a package without a package URL; None when one is missing."""
+    parts = [str(p).strip().lower() if isinstance(p, str) else "" for p in (kind, name, version)]
+    return (parts[0], parts[1], parts[2]) if all(parts) else None
 
 
 def _clean(raw: Any) -> dict[str, Any] | None:
@@ -148,6 +166,21 @@ def _package_id(component: dict[str, Any]) -> str | None:
     ref = component.get("bom-ref", "")
     found = _PACKAGE_ID.search(ref) or _BARE_ID.fullmatch(ref)
     return found[1] if found else None
+
+
+def _cpes(component: dict[str, Any]) -> bool:
+    """Whether the component names a CPE (its own field, or Syft's further ones)."""
+    return bool(component.get("cpe")) or any(p["name"].startswith("syft:cpe23") for p in component["properties"])
+
+
+def _key(component: dict[str, Any]) -> tuple[str, str, str] | None:
+    """The component's key: from its package URL, else, for a package Syft typed with a CPE to match
+    by, its type, name and version."""
+    key = purl_key(component.get("purl"))
+    if key is not None or component.get("purl") or not _cpes(component):
+        return key
+    types = [p["value"] for p in component["properties"] if p["name"] == "syft:package:type"]
+    return local_key(types[0], component.get("name"), component.get("version")) if types else None
 
 
 def _kind(component: dict[str, Any]) -> str:
@@ -210,7 +243,7 @@ def read(content: bytes, ownership: frozenset[tuple[str, str]] = frozenset()) ->
     kinds: Counter[str] = Counter()
     locations: dict[tuple[str, str, str], tuple[str, ...]] = {}
     for component in components:
-        key = purl_key(component.get("purl"))
+        key = _key(component)
         if component.get("type") == "operating-system":
             kept.append(component)
             continue
