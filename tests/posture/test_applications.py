@@ -383,3 +383,42 @@ class TestPackagesWithoutAPackageUrl:
             {"matches": [{**report["matches"][0], "artifact": {k: v for k, v in artifact.items() if k != "purl"}}]},
             "h", applications.LAYER, found.paths)  # fmt: skip
         assert no_purl["package"]["path"].endswith("wp-contact-form-7.php")
+
+
+class TestPackagesWithoutAPackageUrlNamed:
+    """The review of PR #40: a CPE-only package's findings carry the name Syft recorded, a non-ASCII
+    name still finds its path, and Syft's UNKNOWN version is left out."""
+
+    PLUGIN = TestPackagesWithoutAPackageUrl.PLUGIN
+
+    def _report(self, purl: str, name: str = "Contact Form 7") -> dict:
+        artifact = {"name": name, "version": "5.3.1", "type": "wordpress-plugin", "purl": purl}
+        return {"matches": [{"vulnerability": {"id": "CVE-2020-35489", "severity": "Critical"}, "artifact": artifact}]}
+
+    def test_findings_are_named_as_syft_recorded(self):
+        found = applications.read(_inventory(self.PLUGIN))
+        report = self._report("pkg:wordpress-plugin/Contact%20Form%207@5.3.1")
+        (one,) = os_packages.grype_observations(report, "h", applications.LAYER, found.paths, found.identity)
+        assert (one["package"]["name"], one["package"]["version"]) == ("Contact Form 7", "5.3.1")
+        assert one["package"]["path"].endswith("wp-contact-form-7.php")
+
+    def test_a_non_ascii_name_finds_its_path(self):
+        plugin = {**self.PLUGIN, "name": "Контакт Форма 7"}
+        found = applications.read(_inventory(plugin))
+        assert found.paths(
+            "pkg:wordpress-plugin/%D0%9A%D0%BE%D0%BD%D1%82%D0%B0%D0%BA%D1%82%20%D0%A4%D0%BE%D1%80%D0%BC%D0%B0%207@5.3.1"
+        ) != (None,)
+
+    def test_syfts_unknown_version_is_left_out(self):
+        assert applications.read(_inventory({**self.PLUGIN, "version": "UNKNOWN"})).components == 0
+
+    def test_a_component_with_a_package_url_is_named_as_before(self):
+        found = applications.read(_inventory(_component("pkg:npm/%40babel/core@7.0.0", "/srv/app/package-lock.json")))
+        assert found.identity("pkg:npm/%40babel/core@7.0.0") is None
+
+
+def test_a_plugin_without_a_location_is_still_named_as_syft_recorded():
+    plugin = {**TestPackagesWithoutAPackageUrl.PLUGIN}
+    plugin["properties"] = [p for p in plugin["properties"] if not p["name"].startswith("syft:location")]
+    found = applications.read(_inventory(plugin))
+    assert found.identity("pkg:wordpress-plugin/Contact%20Form%207@5.3.1") == ("Contact Form 7", "5.3.1")

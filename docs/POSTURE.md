@@ -448,6 +448,17 @@ Every command takes `-o json|table|summary`.
     - a scan identity other than root.
   - A listener whose program path now names a different file (a replaced or bind-mounted
     program) is reported too.
+  - Known limit: a program that runs a command it is given as an argument runs code posture does
+    not read. Examples are awk's `system()`, sed's `e`, `tar -I`, make, git aliases, `find -exec {}`
+    and `run-parts` on a folder of its own. Posture names that program and judges it (whether a
+    package installed it, whether another account may change it), but not the command inside its
+    arguments.
+    - These are read through: a shell's `-c`, `env -S`, `su -c`, `flock -c`, `sudo`, `nice`,
+      `timeout` and the other launchers posture knows, and `watch` given a program and its
+      arguments.
+    - A command given to `watch` as one quoted string (`watch 'a; b'`) is not read.
+    - The cron folders (`/etc/cron.hourly`, `/etc/cron.daily` and so on) are collected and read in
+      their own right.
 
   On Debian and Ubuntu, whose package database records no file modes, posture reads them from the
   installed version's package file:
@@ -1290,8 +1301,10 @@ each upstream, its readiness and what it offers.
 holds password hashes, keys and shared secrets, and none of them leaves the host: the reader
 prints facts only, and checks pfSense's documented factory password on the host with its own
 crypt. Findings (scanner `pfsense`, layer `config`):
-- an enabled account that still accepts the factory password (critical for an administrator: uid
-  0, or a member of `admins` or of a group with `page-all`);
+- an enabled account that still accepts the factory password, unless it has expired and is not uid
+  0 (pfSense locks those out, but never root). It is critical
+  for an administrator, which follows how pfSense grants it: uid 0, or `page-all` held by the
+  account, by a group it belongs to, or by the `all` group;
 - an inbound WAN rule that passes any source to any destination, on every protocol or every
   TCP/UDP port;
 - an inbound WAN rule that lets any source reach the firewall itself over TCP on its web
@@ -1306,12 +1319,25 @@ crypt. Findings (scanner `pfsense`, layer `config`):
 Rules are read as pfSense's own filter code reads them:
 - ports apply to tcp, udp and tcp/udp only, so an ICMP, ESP or UDP rule never reaches the web
   interface or SSH, and a rule with no protocol passes every port;
-- a floating rule keeps its direction, and one that only goes out lets nothing in;
-- `<not/>` inverts its address.
+- a floating rule keeps its direction when `<floating>` is `yes` (one that only goes out lets
+  nothing in), and is inbound otherwise;
+- interface names are compared exactly, and a floating rule on `any` (or on none) applies to WAN;
+- a rule whose type is not block, reject or match passes, as pfSense treats older rules;
+- `<not/>` inverts its address;
+- the anti-lockout rule's ports include 80 for the redirect to HTTPS, unless that is turned off.
 
-Port aliases are not expanded; such a rule is not judged. An account whose password hash costs
-more than pfSense writes (bcrypt above cost 12, sha512-crypt above 20000 rounds) is not tried, and
-a list longer than 2000 entries is cut. Both are said, and the host is then partial.
+A rule's destination port is read as pfSense writes it:
+- a service name is its port, from the host's own services database;
+- a port alias is expanded, aliases inside it too (to four levels);
+- `0` (empty to pfSense) gets no port statement, so the rule passes every port;
+- anything else, such as a name no alias has, makes pfSense skip the rule, so it is not judged;
+- a URL alias, whose ports are on the host, is not judged.
+
+Some things are not tried, and are said, and the host is then partial:
+- an account whose password hash costs more than pfSense writes (bcrypt above cost 12,
+  sha512-crypt above 20000 rounds);
+- the factory-password checks past 60 seconds in all;
+- a list longer than 2000 entries is cut.
 
 Nothing is copied to or written on the host. The reader runs as the scan identity, with no
 privilege change. On a stock pfSense the configuration is root's, so scan as an account that may
@@ -1337,6 +1363,35 @@ that is not pfSense is not run for this layer.
   need an opt-in audit identity per host: `posture_audit_user` and `posture_audit_password_file` in
   the inventory. A domain account is used, because UAC filters local administrators over the
   network. It is used read-only.
+- `--layer integrity` on a Windows host reads everything Windows starts by itself, as the scan
+  identity and read-only:
+  - services and drivers (with the security descriptor of each service and of its registry key);
+  - Run and RunOnce keys;
+  - Winlogon, and the logon-screen programs;
+  - Image File Execution Options and silent-exit monitoring;
+  - AppInit and AppCert DLLs, LSA packages, print monitors, Session Manager programs, netsh
+    helpers, time providers, Active Setup, the command processor's AutoRun, startup scripts;
+  - the startup folders, scheduled tasks, WMI event subscriptions, .NET profilers and the machine
+    PATH.
+
+  Posture reads each command line the way Windows does. An unquoted path with blanks is tried at
+  each blank. A bare name is looked for in the system folders, then the machine PATH. An
+  interpreter's script and rundll32's or regsvr32's DLL count as files the entry starts. A second
+  read then looks at exactly those files. Findings:
+  - a program, library or script with no valid Authenticode signature;
+  - something an account that is not an administrator may change. That can be the file; a
+    program's folder (Windows loads a program's libraries from there first); a path Windows tries
+    before the real one; the service's key or its descriptor; the task; a startup folder; a PATH
+    folder;
+  - a signed system program whose own version resource names another program in its folder (a
+    copy of that program under this name, such as a logon-screen program replaced by a shell);
+  - a program that Image File Execution Options start in another's place;
+  - any executable in the system folders without a valid signature.
+
+  Code given on a command line (an encoded PowerShell command, a URL) is an info note. What only
+  another account may read is said in the row and does not make the host partial: its own registry
+  while it is not logged on, its startup folder. Tasks the scan identity may not open are read from
+  the task cache, or counted.
 - `--layer ad` reads the domain over LDAP as the scan identity, from a host whose inventory names
   the domain it may speak for (`posture_ad_domain`). It finds Kerberoastable and
   AS-REP-roastable accounts, unconstrained delegation, the krbtgt password age, the machine

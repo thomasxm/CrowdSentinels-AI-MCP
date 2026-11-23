@@ -203,7 +203,7 @@ def _report(tool: str, binary: Path, sbom: Path, home: PostureHome, found: appli
         report = os_packages.trivy_sbom_report(run_command, binary, sbom, home)
         return os_packages.trivy_observations(report, host_id, applications.LAYER, found.paths)
     report = os_packages.grype_report(run_command, binary, f"sbom:{sbom}", home)
-    return os_packages.grype_observations(report, host_id, applications.LAYER, found.paths)
+    return os_packages.grype_observations(report, host_id, applications.LAYER, found.paths, found.identity)
 
 
 def match(binaries: dict[str, Path], scanners: tuple[str, ...], found: applications.AppInventory, sbom: Path,

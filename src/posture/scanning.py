@@ -425,6 +425,12 @@ def _scan_windows_config() -> Any:
     return scan_windows_config
 
 
+def _scan_windows_autostart() -> Any:
+    from src.posture.windows_autostart import scan_windows_autostart
+
+    return scan_windows_autostart
+
+
 def _scan_pfsense_config() -> Any:
     from src.posture.pfsense import scan_pfsense_config
 
@@ -448,6 +454,7 @@ def _scan_bloodhound() -> Any:
 _PLATFORMS = {
     ("windows", "os_packages"): _scan_windows,
     ("windows", "config"): _scan_windows_config,
+    ("windows", "integrity"): _scan_windows_autostart,
     ("windows", "ad"): _scan_ad,
     ("windows", "bloodhound"): _scan_bloodhound,
     ("freebsd", "os_packages"): _scan_freebsd,
