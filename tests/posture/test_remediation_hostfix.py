@@ -208,7 +208,8 @@ class TestEdits:
         files = {
             "/etc/pam.d/common-auth": b"auth [success=1 default=ignore] pam_unix.so nullok\nauth requisite pam_deny.so\n"
             b"auth required pam_permit.so\nauth optional pam_planted.so\n",
-            "/etc/pam.d/sshd": b"@include common-auth\nsession optional pam_exec.so /usr/bin/zlog\n",
+            "/etc/pam.d/sshd": b"@include common-auth\n@include common-session\nsession optional pam_exec.so /usr/bin/zlog\n",
+            "/etc/pam.d/common-session": b"session required pam_unix.so\n",
             "/etc/pam.d/login": b"auth sufficient /usr/lib/x86_64-linux-gnu/security/pam_planted.so\n@include common-auth\n",
         }
         changed = linux_edits.pam(files, module, PLAN)
@@ -1003,3 +1004,21 @@ class TestRoundFive:
                                               "manager": "dpkg", "package": "libx", "mode": "644", "uid": "0", "gid": "0"}])  # fmt: skip
         assert "rc=$?; how=installed" in fix and '[ "$rc" -ne 0 ] || [ ! -e "$2" ]' in fix
         assert 'mark "$1" "upgraded"' in fix and "never written over the newer package" in undo
+
+
+class TestRoundSix:
+    @pytest.mark.parametrize("sshd", [
+        b"@include common-auth\naccount required pam_nologin.so\naccount required pam_tacplus.so server=x\n",
+        b"@include common-auth\naccount sufficient pam_tacplus.so server=x\naccount required pam_deny.so\n",
+    ], ids=["nologin-left", "deny-left"])  # fmt: skip
+    def test_an_account_stack_is_judged_as_libpam_runs_it(self, sshd):
+        """pam_nologin ignores most logins and pam_deny refuses: neither lets anyone through alone."""
+        files = {**TestRoundFive.BASE, "/etc/pam.d/sshd": sshd}
+        assert linux_edits.pam(files, "/lib/x86_64-linux-gnu/security/pam_tacplus.so", PLAN) is None
+
+    def test_a_module_beside_a_working_account_stack_goes(self):
+        sshd = b"@include common-auth\n@include common-account\naccount required pam_tacplus.so server=x\n"
+        files = {**TestRoundFive.BASE, "/etc/pam.d/sshd": sshd}
+        assert list(linux_edits.pam(files, "/lib/x86_64-linux-gnu/security/pam_tacplus.so", PLAN)) == [
+            "/etc/pam.d/sshd"
+        ]

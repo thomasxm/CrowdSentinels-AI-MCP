@@ -276,38 +276,50 @@ def _start(lines: list[bytes], index: int) -> int:
     return index
 
 
-_GRANTS = re.compile(
-    r"\s*-?(account|session|password)\s+(?:required|requisite|sufficient|\[[^]]*success=(?:ok|done)[^]]*\])\s+(\S+)"
-)
-_INCLUDES = re.compile(r"\s*(?:@include\s+(\S+)|-?(account|session|password)\s+(?:include|substack)\s+(\S+))")
+def _passes(files: dict[str, bytes], kind: str) -> set[tuple[str, str]] | None:
+    """(service, reading) for each account, session or password stack that lets someone through, run
+    as libpam runs it (posture's login model, src/posture/scanners/logins.py): pam_deny refuses,
+    pam_permit passes (posture's no-op is ignored by its own control), pam_nologin is ignored (no
+    nologin file), and every other module once passes ("success") and once does nothing ("ignore").
+    None: posture cannot tell."""
+    stacks = logins.services({p.rsplit("/", 1)[-1]: _text(c).split("\n") for p, c in files.items()}, kind)
+    steps, found = [logins.MAX_STEPS], set()
+    for service, stack in stacks.items():
+        if stack is None:
+            return None
+        for other in ("success", "ignore"):
+            codes = tuple(_through(line, other) for line in stack)
+            try:
+                if logins._run(stack, codes, steps)[0]:
+                    found.add((service, other))
+            except logins.Spent:
+                return None
+    return found
 
 
-def _grants(files: dict[str, bytes], name: str, kind: str, depth: int = 0) -> bool:
-    """The service `name`'s `kind` stack (account, session, password) still has a line that can let
-    someone through: a required, requisite or sufficient module (or one whose success is ok or done),
-    not posture's own no-op, directly or through an include. libpam refuses everyone with an empty
-    stack, or one whose every module is ignored."""
-    content = files.get(f"/etc/pam.d/{name}")
-    if content is None or depth > 8:
-        return False
-    for raw in _lines(content):
-        text = _text(raw)
-        grant = _GRANTS.match(text)
-        if grant and grant[1] == kind and not text.strip().endswith("[default=ignore] pam_permit.so"):
-            return True
-        include = _INCLUDES.match(text)
-        if include and (include[1] or include[2] == kind) and _grants(files, include[1] or include[3], kind, depth + 1):
-            return True
-    return False
+def _through(line: logins.Line, other: str) -> str:
+    if line.header:
+        return "-"
+    if not line.module:
+        return logins.MUST_FAIL
+    if line.module == "pam_deny.so":
+        return "perm_denied"
+    if line.module == "pam_permit.so":
+        return "success"  # posture's no-op ([default=ignore]) turns it into ignore by its own control
+    if line.module in ("pam_nologin.so", "pam_env.so", "pam_faildelay.so"):
+        return "ignore"
+    return other
 
 
 def _other_types_kept(before: dict[str, bytes], after: dict[str, bytes]) -> bool:
-    """Every service whose account, session or password stack could let someone through still can
-    (posture's login judge reads auth stacks only: sshd runs the account stack for a key login too)."""
-    names = [p.rsplit("/", 1)[-1] for p in before if p.startswith("/etc/pam.d/")]
-    return all(
-        not _grants(before, n, k) or _grants(after, n, k) for n in names for k in ("account", "session", "password")
-    )
+    """Every service whose account, session or password stack lets someone through still does, in
+    the same reading (posture's login judge reads auth stacks only: sshd runs the account stack for a
+    key login too, and libpam refuses everyone when that stack lets no one through)."""
+    for kind in ("account", "session", "password"):
+        was, now = _passes(before, kind), _passes(after, kind)
+        if was is None or now is None or not was <= now:
+            return False
+    return True
 
 
 def _loads(line: str, target: str) -> bool:

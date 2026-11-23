@@ -158,6 +158,7 @@ class _Reading:
     parsed: dict[str, tuple[list[tuple[int, str]], bool]] = field(default_factory=dict)  # each file read once
     expanded: dict[tuple[str, int, int], tuple[list[Line], int, int]] = field(default_factory=dict)  # see _stack
     chars: list[int] = field(default_factory=lambda: [MAX_CHARS])  # characters tokenized for the host
+    kind: str = "auth"  # the type of stack read (posture's fixes read the others too)
 
 
 def _stack(reading: _Reading, name: str, depth: int, level: int) -> list[Line] | None:
@@ -206,7 +207,7 @@ def _expand(reading: _Reading, name: str, depth: int, level: int) -> list[Line] 
             found += inner
             continue
         kind = tokens[0].removeprefix("-").lower()
-        if kind in _TYPES and kind != "auth":
+        if kind in _TYPES and kind != reading.kind:
             continue
         control = _control(tokens[1]) if len(tokens) > 1 else ({}, "bad")
         if kind not in _TYPES or len(tokens) < 2:  # an illegal type is an auth line that fails (the most sensitive)
@@ -239,14 +240,15 @@ def _included(
     return None if inner is None else [*head, *inner]
 
 
-def services(files: dict[str, list[str]]) -> dict[str, list[Line] | None]:
-    """Every PAM service's auth stack, from the files of /etc/pam.d by name (None: too long to
-    follow, or past the lines posture expands for one host). Each file is read once."""
+def services(files: dict[str, list[str]], kind: str = "auth") -> dict[str, list[Line] | None]:
+    """Every PAM service's `kind` stack (auth unless said), from the files of /etc/pam.d by name
+    (None: too long to follow, or past the lines posture expands for one host). Each file is read
+    once."""
     total: list[int] = [MAX_LINES]
     chars: list[int] = [MAX_CHARS]
     parsed: dict[str, tuple[list[tuple[int, str]], bool]] = {}
     expanded: dict[tuple[str, int, int], tuple[list[Line], int, int]] = {}
-    return {name: _stack(_Reading(files, MAX_STACK, total, parsed, expanded, chars), name, 0, 0)
+    return {name: _stack(_Reading(files, MAX_STACK, total, parsed, expanded, chars, kind), name, 0, 0)
             for name in sorted(files)}  # fmt: skip
 
 
