@@ -1072,11 +1072,16 @@ reported are planned: an imported batch never chooses what posture changes on a 
     gets the sticky bit.
   - Write for group and others is removed from autostart files, and from what root runs or reads
     through them, when another account may change them.
-  - Autostart entries, trust files (`/etc/hosts.equiv`, `~/.rhosts`, `~/.shosts`), PAM files that
-    let someone in with no password, and the programs, scripts and libraries root runs or loads
-    that no package installed are moved into `/var/lib/crowdsentinel-quarantine/<plan>`. That
-    folder is root-only, the files there are mode 000, and a manifest records each file's mode
-    and owner. A unit is stopped and disabled first; a systemd drop-in makes systemd reload.
+  - Autostart entries, trust files (`/etc/hosts.equiv`, `~/.rhosts`, `~/.shosts`) and the
+    programs, scripts and libraries root runs or loads that no package installed are moved into
+    `/var/lib/crowdsentinel-quarantine/<plan>`. That folder is root-only, the files there are mode
+    000, and a manifest records each file's mode and owner. A unit is stopped and disabled first;
+    a unit file over a packaged unit of the same name is moved without stopping that name (the
+    packaged unit runs on); a systemd drop-in makes systemd reload.
+  - A PAM file that lets someone in with no password loses only the line that does (other PAM
+    files may include it), and only when posture's login judge then finds no way in with no
+    password and everyone with the right password still gets in on every service; otherwise
+    (a control that jumps over `pam_deny` on every return, for one) a person changes it.
   - A PAM module or program no package installed: the PAM lines that load or run it are disabled
     first, then it is quarantined. Posture's own login judge reads the PAM stacks before and after:
     an edit that would let anyone in without a password where they could not before (a jump that
@@ -1093,16 +1098,17 @@ reported are planned: an imported batch never chooses what posture changes on a 
       whole policy, and the old file comes back if it refuses);
     - an apt source, for `trusted=yes` and the other insecure options; a dnf repository gets
       `gpgcheck=1` or `sslverify=1`;
-    - `sshd_config`, which gets the safe value first (sshd keeps the first value it reads), or has
-      the Match block lines disabled; `sshd -t` checks it and sshd reloads.
+    - `sshd_config`, which gets the safe value first (sshd keeps the first value it reads), or, in
+      a Match block, the safe value in place of the line; `sshd -t` checks it and sshd reloads.
+    A sudo edit that would take posture's own patch account's `NOPASSWD: ALL` rule is refused.
     Each edit is computed on the controller from the bytes the check read and proved with the
     scanner's own code: if the scanner would still report the finding, the edit is refused.
   - An account with user id 0 other than root is locked. An account that is an admin only through
     its primary group gets `users` as its primary group; a service account is taken out of the
     admin group. File capabilities are removed.
   - The unit serving a clear-text port is stopped and disabled (not when inetd serves it, with
-    other services). The processes of a packaged program serving a port for something no package
-    installed (an interpreter running a planted script) are stopped.
+    other services). The processes of an interpreter serving a port for a script no package
+    installed are stopped; any other packaged service is left to its unit's own finding.
   - Programs no package installed that are not part of an autostart path may be an admin's own
     tools. They are fixed only when you pick them by finding fingerprint.
 - **Never touched:**
@@ -1119,7 +1125,14 @@ reported are planned: an imported batch never chooses what posture changes on a 
   `/etc/sudoers.d`. `posture remediate guidance` gives the commands for each.
 - **Safety on the host:**
   - Each step first checks that its target is still exactly what the plan saw (inode and
-    SHA-256, an account's id, its primary group). If it changed, the step is skipped.
+    SHA-256, an account's id, its primary group). If it changed, the step is skipped. A file is
+    changed through a descriptor opened on it and checked (`/proc/self/fd/N`), so a path swapped
+    for a link changes nothing; new bytes are staged in the quarantine folder and moved over the
+    path. A file is moved, and a folder's mode changed, from inside its folder, entered and
+    checked by device:inode, so an account that owns a folder above cannot send the move
+    elsewhere.
+  - A PAM module is moved only when no PAM line loads it any more, by any name or link; a
+    package is reinstalled at its installed version.
   - Edits run first (a PAM line comes out before its module moves), then mode changes (before an
     account change rewrites `/etc/passwd`), then moves and package copies, then accounts, then
     units and processes.
@@ -1132,8 +1145,11 @@ reported are planned: an imported batch never chooses what posture changes on a 
 - **Undo:** `posture remediate rollback <plan-id>` makes the undo a plan of its own, approved
   again. It runs in reverse order: a program comes back before the unit that starts it, units are
   re-enabled and restarted as they were, edited files get their exact old bytes back, accounts
-  get their old lock, expiry and groups, and capabilities are set again. A stopped process is
-  not started again: whatever starts it does so once it is back.
+  get their old lock, expiry and groups, and capabilities are set again. It acts only on steps the
+  fix recorded as done, and only on the very file the fix left; it gives rights back (set-id,
+  write, capabilities) only where every folder above is root's own and no other account may write
+  it, and says so otherwise. A stopped process is not started again: whatever starts it does so
+  once it is back.
 
 ```bash
 crowdsentinel posture remediate plan host:web01 --layer integrity
@@ -1151,20 +1167,27 @@ On Windows hosts (a selection of Windows hosts only: a plan holds hosts of one p
 host's Windows patch identity, never deleting, with an undo for every change:
 
 - **A program without a valid signature** (started by an autostart entry, or dropped in a system
-  folder), **or a system program replaced by a copy of another:** the entries that start it are
-  disabled first: a service's start type is set to disabled and the service stopped; a Run-style
-  value is removed, or only that program is taken out of a comma-separated list such as
-  Winlogon's `Userinit`; a scheduled task is disabled; a startup-folder file is moved aside. Then
-  the file is moved into `C:\ProgramData\CrowdSentinel\Quarantine\<plan>`, which only SYSTEM
-  and Administrators may open, with its descriptor recorded. A file Windows protects
-  (`SfcIsFileProtected`, such as a replaced logon-screen program) is put back by System File
-  Checker from the component store instead; the replacement is kept for the undo.
+  folder), **or a system program replaced by a copy of another:** a file Windows protects
+  (`SfcIsFileProtected`, such as a replaced logon-screen program) is only put back by System File
+  Checker from the component store, and its entries stay. An unsigned file moves only when an
+  administrator's check also finds it not validly signed (NotSigned, HashMismatch, NotTrusted, or
+  UnknownError with a signer: a certificate Windows does not trust); valid, or not confirmed,
+  changes nothing. A program that is all a Userinit or Shell value lists stays, as does the value
+  (either change could stop anyone logging on). Otherwise the
+  entries that start it are disabled first: a service's start type is set to disabled and the
+  service stopped; a Run-style value is removed, or only that program is taken out of a value that
+  lists several (Winlogon's `Userinit`, LSA packages), never leaving it empty; a scheduled task is
+  disabled; a startup-folder file is moved aside. An entry is changed only when the program is the
+  first path Windows tries for it. Then the file is moved into
+  `C:\ProgramData\CrowdSentinel\Quarantine\<plan>`, owned by Administrators and open only to
+  SYSTEM and Administrators (refused when another account owns it or it is a link), with its
+  descriptor recorded.
 - **Something an account that is not an administrator may change** (a program, its folder, a
   folder of the machine PATH or a startup folder, a service's registry key or its own
   descriptor): write is taken from those accounts and read and run stay. The new descriptor is
   computed on the controller and proved with the check's own ACL code; the DACL becomes protected
-  so a parent cannot give the write back. A missing folder of the machine PATH another account may
-  create is taken out of the PATH.
+  so a parent cannot give the write back. A drive's root is never changed. A missing folder of the
+  machine PATH another account may create is taken out of the PATH.
 - **A program redirected** through Image File Execution Options or silent-exit monitoring: the
   value that redirects it is removed.
 
@@ -1172,7 +1195,11 @@ Two read-only runs as the patch identity come first: the autostart check's own c
 every entry (as an administrator, so every task and WMI subscription too), the controller works out
 which entries start what each finding names, and a second run reads each target as it is now (a
 file's SHA-256, descriptor and protection; a value's data; a service's start type and descriptor; a
-task's state). Each step on the host first checks its target is still what the plan saw. Entries
+task's state). Each step on the host first checks its target is still what the plan saw; the
+scripts are ASCII only (host values travel in base64); a file is held open from its hash to its
+move, and goes back only while posture holds a file of its own open in its folder (NTFS lets no
+folder above an open file be renamed or replaced); the undo acts only on steps the fix recorded,
+while the target is still as the fix left it, never through a junction. Entries
 posture does not change (WMI subscriptions, startup scripts, LSA packages ...) are named in the
 plan's notes with what to do. The scripts are PowerShell; `remediate rollback` makes the undo a plan
 approved again.
@@ -1191,16 +1218,30 @@ kept, and the undo writes it back or removes a value that was not there.
 
 `posture remediate plan --layer config` on pfSense hosts (declared FreeBSD; a selection of them
 only) fixes what the pfSense check found, through pfSense's own configuration code, as the patch
-identity: a WAN rule that passes any source to anything, or to the firewall's web interface or
-SSH, is disabled (kept, as the GUI disables it); the web interface moves to HTTPS when a
-certificate is configured; SNMP with the community `public` is turned off; SSH takes keys only
-when an administrator holds a key. A read-only check reads each target with the host's own PHP
-first (a rule's SHA-256, the certificate, the keys); the fix, PHP written by posture, checks each
-rule is still byte for byte what the plan saw, saves with `write_config()` (pfSense keeps the
-previous revision in its own history) and reloads what changed. The undo reverses each change.
-An account that accepts the factory password (posture never chooses a password) and the
-anti-lockout rule of a one-interface firewall (turning it off can lock you out) are left to a
-person, with the steps.
+identity:
+
+- a WAN rule that passes any source to anything is disabled (kept, as the GUI disables it), but
+  never when posture's own SSH session comes in on that rule's interface, or when that cannot be
+  told;
+- the web interface moves to HTTPS when a certificate is configured (not on its default port with
+  the anti-lockout rule off, where 443 may not be let in), and the filter reloads with it;
+- SNMP with the community `public` is turned off;
+- SSH takes keys only when an administrator (uid 0, `page-all`, or a member of a group granting it)
+  holds a key.
+
+A read-only check reads each target with the host's own PHP first (a rule's SHA-256 and tracker,
+the certificate, the keys) and runs the pfSense check's own reader again: a rule is planned only
+while the check still finds it there. The fix, PHP written by posture, checks each rule is still
+byte for byte what the plan saw and has the same tracker in the live configuration, records the
+step under `/cf/conf` before it changes anything (no record, no change), saves with
+`write_config()` (pfSense keeps the previous revision in its own history), reads each change back
+from the saved `config.xml` and reloads what changed. The undo acts only on recorded steps, and
+only while each setting is still as the fix left it.
+
+Left to a person, with the steps: an account that accepts the factory password (posture never
+chooses a password), a WAN rule that opens the firewall's own web interface or SSH (how it is
+managed from outside: limit its source first), and the anti-lockout rule of a one-interface
+firewall (turning it off can lock you out).
 
 ## Windows updates
 
