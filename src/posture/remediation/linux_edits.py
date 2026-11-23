@@ -223,9 +223,10 @@ def dnf(content: bytes, path: str, section: str, setting: str, main_gpgcheck: bo
 
 def pam(files: dict[str, bytes], target: str, plan_id: str) -> dict[str, bytes] | None:
     """{path: new content} for the PAM files whose lines load or run `target` (read as posture's
-    autostart check reads a PAM line), those lines disabled ({} when no line does); None when the
-    edit would let anyone in without a password where they could not before (posture's own login
-    judge, src/posture/scanners/logins.py, on the stacks before and after)."""
+    autostart check reads a PAM line), those lines disabled ({} when no line does); None when
+    posture's own login judge (src/posture/scanners/logins.py) finds a way in with no password the
+    stacks did not give before, or someone the stacks let in with the right password is no longer
+    let in (`_safe`), or it cannot tell."""
     changed: dict[str, bytes] = {}
     for path, content in files.items():
         lines = _lines(content)
@@ -237,7 +238,7 @@ def pam(files: dict[str, bytes], target: str, plan_id: str) -> dict[str, bytes] 
     after = {**files, **changed}
     if any(_loads(_text(line), target) for content in after.values() for line in _lines(content)):
         return None
-    return changed if _routes(after) <= _routes(files) else None
+    return changed if _safe(files, after) else None
 
 
 def _loads(line: str, target: str) -> bool:
@@ -248,9 +249,26 @@ def _loads(line: str, target: str) -> bool:
     return any(target in ref.candidates for ref in refs)
 
 
-def _routes(files: dict[str, bytes]) -> set[tuple[str, str, tuple[str, ...]]]:
-    """Every way in with no password the PAM stacks give (file, who, services)."""
-    return {(r.file, r.who, r.services) for r in _judged(files)}
+def _routes(files: dict[str, bytes]) -> set[tuple[str, str, tuple[str, ...]]] | None:
+    """Every way in with no password the PAM stacks give (file, who, services); None when the judge
+    could not follow every stack (never taken as safe)."""
+    judged = _judged(files)
+    return None if judged is None else {(r.file, r.who, r.services) for r in judged}
+
+
+def _safe(before: dict[str, bytes], after: dict[str, bytes]) -> bool:
+    """The edit gives no way in with no password the stacks did not give; keeps every login a known
+    secret-checking module (logins.SECRETS) grants; and leaves every service that let someone in
+    with a secret still letting someone in with one (a module posture does not know may be a
+    planted alternative, or the only way in: removing the only way in is refused). False when
+    posture cannot tell."""
+    routes_before, routes_after = _routes(before), _routes(after)
+    kept_before, kept_after = _with_secret(before), _with_secret(after)
+    if routes_before is None or routes_after is None or kept_before is None or kept_after is None:
+        return False
+    known = {pair for pair in kept_before if pair[1] != "-"}
+    services = {service for service, _who in kept_after}
+    return routes_after <= routes_before and known <= kept_after and all(s in services for s, _who in kept_before)
 
 
 MAX_PAM_TRIES = 32  # lines of one PAM file posture tries disabling, one at a time
@@ -259,26 +277,21 @@ MAX_PAM_TRIES = 32  # lines of one PAM file posture tries disabling, one at a ti
 def pam_route(files: dict[str, bytes], path: str, plan_id: str) -> dict[str, bytes] | None:
     """{path: new content}: lines of this PAM file disabled so posture's login judge finds no way in
     with no password through it, and none it did not find before, while everyone the stacks let in
-    with the right secret is still let in (`_with_secret`). The lines the judge names come first,
-    then each of the file's own auth lines alone; None when none of these passes all three."""
+    with the right password is still let in (`_safe`). The lines the judge names come first, then
+    each of the file's own auth lines alone; None when none of these passes, or posture cannot tell."""
     name = path.rsplit("/", 1)[-1]
-    content = files.get(path)
-    if content is None:
+    content, judged = files.get(path), _judged(files)
+    if content is None or judged is None:
         return None
     lines = _lines(content)
-    starts = {route.number for route in _judged(files) if route.file == name}
-    first = {n for start in starts for n in _continued(lines, start - 1)}
-    keep = _with_secret(files)
-    if not first or keep is None:
+    first = {n for start in {r.number for r in judged if r.file == name} for n in _continued(lines, start - 1)}
+    if not first:
         return None
     tries = [first, *[set(_continued(lines, i)) for i in _auth_lines(lines) if i not in first][:MAX_PAM_TRIES]]
-    before = _routes(files)
     for numbers in tries:
         after = {**files, path: _disable(lines, numbers, plan_id)}
-        if any(route.file == name for route in _judged(after)) or not _routes(after) <= before:
-            continue
-        kept = _with_secret(after)
-        if kept is not None and keep <= kept:
+        still = _judged(after)
+        if still is not None and not any(r.file == name for r in still) and _safe(files, after):
             return {path: after[path]}
     return None
 
@@ -294,38 +307,58 @@ def _auth_lines(lines: list[bytes]) -> list[int]:
     return found
 
 
-def _secret_return(line: logins.Line) -> str:
-    """What a module returns to someone with the right secret: success, but pam_deny (and an
-    untrusted pam_rhosts) refuses and the modules that only set things up are ignored."""
+def _secret_return(line: logins.Line, who: str, other: str = "success") -> str:
+    """What a module returns to someone whose right secret `who` (a secret-checking module of
+    logins.SECRETS, or "-": a module posture does not know) accepts: that module succeeds and every
+    other secret-checking module does not know them; pam_deny (and an untrusted pam_rhosts)
+    refuses, the modules that only set things up are ignored, pam_permit passes, and any other
+    module returns `other`."""
     if line.header:
         return "-"
     if not line.module:
         return logins.MUST_FAIL
+    if line.module in logins.SECRETS:
+        return "success" if line.module == who else "user_unknown"
     if line.module in ("pam_deny.so", "pam_rhosts.so"):
         return "auth_err"
-    return "ignore" if line.module in ("pam_env.so", "pam_faildelay.so") else "success"
+    if line.module in ("pam_env.so", "pam_faildelay.so"):
+        return "ignore"
+    return "success" if line.module == "pam_permit.so" else other
 
 
-def _with_secret(files: dict[str, bytes]) -> set[str] | None:
-    """The services whose auth stack lets in someone with the right secret (None: posture cannot
-    tell): an edit must keep every one of them."""
+def _lets_in(stack: list[logins.Line], who: str, other: str, steps: list[int]) -> bool:
+    return logins._run(stack, tuple(_secret_return(line, who, other) for line in stack), steps)[0]
+
+
+def _with_secret(files: dict[str, bytes]) -> set[tuple[str, str]] | None:
+    """(service, what knows them) for each way the stacks let in someone with the right secret:
+    each module of logins.SECRETS the stacks use in turn, the others not knowing them (a local
+    account is not sssd's); and "-", someone only a module posture does not know accepts, counted
+    only where such a module is needed (the stack refuses when every unknown module refuses: a way
+    in with no secret at all is not a password login to keep). An edit must keep every pair; None:
+    posture cannot tell."""
     stacks = logins.services({p.rsplit("/", 1)[-1]: _text(c).split("\n") for p, c in files.items()})
+    used = sorted(
+        {line.module for stack in stacks.values() if stack for line in stack if line.module in logins.SECRETS}
+    )
     steps, found = [logins.MAX_STEPS], set()
     for service, stack in stacks.items():
-        if not stack:
-            continue
+        if stack is None:
+            return None  # longer than posture follows
         try:
-            let_in, _line = logins._run(stack, tuple(_secret_return(line) for line in stack), steps)
+            found |= {(service, who) for who in used if _lets_in(stack, who, "success", steps)}
+            if _lets_in(stack, "-", "success", steps) and not _lets_in(stack, "-", "auth_err", steps):
+                found.add((service, "-"))
         except logins.Spent:
             return None
-        if let_in:
-            found.add(service)
     return found
 
 
-def _judged(files: dict[str, bytes]) -> list[logins.Route]:
+def _judged(files: dict[str, bytes]) -> list[logins.Route] | None:
+    """The judge's ways in with no password; None when it could not follow every stack."""
     stacks = logins.services({p.rsplit("/", 1)[-1]: _text(c).split("\n") for p, c in files.items()})
-    return logins.judge(stacks, logins.Trusts(), logins.Facts())[0]
+    routes, _trusted, problems = logins.judge(stacks, logins.Trusts(), logins.Facts())
+    return None if problems else routes
 
 
 def _continued(lines: list[bytes], index: int) -> list[int]:

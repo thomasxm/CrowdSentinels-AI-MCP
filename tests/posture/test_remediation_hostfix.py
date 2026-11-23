@@ -620,7 +620,10 @@ class TestSteps:
             }
         ]
         common = pam_dir / "common-auth"
-        common.write_text(f"auth optional {module}\n")
+        common.write_text(
+            f"auth optional {module}\nauth [success=1 default=ignore] pam_unix.so\n"
+            "auth requisite pam_deny.so\nauth required pam_permit.so\n"
+        )
         stdout = "\n".join([_r_line(1, common).replace(base64.b64encode(str(common).encode()).decode(),
                                                      base64.b64encode(b"/etc/pam.d/common-auth").decode()),
                             _t_line(2, _seen(module))])  # fmt: skip
@@ -879,3 +882,52 @@ class TestRoundTwo:
             'keep = plan.host.patch_user if plan.host.patch_user not in (None, "root") else None'
             in inspect.getsource(host_fix._sudo_edit)
         )
+
+
+class TestRoundThree:
+    LOGIN = b"auth include common-auth\naccount include common-account\n"
+    SU = b"auth sufficient pam_rootok.so\nauth include common-auth\n"
+
+    def _files(self, common: bytes) -> dict[str, bytes]:
+        return {"/etc/pam.d/login": self.LOGIN, "/etc/pam.d/su": self.SU, "/etc/pam.d/common-auth": common}
+
+    def test_a_second_password_module_never_stands_in_for_the_first(self):
+        """On an sssd host a local account is not sssd's: disabling pam_unix would lock root out."""
+        jumps = (b"auth [success=2 default=2] pam_unix.so nullok\nauth [success=1 default=ignore] pam_sss.so use_first_pass\n"
+                 b"auth requisite pam_deny.so\nauth required pam_permit.so\n")  # fmt: skip
+        assert linux_edits._routes(self._files(jumps)), "the judge finds the way in"
+        assert linux_edits.pam_route(self._files(jumps), "/etc/pam.d/common-auth", "plan-x") is None
+        planted = (b"auth sufficient pam_permit.so\nauth [success=2 default=ignore] pam_unix.so\n"
+                   b"auth [success=1 default=ignore] pam_sss.so use_first_pass\nauth requisite pam_deny.so\nauth required pam_permit.so\n")  # fmt: skip
+        changed = linux_edits.pam_route(self._files(planted), "/etc/pam.d/common-auth", "plan-x")
+        assert changed["/etc/pam.d/common-auth"].startswith(b"# disabled by CrowdSentinel posture"), (
+            "the planted line goes"
+        )
+
+    def test_a_pam_module_edit_never_locks_out_password_logins(self):
+        only = b"auth [success=1 default=ignore] pam_unix2.so nullok\nauth requisite pam_deny.so\nauth required pam_permit.so\n"
+        assert linux_edits.pam(self._files(only), "/lib/x86_64-linux-gnu/security/pam_unix2.so", "plan-x") is None
+        optional = b"auth optional pam_planted.so\nauth [success=1 default=ignore] pam_unix.so\nauth requisite pam_deny.so\nauth required pam_permit.so\n"
+        assert linux_edits.pam(self._files(optional), "/lib/x86_64-linux-gnu/security/pam_planted.so", "plan-x")
+
+    def test_a_stack_the_judge_cannot_follow_is_never_taken_as_safe(self, monkeypatch):
+        from src.posture.scanners import logins
+
+        planted = b"auth sufficient pam_permit.so\nauth [success=1 default=ignore] pam_unix.so\nauth requisite pam_deny.so\nauth required pam_permit.so\n"
+        real = logins.judge
+        monkeypatch.setattr(logins, "judge", lambda *a: (*real(*a)[:2], ["a stack longer than posture follows"]))
+        assert linux_edits.pam_route(self._files(planted), "/etc/pam.d/common-auth", "plan-x") is None
+        assert linux_edits.pam(self._files(planted), "/usr/lib/x/pam_permit.so", "plan-x") in ({}, None)
+
+    def test_every_quarantine_checks_pam_whatever_title_the_finding_has(self, tmp_path):
+        program = tmp_path / "audit.sh"
+        program.write_text("#!/bin/sh\n")
+        (tmp_path / "pamd").mkdir()
+        (tmp_path / "pamd" / "sshd").write_text(f"session required pam_exec.so {program}\n")
+        seen = _seen(program)
+        action = {"action": "quarantine", "path": str(program), "finding": "f1", "rule": "triage.cron_unowned"}
+        plan = host_fix._Plan(PLAN, _Host())
+        host_fix._file_step(plan, action, seen)
+        fix, _ = scripts("plan-c", "h1", plan.steps, folder_root=str(tmp_path / "q"))
+        ran = _run(fix.replace("/etc/pam.d/*", f"{tmp_path}/pamd/*"), tmp_path)
+        assert "a PAM line still loads it" in ran.stdout and program.exists()

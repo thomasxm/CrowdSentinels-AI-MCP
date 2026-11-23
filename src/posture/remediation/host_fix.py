@@ -237,7 +237,7 @@ def _file_step(plan: _Plan, action: dict[str, Any], seen: dict[str, Any]) -> Non
     # unit's name is never stopped or disabled as the system's
     running = "exe" if kind == "quarantine_running" and seen["type"] == "f" else "-"
     how = "shadow" if unit != "-" and seen.get("shadows") == "yes" else "stop"  # a packaged unit of that name runs on
-    pam = _pam_name(path) if action.get("edit") == "pam" else "-"
+    pam = _pam_name(path)  # every quarantine: a pam_exec program may carry another check's title
     plan.step({"op": "quarantine", "path": path, "unit": unit, "running": running, **_file(seen), "how": how,
                "folder": seen.get("parent") or "-", "pam": pam, "enabled": seen["enabled"], "active": seen["active"]},
               action["finding"], rule=action["rule"])  # fmt: skip

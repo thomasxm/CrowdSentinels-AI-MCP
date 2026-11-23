@@ -102,7 +102,7 @@ stop_running() {{  # <inode>: every process running exactly that file
 }}
 pam_unused() {{  # <name> <path>: no PAM line names it now, nor loads that file by any name or link (comments aside)
   local want word d
-  grep -h -v -E '^[[:space:]]*#' /etc/pam.d/* 2>/dev/null | grep -q -F -- "$1" && return 1
+  [ "$1" = - ] || ! grep -h -v -E '^[[:space:]]*#' /etc/pam.d/* 2>/dev/null | grep -q -F -- "$1" || return 1
   want=$(stat -L -c %d:%i -- "$2" 2>/dev/null) || return 1
   while read -r word; do  # read, never expanded as a pattern
     case "$word" in
@@ -119,7 +119,7 @@ EOT
 }}
 quarantine() {{  # <n> <path> <inode> <sha256> <unit or -> <exe: stop processes running it, or -> <how: stop shadow -> <pam name or -> <folder device:inode>
   local name="./${{2##*/}}"
-  [ "$8" = - ] || pam_unused "$8" "$2" || {{ report "$1" skipped "$2: a PAM line still loads it"; return; }}
+  pam_unused "$8" "$2" || {{ report "$1" skipped "$2: a PAM line still loads it"; return; }}
   inside "$(dirname -- "$2")" "$9" || {{ report "$1" skipped "$2: its folder is not the one the plan saw"; return; }}
   same_target "$name" "$3" "$4" || {{ cd /; report "$1" skipped "$2 changed since the plan"; return; }}
   if [ "$5" != - ] && [ "$7" = stop ]; then systemctl stop -- "$5" 2>/dev/null; systemctl disable -- "$5" 2>/dev/null; fi
