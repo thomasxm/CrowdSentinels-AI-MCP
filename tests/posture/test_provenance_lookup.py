@@ -689,3 +689,90 @@ class TestEleventhReview:
     def test_a_descriptor_reopened_on_a_text_no_longer_names_its_old_file(self):
         named = {c for r in refs.shell("exec 3</var/tmp/a\nexec 3<<<x\n/dev/fd/3\n", ()) for c in r.candidates}
         assert "/var/tmp/a" not in named
+
+
+class TestTwelfthReview:
+    @staticmethod
+    def _runs(mechanism: str, path: str, text: str) -> set[str]:
+        found = refs.references(mechanism, path, text, ())
+        return {c for r in found if r.how in (refs.RUN, refs.SOURCED, refs.READ) for c in r.candidates}
+
+    def test_a_commands_own_redirection_wins_over_an_older_exec(self):
+        named = {
+            c for r in refs.shell("exec 3</var/tmp/a\nsh /dev/fd/3 3<<E\n/var/tmp/m1\nE\n", ()) for c in r.candidates
+        }
+        assert "/var/tmp/m1" in named and "/var/tmp/a" not in named
+
+    def test_bash_keeps_a_trap_behind_assignments_command_and_builtin(self):
+        for text in ("X=1 trap '/var/tmp/m1' EXIT\n", "command trap '/var/tmp/m1' EXIT\n",
+                     "builtin trap '/var/tmp/m1' EXIT\n", "command -p trap '/var/tmp/m1' EXIT\n"):  # fmt: skip
+            assert "/var/tmp/m1" in self._runs("script", "/etc/init.d/x", text), text
+
+    def test_launchers_through_command_still_run_their_program(self):
+        """The review's case: on RHEL /usr/bin/command is a wrapper (builtin command "$@")."""
+        found = refs.references("cron", "/etc/crontab", "* * * * * root env command /var/tmp/evil\n", ())
+        assert "/var/tmp/evil" in {c for r in found for c in r.candidates}
+        found = refs.references("cron", "/etc/crontab", "* * * * * root nohup command /var/tmp/m1\n", ())
+        assert any(r.how == refs.RUN and "/var/tmp/m1" in r.candidates for r in found)
+
+    def test_a_relative_word_through_a_root_prefix_stays_relative(self):
+        assert "/var/tmp/x.so" not in self._runs("preload", "/etc/ld.so.preload", "proc/self/root/var/tmp/x.so\n")
+
+    def test_a_processs_own_root_is_understood_by_every_mechanism(self):
+        assert "/var/tmp/m1" in self._runs("script", "/etc/init.d/x", "#!/proc/self/root/var/tmp/m1\n")
+        assert "/var/tmp/m1.so" in self._runs("preload", "/etc/ld.so.preload", "/proc/self/root/var/tmp/m1.so\n")
+        assert "/var/tmp/m1.so" in self._runs(
+            "script", "/etc/init.d/x", "LD_PRELOAD=/proc/self/root/var/tmp/m1.so ls\n"
+        )
+        assert "/var/tmp/m1" in self._runs("systemd", "/etc/systemd/system/x.service",
+                                           "[Service]\nExecStart=/proc/1/root/var/tmp/m1\n")  # fmt: skip
+
+    @pytest.mark.parametrize("word", ["eval", "set", "exec", "if", "trap"])
+    def test_a_service_executing_a_command_itself_looks_its_first_word_up(self, word):
+        for mechanism, path, text in (("systemd", "/etc/systemd/system/x.service", f"[Service]\nExecStart={word} -e\n"),
+                                      ("udev", "/etc/udev/rules.d/90-x.rules", f'ACTION=="add", RUN+="{word}"\n'),
+                                      ("config", "/etc/xdg/autostart/x.desktop", f"[Desktop Entry]\nExec={word}\n")):  # fmt: skip
+            assert any(c.endswith(f"/{word}") for c in self._runs(mechanism, path, text)), (mechanism, word)
+
+    def test_acpid_actions_stay_shell_commands(self):
+        assert not any(c.endswith("/eval") for c in self._runs("config", "/etc/acpi/events/x", "action=eval :\n"))
+
+    def test_past_a_launcher_the_shells_own_words_are_programs(self):
+        from src.posture.scanners.triage import _program
+
+        assert _program(["env", "exec", "foo"]) == ["exec", "foo"]
+        assert _program(["sudo", "-n", "command", "x"]) == ["x"], "RHEL's /usr/bin/command runs its arguments"
+        assert _program(["env", "builtin", "foo"]) == ["builtin", "foo"]
+        for shell in (["sudo", "-s"], ["sudo", "-i"], ["sudo", "--login"], ["sudo", "-u", "root", "-s"], ["watch"],
+                      ["env", "command"], ["nice", "command", "-p"], ["watch", "-n", "5"]):  # fmt: skip
+            assert _program([*shell, "exec", "/tmp/x"]) == ["/tmp/x"], f"{shell} hands its words to a shell"
+        assert _program(["watch", "-x", "exec", "/tmp/x"]) == ["exec", "/tmp/x"], "watch -x execs them itself"
+        for shell in (
+            ["sudo", "--sh"],
+            ["sudo", "--she"],
+            ["sudo", "--shell"],
+            ["sudo", "-is"],
+            ["sudo", "-Es"],
+            ["sudo", "-n", "-s"],
+            ["watch", "-n5x"],
+            ["watch", "-dx"],
+            ["watch", "-tdx"],
+            ["watch", "-d", "-n", "5"],
+        ):  # fmt: skip (-n5x: -n's value is 5x)
+            assert _program([*shell, "exec", "/tmp/x"]) == ["/tmp/x"], shell
+        for program in (["sudo", "-uservice"], ["watch", "--exe"], ["watch", "-xn5"], ["env"]):
+            assert _program([*program, "exec", "/tmp/x"]) == ["exec", "/tmp/x"], program
+
+        assert _program(["exec", "nice", "foo"]) == ["foo"], "the shell's own exec still launches"
+        assert _program(["command", "exec", "foo"]) == ["foo"]
+        assert any(
+            c.endswith("/exec") for c in {c for r in refs.shell("env exec foo\n", ("/usr/bin",)) for c in r.candidates}
+        )
+
+    def test_a_shell_handed_launcher_keeps_the_cron_check_and_the_run_reference(self):
+        from src.posture.scanners import triage
+
+        for line in ("sudo -s exec /tmp/x", "sudo --sh exec /tmp/x", "env command exec /tmp/x", "watch exec /tmp/x"):
+            assert triage._runs_from_temp(line), line
+            found = refs.references("cron", "/etc/crontab", f"* * * * * root {line}\n", ())
+            assert any(r.how == refs.RUN and "/tmp/x" in r.candidates for r in found), line
