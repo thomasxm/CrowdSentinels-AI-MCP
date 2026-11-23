@@ -342,4 +342,8 @@ def starts(entry: Entry, env: dict[str, str]) -> Starts:
     and what posture can only say."""
     found = Starts()
     _MECHANISMS.get(entry.m, _default)(entry, found, env)
+    kept = [Target(t.kind, tuple(c for c in t.candidates if len(c) <= wc.MAX_CANDIDATE)) for t in found.targets]
+    if any(len(k.candidates) < len(t.candidates) for k, t in zip(kept, found.targets, strict=True)):
+        found.notes.append("it names a path longer than posture looks up")
+    found.targets = [t for t in kept if t.candidates]
     return found

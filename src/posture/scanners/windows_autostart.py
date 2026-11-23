@@ -160,7 +160,8 @@ class _Judge:
     def writers(self, info: File | None, wanted: int, but: str | None) -> list[str]:
         return acl.writers(info.sd if info else None, wanted, self.admins, but)
 
-    def entry(self, entry: we.Entry) -> None:
+    def entry(self, entry: we.Entry) -> list[we.Target]:
+        """Judge one entry; its targets (for the caller's bound)."""
         found = we.starts(entry, self.env)
         label = f"{entry.m} {entry.label()}"[:200]
         for note in found.notes:
@@ -168,6 +169,7 @@ class _Judge:
         for target in found.targets:
             self.target(entry, label, target)
         self.registered(entry, label)
+        return found.targets
 
     def registered(self, entry: we.Entry, label: str) -> None:
         """Who may change the entry itself (a service's key and descriptor), and redirections. A
@@ -282,8 +284,12 @@ def judge(
     never retired because its file became unreadable."""
     judging = _Judge(host_id, collected, files)
     entries, unread_tasks = _all_entries(collected)
-    for entry in entries:
-        judging.entry(entry)
+    paths: set[str] = set()
+    for entry in entries:  # as far as the plan went (MAX_PATHS): past it nothing was looked up (`cut` says so)
+        paths.update(c.lower() for t in judging.entry(entry) for c in t.candidates)
+        if len(paths) > MAX_PATHS:
+            cut = True
+            break
     for path, status in collected.unsigned:
         judging.add("integrity.unsigned_system_file", path,
                     f"{path} in a system folder has no valid signature ({status}) and is not one of Windows' "

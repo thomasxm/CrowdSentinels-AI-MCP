@@ -55,7 +55,11 @@ class _Found:
     _search: list[str] | None = None
 
     def runs(self) -> Runs:
-        return Runs(tuple(dict.fromkeys(self.files)), tuple(dict.fromkeys(self.notes)))
+        """What was found, every path within MAX_CANDIDATE (a longer one is said, not looked up)."""
+        files = [tuple(c for c in candidates if len(c) <= MAX_CANDIDATE) for candidates in self.files]
+        if any(len(kept) < len(candidates) for kept, candidates in zip(files, self.files, strict=True)):
+            self.notes.append("it names a path longer than posture looks up")
+        return Runs(tuple(dict.fromkeys(f for f in files if f)), tuple(dict.fromkeys(self.notes)))
 
     @property
     def root(self) -> str:
@@ -63,9 +67,9 @@ class _Found:
 
     @property
     def search(self) -> list[str]:
-        """The folders a bare program name is looked for in (worked out once per command line)."""
+        """The folders a bare program name is looked for in (worked out once per environment)."""
         if self._search is None:
-            self._search = search_path(self.env)
+            self._search = _searched(self.env)
         return self._search
 
 
@@ -100,11 +104,12 @@ def expand(text: str, env: dict[str, str]) -> str:
     return "".join(pieces)[:MAX_COMMAND]
 
 
-def windows_path(path: str, env: dict[str, str]) -> str:
+def windows_path(path: str, env: dict[str, str], expanded: bool = False) -> str:
     """A path as Windows opens it: drivers' `\\SystemRoot\\x`, `System32\\x` (relative to the
-    Windows folder) and `\\??\\C:\\x`; forward slashes as backslashes; `.` and `..` resolved."""
+    Windows folder) and `\\??\\C:\\x`; forward slashes as backslashes; `.` and `..` resolved.
+    `expanded`: taken from a command line already expanded (Windows expands once, never again)."""
     root = env.get("SystemRoot") or env.get("windir") or "C:\\Windows"
-    path = expand(path, env).replace("/", "\\")
+    path = (path[:MAX_COMMAND] if expanded else expand(path, env)).replace("/", "\\")
     if path[:4] in ("\\??\\", "\\\\?\\"):
         path = path[4:]
     if path.lower().startswith("\\systemroot\\"):
@@ -115,7 +120,8 @@ def windows_path(path: str, env: dict[str, str]) -> str:
     parts: list[str] = []
     for part in path.split("\\"):
         if part == "..":
-            parts = parts[:-1] if len(parts) > 1 else parts
+            if len(parts) > 1:
+                parts.pop()
         elif part not in (".", ""):
             parts.append(part)
     return ("\\\\" if unc else "") + "\\".join(parts)
@@ -170,6 +176,19 @@ def _with_extension(path: str, extension: str = ".exe") -> str:
 MAX_SEARCH = 64  # folders of the machine PATH posture follows
 
 
+_SEARCHED: dict[int, tuple[dict[str, str], list[str]]] = {}
+
+
+def _searched(env: dict[str, str]) -> list[str]:
+    """search_path, worked out once per environment (a host's is read once), like _lowered."""
+    hit = _SEARCHED.get(id(env))
+    if hit is None or hit[0] is not env:
+        if len(_SEARCHED) > 64:
+            _SEARCHED.clear()
+        hit = _SEARCHED[id(env)] = (env, search_path(env))
+    return hit[1]
+
+
 def search_path(env: dict[str, str]) -> list[str]:
     """The folders CreateProcess searches for a program named without one: the system folder, the
     Windows folder, then the machine PATH (the host's, as it sent it), in order."""
@@ -199,7 +218,7 @@ def program(command: str, found: _Found) -> tuple[tuple[str, ...], str]:
     if text.startswith('"'):
         end = text.find('"', 1)
         end = end if end > 0 else len(text)
-        name = windows_path(text[1:end], found.env)
+        name = windows_path(text[1:end], found.env, expanded=True)
         if not name:
             return (), text[end + 1 :]  # no program named
         if len(name) > MAX_CANDIDATE:
@@ -221,7 +240,7 @@ def program(command: str, found: _Found) -> tuple[tuple[str, ...], str]:
         head = text[:at]
         if len(head) > MAX_CANDIDATE:
             break
-        candidates.append(_with_extension(windows_path(head, found.env)))
+        candidates.append(_with_extension(windows_path(head, found.env, expanded=True)))
         if _PROGRAM_FILE.search(head):
             return tuple(candidates), text[at + 1 :]  # a piece naming a program file: what follows is its arguments
     if len(pieces) > len(candidates):
@@ -231,9 +250,9 @@ def program(command: str, found: _Found) -> tuple[tuple[str, ...], str]:
 
 def _file(word: str, found: _Found) -> None:
     """A file an interpreter is given (relative: to the folder it starts in, when posture knows it)."""
-    path = windows_path(word.strip('"'), found.env)
+    path = windows_path(word.strip('"'), found.env, expanded=True)
     if path and not absolute(path) and absolute(found.cwd) and not path.startswith("\\"):
-        path = windows_path(f"{found.cwd}\\{path}", found.env)
+        path = windows_path(f"{found.cwd}\\{path}", found.env, expanded=True)
     if len(path) > MAX_CANDIDATE:
         found.notes.append("it runs a file whose path is longer than posture looks up")
     elif absolute(path):
@@ -310,7 +329,7 @@ def _rundll(args: list[str], found: _Found) -> None:
     if _URL.match(target) or target.lower().startswith("javascript"):
         found.notes.append("it runs code rundll32 is given on its command line, which posture does not read")
         return
-    path = windows_path(target, found.env)
+    path = windows_path(target, found.env, expanded=True)
     found.files.append((path,) if absolute(path) else _bare(path, found, ".dll"))
 
 
@@ -322,7 +341,7 @@ def _regsvr(args: list[str], found: _Found) -> None:
             if len(found.files) >= MAX_FILES:
                 found.notes.append("it names more programs and files than posture follows")
                 return
-            path = windows_path(arg, found.env)
+            path = windows_path(arg, found.env, expanded=True)
             found.files.append((path,) if absolute(path) else _bare(path, found, ".dll"))
 
 

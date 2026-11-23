@@ -678,3 +678,46 @@ class TestFifthReview:
         found = wc.runs("powershell.exe & 'C:\\u\\x.ps1'", ENV)
         assert ("C:\\u\\x.ps1",) in found.files
         assert ("C:\\u\\e.ps1",) not in wc.runs("pwsh.exe pwsh.exe -File C:\\u\\e.ps1", ENV).files, "pwsh: -File"
+
+
+class TestSixthReview:
+    """The re-review of 9a6c9c5: text expanded once, every path bounded where it leaves the reader,
+    the PATH search worked out once per environment, and the judge stopping where the plan stops."""
+
+    def test_a_command_line_is_expanded_once(self):
+        env = {**ENV, "a": "%b%", "b": "x" * 4096}
+        found = wc.runs("regsvr32 " + " ".join(f"C:\\x\\{i}%a%.dll" for i in range(3)), env)
+        assert {("C:\\x\\0%b%.dll",), ("C:\\x\\1%b%.dll",), ("C:\\x\\2%b%.dll",)} <= set(found.files), "%b% stays: once"
+
+    def test_no_path_leaves_the_reader_longer_than_posture_looks_up(self):
+        env = {**ENV, "b": "x" * 4096}
+        found = wc.runs("regsvr32 C:\\x\\%b%.dll lib%b%", env)
+        assert all(len(c) <= wc.MAX_CANDIDATE for files in found.files for c in files)
+        assert any("longer than posture looks up" in n for n in found.notes)
+        starts = we.starts(we.Entry(m="startup_folder", k="K", n="x", d="C:\\x\\%b%"), env)
+        assert starts.targets == [] and any("longer than posture looks up" in n for n in starts.notes)
+
+    def test_the_path_search_is_worked_out_once_per_environment(self, monkeypatch):
+        calls = []
+        real = wc.search_path
+        monkeypatch.setattr(wc, "search_path", lambda env: calls.append(1) or real(env))
+        env = {**ENV, "Path": "C:\\Tools;C:\\Bin"}
+        for i in range(50):
+            wc.runs(f"tool{i} x", env)
+        assert len(calls) == 1
+
+    def test_dotdot_segments_cost_linear_time(self):
+        import time
+
+        start = time.process_time()
+        wc.windows_path("C:\\" + "x\\" * 4000 + "..\\" * 4000 + "y", ENV)
+        assert time.process_time() - start < 0.5
+
+    def test_the_judge_stops_where_the_plan_stops(self):
+        entries = [{"m": "run", "k": "K", "n": str(i), "c": f"C:\\v{i}\\a.exe"} for i in range(3000)]
+        collected = we.parse(_collection(entries))
+        paths, cut = judge.plan(collected)
+        assert cut and len(paths) == judge.MAX_PATHS
+        _found, gaps, denied = judge.judge("h", collected, {}, cut)
+        assert "more files than posture looks up" in gaps
+        assert int(denied[-1].split()[0]) <= judge.MAX_PATHS + 2
