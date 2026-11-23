@@ -486,7 +486,7 @@ class TestJudge:
 
 
 class TestPlaybooks:
-    @pytest.mark.parametrize("name", ["windows_autostart_tasks.yml", "collect_windows_files.yml"])
+    @pytest.mark.parametrize("name", ["windows_autostart_tasks.yml", "windows_files_tasks.yml"])
     def test_the_collectors_only_read(self, name):
         doc = yaml.safe_load((PLAYBOOKS / name).read_text())
         play = (
@@ -518,6 +518,22 @@ class TestPlaybooks:
         ]
         assert "windows_autostart_tasks.yml" in TASK_FILES and "windows_autostart_tasks.yml" not in BUILTIN_PLAYBOOKS
 
+    def test_both_file_lookups_run_the_one_task_the_audit_one_as_the_audit_identity(self):
+        """The file checks of the audit run are the administrator's own (a domain scan account cannot
+        check catalog signatures on a domain controller)."""
+        from src.posture.executors.runner import BUILTIN_PLAYBOOKS, TASK_FILES
+
+        (scan,) = yaml.safe_load((PLAYBOOKS / "collect_windows_files.yml").read_text())
+        (audit,) = yaml.safe_load((PLAYBOOKS / "audit_windows_files.yml").read_text())
+        for play in (scan, audit):
+            assert play["tasks"] == [{"name": "Posture Windows autostart file lookups",
+                                      "ansible.builtin.import_tasks": "windows_files_tasks.yml"}]  # fmt: skip
+        assert [t["ansible.builtin.import_tasks"] for t in audit["pre_tasks"]] == [
+            "scope_pin.yml",
+            "audit_identity.yml",
+        ]
+        assert "windows_files_tasks.yml" in TASK_FILES and "audit_windows_files.yml" in BUILTIN_PLAYBOOKS
+
     def test_the_collector_survives_odd_values_and_reads_each_profiler_switch(self):
         script = yaml.safe_load((PLAYBOOKS / "windows_autostart_tasks.yml").read_text())[0][
             "ansible.windows.win_powershell"]["script"]  # fmt: skip
@@ -527,7 +543,7 @@ class TestPlaybooks:
         assert "$state.taskcut = $true" in script
 
     def test_the_file_lookup_reads_local_drive_paths_only(self):
-        script = yaml.safe_load((PLAYBOOKS / "collect_windows_files.yml").read_text())[0]["tasks"][0][
+        script = yaml.safe_load((PLAYBOOKS / "windows_files_tasks.yml").read_text())[0][
             "ansible.windows.win_powershell"]["script"]  # fmt: skip
         pattern = re.search(r"\$local = '([^']+)'", script)[1]
         local = re.compile(pattern)
@@ -599,10 +615,12 @@ class TestRuns:
         def run(ctx, selection, playbook, chosen, actor, extravars=None, identity="scan", inputs=None, timeouts=None):
             playbooks.append((playbook, identity))
             results = (HostResult("dc", "ok"),)
-            if playbook == layer.FILES_PLAYBOOK:
+            if playbook in (layer.FILES_PLAYBOOK, layer.AUDIT_FILES_PLAYBOOK):
                 (name,) = extravars["posture_collect_paths"]
                 asked = json.loads(base64.b64decode(inputs[extravars["posture_collect_paths"][name]]))["p"]
-                files = [{"p": p, "e": "f", "sd": SYS_FILE, "s": "NotSigned"} if p.endswith(".exe") else
+                # as on a domain controller: the domain scan account cannot check the signature, an administrator can
+                status = "NotSigned" if identity == "audit" else "UnknownError"
+                files = [{"p": p, "e": "f", "sd": SYS_FILE, "s": status} if p.endswith(".exe") else
                          {"p": p, "e": "d", "sd": SYS_DIR} for p in asked]  # fmt: skip
                 return RunOutcome("r3", playbook, "successful", 0, results, (),
                                   {"dc": {"files": {"stdout": json.dumps({"v": 1, "files": files})}}}), None  # fmt: skip
@@ -630,6 +648,11 @@ class TestRuns:
         if used:
             assert row["findings"] == {"integrity": 1} and "as the audit identity" in row["detail"]
             assert len(scanners["windows-autostart-admin"]["findings"]) == 1, "its own scanner: only it retires them"
+            assert (layer.AUDIT_FILES_PLAYBOOK, "audit") in playbooks, "the audit run's files are checked as it"
+            (finding,) = scanners["windows-autostart-admin"]["findings"]
+            assert (finding["rule"]["id"], finding["rule"]["severity"]) == ("persistence.unsigned_autorun", "high"), (
+                "an administrator sees NotSigned where the domain scan account gets UnknownError"
+            )
         else:
             assert row["findings"] == {} and "nothing it read is used" in row["detail"]
             assert "windows-autostart-admin" not in scanners
@@ -823,3 +846,43 @@ def test_cmd_lines_with_long_blank_runs_cost_linear_time():
     for line in ("cmd /c a" + " " * 8000 + "b", "cmd" + " /c" * 2000 + "\nx", "cmd /c x" + " &" * 3000):
         wc.runs(line, ENV)
     assert time.process_time() - start < 1
+
+
+def test_without_the_administrator_s_file_checks_the_admin_view_retires_nothing(monkeypatch):
+    """The admin view is the administrator's own file checks or it is partial: it never claims to be
+    complete on the scan account's answers (which may not see what an administrator sees)."""
+    from datetime import UTC, datetime
+
+    from src.posture import windows_audit
+    from src.posture import windows_autostart as layer
+    from src.posture.executors.runner import HostResult, RunOutcome
+    from src.posture.inventory.models import Host
+
+    host = Host("dc", "id-dc", None, (), (), "server", "psrp", audit_user="audit", audit_password=True)
+    wmi = {"m": "wmi", "k": "root/subscription", "n": "c", "c": "C:\\Users\\Public\\w.exe"}
+
+    def run(ctx, selection, playbook, chosen, actor, extravars=None, identity="scan", inputs=None, timeouts=None):
+        if playbook == layer.AUDIT_FILES_PLAYBOOK:
+            return RunOutcome("r4", playbook, "failed", 2, (HostResult("dc", "failed", "unreachable"),), (), {}), None
+        results = (HostResult("dc", "ok"),)
+        if playbook == layer.FILES_PLAYBOOK:
+            (name,) = extravars["posture_collect_paths"]
+            asked = json.loads(base64.b64decode(inputs[extravars["posture_collect_paths"][name]]))["p"]
+            files = [{"p": p, "e": "f", "sd": SYS_FILE, "s": "NotSigned"} if p.endswith(".exe") else
+                     {"p": p, "e": "d", "sd": SYS_DIR} for p in asked]  # fmt: skip
+            return RunOutcome("r3", playbook, "successful", 0, results, (),
+                              {"dc": {"files": {"stdout": json.dumps({"v": 1, "files": files})}}}), None  # fmt: skip
+        stdout = (_collection([wmi], user="LAB\\audit", elevated=True) if identity == "audit"
+                  else _collection([], denied=["WMI event subscriptions"]))  # fmt: skip
+        return RunOutcome("r", playbook, "successful", 0, results, (), {"dc": {"autostart": {"stdout": stdout}}}), None
+
+    batches = []
+    monkeypatch.setattr(layer, "_recorded_run", run)
+    monkeypatch.setattr(layer, "_held", lambda ctx, host: frozenset())
+    monkeypatch.setattr(windows_audit, "_in_container", lambda ctx, selection: False)
+    monkeypatch.setattr(layer, "ingest_batch", lambda ctx, content, *a, **k: batches.append(json.loads(content))
+                        or {"status": "ingested", "counts": {}, "warning": None})  # fmt: skip
+    ctx = type("Ctx", (), {"now": staticmethod(lambda: datetime(2026, 11, 22, tzinfo=UTC))})()
+    _summary, _warning, (row,), _ = layer.scan_windows_autostart(ctx, None, (host,), "tester")
+    admin = next(b for b in batches if b["scanner"]["name"] == "windows-autostart-admin")
+    assert row["status"] == "partial" and not admin["coverage"][0]["complete"], "nothing it found retires"
