@@ -9,6 +9,7 @@ where a collector did not report is covered partially, so nothing is retired on 
 from __future__ import annotations
 
 import json
+import logging
 import time
 from typing import Any
 
@@ -99,6 +100,10 @@ def _lookups(
     return found, "; ".join(filter(None, [warning, second])) or None
 
 
+_HOST_ERRORS = (ValueError, TypeError, KeyError, IndexError, AttributeError, RecursionError, ArithmeticError)
+logger = logging.getLogger("crowdsentinel-posture.integrity")  # posture's own log, as the server's
+
+
 def _row(host: Host, found: list[dict[str, Any]], missing: list[str], notes: list[str] | None = None) -> dict[str, Any]:
     counts = {layer: sum(1 for f in found if f["layer"] == layer) for layer in LAYERS}
     detail = f"covered partially, nothing retired: {'; '.join(missing)}" if missing else None
@@ -131,11 +136,19 @@ def scan_integrity(
         if host.name not in reached:
             continue
         outputs = {**outcome.outputs.get(host.name, {}), **looked_up.get(host.name, {})}
-        found, missing = integrity.observations(host.host_id, outputs, _held(ctx, host))
-        references, notes = _references(ctx, outputs)
-        autostart, autostart_gaps = provenance.judge(host.host_id, outputs)
-        found += package_truth.findings(host.host_id, outputs, references) + autostart
-        missing += package_truth.gaps(outputs) + autostart_gaps
+        try:  # one host's answer, however odd, fails that host only: nothing of it is used or retired
+            found, missing = integrity.observations(host.host_id, outputs, _held(ctx, host))
+            references, notes = _references(ctx, outputs)
+            autostart, autostart_gaps = provenance.judge(host.host_id, outputs)
+            found += package_truth.findings(host.host_id, outputs, references) + autostart
+            missing += package_truth.gaps(outputs) + autostart_gaps
+        except PostureError:
+            raise  # posture's own (a configuration it cannot read): said once, not as every host's
+        except _HOST_ERRORS as exc:
+            logger.exception("integrity: the answer of %s could not be judged", host.name)
+            rows.append({"host": host.name, "layer": "integrity", "status": "failed",
+                         "detail": f"its answer could not be judged ({type(exc).__name__})", "findings": {}})  # fmt: skip
+            continue
         findings += found
         coverage += [
             {"host_id": host.host_id, "host_name": host.fqdn or host.name, "layer": layer, "complete": not missing}
