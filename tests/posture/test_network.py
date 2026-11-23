@@ -423,8 +423,35 @@ class TestPortRegistry:
         (host,) = network.parse(self._xml("tcpwrapped", 513), network.registry(self.REGISTRY)).values()
         found = network.findings("h", host["ports"])
         assert {(f["rule"]["id"], f["rule"]["severity"]) for f in found} == {
-            ("network.open.tcp.513", "info"), ("network.cleartext.login.513", "high")}  # fmt: skip
+            ("network.open.tcp.513", "info"), ("network.cleartext_possible.login.513", "low")}  # fmt: skip
         assert "TCP wrappers" in next(f["title"] for f in found if "cleartext" in f["rule"]["id"])
+        assert "tcpwrapped (nmap registers the port for login)" in found[0]["title"], "what nmap saw stays said"
+
+    def test_a_guess_is_never_high_or_medium(self):
+        """rsyslog refusing a sender, or a firewall completing every handshake, looks tcpwrapped too."""
+        from src.posture.scanners import network
+
+        named = network.registry(self.REGISTRY + "telnet\t23/tcp\t0.22\nftp\t21/tcp\t0.19\n")
+        xml = b"".join(self._xml("tcpwrapped", port).split(b"<ports>")[0] for port in (0,))  # header only
+        ports = "".join(f'<port protocol="tcp" portid="{n}"><state state="open"/><service name="tcpwrapped"/></port>'
+                        for n in (21, 23, 512, 513, 514))  # fmt: skip
+        (host,) = network.parse(xml + b"<ports>" + ports.encode() + b"</ports></host></nmaprun>", named).values()
+        assert {f["rule"]["severity"] for f in network.findings("h", host["ports"])} == {"info", "low"}
+
+    def test_the_registry_read_is_bounded_and_falls_back(self, tmp_path, monkeypatch):
+        from src.posture import network as runner
+        from src.posture.scanners import network
+
+        big = tmp_path / "big"
+        big.mkdir()
+        (big / "nmap-services").write_bytes(b"x" * (network.MAX_REGISTRY_BYTES + 1))
+        monkeypatch.setenv("NMAPDIR", str(big))
+        assert runner._registry(str(tmp_path / "bin" / "nmap")) == runner._registry("/nonexistent/bin/nmap")
+        good = tmp_path / "good"
+        good.mkdir()
+        (good / "nmap-services").write_text(self.REGISTRY)
+        monkeypatch.setenv("NMAPDIR", str(good))
+        assert runner._registry(str(tmp_path / "bin" / "nmap"))[("tcp", 513)] == "login"
 
     def test_without_the_registry_or_with_a_named_service_nothing_changes(self):
         from src.posture.scanners import network

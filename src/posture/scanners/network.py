@@ -81,6 +81,7 @@ def parse(xml: bytes, ports_named: dict[tuple[str, int], str] | None = None) -> 
                 "port": number,
                 "service": named or seen,
                 "registered": bool(named),
+                **({"seen": seen} if named else {}),
                 "product": _text(service.get("product") if service is not None else ""),
                 "version": _text(service.get("version") if service is not None else "", 60),
             })  # fmt: skip
@@ -90,25 +91,35 @@ def parse(xml: bytes, ports_named: dict[tuple[str, int], str] | None = None) -> 
 
 
 def findings(host_id: str, ports: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """One info finding per open port, and one more for each clear-text service."""
+    """One info finding per open port, and one more for each clear-text service: at its severity when
+    the version scan named it, low (`network.cleartext_possible`) when only nmap's port registry did.
+    A port cut short by TCP wrappers looks the same to nmap as a service closing on a sender it does
+    not allow (rsyslog's AllowedSender) or a firewall that completes every handshake: a guess."""
     found = []
     for p in sorted(ports, key=lambda p: (p["proto"], p["port"])):
-        what = " ".join(x for x in (p["service"], p["product"], p["version"]) if x)
+        seen = f"{p.get('seen')} (nmap registers the port for {p['service']})" if p.get("registered") else p["service"]
+        what = " ".join(x for x in (seen, p["product"], p["version"]) if x)
         found.append({
             "host_id": host_id, "layer": LAYER, "confidence": "medium",
             "rule": {"id": f"network.open.{p['proto']}.{p['port']}", "name": f"Open {p['proto']}/{p['port']}",
                      "ruleset": "nmap", "severity": "info"},
             "title": f"{p['proto']}/{p['port']} open: {what}"[:300],
         })  # fmt: skip
-        if p["service"] in CLEARTEXT:
-            how = " (the port nmap registers for it; the version scan was cut short, as TCP wrappers do)" if p.get(
-                "registered") else ""  # fmt: skip
+        if p["service"] in CLEARTEXT and p.get("registered"):
             found.append({
-                "host_id": host_id, "layer": LAYER, "confidence": "low" if p.get("registered") else "medium",
+                "host_id": host_id, "layer": LAYER, "confidence": "low",
+                "rule": {"id": f"network.cleartext_possible.{p['service']}.{p['port']}",
+                         "name": f"Possibly clear-text {p['service']} service", "ruleset": "posture", "severity": "low"},
+                "title": (f"{p['proto']}/{p['port']} accepts and closes at once (nmap: {p.get('seen')}), on the port "
+                          f"nmap registers for {p['service']}: TCP wrappers in front of {p['service']} do this, so do a "
+                          "service refusing this sender and a firewall that completes every handshake")[:300],
+            })  # fmt: skip
+        elif p["service"] in CLEARTEXT:
+            found.append({
+                "host_id": host_id, "layer": LAYER, "confidence": "medium",
                 "rule": {"id": f"network.cleartext.{p['service']}.{p['port']}",
                          "name": f"Clear-text {p['service']} service", "ruleset": "posture",
                          "severity": CLEARTEXT[p["service"]]},
-                "title": (f"{p['service']} on {p['proto']}/{p['port']}: credentials and sessions cross the network "
-                          f"unencrypted{how}")[:300],
+                "title": f"{p['service']} on {p['proto']}/{p['port']}: credentials and sessions cross the network unencrypted",
             })  # fmt: skip
     return found

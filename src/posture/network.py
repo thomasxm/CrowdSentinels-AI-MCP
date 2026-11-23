@@ -55,10 +55,14 @@ def _registry(binary: str) -> dict[tuple[str, int], str]:
     for folder in (f for f in folders if f):
         path = Path(folder) / "nmap-services"
         try:
-            if path.is_file() and path.stat().st_size <= network.MAX_REGISTRY_BYTES:
-                return network.registry(path.read_text(encoding="utf-8", errors="replace"))
+            if not path.is_file():
+                continue
+            with path.open("rb") as handle:  # read at most the bound, whatever the file does meanwhile
+                data = handle.read(network.MAX_REGISTRY_BYTES + 1)
         except OSError:
             continue
+        if len(data) <= network.MAX_REGISTRY_BYTES:
+            return network.registry(data.decode("utf-8", errors="replace"))
     return {}
 
 
