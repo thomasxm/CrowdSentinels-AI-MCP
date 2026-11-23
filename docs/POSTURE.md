@@ -358,7 +358,9 @@ Every command takes `-o json|table|summary`.
   posture's pinned Syft (install it once: `crowdsentinel posture tools install syft`). Syft is copied to
   a temporary directory on the host, run there without network, and removed. It lists what the
   package database does not: npm, pip, gem, Composer and Maven dependencies (including jars inside
-  jars), and the modules built into Go and Rust binaries. Trivy and Grype match that inventory on the
+  jars), the modules built into Go and Rust binaries, and WordPress plugins. A package Syft records
+  with no package URL, only its type, name, version and CPE (a WordPress plugin is one), is kept
+  when it has a CPE and matched by Grype through it. Trivy and Grype match that inventory on the
   controller, and the vulnerabilities land in the `app_dependencies` layer, one finding per lockfile,
   jar or binary they were found in. Components inside files an OS package installed are left to the
   OS scan, as Trivy and Grype do in their own file system scans. The inventory is kept with the host's
@@ -446,6 +448,17 @@ Every command takes `-o json|table|summary`.
     - a scan identity other than root.
   - A listener whose program path now names a different file (a replaced or bind-mounted
     program) is reported too.
+  - Known limit: a program that runs a command it is given as an argument runs code posture does
+    not read. Examples are awk's `system()`, sed's `e`, `tar -I`, make, git aliases, `find -exec {}`
+    and `run-parts` on a folder of its own. Posture names that program and judges it (whether a
+    package installed it, whether another account may change it), but not the command inside its
+    arguments.
+    - These are read through: a shell's `-c`, `env -S`, `su -c`, `flock -c`, `sudo`, `nice`,
+      `timeout` and the other launchers posture knows, and `watch` given a program and its
+      arguments.
+    - A command given to `watch` as one quoted string (`watch 'a; b'`) is not read.
+    - The cron folders (`/etc/cron.hourly`, `/etc/cron.daily` and so on) are collected and read in
+      their own right.
 
   On Debian and Ubuntu, whose package database records no file modes, posture reads them from the
   installed version's package file:
@@ -478,8 +491,9 @@ Every command takes `-o json|table|summary`.
   - Each open port is an info finding. A clear-text service the version scan names (telnet,
     rlogin, rsh, rexec, FTP, TFTP, VNC, POP3, IMAP) is `network.cleartext.*`, at that service's
     severity.
-  - A port that accepts a connection and closes it at once is one nmap reports as `tcpwrapped`
-    (or `unknown`). Such a port takes the name nmap's own port registry (`nmap-services`) gives it.
+  - nmap reports a port as `tcpwrapped` when it accepts a connection and closes it at once, and as
+    `unknown` when nothing names it. Such a port takes the name nmap's own port registry
+    (`nmap-services`) gives it.
     If that name is a clear-text service, the finding is `network.cleartext_possible.*`, at low
     severity. TCP wrappers in front of rsh do this, but so do a service refusing this sender and a
     firewall that completes every handshake.
@@ -1349,6 +1363,35 @@ that is not pfSense is not run for this layer.
   need an opt-in audit identity per host: `posture_audit_user` and `posture_audit_password_file` in
   the inventory. A domain account is used, because UAC filters local administrators over the
   network. It is used read-only.
+- `--layer integrity` on a Windows host reads everything Windows starts by itself, as the scan
+  identity and read-only:
+  - services and drivers (with the security descriptor of each service and of its registry key);
+  - Run and RunOnce keys;
+  - Winlogon, and the logon-screen programs;
+  - Image File Execution Options and silent-exit monitoring;
+  - AppInit and AppCert DLLs, LSA packages, print monitors, Session Manager programs, netsh
+    helpers, time providers, Active Setup, the command processor's AutoRun, startup scripts;
+  - the startup folders, scheduled tasks, WMI event subscriptions, .NET profilers and the machine
+    PATH.
+
+  Posture reads each command line the way Windows does. An unquoted path with blanks is tried at
+  each blank. A bare name is looked for in the system folders, then the machine PATH. An
+  interpreter's script and rundll32's or regsvr32's DLL count as files the entry starts. A second
+  read then looks at exactly those files. Findings:
+  - a program, library or script with no valid Authenticode signature;
+  - something an account that is not an administrator may change. That can be the file; a
+    program's folder (Windows loads a program's libraries from there first); a path Windows tries
+    before the real one; the service's key or its descriptor; the task; a startup folder; a PATH
+    folder;
+  - a signed system program whose own version resource names another program in its folder (a
+    copy of that program under this name, such as a logon-screen program replaced by a shell);
+  - a program that Image File Execution Options start in another's place;
+  - any executable in the system folders without a valid signature.
+
+  Code given on a command line (an encoded PowerShell command, a URL) is an info note. What only
+  another account may read is said in the row and does not make the host partial: its own registry
+  while it is not logged on, its startup folder. Tasks the scan identity may not open are read from
+  the task cache, or counted.
 - `--layer ad` reads the domain over LDAP as the scan identity, from a host whose inventory names
   the domain it may speak for (`posture_ad_domain`). It finds Kerberoastable and
   AS-REP-roastable accounts, unconstrained delegation, the krbtgt password age, the machine

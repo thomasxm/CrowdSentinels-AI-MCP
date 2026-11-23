@@ -33,7 +33,14 @@ from src.posture.toolstore.galaxy import ansible_env
 PLAYBOOK_DIR = Path(__file__).resolve().parent.parent / "ansible" / "playbooks"
 PIN_TASKS = "scope_pin.yml"
 TASK_FILES = frozenset(
-    {PIN_TASKS, "patch_identity.yml", "audit_identity.yml", "onboard_identity.yml", "winpatch_identity.yml"}
+    {
+        PIN_TASKS,
+        "patch_identity.yml",
+        "audit_identity.yml",
+        "onboard_identity.yml",
+        "winpatch_identity.yml",
+        "windows_autostart_tasks.yml",
+    }
 )  # imported by plays, never run alone
 BUILTIN_PLAYBOOKS = frozenset(p.name for p in PLAYBOOK_DIR.glob("*.yml")) - TASK_FILES
 RUN_ID = re.compile(r"[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}")

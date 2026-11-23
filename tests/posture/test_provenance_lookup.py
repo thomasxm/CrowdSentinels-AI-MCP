@@ -762,6 +762,15 @@ class TestTwelfthReview:
             assert _program([*shell, "exec", "/tmp/x"]) == ["/tmp/x"], shell
         for program in (["sudo", "-uservice"], ["watch", "--exe"], ["watch", "-xn5"], ["env"]):
             assert _program([*program, "exec", "/tmp/x"]) == ["exec", "/tmp/x"], program
+        for value_last in (
+            ["sudo", "-Eu", "svc"],
+            ["sudo", "-nu", "svc"],
+            ["watch", "-tn", "5"],
+            ["watch", "-tq", "5"],
+        ):
+            assert _program([*value_last, "/tmp/x"]) == ["/tmp/x"], f"{value_last}: the value is the next word"
+        assert _program(["sudo", "-su", "root", "exec", "/tmp/x"]) == ["/tmp/x"], "-s: through a shell"
+        assert _program(["watch", "-td", "5", "/tmp/x"]) == ["5", "/tmp/x"], "-d's value is attached only"
 
         assert _program(["exec", "nice", "foo"]) == ["foo"], "the shell's own exec still launches"
         assert _program(["command", "exec", "foo"]) == ["foo"]
@@ -776,3 +785,18 @@ class TestTwelfthReview:
             assert triage._runs_from_temp(line), line
             found = refs.references("cron", "/etc/crontab", f"* * * * * root {line}\n", ())
             assert any(r.how == refs.RUN and "/tmp/x" in r.candidates for r in found), line
+
+
+def test_a_huge_exec_line_is_read_in_linear_time():
+    """The review of PR #41: shlex took time with the square of one huge word (a desktop Exec= line)."""
+    import time
+
+    start = time.process_time()
+    refs.references("config", "/etc/xdg/autostart/a.desktop", "[Desktop Entry]\nExec=watch -" + "t" * (1 << 20)
+                    + "xn 5 /tmp/x\n", ())  # fmt: skip
+    assert time.process_time() - start < 10
+    found = refs.references("config", "/etc/xdg/autostart/b.desktop", "[Desktop Entry]\nExec=/opt/v/app --x\n", ())
+    assert any("/opt/v/app" in r.candidates for r in found), "an ordinary line is read as before"
+    for line in ('Exec="eval" "' + "z" * 9000 + '"', "Exec='exec' '" + "z" * 9000 + "'"):
+        found = refs.references("config", "/etc/xdg/autostart/c.desktop", f"[Desktop Entry]\n{line}\n", ())
+        assert any(c.endswith(("/eval", "/exec")) for r in found for c in r.candidates), "a quote open at the cut"

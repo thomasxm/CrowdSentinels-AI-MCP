@@ -438,6 +438,14 @@ class TestPortRegistry:
         (host,) = network.parse(xml + b"<ports>" + ports.encode() + b"</ports></host></nmaprun>", named).values()
         assert {f["rule"]["severity"] for f in network.findings("h", host["ports"])} == {"info", "low"}
 
+    def test_a_name_posture_refuses_takes_no_registry_name(self):
+        from src.posture.scanners import network
+
+        named = network.registry("shell\t514/tcp\t0.01\n")
+        (host,) = network.parse(self._xml("H.323/Q.931", 514), named).values()
+        assert [(p["service"], p["registered"]) for p in host["ports"]] == [("unknown", False)], "the service answered"
+        assert {f["rule"]["severity"] for f in network.findings("h", host["ports"])} == {"info"}
+
     def test_the_registry_read_is_bounded_and_falls_back(self, tmp_path, monkeypatch):
         from src.posture import network as runner
         from src.posture.scanners import network

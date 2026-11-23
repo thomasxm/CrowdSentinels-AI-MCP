@@ -58,7 +58,12 @@ def _register_run_tools(mcp: FastMCP, ctx: ServiceContext) -> None:
         on Windows hosts the missing Microsoft
         security updates; on FreeBSD hosts the base system and packages against FreeBSD's VuXML) and/or `integrity`
         (unowned SUID files, package files that differ from the package database, unsigned
-        package sources, world-writable directories, MAC status) and/or `config` (OpenSCAP
+        package sources, world-writable directories, MAC status, autostart entries judged against
+        the package that installed them; on Windows hosts everything Windows starts by itself
+        (services, Run keys, tasks, Winlogon, logon-screen programs, Image File Execution Options,
+        startup folders, the machine PATH ...) read with Windows' own rules and judged by signature
+        or component-store link and by who may change each file, key or service; also as the audit
+        identity where a host names one) and/or `config` (OpenSCAP
         benchmark, e.g. CIS level 1, with the host's own SCAP Security Guide content; failed rules
         with CIS/NIST references; writes nothing on the host; on Windows hosts HardeningKitty's
         Microsoft security baseline or CIS list for the release, evaluated on the controller from
@@ -83,8 +88,8 @@ def _register_run_tools(mcp: FastMCP, ctx: ServiceContext) -> None:
         LAPS; findings under host `ad:<domain>`). `selector`: `group:<name>`,
         `host:<name>`, `handoff:<id>` (the hosts an IR handoff names), or `all` (needs `confirm_all=true`). Returns which hosts would be contacted (`will_scan`), which would not
         and why (`not_run`, `refused`: scope, IR holds), whether the vulnerability data is fresh,
-        `administrator_connects` (hosts where the `config` layer also connects as their audit identity, an
-        administrator account), and a one-use `prepare_token` valid for 15 minutes. Show the user the host list before
+        `administrator_connects` (hosts where the `config` layer, or `integrity` on Windows, also connects as
+        their audit identity, an administrator account), and a one-use `prepare_token` valid for 15 minutes. Show the user the host list before
         starting. Hosts on an IR hold are scanned only with `hold_grant` (a person-signed grant
         from `posture_hold_ack`). Contacts no host."""
         wanted = tuple(scanners or jobs.SCANNER_TOOLS)
