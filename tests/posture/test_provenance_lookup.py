@@ -747,8 +747,29 @@ class TestTwelfthReview:
                       ["env", "command"], ["nice", "command", "-p"], ["watch", "-n", "5"]):  # fmt: skip
             assert _program([*shell, "exec", "/tmp/x"]) == ["/tmp/x"], f"{shell} hands its words to a shell"
         assert _program(["watch", "-x", "exec", "/tmp/x"]) == ["exec", "/tmp/x"], "watch -x execs them itself"
+        for shell in (
+            ["sudo", "--sh"],
+            ["sudo", "--she"],
+            ["sudo", "--shell"],
+            ["sudo", "-is"],
+            ["sudo", "-Es"],
+            ["sudo", "-n", "-s"],
+            ["watch", "-n5x"],
+        ):  # fmt: skip (-n5x: -n's value is 5x)
+            assert _program([*shell, "exec", "/tmp/x"]) == ["/tmp/x"], shell
+        for program in (["sudo", "-uservice"], ["watch", "--exe"], ["watch", "-xn5"], ["env"]):
+            assert _program([*program, "exec", "/tmp/x"]) == ["exec", "/tmp/x"], program
+
         assert _program(["exec", "nice", "foo"]) == ["foo"], "the shell's own exec still launches"
         assert _program(["command", "exec", "foo"]) == ["foo"]
         assert any(
             c.endswith("/exec") for c in {c for r in refs.shell("env exec foo\n", ("/usr/bin",)) for c in r.candidates}
         )
+
+    def test_a_shell_handed_launcher_keeps_the_cron_check_and_the_run_reference(self):
+        from src.posture.scanners import triage
+
+        for line in ("sudo -s exec /tmp/x", "sudo --sh exec /tmp/x", "env command exec /tmp/x", "watch exec /tmp/x"):
+            assert triage._runs_from_temp(line), line
+            found = refs.references("cron", "/etc/crontab", f"* * * * * root {line}\n", ())
+            assert any(r.how == refs.RUN and "/tmp/x" in r.candidates for r in found), line

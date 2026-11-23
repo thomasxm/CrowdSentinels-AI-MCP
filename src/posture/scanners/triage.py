@@ -281,14 +281,35 @@ MAX_LINE = (
 _SHELL_RUNNERS = frozenset({"exec", "builtin"})
 
 
+_VALUE_LETTERS = {"sudo": set("ugChprtUDRT"), "watch": set("n")}  # short options whose value follows them
+
+
+def _letters(name: str, options: list[str]) -> set[str]:
+    """The short options a launcher was given, cluster by cluster as getopt reads them: a letter
+    that takes a value ends its cluster (`-uservice` is -u service)."""
+    found: set[str] = set()
+    for option in options:
+        if option.startswith("--") or not option.startswith("-"):
+            continue
+        for letter in option[1:]:
+            found.add(letter)
+            if letter in _VALUE_LETTERS.get(name, set()):
+                break
+    return found
+
+
+def _long(options: list[str], full: str) -> bool:
+    """A long option given in full or as any prefix getopt_long accepts (four characters or more)."""
+    return any(len(o) >= 4 and full.startswith(o.split("=", 1)[0]) for o in options)
+
+
 def _to_shell(name: str, options: list[str]) -> bool:
     """Whether a launcher hands the rest of its words to a shell, where exec and builtin are the
     shell's own again: RHEL's command wrapper, `sudo -s` or `-i` ($SHELL -c), watch without -x."""
-    shorts = "".join(o[1:] for o in options if o.startswith("-") and not o.startswith("--"))
     if name == "sudo":
-        return bool({"s", "i"} & set(shorts)) or bool({"--shell", "--login"} & set(options))
+        return bool({"s", "i"} & _letters(name, options)) or _long(options, "--shell") or "--login" in options
     if name == "watch":
-        return "x" not in shorts and "--exec" not in options
+        return "x" not in _letters(name, options) and not _long(options, "--exec")
     return name == "command"
 
 
