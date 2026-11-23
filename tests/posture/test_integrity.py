@@ -348,6 +348,27 @@ class TestOrchestrator:
         still = FindingsStore(ctx.home.findings_db).query("default", Filters(hosts=("partial",), layers=("integrity",)))
         assert still["total"] == 1, "partial coverage never retires"
 
+    def test_a_host_whose_answer_cannot_be_judged_fails_alone(self, configured_home, monkeypatch):
+        from src.posture import integrity as layer
+        from src.posture.scanners import provenance
+        from src.posture.service import ServiceContext
+
+        ctx = ServiceContext.from_env()
+        outcome = self._outcome({"full": self._complete(), "partial": self._complete()})
+        monkeypatch.setattr(layer, "_recorded_run", lambda *a, **k: (outcome, None))
+        real = provenance.judge
+
+        def judge(host_id, outputs, *rest):
+            if host_id == "partial":
+                raise ValueError("an answer of a shape no judge expects")
+            return real(host_id, outputs, *rest)
+
+        monkeypatch.setattr(provenance, "judge", judge)
+        _summary, _warning, rows, ingested = layer.scan_integrity(ctx, None, self._hosts(), "tester")
+        by_host = {r["host"]: r for r in rows}
+        assert by_host["full"]["status"] == "scanned" and by_host["partial"]["status"] == "failed"
+        assert "ValueError" in by_host["partial"]["detail"] and ingested["posture-integrity"]["counts"]["new"] == 1
+
     def test_a_run_that_left_its_selection_is_not_used(self, configured_home, monkeypatch):
         from src.posture import integrity as layer
         from src.posture.service import ServiceContext
