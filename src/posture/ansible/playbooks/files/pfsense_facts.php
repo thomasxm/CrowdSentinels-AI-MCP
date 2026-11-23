@@ -10,6 +10,9 @@ const FACTORY_PASSWORD = 'pfsense';  // pragma: allowlist secret (the default pf
 const MAX_ITEMS = 2000;
 const MAX_BCRYPT_COST = 12;  // pfSense writes cost 10; a costlier hash is not tried (said)
 const MAX_SHA_ROUNDS = 20000;  // sha512-crypt's default is 5000
+const MAX_CRYPT_SECONDS = 60;  // all the factory-password checks together: past it, the rest is not tried (said)
+const MAX_ALIAS = 4096;  // characters of one alias's entries
+$started = microtime(true);
 
 function text($node, int $limit = 256): string {
     return $node === null ? '' : substr(trim((string)$node), 0, $limit);
@@ -30,13 +33,14 @@ function cheap(string $hash): bool {
 
 // 'yes' when an account accepts the factory password, 'no', or 'unchecked' (a costly hash)
 function factory(SimpleXMLElement $user): string {
+    global $started;
     $answer = 'no';
     foreach (['bcrypt-hash', 'sha512-hash', 'password'] as $field) {
         $hash = text($user->{$field});
         if ($hash === '') {
             continue;
         }
-        if (!cheap($hash)) {
+        if (!cheap($hash) || microtime(true) - $started > MAX_CRYPT_SECONDS) {
             $answer = 'unchecked';
         } elseif (hash_equals($hash, crypt(FACTORY_PASSWORD, $hash))) {
             return 'yes';
@@ -49,9 +53,16 @@ function factory(SimpleXMLElement $user): string {
     return $answer;
 }
 
-// the uids of administrators: members of `admins` or of a group with page-all (auth.inc)
+// auth.inc is_account_expired: past its expiry date, an account cannot log in
+function expired(SimpleXMLElement $user): bool {
+    $expires = text($user->expires, 32);
+    return $expires !== '' && strtotime('-1 day') > strtotime(date('m/d/Y', (int)strtotime($expires)));
+}
+
+// [the uids whose groups grant page-all, whether the `all` group does (every user's, auth.inc)]
 function admin_uids(SimpleXMLElement $system): array {
     $uids = [];
+    $everyone = false;
     $groups = 0;
     foreach ($system->group as $group) {
         if (++$groups > MAX_ITEMS) {
@@ -61,9 +72,10 @@ function admin_uids(SimpleXMLElement $system): array {
         foreach ($group->priv as $priv) {
             $privileges[] = text($priv, 64);
         }
-        if (text($group->name, 64) !== 'admins' && !in_array('page-all', $privileges, true)) {
+        if (!in_array('page-all', $privileges, true)) {
             continue;
         }
+        $everyone = $everyone || text($group->name, 64) === 'all';
         $members = 0;
         foreach ($group->member as $member) {
             if (++$members > MAX_ITEMS) {
@@ -72,15 +84,26 @@ function admin_uids(SimpleXMLElement $system): array {
             $uids[text($member, 16)] = true;
         }
     }
-    return $uids;
+    return [$uids, $everyone];
 }
 
-function endpoint($node): array {
+// a rule's port as pf reads it: service names by the host's own services database, an alias kept
+function port(string $port, array $aliases): string {
+    $pieces = [];
+    foreach (explode('-', $port, 2) as $piece) {
+        $number = ($piece === '' || ctype_digit($piece) || isset($aliases[$piece])) ? false
+            : (getservbyname($piece, 'tcp') ?: getservbyname($piece, 'udp'));
+        $pieces[] = $number === false ? $piece : (string)$number;
+    }
+    return implode('-', $pieces);
+}
+
+function endpoint($node, array $aliases): array {
     if ($node === null) {
         return ['any' => false, 'network' => '', 'address' => '', 'port' => '', 'not' => false];
     }
     return ['any' => isset($node->any), 'network' => text($node->network, 64), 'address' => text($node->address, 64),
-            'port' => text($node->port, 32), 'not' => isset($node->not)];
+            'port' => port(text($node->port, 32), $aliases), 'not' => isset($node->not)];
 }
 
 if (!function_exists('simplexml_load_file')) {
@@ -99,8 +122,24 @@ if ($config === false) {
     exit(0);
 }
 $system = $config->system;
-$admins = admin_uids($system);
+[$admins, $everyone] = admin_uids($system);
 $cut = [];
+$aliases = [];  // port aliases (a type with "port" in it, as is_portalias): name => [type, entries]
+foreach ($config->aliases->alias as $alias) {
+    if (count($aliases) >= MAX_ITEMS) {
+        $cut[] = 'aliases';
+        break;
+    }
+    $name = text($alias->name, 64);
+    if ($name !== '' && preg_match('/port/i', text($alias->type, 32))) {
+        $entries = text($alias->address, MAX_ALIAS + 1);
+        if (strlen($entries) > MAX_ALIAS) {
+            $cut[] = 'aliases';
+            continue;
+        }
+        $aliases[$name] = ['type' => text($alias->type, 32), 'entries' => $entries];
+    }
+}
 $users = [];
 foreach ($system->user as $user) {
     if (count($users) >= MAX_ITEMS) {
@@ -115,8 +154,8 @@ foreach ($system->user as $user) {
     $factory = factory($user);
     $users[] = ['name' => text($user->name, 64), 'uid' => $uid, 'disabled' => isset($user->disabled),
                 'groups' => text($user->groupname, 128), 'shell' => in_array('user-shell-access', $privileges, true),
-                'admin' => isset($admins[$uid]) || in_array('page-all', $privileges, true),
-                'factory' => $factory === 'yes', 'unchecked' => $factory === 'unchecked'];
+                'admin' => $everyone || isset($admins[$uid]) || in_array('page-all', $privileges, true),
+                'expired' => expired($user), 'factory' => $factory === 'yes', 'unchecked' => $factory === 'unchecked'];
 }
 $rules = [];
 foreach ($config->filter->rule as $rule) {
@@ -126,9 +165,10 @@ foreach ($config->filter->rule as $rule) {
     }
     $rules[] = ['interface' => text($rule->interface, 128), 'type' => text($rule->type, 16),
                 'disabled' => isset($rule->disabled), 'floating' => isset($rule->floating),
-                'direction' => text($rule->direction, 8), 'protocol' => text($rule->protocol, 16),
-                'ipprotocol' => text($rule->ipprotocol, 8), 'source' => endpoint($rule->source),
-                'destination' => endpoint($rule->destination), 'descr' => text($rule->descr, 64)];
+                'floating_value' => text($rule->floating, 8), 'direction' => text($rule->direction, 8),
+                'protocol' => text($rule->protocol, 16), 'ipprotocol' => text($rule->ipprotocol, 8),
+                'source' => endpoint($rule->source, $aliases), 'destination' => endpoint($rule->destination, $aliases),
+                'descr' => text($rule->descr, 64)];
 }
 $forwards = [];
 foreach ($config->nat->rule as $rule) {
@@ -137,8 +177,8 @@ foreach ($config->nat->rule as $rule) {
         break;
     }
     $forwards[] = ['interface' => text($rule->interface, 128), 'disabled' => isset($rule->disabled),
-                   'protocol' => text($rule->protocol, 16), 'source' => endpoint($rule->source),
-                   'destination' => endpoint($rule->destination), 'target' => text($rule->target, 64),
+                   'protocol' => text($rule->protocol, 16), 'source' => endpoint($rule->source, $aliases),
+                   'destination' => endpoint($rule->destination, $aliases), 'target' => text($rule->target, 64),
                    'local_port' => text($rule->{'local-port'}, 32), 'descr' => text($rule->descr, 64)];
 }
 $interfaces = $config->interfaces;
@@ -149,7 +189,9 @@ $answer = json_encode([
     'interfaces' => isset($config->interfaces) ? $interfaces->children()->count() : 0,
     'cut' => $cut,
     'webgui' => ['protocol' => text($system->webgui->protocol), 'port' => text($system->webgui->port),
-                 'antilockout' => !isset($system->webgui->noantilockout)],
+                 'antilockout' => !isset($system->webgui->noantilockout),
+                 'redirect' => !isset($system->webgui->disablehttpredirect)],
+    'aliases' => $aliases,
     'ssh' => ['enabled' => text($system->ssh->enable) === 'enabled', 'keyonly' => text($system->ssh->sshdkeyonly),
               'port' => text($system->ssh->port)],
     'snmp' => ['enabled' => isset($config->snmpd->enable), 'public' => text($config->snmpd->rocommunity) === 'public'],
