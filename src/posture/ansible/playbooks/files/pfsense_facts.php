@@ -159,11 +159,14 @@ foreach ($config->aliases->alias as $alias) {
         $cut['aliases'] = 'aliases';  // once, whatever the count
         continue;
     }
-    $words = preg_split('/\s+/', $entries, -1, PREG_SPLIT_NO_EMPTY);  // a service name as its port
-    $words = array_map(fn($w) => isset($names[$w]) || str_contains($w, ':') ? $w : (service($w) ?: $w), $words);
+    $words = [];  // a service name as its port (PHP 7.3 and on: pfSense 2.4.5 ships 7.3)
+    foreach (preg_split('/\s+/', $entries, -1, PREG_SPLIT_NO_EMPTY) as $word) {
+        $words[] = (isset($names[$word]) || strpos($word, ':') !== false) ? $word : (service($word) ?: $word);
+    }
     $aliases[$name] = ['type' => text($alias->type, 32), 'entries' => implode(' ', $words)];
 }
 $users = [];
+$started = microtime(true);  // the crypt budget counts from the accounts, whatever came before
 foreach ($system->user as $user) {
     if (count($users) >= MAX_ITEMS) {
         $cut[] = 'users';

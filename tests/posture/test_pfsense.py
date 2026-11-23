@@ -43,19 +43,19 @@ def _planted(text: str) -> str:
     return text.replace("<outbound>", forward)
 
 
-def _read(tmp_path: Path, text: str) -> dict:
+def _read(tmp_path: Path, text: str, image: str = IMAGE) -> dict:
     """The reader's facts for this config.xml, run by PHP as the host's PHP would run it."""
     if shutil.which("docker") is None:
         pytest.skip("docker is not installed")
-    if subprocess.run(["docker", "image", "inspect", IMAGE], capture_output=True, check=False).returncode:  # noqa: S607
-        pytest.skip(f"the {IMAGE} image is not here (docker pull {IMAGE})")
+    if subprocess.run(["docker", "image", "inspect", image], capture_output=True, check=False).returncode:  # noqa: S607
+        pytest.skip(f"the {image} image is not here (docker pull {image})")
     conf = tmp_path / "cf/conf"
     conf.mkdir(parents=True)
     (conf / "config.xml").write_text(text)
     done = subprocess.run(  # noqa: S603
         ["docker", "run", "--rm", "--network", "none", "-v", f"{tmp_path / 'cf'}:/cf:ro", "-v", f"{READER}:/r.php:ro",  # noqa: S607
          *(["-v", "/etc/services:/etc/services:ro"] if Path("/etc/services").is_file() else []),  # pfSense has one
-         IMAGE, "php", "/r.php"], capture_output=True, text=True, timeout=120, check=False,
+         image, "php", "/r.php"], capture_output=True, text=True, timeout=120, check=False,
     )  # fmt: skip
     assert done.returncode == 0, done.stderr
     return pfsense.parse(done.stdout)
@@ -345,3 +345,14 @@ class TestFollowUps:
             users += re.sub(r"<sha512-hash>.*?</sha512-hash>", f"<{field}>{hashed}</{field}>", user)
         facts = _read(tmp_path, text.replace("</user>", "</user>" + users, 1))
         assert all(u["factory"] for u in facts["users"] if u["name"].startswith("h")), facts["users"]
+
+
+@pytest.mark.container_runtime
+@pytest.mark.parametrize(
+    "image", ["php:7.3-cli", "php:7.4-cli"]
+)  # pfSense 2.4.5 ships PHP 7.3, 2.5.2 and 2.6.0 PHP 7.4
+def test_the_reader_runs_on_older_pfsense_php(tmp_path, image):
+    alias = "<aliases><alias><name>Web</name><type>port</type><address>80 443 https</address></alias></aliases>"
+    facts = _read(tmp_path, FACTORY.read_text().replace("<filter>", alias + "<filter>", 1), image)
+    assert facts["aliases"]["Web"]["entries"] == "80 443 443"
+    assert _rules(pfsense.judge("h", facts)) == {("access.default_password", "critical")}
