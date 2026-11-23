@@ -296,7 +296,7 @@ class TestReview:
             {name: (("auth optional pam_unknown.so\n" * 40) + "auth required pam_permit.so\n").split("\n")}
         )
         _routes, _readers, problems = logins.judge(huge, logins.Trusts(), NO_FILES)
-        assert problems == [f"/etc/pam.d/{name} has more ways to run than posture follows"]
+        assert problems == [f"1 PAM services have more ways to run than posture follows ({name} ...)"]
 
     def test_a_stack_that_was_not_looked_up_is_said_not_judged(self):
         service = _name("s")
@@ -308,3 +308,34 @@ class TestReview:
     def test_a_trust_file_that_is_another_mechanisms_file_is_judged_as_both(self):
         playbook = provenance.__file__.rsplit("/src/", 1)[0] + "/src/posture/ansible/playbooks/collect_integrity.yml"
         assert '!seen[($1 == "trust") "\\t" $2]++' in open(playbook).read(), "one dedup per kind, not per path"
+
+
+class TestSecondReview:
+    """The re-review of 1b7f521: a long line included again and again, a trust file shared by many
+    accounts, and jumps as long as libpam takes."""
+
+    def test_a_long_line_included_many_times_is_expanded_once(self):
+        import resource
+        import time
+
+        long_line = "auth optional pam_env.so " + " ".join(["ab"] * 300_000)
+        files = {"middle": ["@include long"] * 500, "long": [long_line], "svc": ["@include middle"]}
+        start, before = time.process_time(), resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        logins.services(files)
+        assert time.process_time() - start < 10
+        assert resource.getrusage(resource.RUSAGE_SELF).ru_maxrss - before < 600_000, "kilobytes"
+
+    def test_a_trust_file_shared_by_many_accounts_costs_per_path(self):
+        import time
+
+        stacks = logins.services({f"s{i}": ["auth sufficient pam_rhosts.so"] for i in range(200)})
+        shared = logins.Trust("/home/shared/.rhosts", True, ())
+        found = logins.Trusts(own={f"u{i}": [shared] for i in range(10_000)})
+        start = time.process_time()
+        _routes, readers, _problems = logins.judge(stacks, found, NO_FILES)
+        assert time.process_time() - start < 5 and len(readers["/home/shared/.rhosts"]) == 200
+
+    @pytest.mark.parametrize(("jump", "valid"), [("1000000", True), ("0000001", True), ("2147483647", True),
+                                                 ("2147483648", False), ("0", False), ("9" * 5000, False)])  # fmt: skip
+    def test_jumps_up_to_int_max(self, jump, valid):
+        assert (logins._control(f"[success=ok default={jump}]")[1] != "bad") is valid
