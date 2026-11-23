@@ -473,7 +473,7 @@ def _readers(found: Trusts, trusted_in: dict[bool, list[str]]) -> dict[str, tupl
 
 def judge(
     stacks: dict[str, list[Line] | None], found: Trusts, facts: Facts
-) -> tuple[list[Route], dict[str, list[str]], list[str]]:
+) -> tuple[list[Route], dict[str, tuple[str, ...]], list[str]]:
     """(each way in that needs no trust file, {trust file: the services that let someone in with it},
     what posture could not tell)."""
     routes: dict[tuple[str, int, str], list[str]] = {}
