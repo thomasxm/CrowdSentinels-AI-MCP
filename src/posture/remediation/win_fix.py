@@ -59,7 +59,8 @@ VALUE_KINDS = {"run", "user_run", "ifeo", "silent_exit", "cmd_autorun", "appinit
 SEPARATORS = {"winlogon": ",", "appinit": " "}  # values that list several programs in one string
 REGISTRY_KINDS = {"String", "ExpandString", "MultiString", "DWord", "QWord"}
 UNSIGNED = ("persistence.unsigned_autorun", "integrity.unsigned_system_file")
-NOT_VALID = ("NotSigned", "HashMismatch", "NotTrusted")  # an administrator's check says it is not validly signed
+NOT_VALID = ("NotSigned", "HashMismatch", "NotTrusted", "NotSupportedFileFormat", "Incompatible")  # an
+# administrator's check says it has no valid signature (a .bat or .cmd cannot carry one)
 MAX_STEPS = 300
 MAX_HOST_ERRORS = (KeyError, TypeError, ValueError, IndexError, AttributeError, RecursionError, binascii.Error,
                    UnicodeError)  # fmt: skip
@@ -117,12 +118,14 @@ class _Plan:
         self.notes.append(f"{target[:200]}: {why}")
 
     def starting(self, path: str) -> list[we.Entry]:
-        """The entries whose program (the first path Windows tries) is `path`: indexed once."""
+        """The entries that may start `path` (any path Windows tries for them: an unquoted path with
+        spaces is tried piece by piece, and the scan flags the first that exists): indexed once."""
         if self._starts is None:
             self._starts = {}
             for entry in self.collected.entries:
                 for target in we.starts(entry, self.collected.env).targets:
-                    self._starts.setdefault(target.candidates[0].lower(), []).append(entry)
+                    for candidate in target.candidates:
+                        self._starts.setdefault(candidate.lower(), []).append(entry)
         return list(dict.fromkeys(self._starts.get(path.lower(), [])))
 
 
@@ -294,8 +297,23 @@ def _value_step(plan: _Plan, intent: dict[str, Any], fact: dict[str, Any]) -> No
         plan.note(where, f"{intent['for']} is all it lists: emptying it, or moving the program, could stop the "
                          "machine starting or anyone logging on: fix it by hand (the program stays)")  # fmt: skip
         return
+    earlier = next((i for i, st in enumerate(plan.steps) if st["op"] == "value_set" and st["key"] == intent["key"]
+                    and st["value"] == intent["value"] and st["data"] == data), None)  # fmt: skip
+    if earlier is not None:  # another flagged program of the same value: one step takes both out
+        before = base64.b64decode(plan.steps[earlier]["new"]).decode("utf-8", "replace")
+        kept = [
+            p for p in before.split(separator) if p.strip() and not _starts(entry, p, intent["for"], plan.collected.env)
+        ]
+        if not kept:
+            plan.kept.add(intent["for"].lower())
+            return
     new = separator.join(kept) + (separator if text.endswith(separator) and separator != "\0" else "")
-    plan.steps.append({"op": "value_set", **base, "new": base64.b64encode(new.encode()).decode()})
+    step = {"op": "value_set", **base, "new": base64.b64encode(new.encode()).decode()}
+    if earlier is None:
+        plan.steps.append(step)
+        return
+    merged = {**plan.steps[earlier], "new": step["new"], "findings": [*plan.steps[earlier]["findings"], intent["fp"]]}
+    plan.steps = [merged if i == earlier else st for i, st in enumerate(plan.steps)]
 
 
 def _starts(entry: we.Entry | None, part: str, path: str, env: dict[str, str]) -> bool:
@@ -303,7 +321,7 @@ def _starts(entry: we.Entry | None, part: str, path: str, env: dict[str, str]) -
     if entry is None:
         return False
     one = replace(entry, c=part) if entry.c is not None else replace(entry, lib=part)
-    return any(t.candidates[0].lower() == path.lower() for t in we.starts(one, env).targets)
+    return any(c.lower() == path.lower() for t in we.starts(one, env).targets for c in t.candidates)
 
 
 def _path_step(plan: _Plan, intent: dict[str, Any], fact: dict[str, Any]) -> None:

@@ -9,10 +9,12 @@ value's data, a descriptor, a service's start type) and is skipped and named oth
 
 Nothing is deleted: a file moves into `C:\\ProgramData\\CrowdSentinel\\Quarantine\\<plan>`, a folder
 owned by Administrators that only SYSTEM and Administrators may open (refused when another account
-owns it or it is a link, and checked after icacls), with its descriptor recorded. A file is held
-open from its hash to its move, and a file goes back only into its own folder while posture holds
-a file of its own open there: NTFS lets no folder above an open file be renamed or replaced, so
-the path checked is the path used. Each step the fix completes is recorded there with what the
+owns it or it is a link; created already closed, and checked after icacls; any file in it must
+be SYSTEM's or Administrators'), with its descriptor recorded. A file moves out of, and back into,
+its folder only while posture holds a file of its own open there (`Pin`): NTFS lets no folder
+above an open file be renamed or replaced, so the path checked is the path used. A file moved
+that is not the one the plan saw stays in quarantine for an administrator (never moved back by
+path). Each step the fix completes is recorded there with what the
 target is after it; the undo acts only on recorded steps, only while the target is still exactly
 what the fix left, and never through a junction.
 """
@@ -94,29 +96,37 @@ function Admins-Only([string]$P) {{  # its owner and every entry of its DACL: SY
     $sids = @($a.Access | ForEach-Object {{ $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value }})
     return (Owner-Ok $P) -and $sids.Count -gt 0 -and -not ($sids | Where-Object {{ @('S-1-5-32-544', 'S-1-5-18') -notcontains $_ }})
 }}
+function Closed-Folder([string]$D) {{  # created already closed: owned by Administrators, open to SYSTEM and
+    # Administrators only (no moment where it inherits ProgramData's "Users may add" entries)
+    $sec = New-Object Security.AccessControl.DirectorySecurity
+    $sec.SetSecurityDescriptorSddlForm('O:BAG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)')
+    [void][IO.Directory]::CreateDirectory($D, $sec)
+}}
+function Ours-Inside([string]$D) {{  # every file in it is SYSTEM's or Administrators' (none another account made)
+    foreach ($child in @(Get-ChildItem -LiteralPath $D -Force)) {{ if (-not (Owner-Ok $child.FullName)) {{ return $false }} }}
+    return $true
+}}
 function Make-Quarantine {{
     $top = [IO.Path]::GetDirectoryName($Root)
     if (-not (No-Junction $Root)) {{ throw "posture: a folder above $Root is a link: nothing changed" }}
     foreach ($d in @($top, $Root, $Q)) {{
-        if (Test-Path -LiteralPath $d) {{
-            if (-not (Owner-Ok $d)) {{ throw "posture: $d is owned by another account, or is a link: nothing changed" }}
-        }} else {{
-            New-Item -ItemType Directory -Path $d | Out-Null
+        if (-not (Test-Path -LiteralPath $d)) {{ Closed-Folder $d }}
+        if (-not (Owner-Ok $d)) {{
+            throw "posture: $d is owned by another account, or is a link: nothing changed (an administrator who has checked it may remove it, then plan again)"
         }}
-    }}
-    foreach ($d in @($Root, $Q)) {{
         & icacls.exe $d /setowner '*S-1-5-32-544' | Out-Null
         if ($LASTEXITCODE -ne 0) {{ throw "posture: icacls could not make $d the administrators' own" }}
         & icacls.exe $d /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
         if ($LASTEXITCODE -ne 0) {{ throw "posture: icacls could not close $d to other accounts" }}
         if (-not (Admins-Only $d)) {{ throw "posture: $d is not open to SYSTEM and Administrators only" }}
     }}
+    if (-not (Ours-Inside $Q)) {{ throw "posture: $Q holds a file another account made: nothing changed" }}
 }}
 """
 
 FIX_START = """try {{ Make-Quarantine }} catch {{ Write-Output "posture: $($_.Exception.Message)"; exit 3 }}
 """
-UNDO_START = """if (-not (Test-Path -LiteralPath $Q) -or -not (No-Junction $Q) -or -not (Admins-Only $Root) -or -not (Admins-Only $Q)) {{
+UNDO_START = """if (-not (Test-Path -LiteralPath $Q) -or -not (No-Junction $Q) -or -not (Admins-Only $Root) -or -not (Admins-Only $Q) -or -not (Ours-Inside $Q)) {{
     Write-Output 'posture: no fix of this plan was kept here'; exit 3
 }}
 """
@@ -138,17 +148,18 @@ def _t(value: Any) -> str:
 
 def _fix(n: int, s: dict[str, Any]) -> str:
     op = s["op"]
-    if op == "quarantine":  # the file held open from its hash to its move: no folder above it changes meanwhile
+    if op == "quarantine":  # its folder pinned, the file held from its hash to its move; a wrong file stays in Q
         kept = f"(Join-Path $Q '{n}')"
-        return (f"try {{ $p = {_t(s['path'])}; $h = $null; if (-not (Test-Path -LiteralPath $p -PathType Leaf) -or (Linked $p)) "
+        return (f"try {{ $p = {_t(s['path'])}; $h = $null; $pin = $null; if (-not (Test-Path -LiteralPath $p -PathType Leaf) -or (Linked $p)) "
                 f"{{ Report {n} skipped \"$p changed since the plan\" }} else {{ try {{ "
+                f"$pin = Pin ([IO.Path]::GetDirectoryName($p)); "
                 f"$h = [IO.File]::Open($p, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]'Read, Delete'); "
-                f"if ((Hash-Of $h) -eq '{s['sha256']}' -and (No-Junction $p)) {{ "
+                f"if ($null -ne $pin -and (Hash-Of $h) -eq '{s['sha256']}' -and (No-Junction $p) -and -not (Linked $p)) {{ "
                 f"Add-Content -LiteralPath (Join-Path $Q 'manifest') -Value (\"{n}|\" + $p + '|' + (Get-Acl -LiteralPath $p).Sddl); "
                 f"Move-Item -LiteralPath $p -Destination {kept}; $h.Dispose(); $h = $null; "
                 f"if ((Sha {kept}) -eq '{s['sha256']}') {{ Mark {n} '{s['sha256']}'; Report {n} done $p }} "
-                f"else {{ Move-Item -LiteralPath {kept} -Destination $p; $script:failed = $true; Report {n} failed \"$($p): not the file the plan saw; put back\" }} }} "
-                f"else {{ Report {n} skipped \"$p changed since the plan\" }} }} finally {{ if ($h) {{ $h.Dispose() }} }} }} }} "
+                f"else {{ $script:failed = $true; Report {n} failed \"$($p): the file moved is not the one the plan saw; it is kept in $Q for an administrator\" }} }} "
+                f"else {{ Report {n} skipped \"$p changed since the plan\" }} }} finally {{ if ($h) {{ $h.Dispose() }}; if ($pin) {{ $pin.Dispose() }} }} }} }} "
                 f"catch {{ Fail {n} $p $_ }}")  # fmt: skip
     if op == "sfc":
         return (f"try {{ $p = {_t(s['path'])}; if ((Sha $p) -eq '{s['sha256']}') {{ "

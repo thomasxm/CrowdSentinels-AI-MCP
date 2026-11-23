@@ -397,10 +397,15 @@ def test_only_a_signature_an_administrator_finds_not_valid_moves_a_file():
         return _plan_with(ENTRIES, [_finding("persistence.unsigned_autorun", TOOL)],
                           lambda r: {**_facts(r), "sig": sig, "signer": signer} if r["t"] == "file" else _facts(r))  # fmt: skip
 
-    for unconfirmed in ("UnknownError", "", None, "NotSupportedFileFormat"):
+    for unconfirmed in ("UnknownError", "", None, "Valid "):
         plan = with_sig(unconfirmed)
         assert plan.steps == [] and any("could not confirm it is unsigned" in n for n in plan.notes), unconfirmed
-    for confirmed, signer in (("NotSigned", False), ("HashMismatch", False), ("UnknownError", True)):
+    for confirmed, signer in (
+        ("NotSigned", False),
+        ("HashMismatch", False),
+        ("UnknownError", True),
+        ("NotSupportedFileFormat", False),
+    ):
         assert "quarantine" in [s["op"] for s in with_sig(confirmed, signer).steps], confirmed
 
 
@@ -485,3 +490,68 @@ def test_the_undo_never_puts_back_through_a_folder_now_a_link(tmp_path):
     folder.symlink_to(system, target_is_directory=True)  # Startup swapped for a link to a system folder
     out = _run_step(tmp_path, undo, 1)
     assert "posture: 1 skipped" in out and not list(system.iterdir()) and (tmp_path / "q" / "1").exists(), out
+
+
+def test_a_shell_path_with_spaces_is_kept_like_any_other():
+    """Shell and Userinit are usually unquoted paths with spaces: Windows tries C:\\Program.exe first,
+    and the program it finds is still all the value lists."""
+    kiosk = "C:\\Program Files\\Kiosk App\\kiosk.exe"
+    shell = [{"m": "winlogon", "k": WINLOGON, "n": "Shell", "c": kiosk}]
+
+    def facts(r):
+        if r["t"] == "value":
+            return {"ok": True, "exists": True, "kind": "String", "data": _b64(kiosk)}
+        return _facts(r)
+
+    plan = _plan_with(shell, [_finding("persistence.unsigned_autorun", kiosk)], facts)
+    assert plan.steps == [] and any("the program stays" in n for n in plan.notes)
+
+
+def test_two_flagged_programs_of_one_value_leave_it_in_one_step():
+    other = "C:\\Users\\Public\\labother.exe"
+    two = [
+        {"m": "winlogon", "k": WINLOGON, "n": "Userinit", "c": f"C:\\Windows\\system32\\userinit.exe,{TOOL},{other},"}
+    ]
+
+    def facts(r):
+        if r["t"] == "value":
+            return {
+                "ok": True,
+                "exists": True,
+                "kind": "String",
+                "data": _b64(f"C:\\Windows\\system32\\userinit.exe,{TOOL},{other},"),
+            }
+        return _facts(r)
+
+    plan = _plan_with(
+        two, [_finding("persistence.unsigned_autorun", TOOL), _finding("persistence.unsigned_autorun", other)], facts
+    )
+    values = [s for s in plan.steps if s["op"] == "value_set"]
+    assert len(values) == 1 and base64.b64decode(values[0]["new"]).decode() == "C:\\Windows\\system32\\userinit.exe,"
+    assert len(values[0]["findings"]) == 2
+
+
+@pytest.mark.skipif(not _pwsh_starts(), reason="no pwsh that starts here")
+def test_a_file_changed_between_its_hash_and_its_move_stays_in_quarantine(tmp_path):
+    (tmp_path / "q").mkdir()
+    folder = tmp_path / "Startup"
+    folder.mkdir()
+    (folder / "agent.exe").write_bytes(b"MZ planted")
+    step = [{"op": "quarantine", "path": str(folder / "agent.exe"),
+             "sha256": hashlib.sha256(b"MZ planted").hexdigest(), "sddl": USERS_MODIFY}]  # fmt: skip
+    fix, _ = scripts("plan-20261123T000000Z-0000abcd", "h1", step, root=str(tmp_path))
+    swap = ("function Move-Item { param($LiteralPath, $Destination) [IO.File]::WriteAllText($LiteralPath, 'other'); "
+            "Microsoft.PowerShell.Management\\Move-Item -LiteralPath $LiteralPath -Destination $Destination }\n")  # fmt: skip
+    head, rest = fix.split("\ntry { Make-Quarantine }", 1)
+    out = _run_step(tmp_path, head + "\n" + swap + "\ntry { Make-Quarantine }" + rest, 1)
+    assert "posture: 1 failed" in out and "kept in" in out, out
+    assert not (folder / "agent.exe").exists() and (tmp_path / "q" / "1").read_bytes() == b"other", "never moved back"
+    assert not list(folder.glob("*.pin"))
+
+
+def test_the_quarantine_folders_are_made_closed_and_hold_only_posture_s_files():
+    fix, undo = scripts("plan-20261123T000000Z-0000abcd", "h1", STEPS)
+    make = fix[fix.index("function Make-Quarantine") :]
+    assert make.index("Closed-Folder $d") < make.index("icacls.exe $d /setowner") and "Ours-Inside $Q" in make
+    assert "(Ours-Inside $Q)" in undo.split("\n", 200)[-1] or "-not (Ours-Inside $Q)" in undo
+    assert "O:BAG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)" in fix
