@@ -5,8 +5,9 @@ collect_lynis.yml runs posture's pinned Lynis from a private temporary directory
 `--pentest`, the unprivileged tests), and fetches its report;
 src/posture/scanners/lynis.py turns warnings and suggestions into findings (scanner `lynis`, layer
 `hardening`). The archive is the content pack's verified bytes, passed as a run input. Coverage is
-complete when Lynis finished a full audit as root; an unprivileged run skips tests, so it retires
-nothing.
+complete when Lynis finished its report; a run without root skips the tests only root can run, so
+it is complete only when every active Lynis finding of the host is from a test it ran (the report's
+`tests_executed`): a finding only a root run can see again is never closed by one that cannot.
 """
 
 from __future__ import annotations
@@ -17,6 +18,8 @@ import shutil
 from pathlib import Path
 from typing import Any
 
+from src.posture.config.loader import load_posture_config
+from src.posture.findings.store import ACTIVE_STATES, Filters, FindingsStore
 from src.posture.inventory.models import Host
 from src.posture.regular import SAFE_READ, fdopen_regular
 from src.posture.scanners import lynis
@@ -46,7 +49,20 @@ def _report(collected: Path, host: Host, outputs: dict[str, Any]) -> bytes | Non
         return handle.read(lynis.MAX_REPORT_BYTES + 1)
 
 
-def _judge(host: Host, outputs: dict[str, Any], collected: Path) -> tuple[dict, list, dict | None, str | None]:
+def _held(ctx: ServiceContext, host: Host) -> frozenset[str]:
+    """The tests of the host's active Lynis findings (rule ids `lynis.<test>:<digest>`)."""
+    store = FindingsStore(ctx.home.findings_db)
+    if not store.exists():
+        return frozenset()
+    tenant = load_posture_config(ctx.home).config.tenant
+    page = store.query(tenant, Filters(hosts=(host.host_id,), layers=(lynis.LAYER,), scanner=SCANNER,
+                                       states=ACTIVE_STATES, limit=500))  # fmt: skip
+    return frozenset(str((f.get("rule") or {}).get("id") or "").removeprefix("lynis.").split(":")[0]
+                     for f in page["findings"]) - {""}  # fmt: skip
+
+
+def _judge(host: Host, outputs: dict[str, Any], collected: Path,
+           held: frozenset[str] = frozenset()) -> tuple[dict, list, dict | None, str | None]:  # fmt: skip
     data = _report(collected, host, outputs)
     if data is None:
         audit = outputs.get("audit") or {}
@@ -60,9 +76,12 @@ def _judge(host: Host, outputs: dict[str, Any], collected: Path) -> tuple[dict, 
     warnings = sum(1 for item in report["items"] if item["kind"] == "warning")
     index = f", hardening index {report['hardening_index']}" if report["hardening_index"] is not None else ""
     full = str((outputs.get("uid") or {}).get("stdout") or "").strip() == "0"  # root: every test, not --pentest
-    complete = report["finished"] and full
+    skipped = set() if full else held - (report["executed"] or frozenset())  # findings it could not see again
+    complete = report["finished"] and (full or (report["executed"] is not None and not skipped))
     note = ("" if report["finished"] else "; partial: Lynis did not finish its report") + (
-        "" if full else "; partial: run without root (--pentest), the tests root alone can run were skipped"
+        f"; partial: run without root (--pentest): {len(skipped)} findings of tests only root runs stay open"
+        if report["finished"] and not full and (skipped or report["executed"] is None)
+        else ""
     )
     detail = f"{warnings} warnings, {len(found) - warnings} suggestions{index}{note}"
     coverage = {"host_id": host.host_id, "host_name": host.fqdn or host.name, "layer": "hardening",
@@ -101,7 +120,7 @@ def scan_lynis(
             )
         findings, coverage = [], []
         for host in (h for h in hosts if h.name in {r.host for r in outcome.hosts if r.status == "ok"}):
-            row, found, covered, _ = _judge(host, outcome.outputs.get(host.name, {}), collected)
+            row, found, covered, _ = _judge(host, outcome.outputs.get(host.name, {}), collected, _held(ctx, host))
             rows.append(row)
             findings += found
             coverage += [covered] if covered else []

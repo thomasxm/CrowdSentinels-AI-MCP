@@ -31,6 +31,7 @@ from src.posture.scanners import network
 from src.posture.service import PostureError, ServiceContext, _installed_scope, _new_run_id, ingest_batch
 
 SCANNER = "nmap"
+HOST_GROUP = 4  # hosts per nmap run when scanning every port: they share one --max-rate
 
 
 def _row(host: Host, status: str, detail: str | None, count: int = 0) -> dict[str, Any]:
@@ -82,6 +83,24 @@ def _nmap(binary: str, addresses: list[str], settings: Any) -> bytes:
     return done.stdout
 
 
+def _batches(binary: str, addresses: list[str], settings: Any) -> tuple[dict[str, Any], dict[str, str]]:
+    """(what nmap found at each address, {address: why its batch failed}). Every port shares one
+    `--max-rate` across the hosts nmap scans together, so with every port each batch is HOST_GROUP
+    hosts: each can finish inside its host timeout (65535 ports at 300 a second take about 220 s
+    alone), and a failed batch fails only its own hosts."""
+    size = HOST_GROUP if settings.all_ports else max(1, len(addresses))
+    registry = _registry(binary)
+    results: dict[str, Any] = {}
+    failed: dict[str, str] = {}
+    for start in range(0, len(addresses), size):
+        batch = addresses[start : start + size]
+        try:
+            results |= network.parse(_nmap(binary, batch, settings), registry)
+        except (PostureError, network.NetworkScanError) as exc:
+            failed |= dict.fromkeys(batch, str(exc))
+    return results, failed
+
+
 def _targets(hosts: tuple[Host, ...], config: Any) -> tuple[dict[str, list[Host]], list[dict[str, Any]]]:
     """({address: its hosts} to scan, rows of the hosts a network scan does not reach)."""
     by_address: dict[str, list[Host]] = {}
@@ -113,11 +132,13 @@ def _scanned(
                 continue
             found = network.findings(host.host_id, seen["ports"])
             findings += found
-            coverage.append(
-                {"host_id": host.host_id, "host_name": host.fqdn or host.name, "layer": "network", "complete": True}
-            )
+            ended = seen.get("timedout") is True  # what it did not reach is not known: nothing is closed
+            coverage.append({"host_id": host.host_id, "host_name": host.fqdn or host.name, "layer": "network",
+                             "complete": not ended})  # fmt: skip
             shared = f"; {address} is shared by {len(group)} inventory hosts" if len(group) > 1 else ""
-            rows.append(_row(host, "scanned", f"{len(seen['ports'])} open ports on {address}{shared}", len(found)))
+            cut = "; partial: nmap's host timeout ended the scan, nothing it did not reach is closed" if ended else ""
+            rows.append(_row(host, "partial" if ended else "scanned",
+                             f"{len(seen['ports'])} open ports on {address}{shared}{cut}", len(found)))  # fmt: skip
     return findings, coverage, rows
 
 
@@ -145,19 +166,17 @@ def scan_network(
         "ports": "all" if settings.all_ports else f"top {settings.top_ports}",
     }
     append_entry(ctx.home.ledger_file, actor=actor, action="network_scan_started", subject=run_id, detail=detail)
-    try:
-        results = network.parse(_nmap(binary, sorted(by_address), settings), _registry(binary))
-    except (PostureError, network.NetworkScanError) as exc:
+    results, failed = _batches(binary, sorted(by_address), settings)
+    rows += [_row(h, "failed", failed[a]) for a, hs in by_address.items() if a in failed for h in hs]
+    if len(failed) == len(by_address):
+        error = next(iter(failed.values()))
         append_entry(ctx.home.ledger_file, actor=actor, action="network_scan_finished", subject=run_id,
-                     detail={"status": "failed", "error": str(exc)[:200]})  # fmt: skip
-        return (
-            {**summary, "status": "failed"},
-            str(exc),
-            rows + [_row(h, "failed", str(exc)) for hs in by_address.values() for h in hs],
-            {},
-        )
+                     detail={"status": "failed", "error": error[:200]})  # fmt: skip
+        return {**summary, "status": "failed"}, error, rows, {}
     append_entry(ctx.home.ledger_file, actor=actor, action="network_scan_finished", subject=run_id,
-                 detail={"status": "successful", "up": sorted(a for a, r in results.items() if r["up"])})  # fmt: skip
+                 detail={"status": "partial" if failed else "successful",
+                         "up": sorted(a for a, r in results.items() if r["up"])})  # fmt: skip
+    by_address = {a: hs for a, hs in by_address.items() if a not in failed}
     findings, coverage, reached = _scanned(by_address, results)
     rows = [*rows, *reached]
     summary = {**summary, "status": "successful"}

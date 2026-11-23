@@ -27,6 +27,11 @@ report_datetime_end=2026-11-14 19:10:00
 """
 
 
+def test_parse_reads_the_tests_a_run_executed():
+    assert lynis.parse(b"tests_executed=KRNL-6000|bad|AUTH-9230|\n")["executed"] == {"KRNL-6000", "AUTH-9230"}
+    assert lynis.parse(REPORT)["executed"] is None
+
+
 def test_parse_keeps_well_formed_items_and_the_end_marker():
     report = lynis.parse(REPORT)
     assert report["finished"] and report["version"] == "3.1.7" and report["hardening_index"] == 59
@@ -116,6 +121,22 @@ class TestLayer:
         fewer = REPORT.replace(b"suggestion[]=KRNL-6000|Another kernel suggestion|-|-|\n", b"")
         row, ingested, _ = self._run(monkeypatch, fewer, {"failed": False}, run=2, uid="1001")
         assert row["status"] == "partial" and "--pentest" in row["detail"] and ingested["lynis"]["counts"]["fixed"] == 0
+
+    def test_a_run_without_root_closes_what_its_own_tests_no_longer_see(self, configured_home, monkeypatch):
+        """Onboarded hosts are scanned without root (--pentest): a warning that clears there must close."""
+        ran = b"tests_executed=PKGS-7392|AUTH-9230|KRNL-6000|\n"
+        self._run(monkeypatch, ran + REPORT, {"failed": False}, uid="1001")
+        fewer = REPORT.replace(b"suggestion[]=KRNL-6000|Another kernel suggestion|-|-|\n", b"")
+        row, ingested, _ = self._run(monkeypatch, ran + fewer, {"failed": False}, run=2, uid="1001")
+        assert row["status"] == "scanned" and ingested["lynis"]["counts"]["fixed"] == 1
+
+    def test_a_run_without_root_never_closes_a_finding_of_a_test_it_skipped(self, configured_home, monkeypatch):
+        self._run(monkeypatch, REPORT, {"failed": False})  # as root: every test, KRNL-6000 among them
+        skipped = b"tests_executed=PKGS-7392|AUTH-9230|\n" + REPORT.replace(
+            b"suggestion[]=KRNL-6000|Another kernel suggestion|-|-|\n", b"")  # fmt: skip
+        row, ingested, _ = self._run(monkeypatch, skipped, {"failed": False}, run=2, uid="1001")
+        assert row["status"] == "partial" and "only root runs stay open" in row["detail"]
+        assert ingested["lynis"]["counts"]["fixed"] == 0
 
     def test_an_unfinished_report_is_partial(self, configured_home, monkeypatch):
         row, _, _ = self._run(monkeypatch, REPORT.replace(b"report_datetime_end", b"x"), {"failed": False})

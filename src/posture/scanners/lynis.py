@@ -45,10 +45,17 @@ def _detail(value: str) -> tuple[str, str] | None:
 
 
 def parse(data: bytes) -> dict[str, Any]:
-    """{finished, version, hardening_index, items: [{kind, test, message, details, solution, found}]}."""
+    """{finished, version, hardening_index, executed: the tests run (None: not said), items: [{kind,
+    test, message, details, solution, found}]}."""
     if len(data) > MAX_REPORT_BYTES:
         raise LynisError("the Lynis report is larger than posture reads")
-    report: dict[str, Any] = {"finished": False, "version": None, "hardening_index": None, "items": []}
+    report: dict[str, Any] = {
+        "finished": False,
+        "version": None,
+        "hardening_index": None,
+        "items": [],
+        "executed": None,
+    }
     found: dict[str, list[str]] = {}
     for line in data.decode("utf-8", errors="replace").splitlines():
         key, _, value = line.partition("=")
@@ -62,6 +69,8 @@ def parse(data: bytes) -> dict[str, Any]:
                     "details": _clean(parts[2], 200) if len(parts) > 2 else "",
                     "solution": _clean(parts[3], 200) if len(parts) > 3 else "",
                 })  # fmt: skip
+        elif key == "tests_executed":  # every test this run ran (an unprivileged run skips root's)
+            report["executed"] = frozenset(t for t in value.split("|")[: MAX_ITEMS * 4] if _TEST.fullmatch(t))
         elif key == "report_datetime_end" and value.strip():
             report["finished"] = True
         elif key == "lynis_version" and _VERSION.fullmatch(value.strip()):

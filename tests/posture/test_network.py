@@ -35,7 +35,7 @@ class TestParse:
         assert up["ports"][0] == {"proto": "tcp", "port": 22, "service": "ssh", "product": "OpenSSH",
                                   "version": "9.6p1 Ubuntu 3ubuntu13.5", "registered": False}  # fmt: skip
         assert up["ports"][3]["service"] == "unknown", "only service names in the known form"
-        assert hosts["192.0.2.11"] == {"up": False, "ports": []}
+        assert hosts["192.0.2.11"] == {"up": False, "ports": [], "timedout": False}
 
     @pytest.mark.parametrize(
         ("xml", "message"),
@@ -507,3 +507,52 @@ class TestPortRegistry:
         assert [p["service"] for p in host["ports"]] == ["tcpwrapped"]
         (host,) = network.parse(self._xml("ssh", 513), network.registry(self.REGISTRY)).values()
         assert [p["service"] for p in host["ports"]] == ["ssh"], "what the version scan names wins"
+
+
+def _xml(addresses, timedout=()):
+    hosts = []
+    for a in addresses:
+        cut = ' timedout="true"' if a in timedout else ""
+        hosts.append(f'<host{cut}><status state="up"/><address addr="{a}" addrtype="ipv4"/><ports>'
+                     '<port protocol="tcp" portid="22"><state state="open"/><service name="ssh"/></port></ports></host>')  # fmt: skip
+    return f'<?xml version="1.0"?><nmaprun>{"".join(hosts)}</nmaprun>'.encode()
+
+
+class TestEveryPortAtScale:
+    """Every port shares one --max-rate across the hosts nmap scans together: a host nmap's host
+    timeout ended is partial (never all its findings closed), and hosts go in batches so each can
+    finish; a failed batch fails only its own hosts."""
+
+    def test_a_host_the_timeout_ended_closes_nothing(self, ctx, monkeypatch):
+        _allow(ctx.home, True, monkeypatch)
+        monkeypatch.setattr(layer.shutil, "which", lambda name: "/usr/bin/nmap")
+        monkeypatch.setattr(
+            layer, "_nmap", lambda binary, addresses, settings: _xml(addresses, timedout={"192.0.2.10"})
+        )
+        batches = []
+        monkeypatch.setattr(layer, "ingest_batch", lambda ctx, content, *a, **k: batches.append(json.loads(content))
+                            or {"status": "ingested", "counts": {}, "warning": None})  # fmt: skip
+        _, _, rows, _ = layer.scan_network(ctx, None, (_host("web01"), _host("web02", "192.0.2.11")), "t")
+        by_host = {r["host"]: r for r in rows}
+        assert by_host["web01"]["status"] == "partial" and "host timeout" in by_host["web01"]["detail"]
+        assert by_host["web02"]["status"] == "scanned"
+        complete = {c["host_id"]: c["complete"] for c in batches[0]["coverage"]}
+        assert complete == {"web01": False, "web02": True}
+
+    def test_hosts_go_in_batches_and_a_failed_batch_fails_only_its_hosts(self, ctx, monkeypatch):
+        _allow(ctx.home, True, monkeypatch)
+        monkeypatch.setattr(layer.shutil, "which", lambda name: "/usr/bin/nmap")
+        calls = []
+
+        def fake_nmap(binary, addresses, settings):
+            calls.append(list(addresses))
+            if "192.0.2.24" in addresses:
+                raise layer.PostureError("nmap exited 1")
+            return _xml(addresses)
+
+        monkeypatch.setattr(layer, "_nmap", fake_nmap)
+        hosts = tuple(_host(f"h{n}", f"192.0.2.{20 + n}") for n in range(9))
+        _, warning, rows, _ = layer.scan_network(ctx, None, hosts, "t")
+        assert [len(c) for c in calls] == [layer.HOST_GROUP, layer.HOST_GROUP, 1]
+        by_host = {r["host"]: r["status"] for r in rows}
+        assert [by_host[f"h{n}"] for n in range(9)] == ["scanned"] * 4 + ["failed"] * 4 + ["scanned"]
