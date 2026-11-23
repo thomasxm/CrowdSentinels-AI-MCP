@@ -49,7 +49,7 @@ from src.posture.scanners.provenance_state import (
     opened_file,
     redirected,
 )
-from src.posture.scanners.triage import _inner, _program
+from src.posture.scanners.triage import _inner, _program, launched
 
 _FD_PATH = re.compile(r"/dev/stdin|/dev/fd/(\d{1,4})|/proc/(?:self|thread-self)/fd/(\d{1,4})")
 _PROC = re.compile(r"/proc/(?:self|thread-self|\d{1,10})/(root|cwd)(/.*)?")  # a process's root or folder
@@ -421,7 +421,12 @@ def _simple(at: _At) -> list[Ref]:
     if not program and any(t.rsplit("/", 1)[-1] == "xargs" for t in texts):  # `xargs env`: the program is xargs's input
         found.append(note("it runs a program xargs reads from its input, which posture cannot name"))
     if program:
-        found += _command(words, len(texts) - len(program), at)
+        first = len(texts) - len(program)
+        found += _command(words, first, at)
+        for placed in launched(texts, first):  # and what start-stop-daemon, su, runuser ... run (by word)
+            start = placed[0][0]
+            own = tuple(words[k] if words[k].text == text else replace(words[k], text=text) for k, text in placed)
+            found += _command((*words[:start], *own), start, at)
     at.state.follow(program or texts)
     return found
 
