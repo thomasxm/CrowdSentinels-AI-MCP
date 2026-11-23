@@ -441,7 +441,8 @@ def _host_steps(plan: _Plan, intents: list[dict[str, Any]], answers: list[Any]) 
         _step(plan, intent, fact)
     if plan.kept:  # a program an entry needs and posture cannot change: neither it nor its other entries change
         plan.steps = [s for s in plan.steps if str(s.get("for") or s.get("path") or "").lower() not in plan.kept
-                      or (s["op"] not in ("quarantine", "sfc") and "for" not in s)]  # fmt: skip
+                      or s["op"] == "sfc" or (s["op"] != "quarantine" and "for" not in s)]  # fmt: skip
+        # (System File Checker puts Windows' own copy back in place: no entry breaks)
     moved = {st["path"].lower(): i for i, st in enumerate(plan.steps) if st["op"] == "quarantine"}
     if moved:  # a file that moves needs no narrowing: its undo puts its own descriptor back, and its findings
         # of who may change it are settled by the move

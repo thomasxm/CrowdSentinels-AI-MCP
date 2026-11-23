@@ -643,3 +643,12 @@ def test_an_account_cannot_shield_a_service_s_program_by_naming_it_its_shell():
     plan = _plan_with(entries, [_finding("persistence.unsigned_autorun", updater)], _facts)
     assert "quarantine" in [s["op"] for s in plan.steps] and "service_off" in [s["op"] for s in plan.steps]
     assert any("gets no desktop until its Shell value is fixed by hand" in n for n in plan.notes)
+
+
+def test_a_kept_program_windows_protects_is_still_put_back_in_place():
+    osk = "C:\\Windows\\System32\\osk.exe"
+    shell = [{"m": "user_run", "k": "HKEY_USERS\\S-1-5-21-1-2-3-1001\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon",
+              "n": "Shell", "c": osk}]  # fmt: skip
+    plan = _plan_with(shell, [_finding("persistence.replaced_program", osk)],
+                      lambda r: {**_facts(r), "protected": True} if r["t"] == "file" else _facts(r))  # fmt: skip
+    assert [s["op"] for s in plan.steps] == ["sfc"]
