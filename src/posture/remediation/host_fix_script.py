@@ -100,21 +100,29 @@ stop_running() {{  # <inode>: every process running exactly that file
     [ "$(stat -L -c %d:%i "$p/exe" 2>/dev/null)" = "$1" ] && kill -TERM "${{p#/proc/}}" 2>/dev/null
   done; return 0
 }}
-pam_unused() {{  # <name> <path>: no PAM line names it now, nor loads that file by any name or link (comments aside)
-  local want word d
-  [ "$1" = - ] || ! grep -h -v -E '^[[:space:]]*#' /etc/pam.d/* 2>/dev/null | grep -q -F -- "$1" || return 1
-  want=$(stat -L -c %d:%i -- "$2" 2>/dev/null) || return 1
+pam_loaded=  # the device:inode of every module and program a PAM line names, worked out once per run
+pam_inodes() {{
+  local word d
+  [ -n "$pam_loaded" ] && return 0
+  pam_loaded=" "
   while read -r word; do  # read, never expanded as a pattern
     case "$word" in
       '') ;;
-      /*) [ "$(stat -L -c %d:%i -- "$word" 2>/dev/null)" = "$want" ] && return 1 ;;
+      /*) pam_loaded="$pam_loaded$(stat -L -c %d:%i -- "$word" 2>/dev/null) " ;;
       *) for d in /lib/security /lib64/security /usr/lib/security /usr/lib64/security /lib/*-linux-gnu*/security /usr/lib/*-linux-gnu*/security; do
-           [ "$(stat -L -c %d:%i -- "$d/$word" 2>/dev/null)" = "$want" ] && return 1
+           [ -e "$d/$word" ] && pam_loaded="$pam_loaded$(stat -L -c %d:%i -- "$d/$word" 2>/dev/null) "
          done ;;
     esac
   done <<EOT
-$(grep -h -v -E '^[[:space:]]*#' /etc/pam.d/* 2>/dev/null | grep -o -E '[^][[:space:]=]+[.]so|/[^][[:space:]=]+' | sort -u | head -n 4096)
+$(grep -h -v -E '^[[:space:]]*#' /etc/pam.d/* 2>/dev/null | grep -o -E '[^][[:space:]=]+[.]so|/[^][[:space:]=]+' | sort -u | head -n 1024)
 EOT
+}}
+pam_unused() {{  # <name or -> <path>: no PAM line names it now, nor loads that file by any name or link (comments aside)
+  local want
+  [ "$1" = - ] || ! grep -h -v -E '^[[:space:]]*#' /etc/pam.d/* 2>/dev/null | grep -q -F -- "$1" || return 1
+  want=$(stat -L -c %d:%i -- "$2" 2>/dev/null) || return 1
+  pam_inodes
+  case "$pam_loaded" in *" $want "*) return 1 ;; esac
   return 0
 }}
 quarantine() {{  # <n> <path> <inode> <sha256> <unit or -> <exe: stop processes running it, or -> <how: stop shadow -> <pam name or -> <folder device:inode>
@@ -153,9 +161,13 @@ restore_pkg() {{  # <n> <path> <inode> <sha256> <dpkg|rpm> <package> <mode>: the
   if [ "$5" = dpkg ]; then
     ver=$(dpkg-query -W -f='${{Version}}' -- "$6" 2>/dev/null)
     DEBIAN_FRONTEND=noninteractive apt-get install --reinstall -y -q -o Dpkg::Options::=--force-confmiss \\
-      -o Dpkg::Options::=--force-confold "$6=$ver" > "$Q/$1.log" 2>&1  # exactly the installed version
+      -o Dpkg::Options::=--force-confold "$6=$ver" > "$Q/$1.log" 2>&1  # the installed version first
+    if [ $? -ne 0 ] && grep -q -E 'cannot be downloaded|Version .* was not found' "$Q/$1.log"; then  # no longer offered:
+      DEBIAN_FRONTEND=noninteractive apt-get install --reinstall -y -q -o Dpkg::Options::=--force-confmiss \\
+        -o Dpkg::Options::=--force-confold "$6" >> "$Q/$1.log" 2>&1  # the version apt offers (the plan says so)
+    fi
   else
-    dnf reinstall -y -q "$6" > "$Q/$1.log" 2>&1
+    dnf reinstall -y -q "$6" > "$Q/$1.log" 2>&1 || dnf upgrade -y -q "$6" >> "$Q/$1.log" 2>&1
   fi
   if [ $? -ne 0 ] || [ ! -e "$2" ] || [ "$(sha "$2")" = "$4" ]; then
     [ -e "$2" ] || {{ [ -e "$Q/$1.aside" ] && mv -fT -- "$Q/$1.aside" "$2"; }}
@@ -197,10 +209,14 @@ leave_group() {{  # <n> <account> <group> <member: yes no> <primary gid to chang
   [ "$4" = no ] || gpasswd -d "$2" "$3" > /dev/null || {{ failed=1; report "$1" failed "$2 in $3"; return; }}
   if [ "$5" != - ]; then primary_group "$1" "$2" "$5" "$6"; else mark "$1" "$3"; report "$1" done "$2 in $3"; fi
 }}
-drop_caps() {{  # <n> <path> <inode> <sha256>
-  opened "$2" "$3" "$4" || {{ report "$1" skipped "$2 changed since the plan"; return; }}
-  if setcap -r "/proc/self/fd/$OPENED"; then mark "$1" "$3"; report "$1" done "$2"; else failed=1; report "$1" failed "$2"; fi
+drop_caps() {{  # <n> <path> <inode> <sha256>: setcap takes no descriptor (it refuses /proc/self/fd/N), so the
+  # file is named from inside its folder, checked to be the planned one just before
+  local name="./${{2##*/}}"
+  cd -P -- "$(dirname -- "$2")" 2>/dev/null || {{ report "$1" skipped "$2 changed since the plan"; return; }}
+  opened "$name" "$3" "$4" || {{ cd /; report "$1" skipped "$2 changed since the plan"; return; }}
   closed
+  if setcap -r "$name"; then mark "$1" "$3"; report "$1" done "$2"; else failed=1; report "$1" failed "$2"; fi
+  cd /
 }}
 stop_listener() {{  # <n> <port> <program>: the processes of exactly that program listening there
   stopped=0
@@ -243,6 +259,14 @@ mode_back() {{  # <n> <path> <mode>
   fi
   root_only "$2" || {{ report "$1" skipped "$2: another account may write a folder above it: set its mode by hand"; return; }}
   opened "$2" "$(left "$1")" - || {{ report "$1" skipped "$2 is not what the fix left"; return; }}
+  if chmod "$3" "/proc/self/fd/$OPENED"; then report "$1" done "$2"; else failed=1; report "$1" failed "$2"; fi
+  closed
+}}
+mode_back_rewritten() {{  # <n> <path> <mode>: a file a later step had root write anew (usermod rewrites
+  # /etc/passwd): only under folders no other account may write, where no one but root replaces it
+  [ -n "$(left "$1")" ] && [ -f "$2" ] && [ ! -L "$2" ] || {{ report "$1" skipped "$2 is not what the fix left"; return; }}
+  root_only "$2" || {{ report "$1" skipped "$2: another account may write a folder above it: set its mode by hand"; return; }}
+  opened "$2" "$(id_of "$2")" - || {{ report "$1" skipped "$2 is not what the fix left"; return; }}
   if chmod "$3" "/proc/self/fd/$OPENED"; then report "$1" done "$2"; else failed=1; report "$1" failed "$2"; fi
   closed
 }}
@@ -289,11 +313,13 @@ join_back() {{  # <n> <account> <group> <was member: yes no> <old primary gid, o
   report "$1" done "$2 in $3"
 }}
 caps_back() {{  # <n> <path> <capabilities>
+  local name="./${{2##*/}}"
   ours "$1" "$2" || {{ report "$1" skipped "$2 is not what the fix left"; return; }}
   root_only "$2" || {{ report "$1" skipped "$2: another account may write a folder above it: set its capabilities by hand"; return; }}
-  opened "$2" "$(left "$1")" - || {{ report "$1" skipped "$2 is not what the fix left"; return; }}
-  if setcap "$3" "/proc/self/fd/$OPENED"; then report "$1" done "$2"; else failed=1; report "$1" failed "$2"; fi
+  cd -P -- "$(dirname -- "$2")" 2>/dev/null && opened "$name" "$(left "$1")" - || {{ cd /; report "$1" skipped "$2 is not what the fix left"; return; }}
   closed
+  if setcap "$3" "$name"; then report "$1" done "$2"; else failed=1; report "$1" failed "$2"; fi
+  cd /
 }}
 unit_back() {{  # <n> <unit> <enabled> <active>
   [ -n "$(left "$1")" ] || {{ report "$1" skipped "the fix did not change $2"; return; }}
@@ -313,6 +339,7 @@ UNDO_TAIL = """
 echo "posture: undo done"
 """
 
+ACCOUNT_FILES = ("/etc/passwd", "/etc/shadow", "/etc/group", "/etc/gshadow")  # written anew by an account change
 CHMOD = {"drop_setid": ("u-s,g-s", None), "drop_world_write": ("o-w", None), "drop_others_write": ("go-w", None),
          "add_sticky": ("+t", None)}  # fmt: skip
 
@@ -365,8 +392,11 @@ def scripts(plan_id: str, host: str, steps: list[dict[str, Any]], folder_root: s
     folder = f"{folder_root}/{plan_id}"
     fix = [SCRIPT_HEAD.format(plan=plan_id, host=host, folder=_q(folder), root=_q(folder_root))]
     undo = [UNDO_HEAD.format(plan=plan_id, host=host, folder=_q(folder))]
+    accounts = any(step["op"] in ("lock", "primary", "leave") for step in steps)  # usermod/gpasswd rewrite these
     for n, step in enumerate(steps, 1):
         forward, back = _lines(n, step)
+        if accounts and step["op"] == "chmod" and step["path"] in ACCOUNT_FILES:
+            back = back.replace("mode_back ", "mode_back_rewritten ", 1)
         fix.append(forward + "\n")
         undo.append(back + "\n")
     fix.append(SCRIPT_TAIL.format())

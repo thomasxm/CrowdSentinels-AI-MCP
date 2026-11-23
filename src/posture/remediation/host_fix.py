@@ -194,7 +194,9 @@ class _Plan:
         self.steps.append({**step, "findings": sorted(set(findings)), "rule": rule})
 
     def note(self, target: str, why: str) -> None:
-        self.notes.append(f"{target[:200]}: {why}")
+        text = f"{target[:200]}: {why}"
+        if text not in self.notes:
+            self.notes.append(text)
 
 
 def _file_step(plan: _Plan, action: dict[str, Any], seen: dict[str, Any]) -> None:
@@ -225,6 +227,8 @@ def _file_step(plan: _Plan, action: dict[str, Any], seen: dict[str, Any]) -> Non
             return
         plan.step({"op": "restore_pkg", "path": path, "manager": package[1], "package": package[2], **_file(seen)},
                          action["finding"], rule=action["rule"])  # fmt: skip
+        plan.note(package[2], "reinstalled at its installed version; when the archive no longer offers that version, "
+                  "at the version it offers (an upgrade of that package)")  # fmt: skip
         return
     if seen["packaged"] != "no":  # quarantine
         plan.note(path, "a package owns it now; posture never quarantines a package's file "

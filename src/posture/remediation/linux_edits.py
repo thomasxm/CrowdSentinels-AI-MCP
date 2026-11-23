@@ -34,6 +34,29 @@ def _disable(lines: list[bytes], numbers: set[int], plan_id: str) -> bytes:
     return b"\n".join(mark(plan_id) + line if index in numbers else line for index, line in enumerate(lines))
 
 
+_PAM_MODULE_LINE = re.compile(r"\s*-?(auth|account|password|session)\s")
+_PAM_INCLUDE = re.compile(r"\s*(?:@include\b|-?\w+\s+(?:include|substack)\b)")
+
+
+def _disable_pam(lines: list[bytes], numbers: set[int], plan_id: str) -> bytes:
+    """The PAM lines disabled, each module line followed by a counted no-op of its type
+    (`[default=ignore] pam_permit.so`): a jump over it (success=N) still lands where it did."""
+    out: list[bytes] = []
+    for index, line in enumerate(lines):
+        if index not in numbers:
+            out.append(line)
+            continue
+        out.append(mark(plan_id) + line)
+        last = index + 1 not in numbers or not _text(lines[index]).rstrip(" \t\r").endswith("\\")
+        start = index
+        while start - 1 in numbers and _text(lines[start - 1]).rstrip(" \t\r").endswith("\\"):
+            start -= 1
+        kind = _PAM_MODULE_LINE.match(_text(lines[start]))
+        if last and kind and not _PAM_INCLUDE.match(_text(lines[start])):
+            out.append(f"{kind[1]} [default=ignore] pam_permit.so".encode())
+    return b"\n".join(out)
+
+
 def cron(content: bytes, path: str, digest: str, plan_id: str) -> bytes | None:
     """The cron file with every line of this digest disabled; None when no line has it, or the
     scanner would still report it."""
@@ -232,7 +255,7 @@ def pam(files: dict[str, bytes], target: str, plan_id: str) -> dict[str, bytes] 
         lines = _lines(content)
         hits = {i for i, line in enumerate(lines) if _loads(_text(line), target)}
         if hits:
-            changed[path] = _disable(lines, hits, plan_id)
+            changed[path] = _disable_pam(lines, hits, plan_id)
     if not changed:
         return {}
     after = {**files, **changed}
@@ -268,7 +291,12 @@ def _safe(before: dict[str, bytes], after: dict[str, bytes]) -> bool:
         return False
     known = {pair for pair in kept_before if pair[1] != "-"}
     services = {service for service, _who in kept_after}
-    return routes_after <= routes_before and known <= kept_after and all(s in services for s, _who in kept_before)
+    ignored_before, ignored_after = _with_secret(before, "ignore"), _with_secret(after, "ignore")  # modules
+    # posture does not know may as well do nothing (pam_cap returns PAM_IGNORE for most accounts)
+    if ignored_before is None or ignored_after is None:
+        return False
+    return (routes_after <= routes_before and known <= kept_after and ignored_before <= ignored_after
+            and all(s in services for s, _who in kept_before))  # fmt: skip
 
 
 MAX_PAM_TRIES = 32  # lines of one PAM file posture tries disabling, one at a time
@@ -289,7 +317,7 @@ def pam_route(files: dict[str, bytes], path: str, plan_id: str) -> dict[str, byt
         return None
     tries = [first, *[set(_continued(lines, i)) for i in _auth_lines(lines) if i not in first][:MAX_PAM_TRIES]]
     for numbers in tries:
-        after = {**files, path: _disable(lines, numbers, plan_id)}
+        after = {**files, path: _disable_pam(lines, numbers, plan_id)}
         still = _judged(after)
         if still is not None and not any(r.file == name for r in still) and _safe(files, after):
             return {path: after[path]}
@@ -301,7 +329,7 @@ def _auth_lines(lines: list[bytes]) -> list[int]:
     found, joined = [], False
     for index, raw in enumerate(lines):
         text = _text(raw).strip()
-        if not joined and re.match(r"-?auth\s", text):
+        if not joined and re.match(r"-?auth\s", text) and not _PAM_INCLUDE.match(text):
             found.append(index)
         joined = "#" not in text and text.endswith("\\")
     return found
@@ -330,7 +358,7 @@ def _lets_in(stack: list[logins.Line], who: str, other: str, steps: list[int]) -
     return logins._run(stack, tuple(_secret_return(line, who, other) for line in stack), steps)[0]
 
 
-def _with_secret(files: dict[str, bytes]) -> set[tuple[str, str]] | None:
+def _with_secret(files: dict[str, bytes], other: str = "success") -> set[tuple[str, str]] | None:
     """(service, what knows them) for each way the stacks let in someone with the right secret:
     each module of logins.SECRETS the stacks use in turn, the others not knowing them (a local
     account is not sssd's); and "-", someone only a module posture does not know accepts, counted
@@ -346,8 +374,12 @@ def _with_secret(files: dict[str, bytes]) -> set[tuple[str, str]] | None:
         if stack is None:
             return None  # longer than posture follows
         try:
-            found |= {(service, who) for who in used if _lets_in(stack, who, "success", steps)}
-            if _lets_in(stack, "-", "success", steps) and not _lets_in(stack, "-", "auth_err", steps):
+            found |= {(service, who) for who in used if _lets_in(stack, who, other, steps)}
+            if (
+                other == "success"
+                and _lets_in(stack, "-", "success", steps)
+                and not _lets_in(stack, "-", "auth_err", steps)
+            ):
                 found.add((service, "-"))
         except logins.Spent:
             return None

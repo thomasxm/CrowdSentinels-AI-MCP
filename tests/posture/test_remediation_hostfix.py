@@ -218,15 +218,20 @@ class TestEdits:
         program = linux_edits.pam(files, "/usr/bin/zlog", PLAN)
         assert list(program) == ["/etc/pam.d/sshd"] and linux_edits.pam(files, "/usr/bin/other", PLAN) == {}
 
-    def test_a_pam_edit_that_would_open_a_way_in_is_refused(self):
-        """A failed pam_unix skips one line (the planted one) and lands on the deny line; with that line
-        gone (a comment is no stack line), the same jump skips the deny line: refused."""
+    def test_a_disabled_pam_line_leaves_every_jump_where_it_was(self):
+        """A failed pam_unix skips one line (the gated one) and lands on the deny line. A bare comment
+        would shift that jump past the deny line and let anyone in; the counted no-op that follows a
+        disabled line keeps it landing there."""
         files = {
             "/etc/pam.d/su": b"auth [success=done default=1] pam_unix.so\nauth sufficient pam_gate.so\n"
             b"auth requisite pam_deny.so\nauth required pam_permit.so\n"
         }
         assert linux_edits._routes(files) == set()
-        assert linux_edits.pam(files, "/usr/lib/x86_64-linux-gnu/security/pam_gate.so", PLAN) is None
+        bare = {"/etc/pam.d/su": linux_edits._disable(linux_edits._lines(files["/etc/pam.d/su"]), {1}, PLAN)}
+        assert linux_edits._routes(bare), "a bare comment shifts the jump"
+        changed = linux_edits.pam(files, "/usr/lib/x86_64-linux-gnu/security/pam_gate.so", PLAN)
+        assert changed["/etc/pam.d/su"].split(b"\n")[2] == b"auth [default=ignore] pam_permit.so"
+        assert linux_edits._routes(changed) == set()
 
     def test_a_sudo_edit_never_takes_root_from_posture_s_own_patch_account(self):
         files = {"/etc/sudoers": b"alice, posture-patch ALL=(ALL) NOPASSWD: ALL\n",
@@ -258,7 +263,8 @@ class TestEdits:
         changed = linux_edits.pam_route(files, "/etc/pam.d/rlogin", PLAN)
         assert list(changed) == ["/etc/pam.d/rlogin"]
         assert changed["/etc/pam.d/rlogin"].split(b"\n")[0].startswith(linux_edits.mark(PLAN))
-        assert changed["/etc/pam.d/rlogin"].split(b"\n")[1] == b"@include common-auth"
+        assert changed["/etc/pam.d/rlogin"].split(b"\n")[1:3] == [b"auth [default=ignore] pam_permit.so",
+                                                               b"@include common-auth"]  # fmt: skip
 
     def test_apt_sources_lose_their_insecure_options_both_styles(self):
         one = b"deb [trusted=yes arch=amd64] http://198.51.100.9/repo stable main\ndeb http://deb.debian.org/debian bookworm main\n"
@@ -517,12 +523,12 @@ class TestOnTheHost:
         assert _run(fix, tmp_path, **accounts).returncode == 0
         log = (tmp_path / "tools.log").read_text().splitlines()
         assert log == ["usermod -L -- toor", "usermod -e 1 -- toor", "usermod -g 100 -- ops", "gpasswd -d svc sudo",
-                       "setcap -r /proc/self/fd/10", "systemctl disable --now -- vsftpd.service"]  # fmt: skip
+                       "setcap -r ./py", "systemctl disable --now -- vsftpd.service"]  # fmt: skip
         (tmp_path / "tools.log").unlink()
         assert _run(undo, tmp_path, rooted=True, **accounts).returncode == 0
         log = (tmp_path / "tools.log").read_text().splitlines()
         assert log == ["systemctl enable -- vsftpd.service", "systemctl start -- vsftpd.service",
-                       "setcap cap_setuid=ep /proc/self/fd/10", "gpasswd -a svc sudo", "usermod -g 27 -- ops",
+                       "setcap cap_setuid=ep ./py", "gpasswd -a svc sudo", "usermod -g 27 -- ops",
                        "usermod -U -- toor", "usermod -e  -- toor"]  # fmt: skip
 
     def test_a_pam_module_still_loaded_is_not_moved(self, tmp_path):
@@ -603,7 +609,9 @@ class TestSteps:
                    {"action": "drop_world_write", "path": str(target), "finding": "f3", "rule": "integrity.mode_drift"}]  # fmt: skip
         plan = self._plan(actions, seen)
         (step,) = plan.steps
-        assert step["op"] == "restore_pkg" and step["findings"] == ["f1", "f2"] and plan.notes == []
+        assert step["op"] == "restore_pkg" and step["findings"] == ["f1", "f2"]
+        assert plan.notes == ["libpam-modules: reinstalled at its installed version; when the archive no longer offers "
+                              "that version, at the version it offers (an upgrade of that package)"]  # fmt: skip
 
     def test_a_pam_module_is_moved_after_its_lines_are_out(self, tmp_path):
         pam_dir = tmp_path / "pam.d"
@@ -931,3 +939,37 @@ class TestRoundThree:
         fix, _ = scripts("plan-c", "h1", plan.steps, folder_root=str(tmp_path / "q"))
         ran = _run(fix.replace("/etc/pam.d/*", f"{tmp_path}/pamd/*"), tmp_path)
         assert "a PAM line still loads it" in ran.stdout and program.exists()
+
+
+class TestRoundFour:
+    def test_ubuntu_s_stack_keeps_its_jumps_when_a_module_line_goes(self):
+        """pam-auth-update's Primary block with a second module: success=2 must still land on
+        pam_permit, not past it on pam_cap (which ignores most accounts)."""
+        common = (b"auth [success=2 default=ignore] pam_unix.so nullok\nauth [success=1 default=ignore] pam_vendor.so\n"
+                  b"auth requisite pam_deny.so\nauth required pam_permit.so\nauth optional pam_cap.so\n")  # fmt: skip
+        files = {"/etc/pam.d/login": b"auth include common-auth\n", "/etc/pam.d/common-auth": common}
+        bare = {**files, "/etc/pam.d/common-auth": linux_edits._disable(linux_edits._lines(common), {1}, PLAN)}
+        assert not linux_edits._safe(files, bare), "a bare comment: pam_unix's success jumps past pam_permit"
+        changed = linux_edits.pam(files, "/lib/x86_64-linux-gnu/security/pam_vendor.so", PLAN)
+        assert changed["/etc/pam.d/common-auth"].split(b"\n")[1:3] == [
+            linux_edits.mark(PLAN) + b"auth [success=1 default=ignore] pam_vendor.so",
+            b"auth [default=ignore] pam_permit.so"]  # fmt: skip
+
+    def test_a_mode_is_put_back_on_an_account_file_an_account_change_wrote_anew(self, tmp_path, monkeypatch):
+        from src.posture.remediation import host_fix_script
+
+        passwd = tmp_path / "passwd"
+        passwd.write_text("root:x:0:0::/root:/bin/sh\n")
+        passwd.chmod(0o646)
+        monkeypatch.setattr(host_fix_script, "ACCOUNT_FILES", (str(passwd),))
+        steps = [_file_step("chmod", passwd, change="o-w"), {"op": "lock", "account": "toor", "uid": "1234",
+                                                              "locked": "no", "expiry": "-"}]  # fmt: skip
+        fix, undo = host_fix_script.scripts("plan-w", "h1", steps, folder_root=str(tmp_path / "q"))
+        accounts = {"usermod": '#!/bin/sh\necho "usermod $*" >> "$LOG"\nexit 0\n', "id": "#!/bin/sh\necho 1234\n"}
+        assert _run(fix, tmp_path, **accounts).returncode == 0 and stat.S_IMODE(passwd.stat().st_mode) == 0o644
+        rewritten = tmp_path / "passwd.new"  # usermod writes the file anew: a new inode, the same mode
+        rewritten.write_text(passwd.read_text())
+        rewritten.chmod(0o644)
+        os.replace(rewritten, passwd)
+        ran = _run(undo, tmp_path, rooted=True, **accounts)
+        assert "posture: 1 done" in ran.stdout and stat.S_IMODE(passwd.stat().st_mode) == 0o646, ran.stdout
