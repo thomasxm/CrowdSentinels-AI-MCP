@@ -59,7 +59,8 @@ function Owner-Ok([string]$P) {{
     $item = Get-Item -LiteralPath $P -Force
     if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {{ return $false }}
     $owner = (Get-Acl -LiteralPath $P).GetOwner([Security.Principal.SecurityIdentifier]).Value
-    return @('S-1-5-32-544', 'S-1-5-18') -contains $owner
+    # Administrators, SYSTEM, or the administrator running this (a client edition makes the creator the owner)
+    return @('S-1-5-32-544', 'S-1-5-18', [Security.Principal.WindowsIdentity]::GetCurrent().User.Value) -contains $owner
 }}
 function Linked([string]$P) {{ ([IO.File]::GetAttributes($P) -band [IO.FileAttributes]::ReparsePoint) -ne 0 }}
 function No-Junction([string]$P) {{  # no folder from the drive down to P is a link or junction
@@ -102,8 +103,12 @@ function Closed-Folder([string]$D) {{  # created already closed: owned by Admini
     $sec.SetSecurityDescriptorSddlForm('O:BAG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)')
     [void][IO.Directory]::CreateDirectory($D, $sec)
 }}
-function Ours-Inside([string]$D) {{  # every file in it is SYSTEM's or Administrators' (none another account made)
-    foreach ($child in @(Get-ChildItem -LiteralPath $D -Force)) {{ if (-not (Owner-Ok $child.FullName)) {{ return $false }} }}
+function Ours-Inside([string]$D) {{  # the records the undo trusts (done, manifest) are posture's own; a kept
+    # file keeps its owner (often the account it came from) and is trusted only by its SHA-256 in `done`
+    foreach ($name in @('done', 'manifest')) {{
+        $f = Join-Path $D $name
+        if ((Test-Path -LiteralPath $f) -and -not (Owner-Ok $f)) {{ return $false }}
+    }}
     return $true
 }}
 function Make-Quarantine {{

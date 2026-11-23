@@ -501,6 +501,8 @@ def test_a_shell_path_with_spaces_is_kept_like_any_other():
     def facts(r):
         if r["t"] == "value":
             return {"ok": True, "exists": True, "kind": "String", "data": _b64(kiosk)}
+        if r["t"] == "file" and r["p"] in ("C:\\Program.exe", "C:\\Program Files\\Kiosk.exe"):
+            return {"ok": True, "exists": False}  # the paths Windows tries first: missing, as on a real host
         return _facts(r)
 
     plan = _plan_with(shell, [_finding("persistence.unsigned_autorun", kiosk)], facts)
@@ -555,3 +557,27 @@ def test_the_quarantine_folders_are_made_closed_and_hold_only_posture_s_files():
     assert make.index("Closed-Folder $d") < make.index("icacls.exe $d /setowner") and "Ours-Inside $Q" in make
     assert "(Ours-Inside $Q)" in undo.split("\n", 200)[-1] or "-not (Ours-Inside $Q)" in undo
     assert "O:BAG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)" in fix
+
+
+def test_an_entry_windows_resolves_to_another_program_is_never_changed():
+    """Run `ctfmon.exe` starts System32's copy; an unsigned ctfmon.exe later in the search order is
+    moved, the entry stays."""
+    run = [{"m": "run", "k": "HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run", "n": "ctf",
+            "c": "ctfmon.exe"}]  # fmt: skip
+    planted = "C:\\Windows\\ctfmon.exe"
+
+    def facts(r):
+        if r["t"] == "value":
+            return {"ok": True, "exists": True, "kind": "String", "data": _b64("ctfmon.exe")}
+        return _facts(r)  # every file there, System32's ctfmon.exe too
+
+    plan = _plan_with(run, [_finding("persistence.unsigned_autorun", planted)], facts)
+    assert [s["op"] for s in plan.steps] == ["quarantine"] and any("another program before" in n for n in plan.notes)
+
+
+def test_the_undo_trusts_only_its_own_records_never_a_kept_file_s_owner():
+    _fix, undo = scripts("plan-20261123T000000Z-0000abcd", "h1", STEPS)
+    head = undo[undo.index("function Ours-Inside") :]
+    body = head[: head.index("\n}\n")]
+    assert "@('done', 'manifest')" in body and "Get-ChildItem" not in body
+    assert "WindowsIdentity]::GetCurrent().User.Value" in undo, "a client edition makes the creator the owner"

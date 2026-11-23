@@ -62,6 +62,7 @@ UNSIGNED = ("persistence.unsigned_autorun", "integrity.unsigned_system_file")
 NOT_VALID = ("NotSigned", "HashMismatch", "NotTrusted", "NotSupportedFileFormat", "Incompatible")  # an
 # administrator's check says it has no valid signature (a .bat or .cmd cannot carry one)
 MAX_STEPS = 300
+MAX_EARLIER = 16  # paths Windows tries before a flagged one, read for one entry
 MAX_HOST_ERRORS = (KeyError, TypeError, ValueError, IndexError, AttributeError, RecursionError, binascii.Error,
                    UnicodeError)  # fmt: skip
 PATH_KEY = r"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Session Manager\Environment"
@@ -117,15 +118,16 @@ class _Plan:
     def note(self, target: str, why: str) -> None:
         self.notes.append(f"{target[:200]}: {why}")
 
-    def starting(self, path: str) -> list[we.Entry]:
-        """The entries that may start `path` (any path Windows tries for them: an unquoted path with
-        spaces is tried piece by piece, and the scan flags the first that exists): indexed once."""
+    def starting(self, path: str) -> list[tuple[we.Entry, tuple[str, ...]]]:
+        """(entry, the paths Windows tries before `path` for it) for each entry that may start
+        `path` (an unquoted path with spaces, or a bare name, is tried path by path, and the scan
+        flags the first that exists): indexed once."""
         if self._starts is None:
             self._starts = {}
             for entry in self.collected.entries:
                 for target in we.starts(entry, self.collected.env).targets:
-                    for candidate in target.candidates:
-                        self._starts.setdefault(candidate.lower(), []).append(entry)
+                    for i, candidate in enumerate(target.candidates):
+                        self._starts.setdefault(candidate.lower(), []).append((entry, tuple(target.candidates[:i])))
         return list(dict.fromkeys(self._starts.get(path.lower(), [])))
 
 
@@ -145,7 +147,13 @@ def _intents(plan: _Plan, finding: dict[str, Any]) -> list[dict[str, Any]]:
         return _file_access(plan, fp, path)
     intents = [{"op": "file", "fp": fp, "path": path, "rule": rule, "ask": plan.ask({"t": "file", "p": path})}]
     if rule != "integrity.unsigned_system_file":
-        intents += [i for e in plan.starting(path) for i in _entry_off(plan, fp, e, path)]
+        for entry, earlier in plan.starting(path):  # changed only if Windows reaches `path` for it (the
+            # paths it tries first are missing on the host, read with the facts)
+            asks = [plan.ask({"t": "file", "p": c}) for c in earlier if _WINDOWS_PATH.fullmatch(c)][:MAX_EARLIER]
+            if len(asks) < len(earlier):
+                plan.note(f"{entry.m} {entry.label()}", f"Windows may start another program before {path}: left alone")
+                continue
+            intents += [{**i, "earlier": asks} for i in _entry_off(plan, fp, entry, path)]
     return intents
 
 
@@ -384,8 +392,24 @@ def _merge(steps: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return sorted(merged.values(), key=lambda s: order[s["op"]])[:MAX_STEPS]
 
 
+def _reached(intent: dict[str, Any], answers: list[Any]) -> bool:
+    """Windows reaches the flagged program for this entry: every path it tries first is missing (a
+    folder of that name is no program); one not read counts as there."""
+    for ask in intent.get("earlier", []):
+        fact = answers[ask] if ask < len(answers) else None
+        if not isinstance(fact, dict) or fact.get("ok") is not True:
+            return False
+        if fact.get("exists") is True and fact.get("folder") is not True:
+            return False
+    return True
+
+
 def _host_steps(plan: _Plan, intents: list[dict[str, Any]], answers: list[Any]) -> None:
     for intent in sorted(intents, key=lambda i: _ORDER.get(i["op"], 9)):
+        if not _reached(intent, answers):
+            plan.note(str(intent.get("name") or intent.get("value") or intent.get("path")),
+                      f"Windows starts another program before {intent['for']} for it: left alone")  # fmt: skip
+            continue
         fact = answers[intent["ask"]] if intent["ask"] < len(answers) else {"ok": False, "why": "no answer"}
         _step(plan, intent, fact)
     if plan.kept:  # a program an entry needs and posture cannot change: neither it nor its other entries change
