@@ -461,6 +461,14 @@ Every command takes `-o json|table|summary`.
   - **Requirements:** the host needs the OpenSCAP scanner (`openscap-scanner`). Verdicts count in
     full only when the evaluation runs as root.
 - `network`: nmap, only if the scope allows network scanning.
+  - Each open port is an info finding. A clear-text service the version scan names (telnet,
+    rlogin, rsh, rexec, FTP, TFTP, VNC, POP3, IMAP) is `network.cleartext.*`, at that service's
+    severity.
+  - A port that accepts a connection and closes it at once is one nmap reports as `tcpwrapped`
+    (or `unknown`). Such a port takes the name nmap's own port registry (`nmap-services`) gives it.
+    If that name is a clear-text service, the finding is `network.cleartext_possible.*`, at low
+    severity. TCP wrappers in front of rsh do this, but so do a service refusing this sender and a
+    firewall that completes every handshake.
 - `kernel`: kernel-hardening-checker on the host's kernel configuration and settings.
 - `systemd`: `systemd-analyze security` for running services with little sandboxing.
 - `binaries`: checksec on service executables and setuid/setgid files.
