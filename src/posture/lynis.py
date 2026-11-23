@@ -69,17 +69,17 @@ def _held(ctx: ServiceContext, host: Host) -> list[dict[str, Any]]:
 
 
 CARRIED = " (kept: only a root run may close it)"
-GENERIC = "See screen output or log file"  # Lynis's details for a test that reports several objects as one
 
 
 def _sticky(found: list[dict[str, Any]], held: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """A root run's finding that a run without root sees again stays a root run's only when it stands
-    for several objects (Lynis's generic details: FILE-7524 covers /etc/crontab, which anyone may
-    stat, beside /root/.ssh, which only root may); any other finding is what this run saw."""
-    held_rules = (f.get("rule") or {} for f in held)
-    rooted = {str(rule.get("id")) for rule in held_rules if rule.get("ruleset") == lynis.ROOT_RULESET}
+    """A root run's finding that a run without root sees again becomes that run's only when it reports
+    exactly what the root run did (its title carries the details): one test may report objects only
+    root can check beside ones anyone can (FILE-7524's permissions, KRNL-6000's sysctl keys), and a
+    run without root that sees fewer must never be the one to close it."""
+    rooted = {str((f.get("rule") or {}).get("id")): str(f.get("title") or "").removesuffix(CARRIED)
+              for f in held if (f.get("rule") or {}).get("ruleset") == lynis.ROOT_RULESET}  # fmt: skip
     return [{**f, "rule": {**f["rule"], "ruleset": lynis.ROOT_RULESET}}
-            if f["rule"]["id"] in rooted and GENERIC in str(f.get("title") or "") else f for f in found]  # fmt: skip
+            if f["rule"]["id"] in rooted and rooted[f["rule"]["id"]] != f.get("title") else f for f in found]  # fmt: skip
 
 
 def _carried(host: Host, held: list[dict[str, Any]], executed: frozenset[str], seen: set[str]) -> list[dict[str, Any]]:

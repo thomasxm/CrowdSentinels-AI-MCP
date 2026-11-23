@@ -203,11 +203,11 @@ def test_a_root_finding_stays_a_root_finding_when_a_run_without_root_sees_it_aga
             {"rule": {"id": "lynis.KRNL-6000:abcd1234", "ruleset": lynis.ROOT_RULESET, "name": "k", "severity": "low"},
              "title": "Lynis KRNL-6000: y"}]  # fmt: skip
     found = [{"rule": {"id": "lynis.FILE-7524:abcd1234", "ruleset": "lynis"},
-              "title": "Lynis FILE-7524: Consider restricting file permissions (See screen output or log file)"},
+              "title": "Lynis FILE-7524: x (/etc/crontab)"},
              {"rule": {"id": "lynis.KRNL-6000:abcd1234", "ruleset": "lynis"}, "title": "Lynis KRNL-6000: y"}]  # fmt: skip
     sticky = layer._sticky(found, held)
-    assert sticky[0]["rule"]["ruleset"] == lynis.ROOT_RULESET, "several objects in one: only a root run closes it"
-    assert sticky[1]["rule"]["ruleset"] == "lynis", "one object a run without root sees: it may close it (a reboot)"
+    assert sticky[0]["rule"]["ruleset"] == lynis.ROOT_RULESET, "it sees less than root did: only a root run closes it"
+    assert sticky[1]["rule"]["ruleset"] == "lynis", "it sees exactly what root did: it may close it (a reboot)"
     host = type("H", (), {"host_id": "h1"})()
     (carried,) = layer._carried(host, held, frozenset({"FILE-7524", "KRNL-6000"}), {"lynis.FILE-7524:abcd1234"})
     assert carried["title"].endswith(layer.CARRIED) and carried["rule"]["id"] == "lynis.KRNL-6000:abcd1234"
