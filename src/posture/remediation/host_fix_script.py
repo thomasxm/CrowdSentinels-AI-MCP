@@ -114,15 +114,17 @@ pam_inodes() {{
          done ;;
     esac
   done <<EOT
-$(grep -h -v -E '^[[:space:]]*#' /etc/pam.d/* 2>/dev/null | grep -o -E '[^][[:space:]=]+[.]so|/[^][[:space:]=]+' | sort -u | head -n 1024)
+$(grep -h -v -E '^[[:space:]]*#' /etc/pam.d/* 2>/dev/null | grep -o -E '[^][[:space:]=]+[.]so|/[^][[:space:]=]+' | sort -u | head -n 1025)
 EOT
+  [ "$(grep -h -v -E '^[[:space:]]*#' /etc/pam.d/* 2>/dev/null | grep -o -E '[^][[:space:]=]+[.]so|/[^][[:space:]=]+' | sort -u | wc -l)" -le 1024 ] \\
+    || pam_loaded=" all "  # more names than posture reads: every file counts as loaded (never moved)
 }}
 pam_unused() {{  # <name or -> <path>: no PAM line names it now, nor loads that file by any name or link (comments aside)
   local want
   [ "$1" = - ] || ! grep -h -v -E '^[[:space:]]*#' /etc/pam.d/* 2>/dev/null | grep -q -F -- "$1" || return 1
   want=$(stat -L -c %d:%i -- "$2" 2>/dev/null) || return 1
   pam_inodes
-  case "$pam_loaded" in *" $want "*) return 1 ;; esac
+  case "$pam_loaded" in *" $want "*|" all ") return 1 ;; esac
   return 0
 }}
 quarantine() {{  # <n> <path> <inode> <sha256> <unit or -> <exe: stop processes running it, or -> <how: stop shadow -> <pam name or -> <folder device:inode>
@@ -162,18 +164,21 @@ restore_pkg() {{  # <n> <path> <inode> <sha256> <dpkg|rpm> <package> <mode>: the
     ver=$(dpkg-query -W -f='${{Version}}' -- "$6" 2>/dev/null)
     DEBIAN_FRONTEND=noninteractive apt-get install --reinstall -y -q -o Dpkg::Options::=--force-confmiss \\
       -o Dpkg::Options::=--force-confold "$6=$ver" > "$Q/$1.log" 2>&1  # the installed version first
-    if [ $? -ne 0 ] && grep -q -E 'cannot be downloaded|Version .* was not found' "$Q/$1.log"; then  # no longer offered:
+    rc=$?; how=installed
+    if [ "$rc" -ne 0 ] && grep -q -E 'cannot be downloaded|Version .* was not found' "$Q/$1.log"; then  # no longer offered:
       DEBIAN_FRONTEND=noninteractive apt-get install --reinstall -y -q -o Dpkg::Options::=--force-confmiss \\
         -o Dpkg::Options::=--force-confold "$6" >> "$Q/$1.log" 2>&1  # the version apt offers (the plan says so)
+      rc=$?; how=upgraded
     fi
   else
-    dnf reinstall -y -q "$6" > "$Q/$1.log" 2>&1 || dnf upgrade -y -q "$6" >> "$Q/$1.log" 2>&1
+    dnf reinstall -y -q "$6" > "$Q/$1.log" 2>&1; rc=$?; how=installed
+    if [ "$rc" -ne 0 ]; then dnf upgrade -y -q "$6" >> "$Q/$1.log" 2>&1; rc=$?; how=upgraded; fi
   fi
-  if [ $? -ne 0 ] || [ ! -e "$2" ] || [ "$(sha "$2")" = "$4" ]; then
+  if [ "$rc" -ne 0 ] || [ ! -e "$2" ] || [ "$(sha "$2")" = "$4" ]; then
     [ -e "$2" ] || {{ [ -e "$Q/$1.aside" ] && mv -fT -- "$Q/$1.aside" "$2"; }}
     failed=1; report "$1" failed "$2: $6 could not be reinstalled (see $Q/$1.log)"; return
   fi
-  mark "$1" "$(sha "$2")"; report "$1" done "$2"
+  if [ "$how" = upgraded ]; then mark "$1" "upgraded"; else mark "$1" "$(sha "$2")"; fi; report "$1" done "$2"
 }}
 edit_file() {{  # <n> <path> <inode> <sha256> <new sha256> <check: none visudo sshd> <base64 of the new bytes> <mode> <uid> <gid>
   opened "$2" "$3" "$4" || {{ report "$1" skipped "$2 changed since the plan"; return; }}
@@ -291,6 +296,7 @@ put_back() {{  # <n> <path> <mode> <uid> <gid> <unit or -> <enabled> <active> <f
 content_back() {{  # <n> <path> <mode> <uid> <gid>: the kept bytes back, over the very content the fix left
   local was; was=$(left "$1")
   [ -n "$was" ] && [ -e "$Q/$1" ] || {{ report "$1" skipped "the fix did not change $2"; return; }}
+  [ "$was" != upgraded ] || {{ report "$1" skipped "$2: its package was upgraded to put it back; the old bytes are kept in $Q/$1, never written over the newer package"; return; }}
   [ -f "$2" ] && [ ! -L "$2" ] && [ "$(sha "$2")" = "$was" ] || {{ report "$1" skipped "$2 changed since the fix"; return; }}
   cp -- "$Q/$1" "$Q/$1.back" && chown "$4:$5" -- "$Q/$1.back" && chmod "$3" -- "$Q/$1.back" && mv -fT -- "$Q/$1.back" "$2" \\
     && report "$1" done "$2" || {{ failed=1; report "$1" failed "$2"; }}

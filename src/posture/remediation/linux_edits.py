@@ -253,7 +253,12 @@ def pam(files: dict[str, bytes], target: str, plan_id: str) -> dict[str, bytes] 
     changed: dict[str, bytes] = {}
     for path, content in files.items():
         lines = _lines(content)
-        hits = {i for i, line in enumerate(lines) if _loads(_text(line), target)}
+        hits = {
+            n
+            for i, line in enumerate(lines)
+            if _loads(_text(line), target)
+            for n in _continued(lines, _start(lines, i))
+        }
         if hits:
             changed[path] = _disable_pam(lines, hits, plan_id)
     if not changed:
@@ -261,7 +266,48 @@ def pam(files: dict[str, bytes], target: str, plan_id: str) -> dict[str, bytes] 
     after = {**files, **changed}
     if any(_loads(_text(line), target) for content in after.values() for line in _lines(content)):
         return None
-    return changed if _safe(files, after) else None
+    return changed if _safe(files, after) and _other_types_kept(files, after) else None
+
+
+def _start(lines: list[bytes], index: int) -> int:
+    """The first physical line of the logical PAM line that `index` is part of."""
+    while index > 0 and "#" not in _text(lines[index - 1]) and _text(lines[index - 1]).rstrip(" \t\r").endswith("\\"):
+        index -= 1
+    return index
+
+
+_GRANTS = re.compile(
+    r"\s*-?(account|session|password)\s+(?:required|requisite|sufficient|\[[^]]*success=(?:ok|done)[^]]*\])\s+(\S+)"
+)
+_INCLUDES = re.compile(r"\s*(?:@include\s+(\S+)|-?(account|session|password)\s+(?:include|substack)\s+(\S+))")
+
+
+def _grants(files: dict[str, bytes], name: str, kind: str, depth: int = 0) -> bool:
+    """The service `name`'s `kind` stack (account, session, password) still has a line that can let
+    someone through: a required, requisite or sufficient module (or one whose success is ok or done),
+    not posture's own no-op, directly or through an include. libpam refuses everyone with an empty
+    stack, or one whose every module is ignored."""
+    content = files.get(f"/etc/pam.d/{name}")
+    if content is None or depth > 8:
+        return False
+    for raw in _lines(content):
+        text = _text(raw)
+        grant = _GRANTS.match(text)
+        if grant and grant[1] == kind and not text.strip().endswith("[default=ignore] pam_permit.so"):
+            return True
+        include = _INCLUDES.match(text)
+        if include and (include[1] or include[2] == kind) and _grants(files, include[1] or include[3], kind, depth + 1):
+            return True
+    return False
+
+
+def _other_types_kept(before: dict[str, bytes], after: dict[str, bytes]) -> bool:
+    """Every service whose account, session or password stack could let someone through still can
+    (posture's login judge reads auth stacks only: sshd runs the account stack for a key login too)."""
+    names = [p.rsplit("/", 1)[-1] for p in before if p.startswith("/etc/pam.d/")]
+    return all(
+        not _grants(before, n, k) or _grants(after, n, k) for n in names for k in ("account", "session", "password")
+    )
 
 
 def _loads(line: str, target: str) -> bool:

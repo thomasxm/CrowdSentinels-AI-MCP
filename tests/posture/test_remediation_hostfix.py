@@ -973,3 +973,33 @@ class TestRoundFour:
         os.replace(rewritten, passwd)
         ran = _run(undo, tmp_path, rooted=True, **accounts)
         assert "posture: 1 done" in ran.stdout and stat.S_IMODE(passwd.stat().st_mode) == 0o646, ran.stdout
+
+
+class TestRoundFive:
+    BASE = {"/etc/pam.d/common-auth": b"auth [success=1 default=ignore] pam_unix.so\nauth requisite pam_deny.so\nauth required pam_permit.so\n",
+            "/etc/pam.d/common-account": b"account [success=1 new_authtok_reqd=done default=ignore] pam_unix.so\n"
+                                         b"account requisite pam_deny.so\naccount required pam_permit.so\n",
+            "/etc/pam.d/common-session": b"session required pam_unix.so\n"}  # fmt: skip
+
+    def test_a_service_s_only_account_module_is_never_removed(self):
+        """sshd runs the account stack for a key login too: with no module that can let anyone through,
+        libpam refuses everyone, posture included."""
+        sshd = b"@include common-auth\naccount required pam_tacplus.so server=192.0.2.5\n@include common-session\n"
+        files = {**self.BASE, "/etc/pam.d/sshd": sshd}
+        assert linux_edits.pam(files, "/lib/x86_64-linux-gnu/security/pam_tacplus.so", PLAN) is None
+        beside = {**self.BASE, "/etc/pam.d/sshd": b"@include common-auth\n@include common-account\n@include common-session\n"
+                                                  b"session optional pam_exec.so /usr/local/bin/x.sh\n"}  # fmt: skip
+        assert list(linux_edits.pam(beside, "/usr/local/bin/x.sh", PLAN)) == ["/etc/pam.d/sshd"]
+
+    def test_a_continued_module_line_is_disabled_whole(self):
+        common = b"auth optional pam_planted.so \\\n\t\tdebug\n" + self.BASE["/etc/pam.d/common-auth"]
+        files = {**self.BASE, "/etc/pam.d/common-auth": common, "/etc/pam.d/login": b"@include common-auth\n"}
+        lines = linux_edits.pam(files, "/lib/x86_64-linux-gnu/security/pam_planted.so", PLAN)["/etc/pam.d/common-auth"]
+        assert lines.split(b"\n")[:3] == [linux_edits.mark(PLAN) + b"auth optional pam_planted.so \\",
+                                          linux_edits.mark(PLAN) + b"\t\tdebug", b"auth [default=ignore] pam_permit.so"]  # fmt: skip
+
+    def test_a_failed_reinstall_is_never_reported_done_and_an_upgrade_is_never_undone_over(self):
+        fix, undo = scripts("plan-v", "h1", [{"op": "restore_pkg", "path": "/usr/lib/x.so", "inode": "1:2", "sha256": "a" * 64,
+                                              "manager": "dpkg", "package": "libx", "mode": "644", "uid": "0", "gid": "0"}])  # fmt: skip
+        assert "rc=$?; how=installed" in fix and '[ "$rc" -ne 0 ] || [ ! -e "$2" ]' in fix
+        assert 'mark "$1" "upgraded"' in fix and "never written over the newer package" in undo
