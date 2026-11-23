@@ -4,7 +4,9 @@ undo that reverses it. Both are written here from fixed text, every value from t
 
 On the host, a file is changed only through a descriptor opened on it and checked to be exactly
 what the plan saw (device:inode and SHA-256): a path swapped for a link or another file in between
-changes nothing (`chmod` and `setcap` act on /proc/self/fd/N, the opened file itself). New bytes
+changes nothing (`chmod` and `setcap` act on /proc/self/fd/N, the opened file itself). A file is
+moved, and a folder's mode changed, from inside its folder, entered and checked by device:inode
+(`inside`): another account that owns the folder's parent cannot send the move elsewhere. New bytes
 are staged in the root-only quarantine folder, given the owner and mode the plan saw there, and
 moved over the path (`mv -T` replaces the name; it never follows a link at the destination).
 
@@ -29,6 +31,7 @@ report() {{ printf 'posture: %s %s %s\\n' "$1" "$2" "$3"; }}
 sha() {{ sha256sum < "$1" 2>/dev/null | cut -c1-64; }}
 id_of() {{ stat -c %d:%i -- "$1" 2>/dev/null; }}
 opened() {{  # <path> <device:inode> <sha256 or ->: open it on fd OPENED, only if it is exactly that file
+  [ "$(id_of "$1")" = "$2" ] && [ -f "$1" ] && [ ! -L "$1" ] || return 1  # never opens a FIFO or a device
   exec {{OPENED}}< "$1" 2>/dev/null || return 1
   if [ "$(stat -L -c %d:%i /proc/self/fd/$OPENED 2>/dev/null)" = "$2" ] && {{ [ "$3" = - ] || [ "$(sha /proc/self/fd/$OPENED)" = "$3" ]; }}; then
     return 0
@@ -38,6 +41,11 @@ opened() {{  # <path> <device:inode> <sha256 or ->: open it on fd OPENED, only i
 closed() {{ exec {{OPENED}}<&- 2>/dev/null; return 0; }}
 same_dir() {{  # <path> <device:inode>: the folder at path is exactly that one (never a link)
   [ -d "$1" ] && [ ! -L "$1" ] && [ "$(id_of "$1")" = "$2" ]
+}}
+inside() {{  # <folder> <device:inode>: work from inside exactly that folder: a name there is then read in
+  # that very folder, whatever its path is renamed to or swapped for meanwhile (cd / leaves it)
+  cd -P -- "$1" 2>/dev/null && [ "$(stat -c %d:%i . 2>/dev/null)" = "$2" ] && return 0
+  cd /; return 1
 }}
 root_only() {{  # <path>: every folder above it is root's and no other account may write it
   local d u m
@@ -78,10 +86,10 @@ put() {{  # <staged file> <path>: over the path, replacing its name (a link ther
   mv -fT -- "$1" "$2"
 }}
 chmod_if() {{  # <n> <path> <inode> <sha256> <chmod change>
-  if [ -d "$2" ] && [ ! -L "$2" ]; then  # a folder: checked, then changed (only ever narrowed)
-    [ "$(id_of "$2")" = "$3" ] || {{ report "$1" skipped "$2 changed since the plan"; return; }}
-    if chmod "$5" -- "$2"; then mark "$1" "$(id_of "$2")"; report "$1" done "$2"; else failed=1; report "$1" failed "$2"; fi
-    return
+  if [ -d "$2" ] && [ ! -L "$2" ]; then  # a folder: changed from inside it (only ever narrowed)
+    inside "$2" "$3" || {{ report "$1" skipped "$2 changed since the plan"; return; }}
+    if chmod "$5" .; then mark "$1" "$3"; report "$1" done "$2"; else failed=1; report "$1" failed "$2"; fi
+    cd /; return
   fi
   opened "$2" "$3" "$4" || {{ report "$1" skipped "$2 changed since the plan"; return; }}
   if chmod "$5" "/proc/self/fd/$OPENED"; then mark "$1" "$3"; report "$1" done "$2"; else failed=1; report "$1" failed "$2"; fi
@@ -92,23 +100,43 @@ stop_running() {{  # <inode>: every process running exactly that file
     [ "$(stat -L -c %d:%i "$p/exe" 2>/dev/null)" = "$1" ] && kill -TERM "${{p#/proc/}}" 2>/dev/null
   done; return 0
 }}
-pam_unused() {{  # <name>: no PAM line names it now (comments aside)
-  ! grep -h -v -E '^[[:space:]]*#' /etc/pam.d/* 2>/dev/null | grep -q -F -- "$1"
+pam_unused() {{  # <name> <path>: no PAM line names it now, nor loads that file by any name or link (comments aside)
+  local want word d
+  grep -h -v -E '^[[:space:]]*#' /etc/pam.d/* 2>/dev/null | grep -q -F -- "$1" && return 1
+  want=$(stat -L -c %d:%i -- "$2" 2>/dev/null) || return 1
+  while read -r word; do  # read, never expanded as a pattern
+    case "$word" in
+      '') ;;
+      /*) [ "$(stat -L -c %d:%i -- "$word" 2>/dev/null)" = "$want" ] && return 1 ;;
+      *) for d in /lib/security /lib64/security /usr/lib/security /usr/lib64/security /lib/*-linux-gnu*/security /usr/lib/*-linux-gnu*/security; do
+           [ "$(stat -L -c %d:%i -- "$d/$word" 2>/dev/null)" = "$want" ] && return 1
+         done ;;
+    esac
+  done <<EOT
+$(grep -h -v -E '^[[:space:]]*#' /etc/pam.d/* 2>/dev/null | grep -o -E '[^][[:space:]=]+[.]so|/[^][[:space:]=]+' | sort -u | head -n 4096)
+EOT
+  return 0
 }}
-quarantine() {{  # <n> <path> <inode> <sha256> <unit or -> <exe: stop processes running it, or -> <how: stop shadow -> <pam name or ->
-  [ "$8" = - ] || pam_unused "$8" || {{ report "$1" skipped "$2: a PAM line still loads it"; return; }}
-  same_target "$2" "$3" "$4" || {{ report "$1" skipped "$2 changed since the plan"; return; }}
+quarantine() {{  # <n> <path> <inode> <sha256> <unit or -> <exe: stop processes running it, or -> <how: stop shadow -> <pam name or -> <folder device:inode>
+  local name="./${{2##*/}}"
+  [ "$8" = - ] || pam_unused "$8" "$2" || {{ report "$1" skipped "$2: a PAM line still loads it"; return; }}
+  inside "$(dirname -- "$2")" "$9" || {{ report "$1" skipped "$2: its folder is not the one the plan saw"; return; }}
+  same_target "$name" "$3" "$4" || {{ cd /; report "$1" skipped "$2 changed since the plan"; return; }}
   if [ "$5" != - ] && [ "$7" = stop ]; then systemctl stop -- "$5" 2>/dev/null; systemctl disable -- "$5" 2>/dev/null; fi
   case "$2" in */systemd/*) reload=1 ;; esac  # a unit or its drop-in: systemd reads them again
   [ "$6" = exe ] && stop_running "$3"
-  stat -c '%n|%a|%u|%g' -- "$2" >> "$Q/manifest" 2>/dev/null
-  if mv -fT -- "$2" "$Q/$1"; then
-    [ -L "$Q/$1" ] || chmod 000 "$Q/$1"
-    mark "$1" "$(id_of "$Q/$1")"; report "$1" done "$2"
-    if [ "$5" != - ] && [ "$7" = shadow ]; then  # the packaged unit of that name runs again, as it shipped
-      systemctl daemon-reload; reload=0; systemctl try-restart -- "$5" 2>/dev/null
-    fi
-  else failed=1; report "$1" failed "$2"; fi
+  printf '%s|%s\\n' "$2" "$(stat -c '%a|%u|%g' -- "$name" 2>/dev/null)" >> "$Q/manifest"
+  if ! mv -fT -- "$name" "$Q/$1"; then cd /; failed=1; report "$1" failed "$2"; return; fi
+  if [ "$(id_of "$Q/$1")" != "$3" ]; then  # another file took its name meanwhile: it goes back untouched
+    mv -fT -- "$Q/$1" "$name"; cd /; failed=1; report "$1" failed "$2: not the file the plan saw; put back"; return
+  fi
+  cd /
+  [ -L "$Q/$1" ] || chmod 000 "$Q/$1"
+  mark "$1" "$3"; report "$1" done "$2"
+  if [ "$5" != - ] && [ "$7" = shadow ]; then  # the packaged unit of that name runs again, as it shipped
+    systemctl daemon-reload; reload=0; systemctl try-restart -- "$5" 2>/dev/null
+  fi
+  return 0
 }}
 same_target() {{  # <path> <inode> <sha256>: a link is judged as itself, a file by its content too
   [ "$(id_of "$1")" = "$2" ] || return 1
@@ -210,19 +238,25 @@ mode_back() {{  # <n> <path> <mode>
   ours "$1" "$2" || {{ report "$1" skipped "$2 is not what the fix left"; return; }}
   if [ -d "$2" ] && [ ! -L "$2" ]; then
     root_only "$2" || {{ report "$1" skipped "$2: another account may write a folder above it: set its mode by hand"; return; }}
-    if chmod "$3" -- "$2"; then report "$1" done "$2"; else failed=1; report "$1" failed "$2"; fi; return
+    inside "$2" "$(left "$1")" || {{ report "$1" skipped "$2 is not what the fix left"; return; }}
+    if chmod "$3" .; then report "$1" done "$2"; else failed=1; report "$1" failed "$2"; fi; cd /; return
   fi
   root_only "$2" || {{ report "$1" skipped "$2: another account may write a folder above it: set its mode by hand"; return; }}
   opened "$2" "$(left "$1")" - || {{ report "$1" skipped "$2 is not what the fix left"; return; }}
   if chmod "$3" "/proc/self/fd/$OPENED"; then report "$1" done "$2"; else failed=1; report "$1" failed "$2"; fi
   closed
 }}
-put_back() {{  # <n> <path> <mode> <uid> <gid> <unit or -> <enabled> <active> <folder device:inode>
+put_back() {{  # <n> <path> <mode> <uid> <gid> <unit or -> <enabled> <active> <folder device:inode> <how: stop shadow>
+  local name="./${{2##*/}}"
   [ -n "$(left "$1")" ] && {{ [ -e "$Q/$1" ] || [ -L "$Q/$1" ]; }} || {{ report "$1" skipped "nothing in quarantine for $2"; return; }}
-  if [ -e "$2" ] || [ -L "$2" ]; then report "$1" skipped "something is at $2 again"; return; fi
-  same_dir "$(dirname -- "$2")" "$9" || {{ report "$1" skipped "$2: its folder is not the one the fix left"; return; }}
-  [ -L "$Q/$1" ] || {{ chown "$4:$5" -- "$Q/$1" && chmod "$3" -- "$Q/$1"; }} || {{ failed=1; report "$1" failed "$2"; return; }}
-  if mv -fT -- "$Q/$1" "$2"; then report "$1" done "$2"; else failed=1; report "$1" failed "$2"; return; fi
+  [ "$(id_of "$Q/$1")" = "$(left "$1")" ] || {{ report "$1" skipped "$2: the kept file is not the one the fix moved"; return; }}
+  inside "$(dirname -- "$2")" "$9" || {{ report "$1" skipped "$2: its folder is not the one the fix left"; return; }}
+  if [ -e "$name" ] || [ -L "$name" ]; then cd /; report "$1" skipped "something is at $2 again"; return; fi
+  [ -L "$Q/$1" ] || {{ chown "$4:$5" -- "$Q/$1" && chmod "$3" -- "$Q/$1"; }} || {{ cd /; failed=1; report "$1" failed "$2"; return; }}
+  if mv -fT -- "$Q/$1" "$name"; then cd /; report "$1" done "$2"; else cd /; failed=1; report "$1" failed "$2"; return; fi
+  if [ "$6" != - ] && [ "${{10:-stop}}" = shadow ]; then  # the admin's unit over the packaged one, in effect again
+    systemctl daemon-reload; systemctl try-restart -- "$6" 2>/dev/null; return 0
+  fi
   if [ "$6" != - ]; then
     systemctl daemon-reload; reload=1
     [ "$7" = enabled ] && systemctl enable -- "$6"
@@ -296,9 +330,9 @@ def _lines(n: int, step: dict[str, Any]) -> tuple[str, str]:
                 f"mode_back {n} {_q(s['path'])} {_q(s['mode'])}")  # fmt: skip
     if op == "quarantine":
         return (f"quarantine {n} {_q(s['path'])} {_q(s['inode'])} {_q(s['sha256'])} {_q(s['unit'])} {s['running']} "
-                f"{s.get('how', 'stop')} {_q(s.get('pam') or '-')}",
+                f"{s.get('how', 'stop')} {_q(s.get('pam') or '-')} {_q(s.get('folder') or '-')}",
                 f"put_back {n} {_q(s['path'])} {owner} {_q(s['unit'])} {_q(s['enabled'])} {_q(s['active'])} "
-                f"{_q(s.get('folder') or '-')}")  # fmt: skip
+                f"{_q(s.get('folder') or '-')} {s.get('how', 'stop')}")  # fmt: skip
     if op == "restore_pkg":
         return (f"restore_pkg {n} {_q(s['path'])} {_q(s['inode'])} {_q(s['sha256'])} {s['manager']} {_q(s['package'])} "
                 f"{_q(s['mode'])}", f"content_back {n} {_q(s['path'])} {owner}")  # fmt: skip

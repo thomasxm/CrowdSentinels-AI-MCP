@@ -99,8 +99,10 @@ def _edit(action: dict[str, Any]) -> tuple[str, list[str]]:
                 [f"grep -rn -E {pattern} /etc/sudoers /etc/sudoers.d    # the rule's file and line",
                  "visudo    # `#` the line it showed (a file in /etc/sudoers.d: visudo -f that file)"])  # fmt: skip
     if edit == "pam_route":
-        return ("Disable the lines of this PAM file that let someone log in with no password (the finding names "
-                "the line); the plan finds them with posture's login judge.",
+        return ("Disable the line of this PAM file that lets someone log in with no password (the finding names "
+                "it), or change its control where disabling it would lock everyone out (a control that jumps over "
+                "pam_deny on every return, such as default=1); the plan does it when one line alone can be disabled "
+                "safely, checked with posture's login judge.",
                 [f"grep -n . {_q(action['path'])}", f"${{EDITOR:-vi}} {_q(action['path'])}    # then `#` the line the finding names"])  # fmt: skip
     if edit == "pam":
         name = action["path"].rsplit("/", 1)[-1]

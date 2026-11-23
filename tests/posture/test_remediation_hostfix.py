@@ -769,3 +769,113 @@ def test_the_inventory_names_the_keys_posture_logs_in_with(tmp_path):
     assert _login_keys({"ansible_ssh_private_key_file": str(key)}) == (printed,)
     assert _login_keys({"ansible_ssh_private_key_file": str(tmp_path / "no-pub")}) is None
     assert _login_keys({}) is None
+
+
+# --- review round 2: a move never redirected, nothing loaded moved, no lockout ----------------------
+
+
+class TestRoundTwo:
+    def test_a_folder_swapped_for_a_link_after_the_check_never_sends_the_move_elsewhere(self, tmp_path):
+        """alice owns the folder of the program posture quarantines and swaps it for a link to a folder
+        of root's between the fix's check and its move (here exactly then: the step that stops the
+        program's processes does the swap): the move happens inside the folder posture checked."""
+        home, victim = tmp_path / "home", tmp_path / "etc"
+        home.mkdir()
+        victim.mkdir()
+        (victim / "passwd").write_text("root:x:0:0::/root:/bin/bash\n")
+        srv = home / "srv"
+        srv.mkdir()
+        (srv / "passwd").write_text("root:x:0:0::/root:/bin/bash\n")  # the same bytes as root's file
+        step = _file_step("quarantine", srv / "passwd", unit="-", running="exe", enabled="-", active="-")
+        fix, _ = scripts("plan-r", "h1", [step], folder_root=str(tmp_path / "q"))
+        swap = f"mv -T -- {srv} {home}/srv.real && ln -s -- {victim} {srv}"
+        fix = fix.replace("stop_running() {", f"stop_running() {{ {swap}; return 0; }}\nstop_running_on_a_host() {{", 1)
+        ran = _run(fix, tmp_path)
+        assert "posture: 1 done" in ran.stdout, ran.stdout + ran.stderr
+        assert (victim / "passwd").exists(), "root's file is never the one moved"
+        assert not (home / "srv.real" / "passwd").exists(), "alice's program, in the folder posture checked, is"
+
+    def test_a_folder_already_swapped_is_left_and_a_folder_mode_is_changed_from_inside_it(self, tmp_path):
+        mine, other = tmp_path / "mine", tmp_path / "other"
+        mine.mkdir()
+        other.mkdir()
+        mine.chmod(0o777)
+        info = os.lstat(mine)
+        step = {"op": "chmod", "path": str(mine), "inode": f"{info.st_dev}:{info.st_ino}", "sha256": "-", "mode": "777",
+                "uid": str(info.st_uid), "gid": str(info.st_gid), "change": "go-w"}  # fmt: skip
+        fix, undo = scripts("plan-f", "h1", [step], folder_root=str(tmp_path / "q"))
+        assert "posture: 1 done" in _run(fix, tmp_path).stdout and stat.S_IMODE(mine.stat().st_mode) == 0o755
+        assert "posture: 1 done" in _run(undo, tmp_path, rooted=True).stdout
+        assert stat.S_IMODE(mine.stat().st_mode) == 0o777
+        (mine / "x").write_text("x")
+        planned = _file_step("quarantine", mine / "x", unit="-", running="-", enabled="-", active="-")
+        mine.rename(tmp_path / "mine.real")
+        mine.symlink_to(other)  # swapped before the fix runs
+        (other / "x").write_text("x")
+        ran = _run(scripts("plan-g", "h1", [planned], folder_root=str(tmp_path / "q"))[0], tmp_path)
+        assert "its folder is not the one the plan saw" in ran.stdout and (other / "x").exists()
+
+    def test_a_pam_module_loaded_through_a_link_is_never_moved(self, tmp_path):
+        vendor, security, pamd = tmp_path / "opt", tmp_path / "security", tmp_path / "pamd"
+        for folder in (vendor, security, pamd):
+            folder.mkdir()
+        module = vendor / "pam_vendor2fa.so"
+        module.write_text("elf")
+        (security / "pam_vendor2fa.so").symlink_to(module)
+        (pamd / "common-auth").write_text("auth required pam_vendor2fa.so\n")
+        step = _file_step("quarantine", module, unit="-", running="-", enabled="-", active="-", pam=str(module))
+        fix, _ = scripts("plan-l", "h1", [step], folder_root=str(tmp_path / "q"))
+        fix = fix.replace("/etc/pam.d/*", f"{pamd}/*").replace("for d in /lib/security ", f"for d in {security} ")
+        assert "a PAM line still loads it" in _run(fix, tmp_path).stdout and module.exists()
+        (pamd / "common-auth").write_text("auth required pam_unix.so\n")
+        assert "posture: 1 done" in _run(fix, tmp_path).stdout and not module.exists(), "loaded by nothing: moved"
+
+    def test_a_file_swapped_for_a_fifo_never_hangs_the_fix(self, tmp_path):
+        tool = tmp_path / "tool"
+        tool.write_text("x")
+        tool.chmod(0o4755)
+        step = _file_step("chmod", tool, change="u-s,g-s")
+        tool.unlink()
+        os.mkfifo(tool)
+        fix, _ = scripts("plan-p", "h1", [step], folder_root=str(tmp_path / "q"))
+        ran = _run(fix, tmp_path)  # times out (60 s) if the fix opens the FIFO
+        assert "changed since the plan" in ran.stdout
+
+    def test_a_pam_line_is_disabled_only_when_everyone_with_a_password_still_gets_in(self):
+        login, su = b"auth include common-auth\n", b"auth sufficient pam_rootok.so\nauth include common-auth\n"
+        jumps = (
+            b"auth [success=1 default=1] pam_unix.so nullok\nauth requisite pam_deny.so\nauth required pam_permit.so\n"
+        )
+        files = {"/etc/pam.d/login": login, "/etc/pam.d/su": su, "/etc/pam.d/common-auth": jumps}
+        assert linux_edits._routes(files), "posture's judge finds the way in"
+        assert linux_edits.pam_route(files, "/etc/pam.d/common-auth", "plan-x") is None, (
+            "disabling any one line locks everyone out, or leaves the way in: a person changes the control"
+        )
+        planted = b"auth sufficient pam_permit.so\nauth [success=1 default=ignore] pam_unix.so\nauth requisite pam_deny.so\nauth required pam_permit.so\n"
+        changed = linux_edits.pam_route(
+            {**files, "/etc/pam.d/common-auth": planted}, "/etc/pam.d/common-auth", "plan-x"
+        )
+        lines = changed["/etc/pam.d/common-auth"].decode().splitlines()
+        assert lines[0].startswith("# disabled by CrowdSentinel posture") and not any(
+            line.startswith("#") for line in lines[1:]
+        )
+
+    def test_a_user_unit_never_stops_the_system_unit_of_its_name_nor_counts_as_shadowing_it(self, tmp_path):
+        unit = tmp_path / "user.service"
+        unit.write_text("[Service]\n")
+        seen = {**_seen(unit), "enabled": "enabled", "active": "active"}
+        action = {"action": "quarantine", "path": "/etc/systemd/user/ssh.service", "finding": "f1",
+                  "rule": "persistence.unowned_autorun"}  # fmt: skip
+        plan = host_fix._Plan(PLAN, _Host())
+        host_fix._file_step(plan, action, seen)
+        assert plan.steps[0]["unit"] == "-"
+        check = (Path(host_fix.__file__).parents[1] / "ansible/playbooks/remediate_hostfix_check.yml").read_text()
+        assert 'case "$2" in /etc/systemd/system/*|/run/systemd/system/*)' in check
+
+    def test_a_root_patch_account_needs_no_sudo_rule_kept(self):
+        import inspect
+
+        assert (
+            'keep = plan.host.patch_user if plan.host.patch_user not in (None, "root") else None'
+            in inspect.getsource(host_fix._sudo_edit)
+        )

@@ -233,7 +233,8 @@ def _file_step(plan: _Plan, action: dict[str, Any], seen: dict[str, Any]) -> Non
     if seen["type"] not in ("f", "l"):
         plan.note(path, "not a file or link now; move it aside by hand")
         return
-    unit = path.rsplit("/", 1)[-1] if _UNIT.fullmatch(path) else "-"
+    unit = path.rsplit("/", 1)[-1] if _UNIT.fullmatch(path) and "/systemd/user/" not in path else "-"  # a user
+    # unit's name is never stopped or disabled as the system's
     running = "exe" if kind == "quarantine_running" and seen["type"] == "f" else "-"
     how = "shadow" if unit != "-" and seen.get("shadows") == "yes" else "stop"  # a packaged unit of that name runs on
     pam = _pam_name(path) if action.get("edit") == "pam" else "-"
@@ -396,7 +397,8 @@ def _edit(plan: _Plan, action: dict[str, Any], new: dict[str, bytes]) -> dict[st
 
 def _sudo_edit(plan: _Plan, action: dict[str, Any], new: dict[str, bytes]) -> dict[str, bytes] | None:
     sudo_files = {p: c for p, c in new.items() if p == "/etc/sudoers" or p.startswith("/etc/sudoers.d/")}
-    changed = linux_edits.sudo(sudo_files, action["principal"], action["digest"], plan.plan_id, plan.host.patch_user)
+    keep = plan.host.patch_user if plan.host.patch_user not in (None, "root") else None  # root needs no rule
+    changed = linux_edits.sudo(sudo_files, action["principal"], action["digest"], plan.plan_id, keep)
     if changed is None:
         plan.note(f"sudo rule for {action['principal']}", "posture could not disable it alone: its line is not in "
                   "/etc/sudoers or /etc/sudoers.d, it reads through more aliases than posture follows, or the same "
@@ -409,8 +411,9 @@ def _pam_edit(plan: _Plan, action: dict[str, Any], new: dict[str, bytes]) -> dic
     if action["edit"] == "pam_route":
         changed = linux_edits.pam_route(files, action["path"], plan.plan_id)
         if changed is None:
-            plan.note(action["path"], "posture could not disable its no-password lines without opening another way "
-                      "in: edit it by hand")  # fmt: skip
+            plan.note(action["path"], "no line of it can be disabled alone so that no one gets in with no password "
+                      "while everyone with the right password still does (often a line whose control jumps over "
+                      "pam_deny on every return, such as default=1): change that control by hand")  # fmt: skip
         return changed
     changed = linux_edits.pam(files, action["path"], plan.plan_id)
     if changed is None:

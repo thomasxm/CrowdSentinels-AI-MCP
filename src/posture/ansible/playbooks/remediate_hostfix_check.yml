@@ -61,7 +61,7 @@
             esac
             parent=$(stat -c %d:%i -- "$(dirname -- "$2")" 2>/dev/null); parent=${parent:--}
             shadows=no  # a unit file of /etc or /run over a packaged unit of the same name
-            case "$2" in /etc/systemd/*|/run/systemd/*)
+            case "$2" in /etc/systemd/system/*|/run/systemd/system/*)
               for u in "/usr/lib/systemd/system/${2##*/}" "/lib/systemd/system/${2##*/}"; do
                 [ -f "$u" ] && [ "$(owner "$u")" != - ] && shadows=yes
               done ;;
