@@ -9,13 +9,16 @@ Each product numbers its builds its own way, and the fix that applies is the one
 - SQL Server: `<major>.<minor>.<build>.<revision>` (2016 SP3 reports minor 3: only major, build and
   revision are compared); Microsoft names each fix's line in its product name, GDR (security
   fixes only) or CU. An instance is on the GDR line while its build is at most the newest GDR fix
-  of its major version (RTM is too), else on the CU line, whose newest cumulative update it needs;
+  of its major version (RTM is too), or nearer that fix than the lowest CU-line fix (a GDR newer
+  than the data); else on the CU line, whose newest cumulative update it needs. Its findings are
+  named for the line ("... (CU line)"), not Microsoft's monthly CU product name;
 - Office LTSC (Click-to-Run): the edition from its product release ids (`...2021Volume`), the
   platform from its configuration; its version against the fix for that edition and platform.
 
 Per CVE the newest release that lists it on the host's line decides, and within that release the
-highest fix (a re-released CVE names a later fix, sometimes beside the earlier one). A product whose line the data does not list (an old cumulative update, a version
-older than the data's window) is said, not judged: the host's coverage is then partial.
+highest fix (a re-released CVE names a later fix, sometimes beside the earlier one). A product
+whose line the data does not list (an old cumulative update, a version older than the data's
+window) is said, not judged: the host's coverage is then partial.
 
 Host data only: versions are validated by the caller (scanners/windows_os.py) and compared as
 integers, never evaluated.
@@ -31,7 +34,7 @@ from typing import Any
 
 @dataclass(frozen=True)
 class Matched:
-    product: str  # the MSRC product the host's version belongs to
+    product: str  # the MSRC product the host's version belongs to (SQL Server: its line, see sql_server)
     version: str
     fixes: list[dict[str, Any]]
 

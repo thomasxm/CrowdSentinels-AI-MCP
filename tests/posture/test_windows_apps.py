@@ -129,6 +129,14 @@ class TestReview:
             apps.sql_server(sql, "17.0.1100.1").product == "Microsoft SQL Server 2025 for x64-based Systems (GDR line)"
         )
 
+    def test_a_major_with_only_cu_fixes_in_the_data_is_on_the_cu_line(self):
+        connection = sqlite3.connect(":memory:")
+        connection.execute(msrc.SCHEMA)
+        row = _row("Microsoft SQL Server 2019 for x64-based Systems (CU32)", "CVE-2026-2001", "5140001", "15.0.4440.1")
+        connection.execute("INSERT OR REPLACE INTO data VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", row)
+        found = apps.sql_server(connection, "15.0.4430.1")
+        assert found is not None and [f["kb"] for f in found.fixes] == ["5140001"] and "(CU line)" in found.product
+
     def test_patched_on_either_line(self, sql):
         assert apps.sql_server(sql, "17.0.5045.3").fixes == [] and apps.sql_server(sql, "17.0.1155.3").fixes == []
 
@@ -139,14 +147,10 @@ class TestReview:
         assert [f["kb"] for f in apps.sql_server(sql, "13.3.6300.2").fixes] == ["5130004"]
         assert apps.sql_server(sql, "13.3.6455.2").fixes == []
 
-    def test_a_document_listing_one_fix_twice_under_one_key_keeps_the_higher(self, tmp_path):
-        document = _document(
-            [
-                ("CVE-2026-10003", "21", "Release Notes", "16.0.14334.20900"),
-                ("CVE-2026-10003", "21", "Release Notes", "16.0.14334.21048"),
-            ],
-            {"21": OFFICE},
-        )  # fmt: skip (lower first)
+    @pytest.mark.parametrize("fixes", [("16.0.14334.20900", "16.0.14334.21048"), ("16.0.14334.21048", "16.0.14334.20900")],
+                             ids=["lower first", "higher first"])  # fmt: skip
+    def test_a_document_listing_one_fix_twice_under_one_key_keeps_the_higher(self, tmp_path, fixes):
+        document = _document([("CVE-2026-10003", "21", "Release Notes", fix) for fix in fixes], {"21": OFFICE})
         path = tmp_path / "doc.json"
         path.write_text(json.dumps(document))
         assert [r[6] for r in msrc.parse_document(path, "2026-Nov")] == ["16.0.14334.21048"]
