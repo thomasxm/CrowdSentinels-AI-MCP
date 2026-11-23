@@ -27,6 +27,7 @@ from __future__ import annotations
 import base64
 import binascii
 import hashlib
+import itertools
 import posixpath
 import re
 import shlex
@@ -70,9 +71,6 @@ RUNNERS = {
     "unshare",
     "setpriv",
     "watch",
-    "runuser",  # runuser -u USER [--] CMD (its su-style form is read as su)
-    "systemd-run",
-    "doas",
 }
 FETCH = r"\b(?:curl|wget|fetch|lwp-download|GET)\b"
 FETCH_RUN = re.compile(
@@ -267,13 +265,6 @@ _RUNNER_ARGS = {"sudo": {"-u", "-g", "-C", "-h", "-p", "-r", "-t", "-U", "-D", "
                 "setpriv": {"--reuid", "--regid", "--ruid", "--rgid", "--euid", "--egid", "--groups", "--inh-caps",
                             "--ambient-caps", "--bounding-set", "--securebits"},
                 "watch": {"-n", "--interval", "-q", "--equexit"}, "chrt": {"-T", "-P", "-D"},
-                "runuser": {"-u", "--user", "-g", "--group", "-G", "--supp-group", "-w", "--whitelist-environment"},
-                "systemd-run": {"-p", "--property", "-E", "--setenv", "-u", "--unit", "--uid", "--gid", "-M",
-                                "--machine", "-H", "--host", "--description", "--slice", "--working-directory",
-                                "--nice", "--on-active", "--on-boot", "--on-startup", "--on-unit-active",
-                                "--on-unit-inactive", "--on-calendar", "--timer-property", "--path-property",
-                                "--socket-property", "--service-type"},
-                "doas": {"-u", "-C"},
                 "flock": {"-w", "-E", "--wait", "--timeout", "--conflict-exit-code"}}  # fmt: skip
 _SU_SHORT_ARGS = "sgGwc"  # su's short options that take a value
 _SU_LONG = {"--shell": "s", "--group": "g", "--supp-group": "G", "--whitelist-environment": "w", "--command": "c",
@@ -339,18 +330,6 @@ def _to_shell(name: str, options: list[str]) -> bool:
 
 
 def _walk(words: list[str], keywords: bool = True) -> tuple[list[str], list[str]]:
-    """As _walk_at, the program's words as text."""
-    at, inner = _walk_at(words, keywords)
-    return [text for _k, text in at], inner
-
-
-def program_at(words: list[str], keywords: bool = True) -> list[tuple[int, str]]:
-    """(index of the word it came from, text) of a command's program and its arguments: the text is
-    the word's own but for a value attached to its option (`--exec=/x`)."""
-    return _walk_at(words, keywords)[0]
-
-
-def _walk_at(words: list[str], keywords: bool = True) -> tuple[list[tuple[int, str]], list[str]]:
     """The words of a command from its program on (shell keywords, variable assignments and
     launchers with their options and arguments skipped), and the command strings launchers carry
     (`env -S S`, `flock FILE -c S`). Walks by index: a million assignments cost one pass. A caller
@@ -363,14 +342,8 @@ def _walk_at(words: list[str], keywords: bool = True) -> tuple[list[tuple[int, s
         if (keywords and word in SHELL_WORDS and not launched) or re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", word):
             i += 1
             continue
-        if name == "start-stop-daemon":
-            return _daemon(words, i), inner
-        if name == "su" or (name == "runuser" and not _runuser_user(words[i + 1 :])):
-            carried, programs = _su_at(words, i)  # its -c strings, and the shell or script it runs
-            return programs, inner + carried
         if name not in RUNNERS or (launched and name in _SHELL_RUNNERS):
-            # past a launcher, the shell's own words are programs it execs (`env exec`)
-            return [(k, words[k]) for k in range(i, n)], inner
+            return words[i:], inner  # past a launcher, the shell's own words are programs it execs (`env exec`)
         launched = launched or name not in (*_SHELL_RUNNERS, "command")  # command runs its words in a shell
         i, options = i + 1, []
         while i < n and words[i].startswith("-"):
@@ -396,10 +369,62 @@ def _program(words: list[str], keywords: bool = True) -> list[str]:
     return _walk(words, keywords)[0]
 
 
-def _runuser_user(options: list[str]) -> bool:
-    """Whether runuser is given -u (then it runs a command itself, `runuser -u USER -- CMD`), among
-    the options before its first operand."""
-    for word in options:
+Placed = list[tuple[int, str]]  # (index of the word it came from, text) of a program and its arguments
+_LAUNCHED = ("start-stop-daemon", "su", "runuser", "systemd-run", "doas")
+# start-stop-daemon's own option string (dpkg utils/start-stop-daemon.c) and long options with a value
+_DAEMON_SHORT_VALUES = set("anprsuxcNPIkORgd")
+_DAEMON_LONG_VALUES = {"--exec", "--startas", "--name", "--pidfile", "--ppid", "--user", "--chuid", "--group",
+                       "--chdir", "--chroot", "--signal", "--retry", "--nicelevel", "--procsched", "--iosched",
+                       "--umask", "--output", "--notify-timeout"}  # fmt: skip
+# the prefix launchers' options that take the next word (systemd's run.c, util-linux runuser, doas)
+_PREFIX_VALUES = {"systemd-run": {"-p", "--property", "-E", "--setenv", "-u", "--unit", "--uid", "--gid", "-M",
+                                  "--machine", "-H", "--host", "--description", "--slice", "--working-directory",
+                                  "--nice", "--on-active", "--on-boot", "--on-startup", "--on-unit-active",
+                                  "--on-unit-inactive", "--on-calendar", "--timer-property", "--path-property",
+                                  "--socket-property", "--service-type", "-C", "--capsule", "--root-directory",
+                                  "--output", "--json", "--job-mode", "--background", "--expand-environment"},
+                  "runuser": {"-u", "--user", "-g", "--group", "-G", "--supp-group", "-w",
+                              "--whitelist-environment"},
+                  "doas": {"-u", "-C", "-a"}}  # fmt: skip
+
+
+def launched(words: list[str], first: int) -> list[Placed]:
+    """What a launcher at words[first] runs besides itself (posture still looks the launcher up as
+    the program it is): start-stop-daemon's program, su's (and su-style runuser's) shell or script,
+    and the command after runuser -u, systemd-run or doas. Each as placed words; one pass."""
+    name = words[first].rsplit("/", 1)[-1] if first < len(words) else ""
+    if name == "start-stop-daemon":
+        return [found] if (found := _daemon(words, first)) else []
+    if name == "su" or (name == "runuser" and not _runuser_user(words, first)):
+        programs = _su_at(words, first)[1]
+        return [programs] if programs else []
+    if name in _PREFIX_VALUES:
+        i = first + 1
+        while i < len(words) and words[i].startswith("-") and words[i] != "--":
+            i += 2 if words[i] in _PREFIX_VALUES[name] or _cluster_value_last(words[i], _PREFIX_SHORT[name]) else 1
+        i += i < len(words) and words[i] == "--"
+        rest = words[i:]
+        program = _program(rest, keywords=False)
+        start = i + len(rest) - len(program)
+        return [[(k, words[k]) for k in range(start, len(words))]] if program else []
+    return []
+
+
+_PREFIX_SHORT = {"systemd-run": "pEuMHC", "runuser": "ugGw", "doas": "uCa"}  # their short options with a value
+
+
+def _cluster_value_last(word: str, letters: str) -> bool:
+    """A short-option cluster whose first value letter ends it, so its value is the next word (`-nu root`)."""
+    if word.startswith("--") or len(word) < 2:
+        return False
+    at = next((k for k, letter in enumerate(word[1:], 1) if letter in letters), None)
+    return at == len(word) - 1
+
+
+def _runuser_user(words: list[str], first: int) -> bool:
+    """Whether runuser (words[first]) is given -u, among its options before its first operand (then
+    it runs a command itself, `runuser -u USER -- CMD`); one pass by index."""
+    for word in itertools.islice(words, first + 1, None):
         if not word.startswith("-") or word == "--":
             return False
         if word in ("-u", "--user") or word.startswith("--user=") or (word.startswith("-u") and word[1:2] != "-"):
@@ -407,32 +432,35 @@ def _runuser_user(options: list[str]) -> bool:
     return False
 
 
-_DAEMON_VALUES = {"-x": "exec", "--exec": "exec", "-a": "startas", "--startas": "startas"}
-
-
-def _daemon(words: list[str], start: int) -> list[tuple[int, str]]:
-    """What start-stop-daemon (words[start]) runs: nothing unless it starts (-S, --start); then the
-    --startas (-a) program if given, else the --exec (-x) one, with the arguments after `--`."""
+def _daemon(words: list[str], start: int) -> Placed:
+    """What start-stop-daemon (words[start]) runs, read as its getopt does: nothing unless it starts
+    (-S, --start) and is not only testing (-t, --test); then the --startas (-a) program if given,
+    else the --exec (-x) one, with the arguments after `--`."""
     found: dict[str, tuple[int, str]] = {}
-    starts, args, i = False, list[tuple[int, str]](), start + 1
-    while i < len(words):
+    starts, test, args, i, n = False, False, Placed(), start + 1, len(words)
+    while i < n:
         word = words[i]
         if word == "--":
-            args = [(k, words[k]) for k in range(i + 1, len(words))]
+            args = [(k, words[k]) for k in range(i + 1, n)]
             break
-        key, eq, value = word.partition("=")
-        if key in _DAEMON_VALUES:
-            at = i
-            if not eq:
-                at, value, i = i + 1, (words[i + 1] if i + 1 < len(words) else ""), i + 1
-            found[_DAEMON_VALUES[key]] = (at, value)
-        elif word[:2] in ("-x", "-a") and len(word) > 2:  # -x/usr/sbin/daemon
-            found[_DAEMON_VALUES[word[:2]]] = (i, word[2:])
-        elif word == "--start" or re.fullmatch(r"-[A-Za-z]*S[A-Za-z]*", word):
-            starts = True
+        if word.startswith("--"):
+            key, eq, value = word.partition("=")
+            starts, test = starts or key == "--start", test or key == "--test"
+            if key in _DAEMON_LONG_VALUES:
+                at, value, i = (i, value, i) if eq else (i + 1, words[i + 1] if i + 1 < n else "", i + 1)
+                if key in ("--exec", "--startas"):
+                    found[key] = (at, value)
+        elif word.startswith("-"):
+            for k, letter in enumerate(word[1:], 2):
+                if letter in _DAEMON_SHORT_VALUES:
+                    at, value, i = (i, word[k:], i) if word[k:] else (i + 1, words[i + 1] if i + 1 < n else "", i + 1)
+                    if letter in ("x", "a"):
+                        found["--exec" if letter == "x" else "--startas"] = (at, value)
+                    break
+                starts, test = starts or letter == "S", test or letter == "t"
         i += 1
-    program = found.get("startas") or found.get("exec")
-    return [program, *args] if starts and program and program[1] else []
+    program = found.get("--startas") or found.get("--exec")
+    return [program, *args] if starts and not test and program and program[1] else []
 
 
 def _su_option(words: list[str], i: int) -> tuple[str | None, str, int]:
@@ -496,7 +524,7 @@ def _inner(raw: list[str], *, substitutions: bool = True, interpreters: bool = T
     name = words[0].rsplit("/", 1)[-1] if words else ""
     if name == "eval":
         found.append(" ".join(words[1:]))
-    elif name == "su":
+    elif name in ("su", "runuser"):  # runuser's su-style form takes su's -c too
         found += _su(words)[0]
     elif name == "script":  # script [options] -c COMMAND (-c may be among other short options: -qc)
         found += [words[k + 1] for k, word in enumerate(words[:-1])
@@ -539,9 +567,22 @@ def _runs_from_temp(command: str, depth: int = 0) -> bool:
             return True
         if name == "su" and any(_in_temp(p) for p in _su(words)[1]):
             return True
+        if _launches_from_temp(words):
+            return True
         if (INTERPRETERS.fullmatch(name) or program in (".", "source")) and "-c" not in words[1:]:
             if args and (_in_temp(args[0]) or (in_temp_dir and not args[0].startswith("/"))):
                 return True
+    return False
+
+
+def _launches_from_temp(words: list[str]) -> bool:
+    """Whether what start-stop-daemon, su, runuser, systemd-run or doas runs is in a temp folder (or
+    is an interpreter given a script there)."""
+    for placed in launched(words, 0):
+        texts = [t for _k, t in placed]
+        if _in_temp(texts[0]) or (INTERPRETERS.fullmatch(texts[0].rsplit("/", 1)[-1]) and len(texts) > 1
+                                  and _in_temp(texts[1])):  # fmt: skip
+            return True
     return False
 
 

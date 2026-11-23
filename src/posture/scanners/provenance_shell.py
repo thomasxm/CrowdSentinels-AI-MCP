@@ -49,7 +49,7 @@ from src.posture.scanners.provenance_state import (
     opened_file,
     redirected,
 )
-from src.posture.scanners.triage import _inner, _program, program_at
+from src.posture.scanners.triage import _inner, _program, launched
 
 _FD_PATH = re.compile(r"/dev/stdin|/dev/fd/(\d{1,4})|/proc/(?:self|thread-self)/fd/(\d{1,4})")
 _PROC = re.compile(r"/proc/(?:self|thread-self|\d{1,10})/(root|cwd)(/.*)?")  # a process's root or folder
@@ -404,9 +404,6 @@ def _own_words(texts: list[str]) -> list[str]:
     return texts[i:]
 
 
-_READ_LAUNCHERS = frozenset({"start-stop-daemon", "su", "runuser", "systemd-run", "doas"})
-
-
 def _simple(at: _At) -> list[Ref]:
     """What one simple command runs: its program (each value a `$NAME` program may have), the
     command strings it carries (`eval S`, `su -c S`, `find -exec ...`, `env -S S`) or keeps (`trap`,
@@ -420,17 +417,16 @@ def _simple(at: _At) -> list[Ref]:
     at.state.open_fds(at.command)
     found += [r for inner in _inner(texts, substitutions=False, interpreters=False) for r in _inner_shell(inner, at)]
     found += _kept(_own_words(texts), at) + _environment(texts, at)
-    placed = program_at(texts, keywords=False)
-    program = [text for _k, text in placed]
+    program = _program(texts, keywords=False)
     if not program and any(t.rsplit("/", 1)[-1] == "xargs" for t in texts):  # `xargs env`: the program is xargs's input
         found.append(note("it runs a program xargs reads from its input, which posture cannot name"))
-    start = placed[0][0] if placed else len(texts)  # the launchers before it, as written
-    if program:  # its words as written (a value attached to its option, `--exec=/x`, as that value)
-        own = tuple(words[k] if words[k].text == text else replace(words[k], text=text) for k, text in placed)
-        found += _command((*words[:start], *own), start, at)
-    # the launchers whose words posture reads are looked up themselves too (a copy shadowing one),
-    # whether or not they run anything here (start-stop-daemon --stop)
-    found += [r for w in texts[:start] if w.rsplit("/", 1)[-1] in _READ_LAUNCHERS for r in _bare_found(w, at)]
+    if program:
+        first = len(texts) - len(program)
+        found += _command(words, first, at)
+        for placed in launched(texts, first):  # and what start-stop-daemon, su, runuser ... run (by word)
+            start = placed[0][0]
+            own = tuple(words[k] if words[k].text == text else replace(words[k], text=text) for k, text in placed)
+            found += _command((*words[:start], *own), start, at)
     at.state.follow(program or texts)
     return found
 
