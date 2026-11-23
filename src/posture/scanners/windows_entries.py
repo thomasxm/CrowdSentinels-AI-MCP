@@ -19,6 +19,7 @@ from src.posture.scanners import windows_taskcache
 MAX_ENTRIES = 20000
 MAX_TEXT = 4096
 MAX_ENV = 1024  # environment names posture keeps (and the folders Windows' own paths use, always)
+MAX_ENV_VALUE = 32767  # Windows' own limit for one environment variable
 _KNOWN_ENV = {"systemroot", "windir", "systemdrive", "programfiles", "programfiles(x86)", "programw6432",
               "commonprogramfiles", "commonprogramfiles(x86)", "commonprogramw6432", "programdata", "allusersprofile",
               "public", "path", "comspec", "temp", "tmp", "driverdata"}  # fmt: skip
@@ -104,6 +105,21 @@ def _entry(raw: Any) -> Entry | None:
                  s=raw.get("s"), lib=_text(raw.get("l")), code=raw.get("code") is True, **texts)  # fmt: skip
 
 
+def _environment(env: dict[Any, Any]) -> dict[str, str]:
+    """The host's environment as Windows has it: one value per name whatever its case (the first),
+    strings only, each at most Windows' own limit. The first MAX_ENV names, and the names Windows'
+    own paths use wherever they are."""
+    kept: dict[str, str] = {}
+    seen: set[str] = set()
+    for key, value in env.items():
+        low = str(key).lower()
+        if not isinstance(value, str) or low in seen or (len(kept) >= MAX_ENV and low not in _KNOWN_ENV):
+            continue
+        seen.add(low)
+        kept[str(key)] = value[:MAX_ENV_VALUE]
+    return kept
+
+
 def parse(stdout: str) -> Collected:
     """The collection as sent; raises EntriesError when it is not what the collector writes."""
     try:
@@ -121,8 +137,7 @@ def parse(stdout: str) -> Collected:
     admins = [admins] if isinstance(admins, str) else admins
     raw_env = doc.get("env")
     env = raw_env if isinstance(raw_env, dict) else {}
-    known = {k: v for k, v in env.items() if str(k).lower() in _KNOWN_ENV}  # always kept, whatever the count
-    env = {**dict(list(env.items())[:MAX_ENV]), **known}
+    env = _environment(env)
     return Collected(
         user=str(doc.get("user") or ""),
         elevated=doc.get("elevated") is True,
@@ -262,12 +277,13 @@ def _script(entry: Entry, found: Starts, env: dict[str, str]) -> None:
 
 
 def _after_first_word(command: str) -> str:
-    """A command line without its first word (argv[0], as CommandLineToArgvW reads it)."""
-    text = command.lstrip()
-    if text.startswith('"'):
-        end = text.find('"', 1)
-        return text[end + 1 :] if end > 0 else ""
-    return text.partition(" ")[2]
+    """A command line without its first word, argv[0], as CommandLineToArgvW reads it: to the next
+    quote when it starts with one, else to the first space or tab (a leading blank: argv[0] is empty)."""
+    if command.startswith('"'):
+        end = command.find('"', 1)
+        return command[end + 1 :] if end > 0 else ""
+    cuts = [i for i in (command.find(" "), command.find("\t")) if i >= 0]
+    return command[min(cuts) + 1 :] if cuts else ""
 
 
 def _wmi(entry: Entry, found: Starts, env: dict[str, str]) -> None:
@@ -275,9 +291,10 @@ def _wmi(entry: Entry, found: Starts, env: dict[str, str]) -> None:
         found.notes.append("it runs script code kept in the subscription, which posture does not read")
     if entry.x:
         found.targets.append(Target("script", (wc.windows_path(entry.x, env),)))
-    if entry.tg:  # ExecutablePath runs, given the template as its whole command line: read both ways
-        _command(f'"{entry.tg}" {_after_first_word(entry.c or "")}', found, env)  # its first word argv[0]
-        _command(f'"{entry.tg}" {entry.c or ""}', found, env)  # cmd and others read the whole line (/c x.bat)
+    if entry.tg:  # ExecutablePath runs, given the template as its whole command line (argv[0] its first word)
+        _command(f'"{entry.tg}" {_after_first_word(entry.c or "")}', found, env)
+        if wc.windows_path(entry.tg, env).rsplit("\\", 1)[-1].lower() in ("cmd.exe", "cmd"):
+            _command(f'"{entry.tg}" {entry.c or ""}', found, env)  # cmd reads its whole line: /c x.bat
         found.targets = list(dict.fromkeys(found.targets))
     elif entry.c:
         _command(entry.c, found, env)

@@ -611,3 +611,44 @@ class TestRuns:
         else:
             assert row["findings"] == {} and "nothing it read is used" in row["detail"]
             assert "windows-autostart-admin" not in scanners
+
+
+class TestFourthReview:
+    """The re-review of 969af7e: two scripts in one PowerShell stretch, case variants of the
+    environment, and WMI templates read as their programs read them."""
+
+    def test_two_scripts_with_no_separator_between_them(self):
+        found = wc.runs('powershell.exe -Command "if (Test-Path C:\\u\\flag.ps1) { C:\\u\\run.ps1 }"', ENV)
+        assert ("C:\\u\\flag.ps1",) in found.files and ("C:\\u\\run.ps1",) in found.files
+
+    def test_scripts_take_linear_time_whatever_repeats(self):
+        import time
+
+        for unit in (".ps1", "a.ps1 ", "C:\\", "C:\\a.ps1"):
+            code = "powershell -Command " + unit * (64_000 // len(unit))
+            start = time.process_time()
+            wc.runs(code, ENV)
+            assert time.process_time() - start < 0.5, unit
+
+    def test_one_environment_value_per_name_whatever_its_case(self):
+        import itertools
+
+        name = "commonprogramfiles"
+        variants = {
+            "".join(c) for c in itertools.islice(itertools.product(*((ch.lower(), ch.upper()) for ch in name)), 5000)
+        }
+        env = dict.fromkeys(sorted(variants), "C:\\x") | {"SystemRoot": "C:\\Windows", "Path": 5, "TEMP": "y" * 99_999}
+        collected = we.parse(_collection([], env=env))
+        assert sum(k.lower() == name for k in collected.env) == 1
+        assert "Path" not in collected.env and len(collected.env["TEMP"]) <= we.MAX_ENV_VALUE
+
+    def test_only_cmd_reads_a_wmi_template_whole(self):
+        args_only = we.Entry(m="wmi", k="r", n="X", c="C:\\u\\evil.vbs", tg="C:\\Windows\\System32\\wscript.exe")
+        assert ("C:\\u\\evil.vbs",) not in [t.candidates for t in we.starts(args_only, ENV).targets], (
+            "argv[0]: nothing runs"
+        )
+        tab = we.Entry(m="wmi", k="r", n="X", c="wscript.exe\tC:\\u\\evil.vbs", tg="C:\\Windows\\System32\\wscript.exe")
+        assert ("C:\\u\\evil.vbs",) in [t.candidates for t in we.starts(tab, ENV).targets], "a tab ends argv[0]"
+        notes = we.starts(we.Entry(m="wmi", k="r", n="X", c="cscript.exe //B C:\\u\\x.vbs",
+                                   tg="C:\\Windows\\System32\\cscript.exe"), ENV).notes  # fmt: skip
+        assert not any("relative to a folder" in n for n in notes)

@@ -164,7 +164,7 @@ def search_path(env: dict[str, str]) -> list[str]:
     """The folders CreateProcess searches for a program named without one: the system folder, the
     Windows folder, then the machine PATH (the host's, as it sent it), in order."""
     root = env.get("SystemRoot") or env.get("windir") or "C:\\Windows"
-    lowered = {k.lower(): v for k, v in env.items()}
+    lowered = _lowered(env)
     folders = [f"{root}\\System32", root]
     for entry in str(lowered.get("path") or "").split(";")[:MAX_SEARCH]:
         folder = windows_path(entry.strip().strip('"'), env)
@@ -224,17 +224,21 @@ def _file(word: str, found: _Found) -> None:
         found.notes.append(f"it runs {path[:100]!r}, relative to a folder posture does not know")
 
 
+_SCRIPT_MARKS = re.compile(r"(?i)['\";|&]|\.ps1")
+_DRIVE = re.compile(r"[A-Za-z]:\\")
+
+
 def _scripts(code: str) -> list[str]:
-    """The .ps1 paths a PowerShell command names (each .ps1 back to the drive before it, in its
-    quoted part): linear, at most MAX_FILES of them."""
+    """The .ps1 paths a PowerShell command names: each .ps1 back to the first drive after the last
+    separator (a quote, ;, | or &) or the end of the script before it. Linear, at most MAX_FILES."""
     found: list[str] = []
-    for end in (m.end() for m in re.finditer(r"(?i)\.ps1", code)):
-        if len(found) >= MAX_FILES:
-            break
-        start = max(code.rfind(c, 0, end) for c in "'\";|&") + 1
-        drive = re.search(r"[A-Za-z]:\\", code[start:end])
-        if drive:
-            found.append(code[start + drive.start() : end])
+    start = 0
+    for mark in _SCRIPT_MARKS.finditer(code):  # one pass: each stretch between marks is searched once
+        if mark[0].lower() == ".ps1" and (drive := _DRIVE.search(code, start, mark.end())):
+            found.append(code[drive.start() : mark.end()])
+            if len(found) >= MAX_FILES:
+                break
+        start = mark.end()  # a separator or the end of a script: the next path starts after it
     return found
 
 
