@@ -800,3 +800,37 @@ def test_a_huge_exec_line_is_read_in_linear_time():
     for line in ('Exec="eval" "' + "z" * 9000 + '"', "Exec='exec' '" + "z" * 9000 + "'"):
         found = refs.references("config", "/etc/xdg/autostart/c.desktop", f"[Desktop Entry]\n{line}\n", ())
         assert any(c.endswith(("/eval", "/exec")) for r in found for c in r.candidates), "a quote open at the cut"
+
+
+class TestLaunchersReadThrough:
+    """start-stop-daemon (init scripts), su and runuser, systemd-run and doas: what they run is
+    named, and the launcher itself is still looked up."""
+
+    @pytest.mark.parametrize(
+        ("line", "runs"),
+        [("start-stop-daemon --start --exec /opt/a/x -- -d", "/opt/a/x"), ("start-stop-daemon -S -x /opt/a/x", "/opt/a/x"),
+         ("start-stop-daemon --start --startas /opt/a/w --exec /opt/a/x", "/opt/a/w"),
+         ("start-stop-daemon --start --exec=/opt/a/x", "/opt/a/x"),
+         ("start-stop-daemon --start --exec /usr/bin/python3 -- /opt/a/e.py", "/opt/a/e.py"),
+         ("su svc /opt/a/x", "/opt/a/x"), ("su -s /opt/a/sh svc", "/opt/a/sh"), ("su --shell=/opt/a/sh svc", "/opt/a/sh"),
+         ("su -c /opt/a/x svc", "/opt/a/x"), ("sudo su - svc -c /opt/a/x", "/opt/a/x"),
+         ("runuser -u svc -- /opt/a/x", "/opt/a/x"), ("runuser svc -c /opt/a/x", "/opt/a/x"),
+         ("systemd-run --unit=x /opt/a/x", "/opt/a/x"), ("systemd-run -p A=B --uid svc /opt/a/x", "/opt/a/x"),
+         ("doas -u svc /opt/a/x", "/opt/a/x")],
+    )  # fmt: skip
+    def test_what_a_launcher_runs_is_named(self, line, runs):
+        found = refs.shell(line + "\n", ("/usr/bin",))
+        assert runs in {c for r in found for c in r.candidates}, line
+
+    def test_a_daemon_stopped_runs_nothing_but_the_launcher_is_looked_up(self):
+        found = refs.shell("start-stop-daemon --stop --exec /opt/a/x\n", ("/usr/sbin",))
+        candidates = {c for r in found for c in r.candidates}
+        assert "/opt/a/x" not in candidates and "/usr/sbin/start-stop-daemon" in candidates
+
+    def test_the_cron_temp_check_sees_through_them(self):
+        from src.posture.scanners import triage
+
+        for line in ("start-stop-daemon --start --exec /tmp/x", "su svc /tmp/x", "runuser -u svc -- /tmp/x",
+                     "systemd-run /tmp/x", "doas /tmp/x"):  # fmt: skip
+            assert triage._runs_from_temp(line), line
+        assert not triage._runs_from_temp("start-stop-daemon --stop --exec /tmp/x")

@@ -404,6 +404,9 @@ def _own_words(texts: list[str]) -> list[str]:
     return texts[i:]
 
 
+_READ_LAUNCHERS = frozenset({"start-stop-daemon", "su", "runuser", "systemd-run", "doas"})
+
+
 def _simple(at: _At) -> list[Ref]:
     """What one simple command runs: its program (each value a `$NAME` program may have), the
     command strings it carries (`eval S`, `su -c S`, `find -exec ...`, `env -S S`) or keeps (`trap`,
@@ -421,9 +424,13 @@ def _simple(at: _At) -> list[Ref]:
     program = [text for _k, text in placed]
     if not program and any(t.rsplit("/", 1)[-1] == "xargs" for t in texts):  # `xargs env`: the program is xargs's input
         found.append(note("it runs a program xargs reads from its input, which posture cannot name"))
+    start = placed[0][0] if placed else len(texts)  # the launchers before it, as written
     if program:  # its words as written (a value attached to its option, `--exec=/x`, as that value)
         own = tuple(words[k] if words[k].text == text else replace(words[k], text=text) for k, text in placed)
-        found += _command(own, 0, at)
+        found += _command((*words[:start], *own), start, at)
+    # the launchers whose words posture reads are looked up themselves too (a copy shadowing one),
+    # whether or not they run anything here (start-stop-daemon --stop)
+    found += [r for w in texts[:start] if w.rsplit("/", 1)[-1] in _READ_LAUNCHERS for r in _bare_found(w, at)]
     at.state.follow(program or texts)
     return found
 
