@@ -124,16 +124,13 @@ Reach = tuple[frozenset[int], bool]  # (the management ports a port names, wheth
 
 
 class _Ports:
-    """A rule's destination port as filter.inc writes it (filter_generate_port, alias_expand): a
-    number or range, a port alias (expanded here, each alias once), or for anything else no port
-    statement: every port. None: posture cannot tell (a URL alias, nesting past MAX_ALIAS_DEPTH, a
-    cycle, or the alias list cut short)."""
+    """A rule's destination port as filter.inc reads it (filter_generate_user_rule, alias_expand): a
+    number or range, or a port alias (expanded here, each alias once). None: nothing to judge (a
+    port pfSense skips the rule for, a URL alias, nesting past MAX_ALIAS_DEPTH, or a cycle)."""
 
     def __init__(self, facts: dict[str, Any], wanted: set[int]) -> None:
         self.aliases, self.wanted = _dict(facts.get("aliases")), wanted
         self.memo: dict[str, Reach | None] = {}
-        listed = facts.get("cut")
-        self.cut = "aliases" in (listed if isinstance(listed, list) else []) or "aliases" not in facts
 
     def _span(self, text: str) -> Reach | None:
         span = _span(text)
@@ -142,16 +139,15 @@ class _Ports:
         return frozenset(p for p in self.wanted if span[0] <= p <= span[1]), span == (1, 65535)
 
     def reach(self, port: Any) -> Reach | None:
-        text = str(port or "")
-        first, _, rest = text.partition("-")
-        if not text:
+        """As filter_generate_user_rule: no port, or "0" (empty to PHP), passes every port; a port or
+        range is itself; a port alias is what it holds; anything else pfSense skips the rule for
+        (an unresolvable port alias): None, nothing to judge."""
+        text = str(port) if isinstance(port, str | int) and not isinstance(port, bool) else ""
+        if text in ("", "0"):
             return frozenset(self.wanted), True
-        if first in self.aliases:
-            return self.alias(first, 0) if not rest else None
-        found = self._span(text)
-        if found is not None:
-            return found
-        return None if self.cut else (frozenset(self.wanted), True)  # not a port, not an alias: no statement
+        if text in self.aliases:
+            return self.alias(text, 0)
+        return self._span(text)
 
     def alias(self, name: str, depth: int) -> Reach | None:
         if name in self.memo:
@@ -255,7 +251,7 @@ def limits(facts: dict[str, Any]) -> list[str]:
     listed = facts.get("cut")
     cut = [str(c)[:16] for c in (listed if isinstance(listed, list) else [])[:8]]
     unchecked = [str(u.get("name") or "?")[:32] for u in _items(facts.get("users")) if u.get("unchecked")]
-    return [f"the {c} list was cut at {MAX_ITEMS}" for c in cut] + (
+    return [f"the {c} list was cut short" for c in dict.fromkeys(cut)] + (
         [f"the factory password was not tried on {', '.join(unchecked[:5])} (a costly hash)"] if unchecked else [])  # fmt: skip
 
 
@@ -263,7 +259,8 @@ def judge(host_id: str, facts: dict[str, Any]) -> list[dict[str, Any]]:
     """The findings the facts give."""
     found = []
     for user in _items(facts.get("users")):
-        if user.get("factory") and not user.get("disabled") and not user.get("expired"):  # auth.inc refuses those
+        locked = user.get("expired") and str(user.get("uid")) != "0"  # auth.inc locks expired accounts, not uid 0
+        if user.get("factory") and not user.get("disabled") and not locked:
             admin = user.get("admin") is True or str(user.get("uid")) == "0"  # page-all, as auth.inc grants it
             name = str(user.get("name") or "?")[:64]
             found.append(_finding(host_id, "access.default_password", "critical" if admin else "high",

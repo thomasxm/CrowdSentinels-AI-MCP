@@ -1287,7 +1287,8 @@ each upstream, its readiness and what it offers.
 holds password hashes, keys and shared secrets, and none of them leaves the host: the reader
 prints facts only, and checks pfSense's documented factory password on the host with its own
 crypt. Findings (scanner `pfsense`, layer `config`):
-- an enabled account that has not expired and still accepts the factory password. It is critical
+- an enabled account that still accepts the factory password, unless it has expired and is not uid
+  0 (pfSense locks those out, but never root). It is critical
   for an administrator, which follows how pfSense grants it: uid 0, or `page-all` held by the
   account, by a group it belongs to, or by the `all` group;
 - an inbound WAN rule that passes any source to any destination, on every protocol or every
@@ -1314,8 +1315,8 @@ Rules are read as pfSense's own filter code reads them:
 A rule's destination port is read as pfSense writes it:
 - a service name is its port, from the host's own services database;
 - a port alias is expanded, aliases inside it too (to four levels);
-- anything else that is not a port, such as `0` or a name no alias has, gets no port statement, so
-  the rule passes every port;
+- `0` (empty to pfSense) gets no port statement, so the rule passes every port;
+- anything else, such as a name no alias has, makes pfSense skip the rule, so it is not judged;
 - a URL alias, whose ports are on the host, is not judged.
 
 Some things are not tried, and are said, and the host is then partial:

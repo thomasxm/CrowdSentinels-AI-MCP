@@ -142,7 +142,7 @@ class TestReader:
 
     def test_ports_as_filter_inc_writes_them(self, tmp_path):
         """A service name is its port (the host's own services database); a port alias is expanded;
-        anything else that is not a port gets no port statement: every port."""
+        "0" is no port at all; anything else pfSense skips the rule for (an unresolvable alias)."""
 
         def rule(port: str) -> str:
             return ("<rule><type>pass</type><interface>wan</interface><protocol>tcp</protocol><source><any></any>"
@@ -151,7 +151,8 @@ class TestReader:
         aliases = ("<aliases><alias><name>Mgmt</name><type>port</type><address>443 2222</address></alias>"
                    "<alias><name>Web</name><type>port</type><address>Mgmt 80</address></alias>"
                    "<alias><name>Other</name><type>port</type><address>5000:5100</address></alias></aliases>")  # fmt: skip
-        cases = {"https": True, "Web": True, "Other": False, "\u00b2": True, "0": True, "http": False, "NoSuch": True}
+        cases = {"https": True, "Web": True, "Other": False, "0": True, "http": False,  # skipped by pfSense:
+                 "\u00b2": False, "NoSuch": False, "http-alt": False, "00": False, "ms-wbt-server": False}  # fmt: skip
         for port, expected in cases.items():
             text = (
                 FACTORY.read_text()
@@ -264,7 +265,7 @@ class TestJudge:
 
     def test_what_the_reader_cut_is_said(self):
         facts = {**self.BASE, "cut": ["rules", "users"], "users": [{"name": "slow", "unchecked": True}]}
-        assert pfsense.limits(facts) == ["the rules list was cut at 2000", "the users list was cut at 2000",
+        assert pfsense.limits(facts) == ["the rules list was cut short", "the users list was cut short",
                                          "the factory password was not tried on slow (a costly hash)"]  # fmt: skip
 
     def test_hostile_facts_are_bounded(self):
@@ -307,9 +308,11 @@ class TestFollowUps:
         found = pfsense.judge("h", {**self.BASE, "rules": [self._rule(**more)]})
         assert any(f["rule"]["id"] == "network.wan_any_rule" for f in found) is expected
 
-    def test_an_expired_account_cannot_log_in(self):
+    def test_an_expired_account_cannot_log_in_but_uid_0_still_can(self):
         users = [{"name": "old", "uid": "2000", "factory": True, "expired": True}]
         assert pfsense.judge("h", {**self.BASE, "users": users}) == []
+        admin = [{"name": "admin", "uid": "0", "factory": True, "expired": True}]
+        assert _rules(pfsense.judge("h", {**self.BASE, "users": admin})) == {("access.default_password", "critical")}
 
     def test_administrators_by_privilege_not_by_group_name(self):
         users = [{"name": "ops", "uid": "2000", "groups": "admins", "factory": True, "admin": False}]

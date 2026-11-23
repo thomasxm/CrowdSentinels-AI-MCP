@@ -12,6 +12,7 @@ const MAX_BCRYPT_COST = 12;  // pfSense writes cost 10; a costlier hash is not t
 const MAX_SHA_ROUNDS = 20000;  // sha512-crypt's default is 5000
 const MAX_CRYPT_SECONDS = 60;  // all the factory-password checks together: past it, the rest is not tried (said)
 const MAX_ALIAS = 4096;  // characters of one alias's entries
+const MAX_ALIASES_TEXT = 524288;  // characters of all port aliases together: past it, the rest is cut (said)
 $started = microtime(true);
 
 function text($node, int $limit = 256): string {
@@ -53,10 +54,11 @@ function factory(SimpleXMLElement $user): string {
     return $answer;
 }
 
-// auth.inc is_account_expired: past its expiry date, an account cannot log in
+// auth.inc is_account_expired (its `if ($expirydate)`: '' and '0' never expire)
 function expired(SimpleXMLElement $user): bool {
     $expires = text($user->expires, 32);
-    return $expires !== '' && strtotime('-1 day') > strtotime(date('m/d/Y', (int)strtotime($expires)));
+    return $expires !== '' && $expires !== '0'
+        && strtotime('-1 day') > strtotime(date('m/d/Y', (int)strtotime($expires)));
 }
 
 // [the uids whose groups grant page-all, whether the `all` group does (every user's, auth.inc)]
@@ -87,15 +89,28 @@ function admin_uids(SimpleXMLElement $system): array {
     return [$uids, $everyone];
 }
 
-// a rule's port as pf reads it: service names by the host's own services database, an alias kept
-function port(string $port, array $aliases): string {
-    $pieces = [];
-    foreach (explode('-', $port, 2) as $piece) {
-        $number = ($piece === '' || ctype_digit($piece) || isset($aliases[$piece])) ? false
-            : (getservbyname($piece, 'tcp') ?: getservbyname($piece, 'udp'));
-        $pieces[] = $number === false ? $piece : (string)$number;
+// one port as util.inc is_port reads it: a number, or a service name in the host's own database
+function service(string $word): string {
+    if ($word === '' || ctype_digit($word)) {
+        return $word;
     }
-    return implode('-', $pieces);
+    $number = getservbyname($word, 'tcp') ?: getservbyname($word, 'udp');
+    return $number === false ? '' : (string)$number;
+}
+
+// a rule's port as filter.inc reads it (is_port_or_range after - becomes :): a port or a range of
+// two, with service names as numbers; an alias name kept; anything else as written (pfSense then
+// skips the rule)
+function port(string $port, array $aliases): string {
+    if ($port === '' || isset($aliases[$port])) {
+        return $port;
+    }
+    $parts = explode(':', str_replace('-', ':', $port));
+    if (count($parts) > 2) {
+        return $port;
+    }
+    $numbers = array_map('service', $parts);
+    return in_array('', $numbers, true) ? $port : implode('-', $numbers);
 }
 
 function endpoint($node, array $aliases): array {
@@ -125,20 +140,28 @@ $system = $config->system;
 [$admins, $everyone] = admin_uids($system);
 $cut = [];
 $aliases = [];  // port aliases (a type with "port" in it, as is_portalias): name => [type, entries]
+$names = [];
 foreach ($config->aliases->alias as $alias) {
-    if (count($aliases) >= MAX_ITEMS) {
-        $cut[] = 'aliases';
+    if (count($names) >= MAX_ITEMS) {
         break;
     }
+    $names[text($alias->name, 64)] = true;
+}
+$text = 0;
+foreach ($config->aliases->alias as $alias) {
     $name = text($alias->name, 64);
-    if ($name !== '' && preg_match('/port/i', text($alias->type, 32))) {
-        $entries = text($alias->address, MAX_ALIAS + 1);
-        if (strlen($entries) > MAX_ALIAS) {
-            $cut[] = 'aliases';
-            continue;
-        }
-        $aliases[$name] = ['type' => text($alias->type, 32), 'entries' => $entries];
+    if (count($aliases) >= MAX_ITEMS || $name === '' || !preg_match('/port/i', text($alias->type, 32))) {
+        continue;
     }
+    $entries = text($alias->address, MAX_ALIAS + 1);
+    $text += strlen($entries);
+    if (strlen($entries) > MAX_ALIAS || $text > MAX_ALIASES_TEXT) {
+        $cut['aliases'] = 'aliases';  // once, whatever the count
+        continue;
+    }
+    $words = preg_split('/\s+/', $entries, -1, PREG_SPLIT_NO_EMPTY);  // a service name as its port
+    $words = array_map(fn($w) => isset($names[$w]) || str_contains($w, ':') ? $w : (service($w) ?: $w), $words);
+    $aliases[$name] = ['type' => text($alias->type, 32), 'entries' => implode(' ', $words)];
 }
 $users = [];
 foreach ($system->user as $user) {
@@ -187,7 +210,7 @@ $answer = json_encode([
     'v' => 1,
     'version' => $version,
     'interfaces' => isset($config->interfaces) ? $interfaces->children()->count() : 0,
-    'cut' => $cut,
+    'cut' => array_values($cut),
     'webgui' => ['protocol' => text($system->webgui->protocol), 'port' => text($system->webgui->port),
                  'antilockout' => !isset($system->webgui->noantilockout),
                  'redirect' => !isset($system->webgui->disablehttpredirect)],
