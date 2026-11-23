@@ -415,3 +415,10 @@ class TestPackagesWithoutAPackageUrlNamed:
     def test_a_component_with_a_package_url_is_named_as_before(self):
         found = applications.read(_inventory(_component("pkg:npm/%40babel/core@7.0.0", "/srv/app/package-lock.json")))
         assert found.identity("pkg:npm/%40babel/core@7.0.0") is None
+
+
+def test_a_plugin_without_a_location_is_still_named_as_syft_recorded():
+    plugin = {**TestPackagesWithoutAPackageUrl.PLUGIN}
+    plugin["properties"] = [p for p in plugin["properties"] if not p["name"].startswith("syft:location")]
+    found = applications.read(_inventory(plugin))
+    assert found.identity("pkg:wordpress-plugin/Contact%20Form%207@5.3.1") == ("Contact Form 7", "5.3.1")

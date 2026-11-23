@@ -102,9 +102,9 @@ class AppInventory:
         key = (
             local_key(ref.get("type"), ref.get("name"), ref.get("version")) if isinstance(ref, dict) else purl_key(ref)
         )
-        if key is not None and key not in self.locations:  # a matcher's own package URL for one without
+        if key is not None and key not in self.locations and key not in self.named:  # a matcher's own URL
             decoded = (key[0], unquote(key[1]).strip().lower(), unquote(key[2]).strip().lower())
-            return decoded if decoded in self.locations else key
+            return decoded if decoded in self.locations or decoded in self.named else key
         return key
 
     def paths(self, ref: Any) -> tuple[str | None, ...]:
