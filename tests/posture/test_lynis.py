@@ -175,6 +175,28 @@ class TestLayer:
         row, ingested, _ = self._run(monkeypatch, ran + REPORT, {"failed": False}, run=3, uid="1001")  # rebooted
         assert row["status"] == "scanned" and ingested["lynis"]["counts"]["fixed"] == 1
 
+    def test_a_root_finding_seen_less_without_root_keeps_the_root_view_run_after_run(
+        self, configured_home, monkeypatch
+    ):
+        """KRNL-6000 as root names two keys, one only root may read: runs without root that see one key
+        never take it over, however many there are (the stored title stays root's)."""
+        from src.posture import lynis as layer
+        from src.posture.findings.store import Filters, FindingsStore
+        from src.posture.service import ServiceContext
+
+        both = b"details[]=KRNL-6000|kernel.sysrq|176|\ndetails[]=KRNL-6000|net.core.bpf_jit_harden|0|\n"
+        one = b"details[]=KRNL-6000|kernel.sysrq|176|\n"
+        ran = b"tests_executed=PKGS-7392|AUTH-9230|KRNL-6000|\n"
+        self._run(monkeypatch, REPORT + both, {"failed": False})  # as root
+        for run in (2, 3):
+            self._run(monkeypatch, ran + REPORT + one, {"failed": False}, run=run, uid="1001")
+        ctx = ServiceContext.from_env()
+        tenant = layer.load_posture_config(ctx.home).config.tenant
+        stored = FindingsStore(ctx.home.findings_db).query(tenant, Filters(hosts=("h1",), limit=50))["findings"]
+        assert {f["rule"]["ruleset"] for f in stored if f["rule"]["id"].startswith("lynis.KRNL-6000")} == {
+            lynis.ROOT_RULESET
+        }
+
     def test_an_unfinished_report_is_partial(self, configured_home, monkeypatch):
         row, _, _ = self._run(monkeypatch, REPORT.replace(b"report_datetime_end", b"x"), {"failed": False})
         assert row["status"] == "partial" and "did not finish" in row["detail"]

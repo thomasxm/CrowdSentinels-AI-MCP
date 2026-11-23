@@ -84,7 +84,9 @@ def _sticky(found: list[dict[str, Any]], held: list[dict[str, Any]]) -> list[dic
     run without root that sees fewer must never be the one to close it."""
     rooted = {str((f.get("rule") or {}).get("id")): _stored(f, "title").removesuffix(CARRIED)
               for f in held if (f.get("rule") or {}).get("ruleset") == lynis.ROOT_RULESET}  # fmt: skip
-    return [{**f, "rule": {**f["rule"], "ruleset": lynis.ROOT_RULESET}}
+    # a finding that stays a root run's keeps the root run's title: the next comparison is against
+    # what root saw, never against what a run without root saw last time
+    return [{**f, "rule": {**f["rule"], "ruleset": lynis.ROOT_RULESET}, "title": rooted[f["rule"]["id"]] or f.get("title")}
             if f["rule"]["id"] in rooted and rooted[f["rule"]["id"]] != f.get("title") else f for f in found]  # fmt: skip
 
 
