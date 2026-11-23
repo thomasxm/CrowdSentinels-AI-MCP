@@ -1280,6 +1280,41 @@ refuses an upstream whose tools were left out of `tools.bundled` (for `trivy`: `
 uses an allowed tool. `posture upstream list` (over MCP, `posture_doctor`'s upstreams check) shows
 each upstream, its readiness and what it offers.
 
+## pfSense
+
+`--layer config` on a host declared FreeBSD (`posture_platform: freebsd`) that is pfSense (its
+`/etc/platform` says so) reads `/cf/conf/config.xml` with the host's own PHP. The configuration
+holds password hashes, keys and shared secrets, and none of them leaves the host: the reader
+prints facts only, and checks pfSense's documented factory password on the host with its own
+crypt. Findings (scanner `pfsense`, layer `config`):
+- an enabled account that still accepts the factory password (critical for an administrator: uid
+  0, or a member of `admins` or of a group with `page-all`);
+- an inbound WAN rule that passes any source to any destination, on every protocol or every
+  TCP/UDP port;
+- an inbound WAN rule that lets any source reach the firewall itself over TCP on its web
+  interface's or SSH's port, or on every port;
+- a pfSense with one interface whose anti-lockout rule is on: pfSense then opens the web interface
+  and SSH on WAN to any source;
+- the web interface over plain HTTP;
+- SNMP on with the community `public`;
+- SSH taking passwords;
+- WAN port forwards from any source (info, for review).
+
+Rules are read as pfSense's own filter code reads them:
+- ports apply to tcp, udp and tcp/udp only, so an ICMP, ESP or UDP rule never reaches the web
+  interface or SSH, and a rule with no protocol passes every port;
+- a floating rule keeps its direction, and one that only goes out lets nothing in;
+- `<not/>` inverts its address.
+
+Port aliases are not expanded; such a rule is not judged. An account whose password hash costs
+more than pfSense writes (bcrypt above cost 12, sha512-crypt above 20000 rounds) is not tried, and
+a list longer than 2000 entries is cut. Both are said, and the host is then partial.
+
+Nothing is copied to or written on the host. The reader runs as the scan identity, with no
+privilege change. On a stock pfSense the configuration is root's, so scan as an account that may
+read it (pfSense's `admin` is uid 0). Otherwise the row says it may not read it. A FreeBSD host
+that is not pfSense is not run for this layer.
+
 ## Windows and Active Directory
 
 - The scan identity is a non-administrator account in Remote Management Users; PSRP certificates

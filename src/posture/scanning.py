@@ -425,6 +425,12 @@ def _scan_windows_config() -> Any:
     return scan_windows_config
 
 
+def _scan_pfsense_config() -> Any:
+    from src.posture.pfsense import scan_pfsense_config
+
+    return scan_pfsense_config
+
+
 def _scan_ad() -> Any:
     from src.posture.ad import scan_ad
 
@@ -445,6 +451,7 @@ _PLATFORMS = {
     ("windows", "ad"): _scan_ad,
     ("windows", "bloodhound"): _scan_bloodhound,
     ("freebsd", "os_packages"): _scan_freebsd,
+    ("freebsd", "config"): _scan_pfsense_config,
 }
 
 
