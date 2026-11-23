@@ -45,6 +45,23 @@ def _address(host: Host) -> str | None:
     return next((str(a) for a in (canonical_ip(r) for r in host.resolved_addresses) if a), None)
 
 
+def _registry(binary: str) -> dict[tuple[str, int], str]:
+    """nmap's port registry (nmap-services) from the data folder of the nmap posture runs: NMAPDIR,
+    the binary's own share/nmap, then the usual places; empty when none is readable."""
+    import os
+
+    folders = [os.environ.get("NMAPDIR") or "", str(Path(binary).resolve().parent.parent / "share" / "nmap"),
+               "/usr/share/nmap", "/usr/local/share/nmap"]  # fmt: skip
+    for folder in (f for f in folders if f):
+        path = Path(folder) / "nmap-services"
+        try:
+            if path.is_file() and path.stat().st_size <= network.MAX_REGISTRY_BYTES:
+                return network.registry(path.read_text(encoding="utf-8", errors="replace"))
+        except OSError:
+            continue
+    return {}
+
+
 def _nmap(binary: str, addresses: list[str], settings: Any) -> bytes:
     argv = [binary, "-sV", "--version-light", "-Pn", "-n", "--max-rate", str(settings.max_rate),
             "--top-ports", str(settings.top_ports), "--host-timeout", f"{settings.host_timeout_seconds}s",
@@ -119,7 +136,7 @@ def scan_network(
     detail = {"targets": sorted(by_address), "max_rate": settings.max_rate, "top_ports": settings.top_ports}
     append_entry(ctx.home.ledger_file, actor=actor, action="network_scan_started", subject=run_id, detail=detail)
     try:
-        results = network.parse(_nmap(binary, sorted(by_address), settings))
+        results = network.parse(_nmap(binary, sorted(by_address), settings), _registry(binary))
     except (PostureError, network.NetworkScanError) as exc:
         append_entry(ctx.home.ledger_file, actor=actor, action="network_scan_finished", subject=run_id,
                      detail={"status": "failed", "error": str(exc)[:200]})  # fmt: skip

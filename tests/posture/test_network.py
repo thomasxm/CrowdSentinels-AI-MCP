@@ -32,7 +32,7 @@ class TestParse:
         up = hosts["192.0.2.10"]
         assert up["up"] and [p["port"] for p in up["ports"]] == [22, 23, 21, 8080]
         assert up["ports"][0] == {"proto": "tcp", "port": 22, "service": "ssh", "product": "OpenSSH",
-                                  "version": "9.6p1 Ubuntu 3ubuntu13.5"}  # fmt: skip
+                                  "version": "9.6p1 Ubuntu 3ubuntu13.5", "registered": False}  # fmt: skip
         assert up["ports"][3]["service"] == "unknown", "only service names in the known form"
         assert hosts["192.0.2.11"] == {"up": False, "ports": []}
 
@@ -395,3 +395,41 @@ class TestNuclei:
         assert (
             settings.nuclei is False and "info" not in settings.nuclei_severities and settings.nuclei_profile == "safe"
         )
+
+
+class TestPortRegistry:
+    """A port the version scan cannot name (tcpwrapped: TCP wrappers cut the probe short) is named by
+    nmap's own port registry, so a clear-text service behind TCP wrappers is still found."""
+
+    REGISTRY = ("exec\t512/tcp\t0.000841\t# BSD rexecd(8)\nlogin\t513/tcp\t0.005595\t# BSD rlogind(8)\n"
+                "shell\t514/tcp\t0.011078\t# BSD rshd(8)\nunknown\t1001/tcp\t0.000100\nhttp\t80/tcp\t0.484143\n")  # fmt: skip
+
+    def _xml(self, service: str, port: int) -> bytes:
+        return (b'<?xml version="1.0"?>\n<!DOCTYPE nmaprun>\n<nmaprun><host><status state="up"/>'
+                b'<address addr="192.0.2.5" addrtype="ipv4"/><ports>'
+                + f'<port protocol="tcp" portid="{port}"><state state="open"/><service name="{service}" method="probed" '
+                  f'conf="8"/></port>'.encode()
+                + b"</ports></host></nmaprun>")  # fmt: skip
+
+    def test_the_registry_as_nmap_writes_it(self):
+        from src.posture.scanners import network
+
+        assert network.registry(self.REGISTRY) == {("tcp", 512): "exec", ("tcp", 513): "login", ("tcp", 514): "shell",
+                                                   ("tcp", 80): "http"}  # fmt: skip
+
+    def test_a_tcpwrapped_rlogin_is_a_clear_text_service(self):
+        from src.posture.scanners import network
+
+        (host,) = network.parse(self._xml("tcpwrapped", 513), network.registry(self.REGISTRY)).values()
+        found = network.findings("h", host["ports"])
+        assert {(f["rule"]["id"], f["rule"]["severity"]) for f in found} == {
+            ("network.open.tcp.513", "info"), ("network.cleartext.login.513", "high")}  # fmt: skip
+        assert "TCP wrappers" in next(f["title"] for f in found if "cleartext" in f["rule"]["id"])
+
+    def test_without_the_registry_or_with_a_named_service_nothing_changes(self):
+        from src.posture.scanners import network
+
+        (host,) = network.parse(self._xml("tcpwrapped", 513)).values()
+        assert [p["service"] for p in host["ports"]] == ["tcpwrapped"]
+        (host,) = network.parse(self._xml("ssh", 513), network.registry(self.REGISTRY)).values()
+        assert [p["service"] for p in host["ports"]] == ["ssh"], "what the version scan names wins"

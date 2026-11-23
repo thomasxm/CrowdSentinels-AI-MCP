@@ -20,16 +20,33 @@ CLEARTEXT = {"telnet": "high", "rlogin": "high", "rsh": "high", "rexec": "high",
              "exec": "high", "ftp": "medium", "tftp": "medium", "vnc": "medium", "pop3": "low", "imap": "low"}  # fmt: skip
 
 
+MAX_REGISTRY_BYTES = 8 << 20
+_UNNAMED = {"tcpwrapped", "unknown"}  # the version scan could not name the service: nmap's port registry does
+_REGISTRY_LINE = re.compile(r"([a-z0-9][a-z0-9._/+-]{0,63})\t([0-9]{1,5})/(tcp|udp)\b")
+
+
 class NetworkScanError(ValueError):
     """The scanner's output cannot be used."""
+
+
+def registry(text: str) -> dict[tuple[str, int], str]:
+    """nmap's own port registry (nmap-services: `name<TAB>port/proto<TAB>frequency`), by (proto, port)."""
+    found: dict[tuple[str, int], str] = {}
+    for line in text[:MAX_REGISTRY_BYTES].splitlines():
+        match = _REGISTRY_LINE.match(line)
+        if match and match[1] != "unknown":
+            found.setdefault((match[3], int(match[2])), match[1])
+    return found
 
 
 def _text(value: str | None, limit: int = 120) -> str:
     return " ".join(str(value or "").split())[:limit]
 
 
-def parse(xml: bytes) -> dict[str, dict[str, Any]]:
-    """{address: {"up": bool, "ports": [{proto, port, service, product, version}]}}."""
+def parse(xml: bytes, ports_named: dict[tuple[str, int], str] | None = None) -> dict[str, dict[str, Any]]:
+    """{address: {"up": bool, "ports": [{proto, port, service, product, version, registered}]}}.
+    `ports_named`: nmap's port registry, for a port whose service the version scan could not name
+    (tcpwrapped: TCP wrappers cut the probe short; the service behind still runs)."""
     if len(xml) > MAX_XML_BYTES:
         raise NetworkScanError("nmap output too large")
     body = xml.replace(_NMAP_DTD, b"", 1)
@@ -56,10 +73,14 @@ def parse(xml: bytes) -> dict[str, dict[str, Any]]:
                 continue
             service = port.find("service")
             name = (service.get("name") if service is not None else "") or "unknown"
+            proto, number = "udp" if port.get("protocol") == "udp" else "tcp", int(port.get("portid") or 0)
+            seen = name if _SERVICE.fullmatch(name) else "unknown"
+            named = (ports_named or {}).get((proto, number)) if seen in _UNNAMED else None
             ports.append({
-                "proto": "udp" if port.get("protocol") == "udp" else "tcp",
-                "port": int(port.get("portid") or 0),
-                "service": name if _SERVICE.fullmatch(name) else "unknown",
+                "proto": proto,
+                "port": number,
+                "service": named or seen,
+                "registered": bool(named),
                 "product": _text(service.get("product") if service is not None else ""),
                 "version": _text(service.get("version") if service is not None else "", 60),
             })  # fmt: skip
@@ -80,11 +101,14 @@ def findings(host_id: str, ports: list[dict[str, Any]]) -> list[dict[str, Any]]:
             "title": f"{p['proto']}/{p['port']} open: {what}"[:300],
         })  # fmt: skip
         if p["service"] in CLEARTEXT:
+            how = " (the port nmap registers for it; the version scan was cut short, as TCP wrappers do)" if p.get(
+                "registered") else ""  # fmt: skip
             found.append({
-                "host_id": host_id, "layer": LAYER, "confidence": "medium",
+                "host_id": host_id, "layer": LAYER, "confidence": "low" if p.get("registered") else "medium",
                 "rule": {"id": f"network.cleartext.{p['service']}.{p['port']}",
                          "name": f"Clear-text {p['service']} service", "ruleset": "posture",
                          "severity": CLEARTEXT[p["service"]]},
-                "title": f"{p['service']} on {p['proto']}/{p['port']}: credentials and sessions cross the network unencrypted",
+                "title": (f"{p['service']} on {p['proto']}/{p['port']}: credentials and sessions cross the network "
+                          f"unencrypted{how}")[:300],
             })  # fmt: skip
     return found
