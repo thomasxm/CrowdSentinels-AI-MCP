@@ -15,14 +15,17 @@ function text($node, int $limit = 256): string {
     return $node === null ? '' : substr(trim((string)$node), 0, $limit);
 }
 
+// the formats pfSense writes, at the costs it writes them: bcrypt, sha-crypt (its rounds read as
+// crypt reads them, leading zeros too), md5-crypt and DES. Any other is not tried (said)
 function cheap(string $hash): bool {
-    if (preg_match('/^\$2[abxy]?\$([0-9]{2})\$/', $hash, $m)) {
+    if (preg_match('/^\$2[aby]\$([0-9]{2})\$[.\/0-9A-Za-z]{53}$/', $hash, $m)) {
         return (int)$m[1] <= MAX_BCRYPT_COST;
     }
-    if (preg_match('/^\$[56]\$rounds=([0-9]{1,12})\$/', $hash, $m)) {
-        return (int)$m[1] <= MAX_SHA_ROUNDS;
+    if (preg_match('/^\$[56]\$(?:rounds=0*([0-9]{1,5})\$|(?!rounds=))[^$]{0,16}\$[.\/0-9A-Za-z]{43,86}$/', $hash, $m)) {
+        return !isset($m[1]) || $m[1] === '' || (int)$m[1] <= MAX_SHA_ROUNDS;
     }
-    return true;
+    return preg_match('/^\$1\$[^$]{0,8}\$[.\/0-9A-Za-z]{22}$/', $hash) === 1
+        || preg_match('/^[.\/0-9A-Za-z]{13}$/', $hash) === 1;
 }
 
 // 'yes' when an account accepts the factory password, 'no', or 'unchecked' (a costly hash)
@@ -38,6 +41,10 @@ function factory(SimpleXMLElement $user): string {
         } elseif (hash_equals($hash, crypt(FACTORY_PASSWORD, $hash))) {
             return 'yes';
         }
+    }
+    $md5 = text($user->{'md5-hash'});  // pfSense before 2.3: md5() of the password (auth.inc)
+    if ($md5 !== '' && hash_equals($md5, md5(FACTORY_PASSWORD))) {
+        return 'yes';
     }
     return $answer;
 }
@@ -139,7 +146,7 @@ $version = is_readable('/etc/version') ? substr(trim((string)file_get_contents('
 $answer = json_encode([
     'v' => 1,
     'version' => $version,
-    'interfaces' => $interfaces === null ? 0 : $interfaces->children()->count(),
+    'interfaces' => isset($config->interfaces) ? $interfaces->children()->count() : 0,
     'cut' => $cut,
     'webgui' => ['protocol' => text($system->webgui->protocol), 'port' => text($system->webgui->port),
                  'antilockout' => !isset($system->webgui->noantilockout)],

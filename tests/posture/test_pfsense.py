@@ -4,6 +4,7 @@ planted copy, and the judge on its facts (src/posture/scanners/pfsense.py)."""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import shutil
@@ -138,6 +139,30 @@ class TestReader:
         noal = _read(tmp_path / "b", text.replace("<webgui>", "<webgui><noantilockout></noantilockout>"))
         assert ("network.wan_management", "high") not in _rules(pfsense.judge("h", noal))
 
+    def test_hashes_it_does_not_try_and_the_old_md5_field(self, tmp_path):
+        text = FACTORY.read_text()
+        admin = re.search(r"<user>.*?</user>", text, re.S)[0]  # type: ignore[index]
+        users = ""
+        for n, hashed in enumerate(("$6$rounds=0000999999999$abcdefgh$" + "a" * 86, "_zzzzabcd" + "a" * 11,
+                                    "$2x$10$" + "a" * 53)):  # fmt: skip
+            user = admin.replace("<name>admin</name>", f"<name>c{n}</name>").replace(
+                "<uid>0</uid>", f"<uid>{3000 + n}</uid>"
+            )
+            users += re.sub(r"<sha512-hash>.*?</sha512-hash>", f"<password>{hashed}</password>", user)
+        old = admin.replace("<name>admin</name>", "<name>old</name>").replace("<uid>0</uid>", "<uid>3100</uid>")
+        md5 = hashlib.md5(b"pfsense").hexdigest()  # noqa: S324 - pfSense's own pre-2.3 field
+        users += re.sub(r"<sha512-hash>.*?</sha512-hash>", f"<md5-hash>{md5}</md5-hash>", old)
+        facts = _read(tmp_path, text.replace("</user>", "</user>" + users, 1))
+        by_name = {u["name"]: u for u in facts["users"]}
+        assert all(by_name[f"c{n}"]["unchecked"] and not by_name[f"c{n}"]["factory"] for n in range(3))
+        assert by_name["old"]["factory"], "pfSense before 2.3 kept md5() of the password"
+
+    def test_a_configuration_without_interfaces(self, tmp_path):
+        facts = _read(tmp_path, re.sub(r"<interfaces>.*?</interfaces>", "", FACTORY.read_text(), count=1, flags=re.S))
+        assert facts["interfaces"] == 0 and _rules(pfsense.judge("h", facts)) == {
+            ("access.default_password", "critical")
+        }
+
     def test_a_configuration_it_cannot_read_is_said(self, tmp_path):
         with pytest.raises(pfsense.PfsenseError, match="unparsable"):
             _read(tmp_path, "<pfsense><unclosed>")
@@ -195,7 +220,12 @@ class TestJudge:
          ({"protocol": "tcp", "destination": {"network": "(self)", "port": "9" * 5000}}, set()),
          ({"protocol": "tcp", "destination": {"network": "(self)", "not": True}}, set()),
          ({"protocol": "icmp", "destination": {"network": "wanip"}}, set()),
-         ({"protocol": "tcp/udp", "destination": {"network": "wanip", "port": "443"}}, {"network.wan_management"})],
+         ({"protocol": "tcp/udp", "destination": {"network": "wanip", "port": "443"}}, {"network.wan_management"}),
+         ({"protocol": "tcp", "destination": {"any": True, "port": "1-65535"}}, {"network.wan_any_rule"}),
+         ({"protocol": "tcp/udp", "destination": {"network": "(self)", "port": "1:65535"}}, {"network.wan_management"}),
+         ({"floating": True, "interface": "any"}, {"network.wan_any_rule"}),
+         ({"floating": True, "interface": ""}, {"network.wan_any_rule"}),
+         ({"interface": "any"}, set()), ({"floating": True, "interface": "lan"}, set())],
     )  # fmt: skip
     def test_protocols_directions_and_ports(self, rule, expected):
         full = {"interface": "wan", "type": "pass", "source": {"any": True}, "destination": {"any": True}, **rule}

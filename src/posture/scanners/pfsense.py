@@ -89,7 +89,10 @@ def _items(value: Any) -> list[dict[str, Any]]:
 
 
 def _on_wan(rule: dict[str, Any]) -> bool:
-    return "wan" in str(rule.get("interface") or "").lower().split(",")
+    """A rule on WAN: its interface list names wan, or it is floating on any interface (filter.inc
+    gives a floating rule whose interface is empty or `any` no interface clause: every one)."""
+    interface = str(rule.get("interface") or "").lower()
+    return "wan" in interface.split(",") or (bool(rule.get("floating")) and interface in ("", "any"))
 
 
 def _number(value: Any) -> int | None:
@@ -114,6 +117,11 @@ def _span(port: Any) -> tuple[int, int] | None:
     return (first, last) if first is not None and last is not None else None
 
 
+def _every_port(destination: dict[str, Any]) -> bool:
+    """No port, or 1-65535, for which filter.inc writes no port statement at all."""
+    return not destination.get("port") or _span(destination.get("port")) == (1, 65535)
+
+
 def _inbound(rule: dict[str, Any]) -> bool:
     """An interface rule is always inbound; a floating one keeps its direction (empty: both)."""
     return not rule.get("floating") or str(rule.get("direction") or "any").lower() in ("in", "any")
@@ -122,13 +130,13 @@ def _inbound(rule: dict[str, Any]) -> bool:
 def _all_ports(rule: dict[str, Any], destination: dict[str, Any]) -> bool:
     """Whether the rule passes every port of what it passes: no protocol (all), or tcp/udp unrestricted."""
     protocol = str(rule.get("protocol") or "any").lower()
-    return protocol == "any" or (protocol in _WITH_PORTS and not destination.get("port"))
+    return protocol == "any" or (protocol in _WITH_PORTS and _every_port(destination))
 
 
 def _management(rule: dict[str, Any], destination: dict[str, Any], wanted: set[int]) -> str | None:
     """What of the firewall's TCP management the rule reaches ('every port', 'port N'), or None."""
     protocol = str(rule.get("protocol") or "any").lower()
-    if protocol == "any" or (protocol in _TCP and not destination.get("port")):
+    if protocol == "any" or (protocol in _TCP and _every_port(destination)):
         return "every port"
     span = _span(destination.get("port")) if protocol in _TCP else None
     if span is None or not any(span[0] <= p <= span[1] for p in wanted):
