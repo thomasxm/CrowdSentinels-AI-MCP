@@ -284,6 +284,19 @@ _SHELL_RUNNERS = frozenset({"exec", "builtin"})
 # short options whose value follows them (attached, or for some the next word): sudo's, and watch's
 # from procps-ng's own option string `+bCced::ghq:n:prtwvx` (-d's value is optional, attached only)
 _VALUE_LETTERS = {"sudo": set("acugChprtUDRT"), "watch": set("dqn")}
+# of those, the ones whose value is the next word when none is attached (sudo's h:: and watch's d::
+# take theirs attached only: sudo's option string +Aa:BbC:c:D:Eeg:Hh::..., watch's +bCced::ghq:n:...)
+_NEXT_VALUE = {"sudo": set("acugCprtUDRT"), "watch": set("qn")}
+
+
+def _value_next(name: str, option: str) -> bool:
+    """A short-option cluster whose value letter comes last, so its value is the next word (`-Eu svc`)."""
+    if option.startswith("--") or len(option) < 2:
+        return False
+    for at, letter in enumerate(option[1:], 1):
+        if letter in _VALUE_LETTERS.get(name, set()):
+            return at == len(option) - 1 and letter in _NEXT_VALUE.get(name, set())
+    return False
 
 
 def _letters(name: str, options: list[str]) -> set[str]:
@@ -341,7 +354,7 @@ def _walk(words: list[str], keywords: bool = True) -> tuple[list[str], list[str]
                 inner.append(option.split("=", 1)[1])
             elif name == "env" and option.startswith("-S") and len(option) > 2:  # -SCOMMAND
                 inner.append(option[2:])
-            i += 2 if option in _RUNNER_ARGS.get(name, set()) else 1
+            i += 2 if option in _RUNNER_ARGS.get(name, set()) or _value_next(name, option) else 1
         launched = launched and not _to_shell(name, options)
         if name in ("timeout", "chroot", "flock", "chrt", "taskset") and i < n:
             i += 1  # the duration, the new root, the lock file, the priority, the CPU mask

@@ -75,7 +75,8 @@ def parse(xml: bytes, ports_named: dict[tuple[str, int], str] | None = None) -> 
             name = (service.get("name") if service is not None else "") or "unknown"
             proto, number = "udp" if port.get("protocol") == "udp" else "tcp", int(port.get("portid") or 0)
             seen = name if _SERVICE.fullmatch(name) else "unknown"
-            named = (ports_named or {}).get((proto, number)) if seen in _UNNAMED else None
+            # only what nmap itself could not name: a name posture refuses (X11, H.323/Q.931) answered
+            named = (ports_named or {}).get((proto, number)) if name in _UNNAMED else None
             ports.append({
                 "proto": proto,
                 "port": number,
