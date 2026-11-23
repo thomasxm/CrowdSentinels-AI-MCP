@@ -351,7 +351,7 @@ class TestPackagesWithoutAPackageUrl:
     """Syft records a WordPress plugin with its type, name, version and CPE only: kept, keyed by
     those, and Grype's matches (by the CPE, under a package URL of its own) find its location."""
 
-    PLUGIN = {"type": "library", "bom-ref": "6c3e40b23883121d", "name": "Contact Form 7", "version": "5.3.1",
+    PLUGIN = {"type": "library", "bom-ref": "6c3e40b23883121d", "name": "Contact Form 7", "version": "5.3.1",  # pragma: allowlist secret
               "cpe": "cpe:2.3:a:rocklobster:contact_form_7:5.3.1:*:*:*:*:wordpress:*:*",
               "properties": [{"name": "syft:package:type", "value": "wordpress-plugin"},
                              {"name": "syft:location:0:path",
