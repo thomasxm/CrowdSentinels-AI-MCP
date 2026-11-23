@@ -1,20 +1,23 @@
 """`posture remediate plan --layer config` on pfSense hosts: fix what the pfSense check found
 (scanner `pfsense`), through pfSense's own configuration code, each change with an undo:
-- a WAN rule that passes any source to anything, or to the firewall's own web interface or SSH:
-  the rule is disabled (kept, as pfSense's GUI disables it);
+- a WAN rule that passes any source to anything: the rule is disabled (kept, as pfSense's GUI
+  disables it), never when posture's own session comes in on that rule's interface;
 - the web interface over plain HTTP: HTTPS, when a certificate is configured;
 - SNMP on with the community `public`: SNMP turned off;
 - SSH taking passwords: keys only, when an administrator holds a key.
-An account that still accepts the factory password, and the anti-lockout rule of a one-interface
-firewall, are left to a person (posture chooses no password and never risks the way in).
+An account that still accepts the factory password, a WAN rule that opens the firewall's own web
+interface or SSH (how it is managed from outside), and the anti-lockout rule of a one-interface
+firewall are left to a person: posture chooses no password and never risks the way in.
 
 A read-only check run as the patch identity (remediate_pfsense_check.yml) reads each target as
 it is now with the host's own PHP (files/pfsense_fix_facts.php): a rule's SHA-256, the web
 interface's certificate, the administrators' keys. The plan holds the fix and the undo, PHP written
 here from fixed text (every value is a number, a hash or posture's own words); on the host the fix
-loads pfSense's config.inc, checks each rule is still byte for byte what the plan saw, changes
-`$config`, saves it with write_config() (pfSense keeps the previous revision in its own history)
-and reloads what changed. The apply (remediate_pfsense_apply.yml) runs the script only when its
+loads pfSense's config.inc, checks each rule is still byte for byte what the plan saw (and its
+tracker in the live configuration), records the step under /cf/conf before it changes `$config`,
+saves it with write_config() (pfSense keeps the previous revision in its own history), reads each
+change back from the saved config.xml and reloads what changed. The undo acts only on recorded
+steps, and only while each setting is still as the fix left it. The apply (remediate_pfsense_apply.yml) runs the script only when its
 SHA-256 is the approved one.
 """
 
@@ -85,7 +88,11 @@ def intents(findings: list[dict[str, Any]], notes: list[str]) -> tuple[list[dict
         path = str((finding.get("package") or {}).get("path") or "")
         fp = finding["posture"]["fingerprint"]
         numbered = _RULE.fullmatch(path)
-        if rule in ("network.wan_any_rule", "network.wan_management") and numbered:
+        if rule == "network.wan_management" and numbered:
+            notes.append(f"{path[:80]}: this rule is how the firewall is managed from the WAN: limit its source to "
+                         "your administrators' addresses (Firewall > Rules > WAN), or disable it once you manage "
+                         "the firewall another way")  # fmt: skip
+        elif rule == "network.wan_any_rule" and numbered:
             found.append(
                 {
                     "op": "rule_off",
@@ -111,7 +118,7 @@ def intents(findings: list[dict[str, Any]], notes: list[str]) -> tuple[list[dict
 
 
 def steps(wanted: list[dict[str, Any]], answers: list[Any], notes: list[str],
-          now: set[tuple[str, str]] | None = None) -> list[dict[str, Any]]:  # fmt: skip
+          now: set[tuple[str, str]]) -> list[dict[str, Any]]:  # fmt: skip
     """The steps from what the host says now; `now`: the (rule, label) of the WAN rule findings the
     pfSense check's own reader gives now (a rule is disabled only while it is still one)."""
     out: dict[str, dict[str, Any]] = {}
@@ -122,7 +129,7 @@ def steps(wanted: list[dict[str, Any]], answers: list[Any], notes: list[str],
         if not isinstance(fact, dict) or fact.get("ok") is not True:
             notes.append(f"{key}: not read")
             continue
-        if op == "rule_off" and now is not None and (intent["rule"], intent["label"]) not in now:
+        if op == "rule_off" and (intent["rule"], intent["label"]) not in now:
             notes.append(f"filter rule {intent['n']}: not the rule the scan found there any more: re-scan the host")
             continue
         if key in out:
@@ -174,22 +181,29 @@ HEAD = """<?php
 // CrowdSentinel posture pfSense {what} (plan {plan}) for {host}: run as root, once approved.
 require_once("config.inc");
 require_once("util.inc");
+require_once("interfaces.inc");
 require_once("filter.inc");
 require_once("services.inc");
 global $config;
 $crowdsentinel_xml = simplexml_load_file('/cf/conf/config.xml');
 $crowdsentinel_rules = [];
-foreach ($crowdsentinel_xml->filter->rule as $r) {{ $crowdsentinel_rules[] = $r; }}
+if ($crowdsentinel_xml !== false) {{ foreach ($crowdsentinel_xml->filter->rule as $r) {{ $crowdsentinel_rules[] = $r; }} }}
 $crowdsentinel_failed = false;
 $crowdsentinel_changed = [];
-$crowdsentinel_dir = '/var/db/crowdsentinel-posture/{plan}';
-if (!is_dir($crowdsentinel_dir)) {{ @mkdir($crowdsentinel_dir, 0700, true); }}
+$crowdsentinel_did = [];  // the steps this run changed
+$crowdsentinel_dir = '/cf/conf/crowdsentinel-posture/{plan}';  // kept with the configuration (/var may be a RAM disk)
 function crowdsentinel_report($n, $what, $text) {{ echo "posture: $n $what $text\\n"; }}
-function crowdsentinel_done($n) {{  // the fix did this step: recorded, and the undo acts only on what it did
+function crowdsentinel_receipt($n) {{  // written before the fix changes anything: no receipt, no change
     global $crowdsentinel_dir;
-    file_put_contents($crowdsentinel_dir . '/done', "$n\\n", FILE_APPEND);
+    if (!is_dir($crowdsentinel_dir) && !@mkdir($crowdsentinel_dir, 0700, true)) {{ return false; }}
+    return @file_put_contents($crowdsentinel_dir . '/done', "$n\\n", FILE_APPEND | LOCK_EX) !== false;
 }}
-function crowdsentinel_did($n) {{
+function crowdsentinel_unreceipt($done) {{  // the configuration was not saved: these steps never happened
+    global $crowdsentinel_dir;
+    $kept = array_diff((array)@file($crowdsentinel_dir . '/done', FILE_IGNORE_NEW_LINES), array_map('strval', $done));
+    @file_put_contents($crowdsentinel_dir . '/done', $kept ? implode("\\n", $kept) . "\\n" : '');
+}}
+function crowdsentinel_receipted($n) {{
     global $crowdsentinel_dir;
     $done = @file($crowdsentinel_dir . '/done', FILE_IGNORE_NEW_LINES);
     return is_array($done) && in_array((string)$n, $done, true);
@@ -198,11 +212,40 @@ function crowdsentinel_rule($i, $tracker) {{  // the rule at $i in the live conf
     global $config;
     return isset($config['filter']['rule'][$i]) && (string)($config['filter']['rule'][$i]['tracker'] ?? '') === $tracker;
 }}
+function crowdsentinel_own_way($ifaces) {{  // this session comes in on one of these interfaces, or that cannot be told
+    $conn = preg_split('/\\s+/', trim((string)getenv('SSH_CONNECTION')));
+    if (count($conn) !== 4 || !filter_var($conn[0], FILTER_VALIDATE_IP) || !filter_var($conn[2], FILTER_VALIDATE_IP)) {{
+        return true;
+    }}
+    $route = [];
+    exec('/sbin/route -n get ' . escapeshellarg($conn[0]) . ' 2>/dev/null', $route, $rc);
+    $out = '';
+    foreach ($route as $line) {{ if (preg_match('/^\\s*interface:\\s*(\\S+)/', $line, $m)) {{ $out = $m[1]; }} }}
+    if ($rc !== 0 || $out === '') {{ return true; }}
+    foreach (explode(',', (string)$ifaces) as $iface) {{
+        $real = (string)get_real_interface(trim($iface));
+        $addresses = [];
+        exec('/sbin/ifconfig ' . escapeshellarg($real) . ' 2>/dev/null', $addresses, $rc);
+        if ($real === '' || $real === $out || $rc !== 0) {{ return true; }}
+        foreach ($addresses as $line) {{
+            if (preg_match('/^\\s*inet6?\\s+([0-9A-Fa-f:.]+)/', $line, $m) && strcasecmp($m[1], $conn[2]) === 0) {{ return true; }}
+        }}
+    }}
+    return false;
+}}
 """
 
-TAIL = """if ($crowdsentinel_changed) {{
-    write_config('CrowdSentinel posture {plan}');
-    if (isset($crowdsentinel_changed['filter'])) {{ filter_configure(); }}
+SAVE = """if ($crowdsentinel_changed) {{
+    $crowdsentinel_saved = write_config('CrowdSentinel posture {plan}');
+    $crowdsentinel_after = simplexml_load_file('/cf/conf/config.xml');
+    if ($crowdsentinel_saved === false || $crowdsentinel_saved === -1 || $crowdsentinel_after === false) {{
+        echo "posture: the configuration was not saved\\n";
+        {unsaved}
+        exit(1);
+    }}
+"""
+
+TAIL = """    if (isset($crowdsentinel_changed['filter'])) {{ filter_configure(); }}
     if (isset($crowdsentinel_changed['webgui'])) {{ send_event('service restart webgui'); }}
     if (isset($crowdsentinel_changed['ssh'])) {{ send_event('service restart sshd'); }}
     if (isset($crowdsentinel_changed['snmp'])) {{ services_snmpd_configure(); }}
@@ -211,57 +254,97 @@ if ($crowdsentinel_failed) {{ echo "posture: some steps failed\\n"; exit(1); }}
 echo "posture: {done}\\n";
 """
 
+_OWN = "posture's own session comes in on this rule's interface (or that could not be told): disable it by hand"
+
 
 def _php_fix(n: int, s: dict[str, Any]) -> str:
+    """One fix step: checked, its receipt written, then `$config` changed."""
     op = s["op"]
     if op == "rule_off":
         i, sha, tracker = int(s["index"]), s["sha256"], s["tracker"]
-        return (f"if (isset($crowdsentinel_rules[{i}]) && hash('sha256', $crowdsentinel_rules[{i}]->asXML()) === '{sha}' "
-                f"&& crowdsentinel_rule({i}, '{tracker}')) {{ $config['filter']['rule'][{i}]['disabled'] = true; "
-                f"$crowdsentinel_changed['filter'] = 1; crowdsentinel_done({n}); "
-                f"crowdsentinel_report({n}, 'done', 'filter rule {i + 1} disabled'); }} "
-                f"else {{ crowdsentinel_report({n}, 'skipped', 'filter rule {i + 1} changed since the plan'); }}\n")  # fmt: skip
-    if op == "https":
-        return ("$config['system']['webgui']['protocol'] = 'https'; $crowdsentinel_changed['webgui'] = 1; "
-                f"crowdsentinel_done({n}); crowdsentinel_report({n}, 'done', 'web interface over https');\n")  # fmt: skip
-    if op == "snmp_off":
-        return ("unset($config['snmpd']['enable']); $crowdsentinel_changed['snmp'] = 1; "
-                f"crowdsentinel_done({n}); crowdsentinel_report({n}, 'done', 'SNMP off');\n")  # fmt: skip
-    return ("$config['system']['ssh']['sshdkeyonly'] = 'enabled'; $crowdsentinel_changed['ssh'] = 1; "
-            f"crowdsentinel_done({n}); crowdsentinel_report({n}, 'done', 'SSH keys only');\n")  # fmt: skip
+        check = (f"isset($crowdsentinel_rules[{i}]) && hash('sha256', $crowdsentinel_rules[{i}]->asXML()) === '{sha}' "
+                 f"&& crowdsentinel_rule({i}, '{tracker}')")  # fmt: skip
+        guard = (f"if (crowdsentinel_own_way($config['filter']['rule'][{i}]['interface'] ?? '')) "
+                 f"{{ crowdsentinel_report({n}, 'skipped', \"{_OWN}\"); }} else")  # fmt: skip
+        change = f"$config['filter']['rule'][{i}]['disabled'] = true; $crowdsentinel_changed['filter'] = 1"
+        what, why = f"filter rule {i + 1} disabled", f"filter rule {i + 1} changed since the plan"
+    elif op == "https":
+        check, guard, why = "true", "", ""
+        change = (
+            "$config['system']['webgui']['protocol'] = 'https'; $crowdsentinel_changed['webgui'] = 1; "
+            "$crowdsentinel_changed['filter'] = 1"
+        )  # the anti-lockout rule's ports are written at a filter reload
+        what = "web interface over https"
+    elif op == "snmp_off":
+        check, guard, why = "true", "", ""
+        change, what = "unset($config['snmpd']['enable']); $crowdsentinel_changed['snmp'] = 1", "SNMP off"
+    else:
+        check, guard, why = "true", "", ""
+        change = "$config['system']['ssh']['sshdkeyonly'] = 'enabled'; $crowdsentinel_changed['ssh'] = 1"
+        what = "SSH keys only"
+    act = (f"{guard} if (!crowdsentinel_receipt({n})) {{ $crowdsentinel_failed = true; "
+           f"crowdsentinel_report({n}, 'failed', 'its receipt could not be written: nothing changed'); }} "
+           f"else {{ {change}; $crowdsentinel_did[{n}] = 1; crowdsentinel_report({n}, 'done', '{what}'); }}")  # fmt: skip
+    if check == "true":
+        return act + "\n"
+    return f"if ({check}) {{ {act} }} else {{ crowdsentinel_report({n}, 'skipped', '{why}'); }}\n"
 
 
 def _php_undo(n: int, s: dict[str, Any]) -> str:
+    """One undo step: only a step the fix recorded, only while the setting is as the fix left it."""
     op = s["op"]
     if op == "rule_off":
         i, tracker = int(s["index"]), s["tracker"]
-        now = f"crowdsentinel_rule({i}, '{tracker}') && !empty($config['filter']['rule'][{i}]['disabled'])"
+        now = f"crowdsentinel_rule({i}, '{tracker}') && isset($config['filter']['rule'][{i}]['disabled'])"
         change = f"unset($config['filter']['rule'][{i}]['disabled']); $crowdsentinel_changed['filter'] = 1"
         what = f"filter rule {i + 1} enabled again"
     elif op == "https":
         now = "($config['system']['webgui']['protocol'] ?? '') === 'https'"
-        change = "$config['system']['webgui']['protocol'] = 'http'; $crowdsentinel_changed['webgui'] = 1"
+        change = ("$config['system']['webgui']['protocol'] = 'http'; $crowdsentinel_changed['webgui'] = 1; "
+                  "$crowdsentinel_changed['filter'] = 1")  # fmt: skip
         what = "web interface over http again"
     elif op == "snmp_off":
         now = "!isset($config['snmpd']['enable'])"
-        change = "$config['snmpd']['enable'] = true; $crowdsentinel_changed['snmp'] = 1"
-        what = "SNMP on again"
+        change, what = "$config['snmpd']['enable'] = true; $crowdsentinel_changed['snmp'] = 1", "SNMP on again"
     else:
         old = s["keyonly"] if s["keyonly"] in KEYONLY else ""
         now = "($config['system']['ssh']['sshdkeyonly'] ?? '') === 'enabled'"
         change = ((f"$config['system']['ssh']['sshdkeyonly'] = '{old}'" if old else "unset($config['system']['ssh']['sshdkeyonly'])")
                   + "; $crowdsentinel_changed['ssh'] = 1")  # fmt: skip
         what = "SSH as before"
-    return (f"if (crowdsentinel_did({n}) && {now}) {{ {change}; crowdsentinel_report({n}, 'done', '{what}'); }} "
+    return (f"if (crowdsentinel_receipted({n}) && {now}) {{ {change}; $crowdsentinel_did[{n}] = 1; "
+            f"crowdsentinel_report({n}, 'done', '{what}'); }} "
             f"else {{ crowdsentinel_report({n}, 'skipped', 'not as the fix left it'); }}\n")  # fmt: skip
+
+
+def _saved(n: int, s: dict[str, Any], fixing: bool) -> str:
+    """The step's change, read back from the configuration write_config() saved."""
+    op, xml = s["op"], "$crowdsentinel_after"
+    if op == "rule_off":
+        i = int(s["index"])
+        rule = f"{xml}->filter->rule[{i}]"
+        shut = f"isset({rule}->disabled)"
+        state = f"(string){rule}->tracker === '{s['tracker']}' && {'' if fixing else '!'}{shut}"
+    elif op == "https":
+        state = f"(string){xml}->system->webgui->protocol === '{'https' if fixing else 'http'}'"
+    elif op == "snmp_off":
+        state = f"{'!' if fixing else ''}isset({xml}->snmpd->enable)"
+    else:
+        old = s["keyonly"] if s["keyonly"] in KEYONLY else ""
+        state = f"(string){xml}->system->ssh->sshdkeyonly === '{'enabled' if fixing else old}'"
+    return (f"    if (isset($crowdsentinel_did[{n}]) && !({state})) {{ $crowdsentinel_failed = true; "
+            f"crowdsentinel_report({n}, 'failed', 'not in the saved configuration'); }}\n")  # fmt: skip
 
 
 def scripts(plan_id: str, host: str, items: list[dict[str, Any]]) -> tuple[str, str]:
     name = re.sub(r"[^A-Za-z0-9._-]", "_", host)
-    fix = [HEAD.format(what="fixes", plan=plan_id, host=name), *(_php_fix(n, s) for n, s in enumerate(items, 1)),
-           TAIL.format(plan=plan_id, done="host fixes done")]  # fmt: skip
-    undo = [HEAD.format(what="undo", plan=plan_id, host=name),
-            *reversed([_php_undo(n, s) for n, s in enumerate(items, 1)]), TAIL.format(plan=plan_id, done="undo done")]  # fmt: skip
+    numbered = list(enumerate(items, 1))
+    fix = [HEAD.format(what="fixes", plan=plan_id, host=name), *(_php_fix(n, s) for n, s in numbered),
+           SAVE.format(plan=plan_id, unsaved="crowdsentinel_unreceipt(array_keys($crowdsentinel_did));"),
+           *(_saved(n, s, True) for n, s in numbered), TAIL.format(done="host fixes done")]  # fmt: skip
+    undo = [HEAD.format(what="undo", plan=plan_id, host=name), *reversed([_php_undo(n, s) for n, s in numbered]),
+            SAVE.format(plan=plan_id, unsaved=""), *(_saved(n, s, False) for n, s in numbered),
+            TAIL.format(done="undo done")]  # fmt: skip
     return "".join(fix), "".join(undo)
 
 

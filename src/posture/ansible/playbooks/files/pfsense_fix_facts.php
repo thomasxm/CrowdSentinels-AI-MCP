@@ -35,14 +35,30 @@ foreach ($wanted as $request) {
                       'port' => substr(trim((string)$config->system->webgui->port), 0, 8),
                       'antilockout' => !isset($config->system->webgui->noantilockout)];
     } elseif ($kind === 'ssh') {
-        $keys = 0;  // administrators (uid 0, page-all, or the admins group) that hold a key and may log in
+        // administrators as the pfSense check reads them: uid 0, page-all, or a member of a group
+        // granting page-all (`all`: every user); those holding a key and allowed to log in
+        $admins = [];
+        $everyone = false;
+        foreach ($config->system->group as $group) {
+            $privileges = [];
+            foreach ($group->priv as $priv) {
+                $privileges[] = (string)$priv;
+            }
+            if (in_array('page-all', $privileges, true)) {
+                $everyone = $everyone || (string)$group->name === 'all';
+                foreach ($group->member as $member) {
+                    $admins[(string)$member] = true;
+                }
+            }
+        }
+        $keys = 0;
         foreach ($config->system->user as $user) {
             $privileges = [];
             foreach ($user->priv as $priv) {
                 $privileges[] = (string)$priv;
             }
-            $admin = (string)$user->uid === '0' || in_array('page-all', $privileges, true)
-                || in_array('admins', explode(',', (string)$user->groupname), true);
+            $admin = $everyone || (string)$user->uid === '0' || isset($admins[(string)$user->uid])
+                || in_array('page-all', $privileges, true);
             if ($admin && trim((string)$user->authorizedkeys) !== '' && !isset($user->disabled)) {
                 $keys++;
             }
