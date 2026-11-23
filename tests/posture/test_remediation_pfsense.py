@@ -73,7 +73,7 @@ function services_snmpd_configure() { file_put_contents('/w/events', "snmp\\n", 
 INTERFACES = (
     "<?php\nfunction get_real_interface($i, $f = 'all') { return ['wan' => 'em0', 'lan' => 'em1'][$i] ?? ''; }\n"
 )
-ROUTE = ("#!/bin/sh\ncase \"$3\" in 198.51.100.7) echo '  interface: em0';; 198.51.100.9) echo '  interface: ovpns1';;\n"
+ROUTE = ("#!/bin/sh\ncase \"$3\" in 198.51.100.7) echo '  interface: em0';; 198.51.100.9) echo '  interface: ovpns1';; 198.51.100.11) echo '  interface: tailscale0';;\n"
          "*) echo '  interface: em1';; esac\n")  # fmt: skip
 # sudo clears SSH_CONNECTION: the script finds it in a process above it (ps, procstat -e)
 PS = '#!/bin/sh\n[ "$4" = 4242 ] && echo 1 || echo 4242\n'
@@ -181,8 +181,8 @@ def test_each_fix_and_its_undo_through_pfsenses_own_config(tmp_path, monkeypatch
 @pytest.mark.container_runtime  # PHP with SimpleXML, as pfSense ships it
 @pytest.mark.parametrize(
     "session",
-    [WAN, "198.51.100.7 50000 192.0.2.1 22", "198.51.100.9 50000 192.0.2.1 22", ""],
-    ids=["wan", "routed-in-by-wan", "through-a-vpn-tunnel", "unknown"],
+    [WAN, "198.51.100.7 50000 192.0.2.1 22", "198.51.100.9 50000 192.0.2.1 22", "198.51.100.11 50000 192.0.2.1 22", ""],
+    ids=["wan", "routed-in-by-wan", "through-a-vpn-tunnel", "through-an-unassigned-interface", "unknown"],
 )
 def test_a_rule_on_the_interface_posture_comes_in_on_is_never_disabled(tmp_path, monkeypatch, session):
     items, _ = _planned(tmp_path, [_finding(*ALL[0])], monkeypatch)

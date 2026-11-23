@@ -214,6 +214,8 @@ function crowdsentinel_rule($i, $tracker) {{  // the rule at $i in the live conf
 }}
 function crowdsentinel_session() {{  // this SSH session's "client port server port": sudo clears it from our
     // environment, so it is read from the nearest process above that still has it (procstat -e)
+    static $found = null;
+    if ($found !== null) {{ return $found; }}
     $conn = trim((string)getenv('SSH_CONNECTION'));
     for ($pid = getmypid(), $hop = 0; $conn === '' && $pid > 1 && $hop < 16; $hop++) {{
         $ppid = (int)trim((string)shell_exec('/bin/ps -o ppid= -p ' . (int)$pid . ' 2>/dev/null'));
@@ -222,7 +224,8 @@ function crowdsentinel_session() {{  // this SSH session's "client port server p
         if (preg_match('/(?:^|\\s)SSH_CONNECTION=(\\S+ [0-9]+ \\S+ [0-9]+)/', $env, $m)) {{ $conn = $m[1]; }}
         $pid = $ppid;
     }}
-    return preg_split('/\\s+/', $conn);
+    $found = preg_split('/\\s+/', $conn);
+    return $found;
 }}
 function crowdsentinel_own_way($ifaces) {{  // this session comes in on one of these interfaces, or that cannot be told
     $conn = crowdsentinel_session();
@@ -238,6 +241,12 @@ function crowdsentinel_own_way($ifaces) {{  // this session comes in on one of t
     // a tunnel (OpenVPN, WireGuard, IPsec, GRE, PPP servers...) is carried over some interface, perhaps
     // this one, perhaps let in by this very rule: never cut
     if (preg_match('/^(ovpn|wg|tun|tap|ipsec|enc|gif|gre|l2tp|pptp|poes|ppp|ng)/', $out)) {{ return true; }}
+    global $config;
+    $assigned = false;  // only an interface the firewall has assigned (not a tunnel) is "not our way in"
+    foreach (array_keys((array)($config['interfaces'] ?? [])) as $name) {{
+        if ((string)get_real_interface($name, $six ? 'inet6' : 'all') === $out) {{ $assigned = true; }}
+    }}
+    if (!$assigned) {{ return true; }}
     foreach (explode(',', (string)$ifaces) as $iface) {{
         $real = (string)get_real_interface(trim($iface), $six ? 'inet6' : 'all');
         $addresses = [];
