@@ -1,0 +1,23 @@
+---
+# pfSense fix apply for one batch of an approved `pfsensefix` plan
+# (src/posture/remediation/pfsense_fix.py), as the patch identity. The approved PHP goes down the
+# command line as base64; the host's own PHP decodes it and runs it only when its SHA-256 is the
+# approved one. Nothing is copied to the host.
+- name: Posture pfSense fix apply
+  hosts: all
+  gather_facts: false
+  pre_tasks:
+    - name: Posture scope pin
+      ansible.builtin.import_tasks: scope_pin.yml
+  tasks:
+    - name: "collect: fix"
+      ansible.builtin.raw: >-
+        printf '%s' '{{ posture_remediate_scripts[inventory_hostname].base64 }}'
+        | /usr/local/bin/php -r '$s = base64_decode(stream_get_contents(STDIN));
+        if (hash("sha256", $s) !== $argv[1]) { echo "posture: the script is not the approved one; it was not run\n"; exit(3); }
+        eval("?>" . $s);' '{{ posture_remediate_scripts[inventory_hostname].sha256 }}'
+      args:
+        executable: /bin/sh
+      register: posture_fix
+      failed_when: false
+      changed_when: true  # the approved fix script changes the host (stated)

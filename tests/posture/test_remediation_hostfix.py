@@ -552,7 +552,7 @@ def planning(configured_home, monkeypatch, tmp_path):
         "Sel", (), {"result": type("R", (), {"selector": type("S", (), {"raw": "all"})(), "in_scope": ()})()}
     )()
     monkeypatch.setattr(scanning, "_select", lambda c, s, a: selection)
-    monkeypatch.setattr(scanning, "scan_plan", lambda c, sel, a, windows=False: ((host,), []))
+    monkeypatch.setattr(scanning, "scan_plan", lambda c, sel, a, windows=False, freebsd=False: ((host,), []))
     monkeypatch.setattr(scanning, "_refused", lambda result: [])
     target = tmp_path / "planted"
     target.write_text("x")

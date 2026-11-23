@@ -1053,8 +1053,9 @@ Which plan makes which fix:
   services: `--layer integrity`, the host fixes below;
 - what the Windows autostart check finds: `--layer integrity` on Windows hosts; a failed Windows
   baseline check: `--layer config` on Windows hosts (below);
-- an application's libraries, Active Directory and pfSense: the commands to run (an application
-  changes through its own release process; posture never writes to AD).
+- what the pfSense check finds: `--layer config` on pfSense hosts (below);
+- an application's libraries and Active Directory: the commands to run (an application changes
+  through its own release process; posture never writes to AD).
 
 ## Host fixes
 
@@ -1185,6 +1186,21 @@ multi-string, its exceptions as strings). The check comes from posture's pinned 
 the finding's text. Settings HardeningKitty leaves to Intune are never written; the administrator
 checks (audit policy, user rights) are left to a person with the commands. The value as it was is
 kept, and the undo writes it back or removes a value that was not there.
+
+### pfSense fixes
+
+`posture remediate plan --layer config` on pfSense hosts (declared FreeBSD; a selection of them
+only) fixes what the pfSense check found, through pfSense's own configuration code, as the patch
+identity: a WAN rule that passes any source to anything, or to the firewall's web interface or
+SSH, is disabled (kept, as the GUI disables it); the web interface moves to HTTPS when a
+certificate is configured; SNMP with the community `public` is turned off; SSH takes keys only
+when an administrator holds a key. A read-only check reads each target with the host's own PHP
+first (a rule's SHA-256, the certificate, the keys); the fix, PHP written by posture, checks each
+rule is still byte for byte what the plan saw, saves with `write_config()` (pfSense keeps the
+previous revision in its own history) and reloads what changed. The undo reverses each change.
+An account that accepts the factory password (posture never chooses a password) and the
+anti-lockout rule of a one-interface firewall (turning it off can lock you out) are left to a
+person, with the steps.
 
 ## Windows updates
 

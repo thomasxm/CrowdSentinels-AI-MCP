@@ -21,7 +21,19 @@ GUI = {
 }  # fmt: skip
 
 
+AUTOMATED = ("network.wan_any_rule", "config.webgui_http", "config.snmp_public", "config.ssh_password")
+
+
 def route(finding: dict[str, Any]) -> tuple[str, list[str], str | None, str | None]:
+    """(change, commands, the plan layer that makes it, why not): the pfSense plan (`--layer config`
+    on pfSense hosts) disables a WAN rule, turns HTTPS on, SNMP off and SSH to keys only."""
     rule = str((finding.get("rule") or {}).get("id") or "")
+    path = str((finding.get("package") or {}).get("path") or "")
     change, commands = GUI.get(rule, ("Follow the finding (pfSense's web GUI).", []))
-    return change, commands, None, "posture has no pfSense plan: make the change in the GUI"
+    automated = rule in AUTOMATED or (rule == "network.wan_management" and path.startswith("config.xml filter rule"))
+    if automated:
+        return change, commands, "config", None
+    why = {"access.default_password": "posture never chooses a password",  # pragma: allowlist secret (a rule id)
+           "network.wan_management": "turning the anti-lockout rule off can lock you out",
+           "network.wan_port_forward": "inventory: a forward someone made"}.get(rule, "posture has no fix for it")  # fmt: skip
+    return change, commands, None, why

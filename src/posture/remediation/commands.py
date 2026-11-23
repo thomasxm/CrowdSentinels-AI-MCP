@@ -34,30 +34,35 @@ def plan(
     return make_plan(ctx, selector, actor, criteria, acknowledged)
 
 
-def _windows_only(ctx: ServiceContext, selector: str, acknowledged: frozenset[str]) -> tuple[bool, list]:
-    """(the selection's runnable hosts are all Windows hosts, its Windows hosts)."""
+def _platforms(ctx: ServiceContext, selector: str, acknowledged: frozenset[str]) -> tuple[str | None, list]:
+    """(the one platform of the selection's runnable hosts: windows, freebsd or posix, or None when
+    mixed; its Windows and FreeBSD hosts, which a POSIX plan names as not planned)."""
     from src.posture import scanning
 
     selection = scanning._select(ctx, selector, acknowledged)
-    runnable, _rows = scanning.scan_plan(ctx, selection, acknowledged, windows=True)
-    windows = [h for h in runnable if h.is_windows]
-    return bool(windows) and len(windows) == len(runnable), windows
+    runnable, _rows = scanning.scan_plan(ctx, selection, acknowledged, windows=True, freebsd=True)
+    kinds = {"windows" if h.is_windows else "freebsd" if h.is_freebsd else "posix" for h in runnable}
+    others = [h for h in runnable if h.is_windows or h.is_freebsd]
+    return (kinds.pop() if len(kinds) == 1 else None), others
 
 
 def _benchmark_fixes(
     ctx: ServiceContext, selector: str, actor: str, criteria: Criteria, acknowledged: frozenset[str]
 ) -> dict:
     from src.posture.remediation.config_plan import make_config_plan
+    from src.posture.remediation.pfsense_fix import make_pfsense_plan
     from src.posture.remediation.win_baseline import make_baseline_plan
 
-    only, windows = _windows_only(ctx, selector, acknowledged)
-    if only:
+    platform, others = _platforms(ctx, selector, acknowledged)
+    if platform == "windows":
         return make_baseline_plan(ctx, selector, actor, criteria, acknowledged)
-    return _later(make_config_plan(ctx, selector, actor, criteria, acknowledged), windows)
+    if platform == "freebsd":
+        return make_pfsense_plan(ctx, selector, actor, criteria, acknowledged)
+    return _later(make_config_plan(ctx, selector, actor, criteria, acknowledged), others)
 
 
 def _later(result: dict, windows: list) -> dict:
-    later = [{"host": h.name, "status": "not_planned", "detail": "a Windows host: plan the Windows hosts on their own "
+    later = [{"host": h.name, "status": "not_planned", "detail": "plan the Windows or pfSense hosts on their own "
               "(a plan holds hosts of one platform)"} for h in windows]  # fmt: skip
     return {**result, "not_planned": [*result.get("not_planned", []), *later]}
 
@@ -70,10 +75,10 @@ def _host_fixes(
     from src.posture.remediation.host_fix import make_host_fix_plan
     from src.posture.remediation.win_fix import make_win_fix_plan
 
-    only, windows = _windows_only(ctx, selector, acknowledged)
-    if only:
+    platform, others = _platforms(ctx, selector, acknowledged)
+    if platform == "windows":
         return make_win_fix_plan(ctx, selector, actor, criteria, acknowledged)
-    return _later(make_host_fix_plan(ctx, selector, actor, criteria, acknowledged), windows)
+    return _later(make_host_fix_plan(ctx, selector, actor, criteria, acknowledged), others)
 
 
 def _policy(ctx: ServiceContext) -> Any:

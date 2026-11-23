@@ -21,6 +21,7 @@ a plan is never applied twice (re-plan instead).
 
 from __future__ import annotations
 
+import base64
 import fcntl
 import hashlib
 import json
@@ -42,7 +43,8 @@ from src.posture.service import PostureError, ServiceContext, _recorded_run, _sh
 PLAYBOOK = "remediate_apply.yml"
 CONFIG_PLAYBOOK = "remediate_config_apply.yml"
 WINDOWS_PLAYBOOK = "remediate_windows_apply.yml"
-WINFIX_PLAYBOOK = "remediate_winfix_apply.yml"  # a `winfix` plan (src/posture/remediation/win_fix.py)  # a `windows` plan (src/posture/remediation/windows_plan.py)
+WINFIX_PLAYBOOK = "remediate_winfix_apply.yml"  # a `winfix` plan (src/posture/remediation/win_fix.py)
+PFSENSE_PLAYBOOK = "remediate_pfsense_apply.yml"  # a `pfsensefix` plan (src/posture/remediation/pfsense_fix.py)  # a `windows` plan (src/posture/remediation/windows_plan.py)
 ONBOARD_PLAYBOOK = "onboard_apply.yml"  # an `onboard` plan (src/posture/onboarding.py), as the onboard identity
 APPLY_TIMEOUT = 540  # per task (an install), under the run's idle timeout
 STRICT_CRITICALITY = ("high", "critical")  # these need health checks
@@ -152,9 +154,9 @@ def _host_problem(
 def _current(ctx: ServiceContext, plan: dict[str, Any], names: list[str]) -> tuple[Any, dict[str, Host], list[str]]:
     """(selection, {name: host as the inventory has it now}, problems) for these plan hosts."""
     selection = scanning._select(ctx, plan["selector"], frozenset())
-    windows = plan.get("kind") in ("windows", "winfix")
-    runnable, _ = scanning.scan_plan(ctx, selection, frozenset(), windows=windows)
-    by_name = {h.name: h for h in runnable if h.is_windows == windows}  # a plan's own kind of host only
+    windows, freebsd = plan.get("kind") in ("windows", "winfix"), plan.get("kind") == "pfsensefix"
+    runnable, _ = scanning.scan_plan(ctx, selection, frozenset(), windows=windows, freebsd=freebsd)
+    by_name = {h.name: h for h in runnable if h.is_windows == windows and h.is_freebsd == freebsd}  # its own kind only
     entries = {e["name"]: e for e in plan["hosts"]}
     snapshots = load_posture_config(ctx.home).config.remediation.snapshots
     problems = [f"{n} {p}" for n in names if (p := _host_problem(entries[n], by_name.get(n), plan["kind"], snapshots))]
@@ -281,6 +283,10 @@ def _batch_run(
         from src.posture.remediation import windows_apply
 
         return windows_apply.batch(ctx, plan or {}, entries)
+    if kind == "pfsensefix":  # the approved PHP, run by the host's own PHP as the patch identity
+        scripts = {e["name"]: {"base64": base64.b64encode(e["script"].encode()).decode(), "sha256": e["script_sha256"]}
+                   for e in entries}  # fmt: skip
+        return PFSENSE_PLAYBOOK, {"posture_remediate_scripts": scripts}, {}
     if kind == "winfix":  # the approved PowerShell, run as the Windows patch identity
         sha256 = {"posture_remediate_script_sha256": {e["name"]: e["script_sha256"] for e in entries}}
         return WINFIX_PLAYBOOK, sha256, {f"{e['name']}.ps1": e["script"].encode() for e in entries}
@@ -370,7 +376,7 @@ def _winfix_result(entry: dict[str, Any], outputs: dict[str, Any], run_status: s
 
 
 JUDGES = {"config": _config_result, "hostfix": _config_result, "onboard": _onboard_result,
-          "windows": windows_apply.result, "winfix": _winfix_result}  # fmt: skip
+          "windows": windows_apply.result, "winfix": _winfix_result, "pfsensefix": _winfix_result}  # fmt: skip
 
 
 def _batches(ctx: ServiceContext, plan: dict[str, Any], hosts: tuple[Host, ...], actor: str, state: dict) -> None:
