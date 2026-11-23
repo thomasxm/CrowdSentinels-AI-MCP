@@ -206,16 +206,19 @@ def scan_windows_autostart(
             continue
         read[host.name] = (collected, *judge.plan(collected))
     planned = {n: judge.plan(c) for n, c in audited.items()}
-    wanted = {n: list(dict.fromkeys([*read[n][1], *planned.get(n, ([], False))[0]])) if n in read else planned[n][0]
-              for n in {*read, *planned}}  # fmt: skip
+    wanted = {n: read[n][1] for n in read}  # the audit run's paths are checked as the audit identity only
     answers, second = _lookups(ctx, selection, wanted, hosts, actor)
     as_admin, fourth = _lookups(ctx, selection, {n: p[0] for n, p in planned.items()}, hosts, actor, audit=True)
     warning = "; ".join(w for w in (warning, third, second, fourth) if w) or None
     found: dict[str, tuple[list, list]] = {SCANNER: ([], []), ADMIN_SCANNER: ([], [])}
     for host in (h for h in reached if h.name in read or h.name in audited):
         own = read[host.name][0] if host.name in read else audited[host.name]
-        files = _files(own, (answers.get(host.name) or None) if wanted[host.name] else {})
-        admin_files = _files(audited[host.name], as_admin.get(host.name) or None) if host.name in audited else files
+        files = _files(own, (answers.get(host.name) or None) if wanted.get(host.name) else {})
+        admin_files = (
+            _files(audited[host.name], (as_admin.get(host.name) or None) if planned[host.name][0] else {})
+            if host.name in audited
+            else files
+        )
         # no audit lookup: the admin view is partial (nothing retires), never judged on the scan account's answers
         held = _held(ctx, host)
         parts, statuses, seen = [], [], set()

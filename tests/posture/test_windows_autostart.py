@@ -611,6 +611,7 @@ class TestRuns:
         host = Host("dc", "id-dc", None, (), (), "server", "psrp", audit_user="audit", audit_password=True)
         wmi = {"m": "wmi", "k": "root/subscription", "n": "c", "c": "C:\\Users\\Public\\w.exe"}
         playbooks = []
+        looked: dict[str, list[str]] = {}
 
         def run(ctx, selection, playbook, chosen, actor, extravars=None, identity="scan", inputs=None, timeouts=None):
             playbooks.append((playbook, identity))
@@ -618,6 +619,7 @@ class TestRuns:
             if playbook in (layer.FILES_PLAYBOOK, layer.AUDIT_FILES_PLAYBOOK):
                 (name,) = extravars["posture_collect_paths"]
                 asked = json.loads(base64.b64decode(inputs[extravars["posture_collect_paths"][name]]))["p"]
+                looked.setdefault(identity, []).extend(asked)
                 # as on a domain controller: the domain scan account cannot check the signature, an administrator can
                 status = "NotSigned" if identity == "audit" else "UnknownError"
                 files = [{"p": p, "e": "f", "sd": SYS_FILE, "s": status} if p.endswith(".exe") else
@@ -649,6 +651,9 @@ class TestRuns:
             assert row["findings"] == {"integrity": 1} and "as the audit identity" in row["detail"]
             assert len(scanners["windows-autostart-admin"]["findings"]) == 1, "its own scanner: only it retires them"
             assert (layer.AUDIT_FILES_PLAYBOOK, "audit") in playbooks, "the audit run's files are checked as it"
+            assert "C:\\Users\\Public\\w.exe" in looked["audit"] and "C:\\Users\\Public\\w.exe" not in looked.get(
+                "scan", []
+            ), "and only as it: the scan account's answers would feed no view"
             (finding,) = scanners["windows-autostart-admin"]["findings"]
             assert (finding["rule"]["id"], finding["rule"]["severity"]) == ("persistence.unsigned_autorun", "high"), (
                 "an administrator sees NotSigned where the domain scan account gets UnknownError"
