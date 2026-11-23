@@ -96,24 +96,36 @@ class AppInventory:
     locations: dict[tuple[str, str, str], tuple[str, ...]] = field(default_factory=dict)
     os_owned: int = 0  # components left out: inside files an OS package installed
     problems: tuple[str, ...] = ()  # why this inventory cannot retire findings, even taken as root
+    named: dict[tuple[str, str, str], tuple[str, str]] = field(default_factory=dict)  # see identity
+
+    def _key(self, ref: Any) -> tuple[str, str, str] | None:
+        key = (
+            local_key(ref.get("type"), ref.get("name"), ref.get("version")) if isinstance(ref, dict) else purl_key(ref)
+        )
+        if key is not None and key not in self.locations and key not in self.named:  # a matcher's own URL
+            decoded = (key[0], unquote(key[1]).strip().lower(), unquote(key[2]).strip().lower())
+            return decoded if decoded in self.locations or decoded in self.named else key
+        return key
 
     def paths(self, ref: Any) -> tuple[str | None, ...]:
         """Where a matched component lives, by its package URL, or by the {type, name, version} a
         matcher reports for one without (see local_key); (None,) when the inventory gave none."""
-        key = (
-            local_key(ref.get("type"), ref.get("name"), ref.get("version")) if isinstance(ref, dict) else purl_key(ref)
-        )
-        if key is None:
-            return (None,)
-        if key not in self.locations:  # a matcher's own package URL for one without: percent-encoded
-            key = (key[0], unquote(key[1]), unquote(key[2]))
-        return self.locations.get(key, (None,))
+        key = self._key(ref)
+        return self.locations.get(key, (None,)) if key else (None,)
+
+    def identity(self, ref: Any) -> tuple[str, str] | None:
+        """The name and version Syft recorded for a component it gave no package URL (a matcher
+        names it by a package URL of its own, percent-encoded): its findings are named for what it
+        is, whatever the matcher's spelling. None for any other component."""
+        key = self._key(ref)
+        return self.named.get(key) if key else None
 
 
 def local_key(kind: Any, name: Any, version: Any) -> tuple[str, str, str] | None:
-    """(type, name, version), lowercased, for a package without a package URL; None when one is missing."""
+    """(type, name, version), lowercased, for a package without a package URL; None when one is
+    missing, or the version is Syft's UNKNOWN (no matcher can name a CVE of it)."""
     parts = [str(p).strip().lower() if isinstance(p, str) else "" for p in (kind, name, version)]
-    return (parts[0], parts[1], parts[2]) if all(parts) else None
+    return (parts[0], parts[1], parts[2]) if all(parts) and parts[2] != "unknown" else None
 
 
 def _clean(raw: Any) -> dict[str, Any] | None:
@@ -242,6 +254,7 @@ def read(content: bytes, ownership: frozenset[tuple[str, str]] = frozenset()) ->
     kept, truncated, total = [], 0, 0
     kinds: Counter[str] = Counter()
     locations: dict[tuple[str, str, str], tuple[str, ...]] = {}
+    named: dict[tuple[str, str, str], tuple[str, str]] = {}
     for component in components:
         key = _key(component)
         if component.get("type") == "operating-system":
@@ -253,6 +266,8 @@ def read(content: bytes, ownership: frozenset[tuple[str, str]] = frozenset()) ->
             continue
         kept.append(component)
         kinds[key[0]] += 1
+        if not component.get("purl"):  # what Syft calls it, for its findings (see identity)
+            named.setdefault(key, (str(component.get("name"))[:256], str(component.get("version"))[:256]))
         merged = sorted(set(locations.get(key, ())) | set(_paths(component)))
         room = max(0, min(MAX_PATHS_PER_COMPONENT, MAX_LOCATIONS - total + len(locations.get(key, ()))))
         truncated += len(merged) > room
@@ -270,6 +285,7 @@ def read(content: bytes, ownership: frozenset[tuple[str, str]] = frozenset()) ->
         {k: v for k, v in locations.items() if v},
         sum(1 for c in components if _package_id(c) in inside),
         tuple(problems),
+        named,
     )
 
 
