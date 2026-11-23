@@ -279,8 +279,9 @@ def register_findings_tools(mcp: FastMCP, ctx: ServiceContext) -> None:
     @mcp.tool(name="posture_finding_show", annotations=LOCAL_READ, tags=TAGS)
     def posture_finding_show(fingerprint: str) -> dict[str, Any]:
         """One finding by fingerprint (or a unique prefix of 12+ characters): its sources, history,
-        risk (KEV, EPSS, SSVC, due date) and the observation each scanner made."""
-        return _guarded(lambda: service.findings_show(ctx, fingerprint))
+        risk (KEV, EPSS, SSVC, due date), the observation each scanner made, and its fix
+        (`remediation`: the change, the commands, the `remediate_plan` call that makes it)."""
+        return _guarded(lambda: service.finding_with_fix(ctx, fingerprint))
 
     @mcp.tool(name="posture_findings_import", annotations=LOCAL_STATE, tags=TAGS)
     def posture_findings_import(

@@ -79,7 +79,8 @@ PARITY = {
     "remediate_list": "remediate list",
     "remediate_plan_show": "remediate show",
     "remediate_status": "remediate status",
-    "posture_ad_guidance": "remediate guidance",
+    "posture_ad_guidance": "remediate guidance",  # Active Directory only: `remediate guidance --layer active_directory`
+    "posture_fix_guidance": "remediate guidance",
     "remediate_reject": "remediate reject",
     "remediate_ticket": "remediate ticket",
     "remediate_ticket_sync": "remediate ticket-sync",

@@ -66,7 +66,9 @@ def findings(host_id: str, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
         found.append({
             "host_id": host_id, "layer": LAYER, "confidence": "medium",
             "rule": {"id": rule_id, "name": item["message"][:200], "ruleset": "lynis",
-                     "severity": SEVERITY[f"{item['kind']}[]"]},
+                     "severity": SEVERITY[f"{item['kind']}[]"],
+                     "reference": f"https://cisofy.com/lynis/controls/{item['test']}/"},
+            **({"advice": item["solution"]} if item["solution"] and item["solution"] != "-" else {}),
             "title": f"Lynis {item['test']}: {item['message']}{details}"[:300],
         })  # fmt: skip
     return found

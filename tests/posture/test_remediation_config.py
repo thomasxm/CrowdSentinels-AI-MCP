@@ -296,7 +296,8 @@ def test_plan_layer_choice_is_validated_by_the_cli():
     parsed = _parser().parse_args(["posture", "remediate", "plan", "all", "--layer", "config"])
     assert parsed.layer == "config"
     with pytest.raises(SystemExit):
-        _parser().parse_args(["posture", "remediate", "plan", "all", "--layer", "integrity"])
+        _parser().parse_args(["posture", "remediate", "plan", "all", "--layer", "network"])
+    assert _parser().parse_args(["posture", "remediate", "plan", "all", "--layer", "integrity"]).layer == "integrity"
 
 
 def test_the_approver_reads_numbered_escaped_lines():

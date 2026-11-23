@@ -215,7 +215,42 @@ def _host(name: str, hostvars: Mapping[str, Any], groups: tuple[str, ...]) -> Ho
         audit_user=_audit_user(hostvars.get("posture_audit_user")),
         audit_password=bool(str(hostvars.get("posture_audit_password_file") or "").strip()),
         ad_domain=_ad_domain(hostvars.get("posture_ad_domain")),
+        login_keys=_login_keys(hostvars),
     )
+
+
+KEY_FILE_VARS = ("ansible_ssh_private_key_file", "ansible_private_key_file", "posture_patch_private_key_file",
+                 "posture_onboard_private_key_file")  # fmt: skip
+MAX_PUBLIC_KEY = 16 << 10
+
+
+def _login_keys(hostvars: Mapping[str, Any]) -> tuple[str, ...] | None:
+    """The fingerprints (SHA256:...) of the public keys beside the key files posture logs in with;
+    None when a key file has no readable `.pub`, or no key file is named (an agent's key, a
+    password): posture then cannot tell which keys are its own."""
+    import base64
+    import hashlib
+
+    files = [str(hostvars.get(name) or "").strip() for name in KEY_FILE_VARS]
+    files = [f for f in files if f]
+    found: list[str] = []
+    for file in files:
+        try:
+            with open(os.path.expanduser(file) + ".pub", "rb") as handle:
+                words = handle.read(MAX_PUBLIC_KEY).split()
+        except OSError:
+            return None
+        blob = next(
+            (words[i + 1] for i, w in enumerate(words[:-1]) if w.startswith((b"ssh-", b"ecdsa-", b"sk-"))), None
+        )
+        try:
+            raw = base64.b64decode(blob or b"", validate=True)
+        except ValueError:
+            return None
+        if not raw:
+            return None
+        found.append("SHA256:" + base64.b64encode(hashlib.sha256(raw).digest()).decode().rstrip("="))
+    return tuple(sorted(set(found))) if found else None
 
 
 MISSION_IMPACTS = ("low", "medium", "high")

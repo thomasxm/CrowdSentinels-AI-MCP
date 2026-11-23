@@ -66,6 +66,19 @@ class File:
     built: str | None = None  # the name its version resource gives
     twin: str | None = None  # the program of that name it is a byte-for-byte copy of
     up: str | None = None  # a missing path's nearest folder
+    signer: bool = False  # a signer certificate came with its signature
+
+
+# signature states that say Windows could not check, not that the file is unsigned: UnknownError is
+# what Get-AuthenticodeSignature gives when the catalog check fails for the identity (a domain
+# account on a domain controller, for Windows' own catalog-signed tools: no signer comes with it)
+UNCHECKED = (None, "unreadable", "error", "UnknownError")
+
+
+def unchecked(status: str | None, signer: bool) -> bool:
+    """Windows could not check the signature. UnknownError with a signer certificate is a chain that
+    ends in a root Windows does not trust (a self-signed certificate): checked, and not valid."""
+    return status in UNCHECKED and not (status == "UnknownError" and signer)
 
 
 def parent(path: str) -> str:
@@ -95,6 +108,7 @@ def parse_files(stdout: str, domain: str | None) -> dict[str, File]:
             built=str(item["o"])[:260] if item.get("o") else None,
             twin=str(item["tw"])[:260] if isinstance(item.get("tw"), str) and item.get("tw") else None,
             up=str(item["up"]) if item.get("up") else None,
+            signer=bool(item.get("by")),
         )
     return found
 
@@ -280,7 +294,7 @@ class _Judge:
                      entry.m)  # fmt: skip
         if info.status == "Valid" or info.component:
             return  # a publisher's valid signature, or Windows' own file (a component-store link)
-        if info.status in (None, "unreadable", "error"):
+        if unchecked(info.status, info.signer):
             self.unread.add(path.lower())  # its signature was not read: said, never taken as unsigned
             self.add("persistence.untraced_autorun", path, f"{label} {verb} {path}, whose content the scan identity "
                      "may not read", entry.m)  # fmt: skip
@@ -302,7 +316,11 @@ def judge(
     wanted: dict[str, str] = {}
     for entry in entries:
         judging.entry(entry, wanted)
-    for path, status in collected.unsigned:
+    for path, status, signer in collected.unsigned:
+        if unchecked(status, signer):  # Windows could not check it as this identity: named, never taken as unsigned
+            judging.add("persistence.untraced_autorun", path, f"{path} in a system folder: its signature could not "
+                        f"be checked as the scan identity ({status})", "system folder")  # fmt: skip
+            continue
         judging.add("integrity.unsigned_system_file", path,
                     f"{path} in a system folder has no valid signature ({status}) and is not one of Windows' "
                     "own files", "system folder")  # fmt: skip

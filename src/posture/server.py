@@ -32,7 +32,7 @@ from src.posture.tools.bloodhound import register_bloodhound_tools
 from src.posture.tools.exceptions import register_exception_tools
 from src.posture.tools.gated import register_gated_tools
 from src.posture.tools.operations import register_findings_tools, register_operation_tools
-from src.posture.tools.readonly import register_readonly_tools
+from src.posture.tools.readonly import register_guidance_tool, register_readonly_tools
 from src.posture.tools.scan import register_scan_tools
 from src.transport_audit import RequestAuditMiddleware
 from src.transport_security import (
@@ -62,6 +62,7 @@ def build_server(ctx: ServiceContext | None = None) -> FastMCP:
         lowlevel.version = __version__
     service_ctx = ctx or ServiceContext.from_env()
     register_readonly_tools(mcp, service_ctx)
+    register_guidance_tool(mcp, service_ctx)
     register_scan_tools(mcp, service_ctx)
     register_operation_tools(mcp, service_ctx)
     register_findings_tools(mcp, service_ctx)

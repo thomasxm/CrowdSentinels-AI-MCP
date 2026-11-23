@@ -31,6 +31,7 @@ READ_ONLY_TOOLS = {
     "posture_approval_requests",
     "posture_finding_show",
     "posture_ad_guidance",  # AD fixes to review: guidance only, never a change
+    "posture_fix_guidance",  # every finding's fix (commands, the plan that makes it): read-only
     "posture_bloodhound_check",  # the organisation's BloodHound: its version and the tokens' roles
     "posture_bloodhound_query",  # read-only Cypher through posture's policy (Read-Only token)
     "posture_bloodhound_lookup",

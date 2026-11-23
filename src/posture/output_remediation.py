@@ -234,6 +234,34 @@ def _guidance_summary(data: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _fix_guidance_table(data: dict[str, Any]) -> str:
+    if not data["items"]:
+        return "No active findings match."
+    table, _ = _helpers()
+    rows = [(i["severity"].upper(), printable(str(i["host"])), printable(str(i["issue"]))[:48],
+             printable(str(i.get("target") or ""))[:60], printable(i["change"])[:90],
+             f"--layer {i['plan']['layer']}" if i.get("plan") else "by hand") for i in data["items"]]  # fmt: skip
+    footer = f"\n{data['returned']} of {data['total']} (offset {data['offset']}); commands: -o summary or -o json"
+    return table(("SEVERITY", "HOST", "ISSUE", "TARGET", "CHANGE", "POSTURE PLAN"), rows) + footer
+
+
+def _fix_guidance_summary(data: dict[str, Any]) -> str:
+    lines = [f"{data['returned']} of {data['total']} findings, most severe first. {data['note']}"]
+    for i in data["items"]:
+        lines.append(f"[{i['severity']}] {printable(str(i['host']))} {printable(str(i['issue']))} "
+                     f"{printable(str(i.get('target') or ''))} ({i['fingerprint'][:16]})")  # fmt: skip
+        lines.append(f"  change: {printable(i['change'])}")
+        lines += [f"  $ {printable(c)}" for c in i["commands"]]
+        lines.append(f"  posture does it: {printable(i['plan']['cli'])}" if i.get("plan")
+                     else f"  by hand: {printable(i.get('why_by_hand') or '')}")  # fmt: skip
+        advice = (i.get("untrusted") or {}).get("advice")
+        if advice:
+            lines.append(f"  the tool advises (untrusted text): {printable(advice)}")
+        if i.get("reference"):
+            lines.append(f"  more: {printable(i['reference'])}")
+    return "\n".join(lines)
+
+
 def _status(data: dict[str, Any]) -> str:
     lines = [f"{data['plan_id']}: {data['state']} (sha256 {data['sha256'][:12]}), ready hosts "
              f"{', '.join(data['ready_hosts']) or '-'}"]  # fmt: skip
@@ -298,5 +326,6 @@ RENDERERS: dict[str, dict[str, Callable[[dict[str, Any]], str]]] = {
     "approval_request": {"table": _approval_request, "summary": _approval_request},
     "remediate_status": {"table": _status, "summary": _status},
     "remediate_guidance": {"table": _guidance_table, "summary": _guidance_summary},
+    "remediate_fix_guidance": {"table": _fix_guidance_table, "summary": _fix_guidance_summary},
     "approval_grant": {"table": _grant, "summary": _grant},
 }

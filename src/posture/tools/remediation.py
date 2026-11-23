@@ -43,10 +43,15 @@ def _without_scripts(shown: dict[str, Any]) -> dict[str, Any]:
     """Host-generated script text never enters the LLM's context (it could carry instructions)."""
     hosts = []
     for entry in shown["plan"]["hosts"]:
-        script = entry.get("script")
-        hosts.append({**entry, "script": None, "script_lines": script.count("\n"),
-                      "script_note": "host-generated text, withheld here: review it on the controller"}
-                     if script else entry)  # fmt: skip
+        script, undo, shown_entry = entry.get("script"), entry.get("undo"), dict(entry)
+        if script:
+            shown_entry |= {"script": None, "script_lines": script.count("\n"),
+                            "script_note": "host-generated text, withheld here: review it on the controller"}  # fmt: skip
+        if undo:  # a host-fix plan's undo names host paths too
+            shown_entry |= {"undo": None, "undo_lines": undo.count("\n")}
+        if entry.get("changes"):  # the edits' diffs: host text
+            shown_entry |= {"changes": None, "changes_count": len(entry["changes"])}
+        hosts.append(shown_entry)
     return {**shown, "plan": {**shown["plan"], "hosts": hosts}}
 
 
@@ -73,7 +78,18 @@ def _register_plan_tools(mcp: FastMCP, ctx: ServiceContext) -> None:
     ) -> dict[str, Any]:
         """Plan fixes for the selected hosts. `layer`: `os_packages` (default: package updates for
         findings that have a fix) or `config` (failed OpenSCAP rules, with the bash remediation the
-        host's own OpenSCAP generates, failed rules only; the plan holds the exact script) or `onboard` (prepare
+        host's own OpenSCAP generates, failed rules only; the plan holds the exact script) or `integrity` (fix what posture's own Linux
+        checks found, never deleting: set-id and write bits removed; autostart entries, trust files and
+        programs no package installed quarantined; files that differ from their package put back from
+        it; cron lines, root's keys, sudo rules, PAM lines, apt/dnf options and sshd settings disabled
+        or set, each edit proved with the scanner's own code; accounts locked or taken out of admin
+        groups; clear-text services stopped. The plan holds the exact fix and undo scripts per host,
+        and `remediate_rollback` makes the undo a plan of its own; `posture_fix_guidance` says which
+        findings it covers; on Windows hosts it disables what starts an unsigned or replaced program
+        and moves it aside, has System File Checker restore a protected one, takes write from
+        accounts that are not administrators and removes redirects, in PowerShell with an undo; a
+        plan holds hosts of one platform). `config` on Windows hosts sets the baseline's failed
+        registry checks to their recommended values (with the old values kept for the undo) or `onboard` (prepare
         targets as the organisation's admin account, posture_onboard_user: the scan and patch accounts, their
         keys, sudo rules, the SSH user CA; the plan holds the exact script per host). Package plans: findings that have a fix (narrow with KEV,
         SSVC decisions, a due date, severities or finding fingerprints). Runs as a job: a check-mode
@@ -90,8 +106,8 @@ def _register_plan_tools(mcp: FastMCP, ctx: ServiceContext) -> None:
             jobs._check_selector(selector, confirm_all)
             criteria = Criteria(kev_only, tuple(decisions or ()), due_within_days, tuple(severities or ()),
                                 tuple(fingerprints or ()))  # fmt: skip
-            if layer not in {"os_packages", "os_patches", "config", "onboard"}:
-                raise jobs.JobError("layer: os_packages, os_patches (Windows updates), config or onboard")
+            if layer not in {"os_packages", "os_patches", "config", "integrity", "onboard"}:
+                raise jobs.JobError("layer: os_packages, os_patches (Windows updates), config, integrity or onboard")
             actor = mcp_actor()
             held, until = grant_holds(ctx, hold_grant, selector, actor)
             return jobs.queue_remediation(ctx, "remediate_plan", actor, selector=selector, criteria=criteria.to_dict(),
@@ -174,7 +190,7 @@ def _register_approval_tools(mcp: FastMCP, ctx: ServiceContext) -> None:
             row = commands.approval_request(ctx, plan_id, sha256, mcp_actor())
             document = commands.show(ctx, plan_id)["plan"]
             note = (f"{document.get('kind')} plan: the approver reviews each host's script (it runs as root) on the "
-                    "controller before signing" if document.get("kind") in ("config", "onboard") else None)  # fmt: skip
+                    "controller before signing" if document.get("kind") in ("config", "hostfix", "onboard") else None)  # fmt: skip
             return {**row, "review": note}
 
         return _guarded(ask)

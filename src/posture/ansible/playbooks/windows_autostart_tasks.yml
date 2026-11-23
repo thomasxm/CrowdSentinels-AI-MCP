@@ -371,8 +371,9 @@
               if (-not [IO.Directory]::Exists($pair[0])) { continue }
               foreach ($file in [IO.Directory]::GetFiles($pair[0], $pair[1])) {
                   $status = 'error'
-                  try { $status = [string](Get-AuthenticodeSignature -LiteralPath $file).Status } catch { $status = 'error' }
-                  if ($status -ne 'Valid' -and $unsigned.Count -lt 1000 -and -not (Test-Component $file)) { $unsigned.Add([ordered]@{ p = $file; s = $status }) }
+                  $signed = $false
+                  try { $signature = Get-AuthenticodeSignature -LiteralPath $file; $status = [string]$signature.Status; $signed = [bool]$signature.SignerCertificate } catch { $status = 'error' }
+                  if ($status -ne 'Valid' -and $unsigned.Count -lt 1000 -and -not (Test-Component $file)) { $unsigned.Add([ordered]@{ p = $file; s = $status; b = $signed }) }
               }
           } catch { Add-Gap "the system folder $($pair[0])" $_ $false }
       }

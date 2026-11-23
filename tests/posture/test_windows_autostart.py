@@ -336,6 +336,28 @@ class TestJudge:
         assert gaps == ["services: x", "the host's Administrators group was not read: only broad groups' rights are "
                         "judged", "denied: 1 files or folders"]  # fmt: skip
 
+    def test_a_signature_windows_could_not_check_is_named_never_taken_as_unsigned(self):
+        """On a domain controller a domain scan account gets UnknownError for Windows' own catalog-signed
+        tools (seen live): a signature Windows could not check is an info note, not a high finding."""
+        found, _gaps, _ = _judged([], {}, unsigned=[{"p": "C:\\Windows\\System32\\schtasks.exe", "s": "UnknownError"},
+                                                    {"p": "C:\\Windows\\System32\\nc.exe", "s": "NotSigned"}])  # fmt: skip
+        assert {(f["rule"]["id"], f["package"]["path"]) for f in found} == {
+            ("persistence.untraced_autorun", "C:\\Windows\\System32\\schtasks.exe"),
+            ("integrity.unsigned_system_file", "C:\\Windows\\System32\\nc.exe")}  # fmt: skip
+
+    def test_unknown_error_with_a_signer_is_a_chain_windows_does_not_trust(self):
+        """A self-signed certificate gives UnknownError with its signer: checked, and not valid."""
+        found, _gaps, _ = _judged(
+            [], {}, unsigned=[{"p": "C:\\Windows\\System32\\self.exe", "s": "UnknownError", "b": True}]
+        )
+        assert _rules(found) == {("integrity.unsigned_system_file", "high")}
+        entry = {"m": "run", "k": "K", "n": "x", "c": "C:\\Tools\\x.exe"}
+        signed = {"C:\\Tools\\x.exe": {"e": "f", "sd": SYS_FILE, "s": "UnknownError", "by": "CN=Contoso Updater"}}
+        found, _gaps, _ = _judged([entry], signed)
+        assert ("persistence.unsigned_autorun", "high") in _rules(found)
+        signed["C:\\Tools\\x.exe"].pop("by")
+        assert _rules(_judged([entry], signed)[0]) == {("persistence.untraced_autorun", "info")}
+
     def test_a_file_the_identity_may_not_read_is_not_taken_as_unsigned(self):
         entry = {"m": "run", "k": "K", "n": "x", "c": "C:\\Tools\\x.exe"}
         for status in ("unreadable", "error", None):

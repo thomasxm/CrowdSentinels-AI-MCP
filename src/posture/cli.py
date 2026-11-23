@@ -747,7 +747,7 @@ def _cmd_findings_list(args: argparse.Namespace) -> int:
 
 
 def _cmd_findings_show(args: argparse.Namespace) -> int:
-    return _run(args, "finding", lambda svc, ctx: svc.findings_show(ctx, args.fingerprint), lambda _data: True)
+    return _run(args, "finding", lambda svc, ctx: svc.finding_with_fix(ctx, args.fingerprint), lambda _data: True)
 
 
 def _with_bundle(settings: Any, args: argparse.Namespace) -> Any:

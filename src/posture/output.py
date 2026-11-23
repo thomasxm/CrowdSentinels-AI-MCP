@@ -607,6 +607,7 @@ def _finding_table(data: dict[str, Any]) -> str:
         ),
         ("title (untrusted)", (posture.get("untrusted") or {}).get("title", "")),
         *_risk_lines(posture.get("risk")),
+        *_fix_lines(data.get("remediation")),
     ]
     return _key_values(rows)
 
@@ -614,10 +615,30 @@ def _finding_table(data: dict[str, Any]) -> str:
 def _finding_summary(data: dict[str, Any]) -> str:
     posture = data["posture"]
     sources = ", ".join(s["scanner"] for s in posture["sources"] if s["present"]) or "none present"
+    fix = data.get("remediation") or {}
+    how = (f"\n  fix: {_printable(str(fix.get('change')))}" + "".join(f"\n    $ {_printable(c)}" for c in fix.get("commands") or [])
+           + (f"\n  posture does it: {_printable(fix['plan']['cli'])}" if fix.get("plan") else "")) if fix else ""  # fmt: skip
     return (
         f"{_severity(data)} {_issue(data)} on {data['host']['name']} ({posture['layer']}): {posture['state']}, "
         f"first seen {posture['first_seen']}, sources: {sources}; risk: {_risk_cell(data)}"
-    )
+    ) + how
+
+
+def _fix_lines(fix: dict[str, Any] | None) -> list[tuple[str, Any]]:
+    """The finding's fix (src/posture/remediation/guidance.py) as table rows."""
+    if not fix:
+        return []
+    plan = fix.get("plan")
+    return [("how to fix", _printable(str(fix.get("change") or ""))),
+            ("fix commands", [_printable(c) for c in fix.get("commands") or []]),
+            ("posture plan", _printable(plan["cli"] if plan else f"none: {fix.get('why_by_hand') or ''}"))]  # fmt: skip
+
+
+def _printable(text: str) -> str:
+    """Host text for a terminal: control, format and separator characters shown as escapes."""
+    from src.posture.output_remediation import printable
+
+    return printable(text)
 
 
 _SETUP_MARK = {

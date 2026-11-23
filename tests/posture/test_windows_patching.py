@@ -302,9 +302,8 @@ def test_verify_rescans_windows_hosts_with_the_os_packages_scan(monkeypatch):
     verify._rescan(None, "dc1", "tester", "os_packages")
     assert asked == [("os_packages",)]
     source = __import__("inspect").getsource(verify.verify_plan)
-    assert 'layer = "config" if plan.get("kind") == "config" else "os_packages"' in source, (
-        "never the os_patches layer name"
-    )
+    assert '{"config": "config"}.get(str(plan.get("kind")), "os_packages")' in source, "a Windows update plan rescans os_packages"
+    assert '"os_patches"' not in source, "never the os_patches layer name"
 
 
 def test_one_signature_check_serves_the_update_and_every_package_inside_it():

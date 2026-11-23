@@ -30,6 +30,7 @@ LAYER = "network"
 EXCLUDED_TYPES = ("code", "headless", "file", "whois", "dns", "javascript", "workflow")
 EXCLUDED_TAGS = ("dos", "fuzz", "fuzzing", "intrusive", "bruteforce", "brute-force", "default-login", "osint",
                  "creds-stuffing", "token-spray", "login-check")  # the last three call outside services  # fmt: skip
+_URL = re.compile(r"https://[!-~]{1,2000}")  # a reference link: printable, no spaces
 IGNORE_FILE = ".nuclei-ignore"  # the templates release's own exclusions (weak matchers, local-only checks)
 MAX_IGNORE_BYTES = 256 << 10
 PAYLOAD_TAGS = ("rce", "lfi", "rfi", "sqli", "xss", "ssrf", "xxe", "ssti", "injection", "traversal",
@@ -149,7 +150,12 @@ def _result(item: Any) -> dict[str, Any] | None:
         else []
     )
     name, matched = info.get("name"), item.get("matched-at")
+    remediation, references = info.get("remediation"), info.get("reference")
+    reference = next((r for r in references if isinstance(r, str) and _URL.fullmatch(r)), None) if isinstance(
+        references, list) else None  # fmt: skip
     return {
+        "advice": " ".join(remediation.split())[:600] if isinstance(remediation, str) and remediation.strip() else None,
+        "reference": reference,
         "address": address, "template": template, "severity": severity.lower(), "cves": sorted(set(cves))[:5],
         "name": " ".join((name if isinstance(name, str) else template).split())[:200],
         "matched": " ".join((matched if isinstance(matched, str) else "").split())[:300],
@@ -192,11 +198,15 @@ def findings(host_id: str, results: list[dict[str, Any]]) -> list[dict[str, Any]
                 if (cve, result["template"]) not in seen:
                     seen.add((cve, result["template"]))
                     found.append({"host_id": host_id, "layer": LAYER, "confidence": "medium", "title": title,
-                                  "vulnerability": {"id": cve, "severity": result["severity"]},
+                                  "vulnerability": {"id": cve, "severity": result["severity"],
+                                                    **({"reference": result["reference"]} if result.get("reference") else {})},
+                                  **({"advice": result["advice"]} if result.get("advice") else {}),
                                   "control_refs": [f"nuclei:{result['template']}"]})  # fmt: skip
         elif result["template"] not in seen:
             seen.add(result["template"])
             found.append({"host_id": host_id, "layer": LAYER, "confidence": "medium", "title": title,
                           "rule": {"id": f"nuclei.{result['template']}", "name": result["name"], "ruleset": "nuclei",
-                                   "severity": result["severity"]}})  # fmt: skip
+                                   "severity": result["severity"],
+                                   **({"reference": result["reference"]} if result.get("reference") else {})},
+                          **({"advice": result["advice"]} if result.get("advice") else {})})  # fmt: skip
     return found

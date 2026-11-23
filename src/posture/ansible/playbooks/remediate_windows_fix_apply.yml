@@ -1,0 +1,64 @@
+---
+# Windows host fix apply for one batch of an approved `winfix` plan
+# (src/posture/remediation/win_fix.py), as the host's Windows patch identity. The script is the
+# one in the approved plan: posture writes it into the run's inputs and win_copy transfers it
+# verbatim (never templated) into a private folder under the account's temporary directory; its
+# SHA-256 is checked on the host before it runs, and the folder is always removed.
+- name: Posture Windows host fix apply
+  hosts: all
+  gather_facts: false
+  pre_tasks:
+    - name: Posture scope pin
+      ansible.builtin.import_tasks: scope_pin.yml
+    - name: Posture Windows patch identity
+      ansible.builtin.import_tasks: winpatch_identity.yml
+  tasks:
+    - name: "collect: workdir"
+      ansible.windows.win_powershell:
+        script: |
+          $ErrorActionPreference = 'Stop'
+          $dir = Join-Path ([IO.Path]::GetTempPath()) ('posture-fix-' + [guid]::NewGuid().Guid)
+          New-Item -ItemType Directory -Path $dir | Out-Null
+          & icacls.exe $dir /inheritance:r /grant:r "$([Security.Principal.WindowsIdentity]::GetCurrent().User.Value):(OI)(CI)F" '*S-1-5-18:(OI)(CI)F' | Out-Null
+          $dir
+      register: posture_workdir
+
+    - name: Run the approved script
+      block:
+        - name: Copy the approved script (verbatim)
+          ansible.windows.win_copy:
+            src: "{{ posture_run_dir }}/inputs/{{ inventory_hostname }}.ps1"
+            dest: "{{ posture_workdir.output[0] }}\\fix.ps1"
+
+        - name: Script as approved
+          ansible.windows.win_stat:
+            path: "{{ posture_workdir.output[0] }}\\fix.ps1"
+            get_checksum: true
+            checksum_algorithm: sha256
+          register: posture_script
+
+        - name: "collect: script_matches"
+          ansible.builtin.assert:
+            that:
+              - posture_script.stat.checksum == posture_remediate_script_sha256[inventory_hostname]
+            fail_msg: "posture: the script on the host is not the approved one; it was not run"
+            quiet: true
+
+        - name: "collect: fix"
+          ansible.windows.win_command:
+            argv:
+              - powershell.exe
+              - -NoProfile
+              - -NonInteractive
+              - -ExecutionPolicy
+              - Bypass
+              - -File
+              - "{{ posture_workdir.output[0] }}\\fix.ps1"
+          register: posture_fix
+          failed_when: false
+          changed_when: true  # the approved fix script changes the host (stated, as the command module assumes)
+      always:
+        - name: Remove the working folder
+          ansible.windows.win_file:
+            path: "{{ posture_workdir.output[0] }}"
+            state: absent

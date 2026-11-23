@@ -52,12 +52,29 @@ def _rollback_entry(host: Any, outputs: dict[str, Any], wanted: dict[str, Any], 
     return entry
 
 
+SCRIPTED = ("hostfix", "winfix", "pfsensefix")  # plans that carry their own undo script
+
+
+def _undo(ctx: ServiceContext, plan_id: str, original: dict[str, Any], actor: str) -> dict[str, Any]:
+    from src.posture.remediation.host_fix import rollback_plan
+
+    outcome = applied(ctx, plan_id)
+    if outcome is None:
+        raise PostureError(f"plan {plan_id} has not been applied: nothing to undo")
+    changed = {r["host"] for r in outcome["hosts"] if r["status"] in CHANGED}
+    if not changed:
+        raise PostureError(f"plan {plan_id} changed no host: nothing to undo")
+    return rollback_plan(ctx, original, changed, actor)
+
+
 def make_rollback(ctx: ServiceContext, plan_id: str, actor: str) -> dict[str, Any]:
     config = load_posture_config(ctx.home).config
     require_policy(config)
     original, digest = plans.load(ctx.home, plan_id)
     if original.get("kind") == "config":
         raise PostureError("configuration fixes have no automatic rollback: restore from a snapshot")
+    if original.get("kind") in SCRIPTED:  # its undo script, as a plan approved again
+        return _undo(ctx, plan_id, original, actor)
     if original.get("kind") == "windows":
         raise PostureError("Windows cumulative updates have no automatic rollback (the servicing stack they carry "
                            "cannot be removed): restore from a backup or snapshot")  # fmt: skip

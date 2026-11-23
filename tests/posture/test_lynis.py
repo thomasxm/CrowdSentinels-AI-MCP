@@ -49,6 +49,15 @@ def test_findings_are_stable_distinct_and_deduplicated():
     assert ids == [f["rule"]["id"] for f in lynis.findings("h1", lynis.parse(REPORT)["items"])], "stable across runs"
 
 
+def test_findings_carry_lyniss_own_advice_and_its_control_page():
+    items = [{"kind": "suggestion", "test": "SSH-7408", "message": "Consider hardening SSH", "details": "MaxAuthTries",
+              "solution": "Set MaxAuthTries to 3"},
+             {"kind": "suggestion", "test": "AUTH-9230", "message": "x", "details": "", "solution": "-"}]  # fmt: skip
+    first, second = lynis.findings("h1", items)
+    assert first["advice"] == "Set MaxAuthTries to 3" and "advice" not in second
+    assert first["rule"]["reference"] == "https://cisofy.com/lynis/controls/SSH-7408/"
+
+
 class TestLayer:
     def _hosts(self, *names):
         from src.posture.inventory.models import Host

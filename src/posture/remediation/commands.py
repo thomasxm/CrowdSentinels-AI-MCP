@@ -19,19 +19,66 @@ def plan(
     acknowledged: frozenset[str],
     layer: str = "os_packages",
 ) -> dict:
-    if layer == "config":
-        from src.posture.remediation.config_plan import make_config_plan
-
-        return make_config_plan(ctx, selector, actor, criteria, acknowledged)
+    if layer == "config":  # failed benchmark rules: OpenSCAP's fixes (Linux) or the baseline's values (Windows)
+        return _benchmark_fixes(ctx, selector, actor, criteria, acknowledged)
     if layer == "os_patches":  # Windows cumulative updates (src/posture/remediation/windows_plan.py)
         from src.posture.remediation.windows_plan import make_windows_plan
 
         return make_windows_plan(ctx, selector, actor, criteria, acknowledged)
+    if layer == "integrity":  # host fixes: Linux (host_fix.py) or Windows (win_fix.py), by the hosts selected
+        return _host_fixes(ctx, selector, actor, criteria, acknowledged)
     if layer == "onboard":  # prepare targets: accounts, keys, sudo rules (src/posture/onboarding.py)
         from src.posture.onboarding import make_plan as make_onboard_plan
 
         return make_onboard_plan(ctx, selector, actor)
     return make_plan(ctx, selector, actor, criteria, acknowledged)
+
+
+def _platforms(ctx: ServiceContext, selector: str, acknowledged: frozenset[str]) -> tuple[str | None, list]:
+    """(the one platform of the selection's runnable hosts: windows, freebsd or posix, or None when
+    mixed; its Windows and FreeBSD hosts, which a POSIX plan names as not planned)."""
+    from src.posture import scanning
+
+    selection = scanning._select(ctx, selector, acknowledged)
+    runnable, _rows = scanning.scan_plan(ctx, selection, acknowledged, windows=True, freebsd=True)
+    kinds = {"windows" if h.is_windows else "freebsd" if h.is_freebsd else "posix" for h in runnable}
+    others = [h for h in runnable if h.is_windows or h.is_freebsd]
+    return (kinds.pop() if len(kinds) == 1 else None), others
+
+
+def _benchmark_fixes(
+    ctx: ServiceContext, selector: str, actor: str, criteria: Criteria, acknowledged: frozenset[str]
+) -> dict:
+    from src.posture.remediation.config_plan import make_config_plan
+    from src.posture.remediation.pfsense_fix import make_pfsense_plan
+    from src.posture.remediation.win_baseline import make_baseline_plan
+
+    platform, others = _platforms(ctx, selector, acknowledged)
+    if platform == "windows":
+        return make_baseline_plan(ctx, selector, actor, criteria, acknowledged)
+    if platform == "freebsd":
+        return make_pfsense_plan(ctx, selector, actor, criteria, acknowledged)
+    return _later(make_config_plan(ctx, selector, actor, criteria, acknowledged), others)
+
+
+def _later(result: dict, windows: list) -> dict:
+    later = [{"host": h.name, "status": "not_planned", "detail": "a Windows or FreeBSD host: a plan holds hosts of one "
+              "platform (Windows: their own selection; pfSense: `--layer config`)"} for h in windows]  # fmt: skip
+    return {**result, "not_planned": [*result.get("not_planned", []), *later]}
+
+
+def _host_fixes(
+    ctx: ServiceContext, selector: str, actor: str, criteria: Criteria, acknowledged: frozenset[str]
+) -> dict:
+    """A host-fix plan holds hosts of one platform: Windows hosts get a Windows plan when the
+    selection has no Linux host; otherwise the Linux plan names the Windows hosts as not planned."""
+    from src.posture.remediation.host_fix import make_host_fix_plan
+    from src.posture.remediation.win_fix import make_win_fix_plan
+
+    platform, others = _platforms(ctx, selector, acknowledged)
+    if platform == "windows":
+        return make_win_fix_plan(ctx, selector, actor, criteria, acknowledged)
+    return _later(make_host_fix_plan(ctx, selector, actor, criteria, acknowledged), others)
 
 
 def _policy(ctx: ServiceContext) -> Any:

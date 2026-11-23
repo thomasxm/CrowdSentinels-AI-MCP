@@ -189,6 +189,8 @@ def keys(host_id: str, listed: list[tuple[str, str, str, list[str] | None]], pas
         account = ",".join(names) if names else (path.split("/")[2] if path.count("/") > 2 else "?")
         who = _text(account, 64)
         for line in lines or []:
+            if line.lstrip().startswith("#"):
+                continue  # sshd ignores a line that starts with `#` (after blanks): a comment, never a key
             tokens = line.split()
             index = next((i for i, token in enumerate(tokens) if KEY_TYPES.fullmatch(token)), None)
             fingerprint = _fingerprint(tokens[index + 1]) if index is not None and index + 1 < len(tokens) else None

@@ -1,0 +1,93 @@
+---
+# Windows host fix planning, second step (src/posture/remediation/win_fix.py): what each target of
+# the fixes is now, as the host's Windows patch identity. Read-only. The requests arrive as base64
+# JSON (posture_remediate_targets: this host's file in the run's inputs), each answered in order:
+#   file  {p}        exists, folder, sha256, the descriptor (SDDL, owner and DACL), whether Windows
+#                    protects it (SfcIsFileProtected) and its signature status
+#   value {k, n}     exists, kind, data (base64 UTF-8; a multi-string joined with NUL)
+#   key   {k}        the key's descriptor
+#   svc   {n}        the Start value, whether it runs, its own descriptor (sc.exe sdshow)
+#   task  {p, n}     whether it is enabled
+# Local drive paths and HKLM keys only; nothing is written.
+- name: Posture Windows host fix plan (targets, read-only)
+  hosts: all
+  gather_facts: false
+  pre_tasks:
+    - name: Posture scope pin
+      ansible.builtin.import_tasks: scope_pin.yml
+    - name: Posture Windows patch identity
+      ansible.builtin.import_tasks: winpatch_identity.yml
+  tasks:
+    - name: "collect: facts"
+      ansible.windows.win_powershell:
+        parameters:
+          Requests: "{{ lookup('ansible.builtin.file', posture_run_dir ~ '/inputs/' ~ posture_remediate_targets[inventory_hostname]) }}"
+        script: |
+          param([Parameter(Mandatory = $true)][string]$Requests)
+          $ErrorActionPreference = 'Stop'
+          $wanted = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($Requests)) | ConvertFrom-Json
+          $local = '^[A-Za-z]:\\(?:[^\\/:*?"<>|]+\\)*[^\\/:*?"<>|]*$'
+          Add-Type -Namespace Posture -Name Sfc -MemberDefinition '[DllImport("sfc.dll", CharSet = CharSet.Unicode)] public static extern bool SfcIsFileProtected(IntPtr r, string p);'
+          function B64([string]$Text) { [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($Text)) }
+          function Hive([string]$Key) {
+              if ($Key -notmatch '^(HKEY_LOCAL_MACHINE|HKLM)\\(.+)$') { return $null }
+              return $Matches[2]
+          }
+          $answers = foreach ($r in @($wanted.r)) {
+              try {
+                  switch ([string]$r.t) {
+                      'file' {
+                          $p = [string]$r.p
+                          if ($p -notmatch $local) { [ordered]@{ ok = $false; why = 'not a local path' }; break }
+                          if (-not (Test-Path -LiteralPath $p)) { [ordered]@{ ok = $true; exists = $false }; break }
+                          $item = Get-Item -LiteralPath $p -Force
+                          $folder = $item.PSIsContainer
+                          $sddl = (Get-Acl -LiteralPath $p).Sddl
+                          $hash = if ($folder) { '-' } else { (Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash.ToLower() }
+                          $signature = if ($folder) { $null } else { Get-AuthenticodeSignature -LiteralPath $p }
+                          $sig = if ($folder) { '-' } else { [string]$signature.Status }
+                          [ordered]@{ ok = $true; exists = $true; folder = $folder; sha256 = $hash; sddl = $sddl
+                                      protected = [Posture.Sfc]::SfcIsFileProtected([IntPtr]::Zero, $p); sig = $sig
+                                      signer = [bool]($signature -and $signature.SignerCertificate) }
+                      }
+                      'value' {
+                          $sub = Hive ([string]$r.k)
+                          if ($null -eq $sub) { [ordered]@{ ok = $false; why = 'not an HKLM key' }; break }
+                          $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($sub)
+                          if ($null -eq $key -or -not ($key.GetValueNames() -contains [string]$r.n)) { [ordered]@{ ok = $true; exists = $false }; break }
+                          $kind = [string]$key.GetValueKind([string]$r.n)
+                          $data = $key.GetValue([string]$r.n, $null, 'DoNotExpandEnvironmentNames')
+                          $text = if ($data -is [array]) { ($data | ForEach-Object { [string]$_ }) -join [char]0 } else { [string]$data }
+                          [ordered]@{ ok = $true; exists = $true; kind = $kind; data = (B64 $text) }
+                      }
+                      'key' {
+                          $sub = Hive ([string]$r.k)
+                          if ($null -eq $sub) { [ordered]@{ ok = $false; why = 'not an HKLM key' }; break }
+                          $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($sub)
+                          if ($null -eq $key) { [ordered]@{ ok = $true; exists = $false }; break }
+                          [ordered]@{ ok = $true; exists = $true; sddl = $key.GetAccessControl().GetSecurityDescriptorSddlForm('Access, Owner, Group') }
+                      }
+                      'svc' {
+                          $name = [string]$r.n
+                          $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("SYSTEM\CurrentControlSet\Services\$name")
+                          if ($null -eq $key) { [ordered]@{ ok = $true; exists = $false }; break }
+                          $service = Get-Service -Name $name -ErrorAction SilentlyContinue
+                          $sd = (& sc.exe sdshow $name | Where-Object { $_ -match '^[DOGS]:' }) -join ''
+                          [ordered]@{ ok = $true; exists = $true; start = [int]$key.GetValue('Start', -1)
+                                      running = ($null -ne $service -and [string]$service.Status -eq 'Running'); sddl = $sd
+                                      image = [string]$key.GetValue('ImagePath', '', 'DoNotExpandEnvironmentNames') }
+                      }
+                      'task' {
+                          $task = Get-ScheduledTask -TaskPath ([string]$r.p) -TaskName ([string]$r.n) -ErrorAction SilentlyContinue
+                          if ($null -eq $task) { [ordered]@{ ok = $true; exists = $false }; break }
+                          [ordered]@{ ok = $true; exists = $true; enabled = [bool]$task.Settings.Enabled }
+                      }
+                      default { [ordered]@{ ok = $false; why = 'unknown request' } }
+                  }
+              } catch {
+                  [ordered]@{ ok = $false; why = $_.Exception.GetType().Name }
+              }
+          }
+          $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+          $elevated = ([Security.Principal.WindowsPrincipal]$identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+          [ordered]@{ user = $identity.Name; elevated = $elevated; a = @($answers) } | ConvertTo-Json -Depth 4 -Compress

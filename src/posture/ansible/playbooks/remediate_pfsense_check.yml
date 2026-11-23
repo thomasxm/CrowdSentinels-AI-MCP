@@ -1,0 +1,31 @@
+---
+# pfSense fix planning (src/posture/remediation/pfsense_fix.py): what each target is now, read-only,
+# as the patch identity, by the host's own PHP (files/pfsense_fix_facts.php, sent down the command
+# line as base64, as collect_pfsense_config.yml sends its reader). The requests are base64 JSON.
+- name: Posture pfSense fix plan (targets, read-only)
+  hosts: all
+  gather_facts: false
+  pre_tasks:
+    - name: Posture scope pin
+      ansible.builtin.import_tasks: scope_pin.yml
+  tasks:
+    - name: "collect: pfsense"  # the pfSense check's own reader: the rules are judged again as they are now
+      ansible.builtin.raw: >-
+        if [ "$(cat /etc/platform 2>/dev/null)" = pfSense ] && [ -x /usr/local/bin/php ]; then
+        printf '%s' '{{ lookup("ansible.builtin.file", "files/pfsense_facts.php") | b64encode }}'
+        | /usr/local/bin/php -r 'eval("?>" . base64_decode(stream_get_contents(STDIN)));';
+        else echo '{"v": 1, "error": "not pfsense"}'; fi
+      args:
+        executable: /bin/sh
+      changed_when: false
+
+    - name: "collect: facts"
+      ansible.builtin.raw: >-
+        if [ "$(cat /etc/platform 2>/dev/null)" = pfSense ] && [ -x /usr/local/bin/php ]; then
+        printf '%s' '{{ lookup("ansible.builtin.file", "files/pfsense_fix_facts.php") | b64encode }}'
+        | /usr/local/bin/php -r 'eval("?>" . base64_decode(stream_get_contents(STDIN)));'
+        '{{ posture_remediate_requests[inventory_hostname] }}';
+        else echo '{"v": 1, "error": "not pfsense"}'; fi
+      args:
+        executable: /bin/sh
+      changed_when: false

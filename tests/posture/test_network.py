@@ -288,6 +288,17 @@ class TestNuclei:
         assert found[0]["rule"]["id"] == "nuclei.apache-detect" and found[0]["rule"]["severity"] == "info"
         assert found[1]["vulnerability"] == {"id": "CVE-2021-41773", "severity": "critical"}, "CVE templates enrich"
 
+    def test_a_templates_remediation_and_reference_travel_with_its_finding(self, tmp_path):
+        from src.posture.scanners import nuclei
+
+        record = {"template-id": "exposed-panel", "ip": "192.0.2.10", "matched-at": "http://192.0.2.10/admin",
+                  "info": {"severity": "medium", "name": "Panel", "remediation": "Restrict  the panel\nto admins.",
+                           "reference": ["not a url", "https://example.org/advisory"]}}  # fmt: skip
+        (tmp_path / "r.jsonl").write_text(json.dumps(record) + "\n")
+        (found,) = nuclei.findings("web01", nuclei.parse(tmp_path / "r.jsonl")[0])
+        assert found["advice"] == "Restrict the panel to admins."
+        assert found["rule"]["reference"] == "https://example.org/advisory"
+
     def test_one_oversized_line_costs_only_itself_and_the_total_is_capped(self, tmp_path, monkeypatch):
         from src.posture.scanners import nuclei
 

@@ -21,6 +21,7 @@ a plan is never applied twice (re-plan instead).
 
 from __future__ import annotations
 
+import base64
 import fcntl
 import hashlib
 import json
@@ -42,6 +43,8 @@ from src.posture.service import PostureError, ServiceContext, _recorded_run, _sh
 PLAYBOOK = "remediate_apply.yml"
 CONFIG_PLAYBOOK = "remediate_config_apply.yml"
 WINDOWS_PLAYBOOK = "remediate_windows_apply.yml"  # a `windows` plan (src/posture/remediation/windows_plan.py)
+WINFIX_PLAYBOOK = "remediate_windows_fix_apply.yml"  # a `winfix` plan (src/posture/remediation/win_fix.py)
+PFSENSE_PLAYBOOK = "remediate_pfsense_apply.yml"  # a `pfsensefix` plan (src/posture/remediation/pfsense_fix.py)
 ONBOARD_PLAYBOOK = "onboard_apply.yml"  # an `onboard` plan (src/posture/onboarding.py), as the onboard identity
 APPLY_TIMEOUT = 540  # per task (an install), under the run's idle timeout
 STRICT_CRITICALITY = ("high", "critical")  # these need health checks
@@ -122,7 +125,7 @@ def _host_problem(
         return "is not the host the plan was made for (host id or address changed): re-plan"
     if kind == "onboard":  # the organisation's admin account prepares the host; no service is changed
         return None if host.onboard_user and host.onboard_key else "has no onboard identity any more"
-    if kind == "windows":
+    if kind in ("windows", "winfix"):
         if not host.has_windows_patch_identity:
             return "has no Windows patch identity any more"
     elif not (host.patch_user and host.patch_key):
@@ -131,7 +134,14 @@ def _host_problem(
         return host.health_problem
     if (
         snapshots is not None
-        and kind not in ("config", "rollback", "windows")  # LVM snapshots are Linux; a rollback takes none
+        and kind
+        not in (
+            "config",
+            "hostfix",
+            "rollback",
+            "windows",
+            "winfix",
+        )  # snapshots are for package changes; a rollback takes none
         and host.criticality in snapshots.for_criticality
         and not snapshots.lvm
     ):
@@ -144,9 +154,11 @@ def _host_problem(
 def _current(ctx: ServiceContext, plan: dict[str, Any], names: list[str]) -> tuple[Any, dict[str, Host], list[str]]:
     """(selection, {name: host as the inventory has it now}, problems) for these plan hosts."""
     selection = scanning._select(ctx, plan["selector"], frozenset())
-    windows = plan.get("kind") == "windows"
-    runnable, _ = scanning.scan_plan(ctx, selection, frozenset(), windows=windows)
-    by_name = {h.name: h for h in runnable if h.is_windows == windows}  # a plan's own kind of host only
+    windows, freebsd = plan.get("kind") in ("windows", "winfix"), plan.get("kind") == "pfsensefix"
+    runnable, _ = scanning.scan_plan(
+        ctx, selection, frozenset(), windows=windows, **({"freebsd": True} if freebsd else {})
+    )
+    by_name = {h.name: h for h in runnable if h.is_windows == windows and h.is_freebsd == freebsd}  # its own kind only
     entries = {e["name"]: e for e in plan["hosts"]}
     snapshots = load_posture_config(ctx.home).config.remediation.snapshots
     problems = [f"{n} {p}" for n in names if (p := _host_problem(entries[n], by_name.get(n), plan["kind"], snapshots))]
@@ -273,6 +285,13 @@ def _batch_run(
         from src.posture.remediation import windows_apply
 
         return windows_apply.batch(ctx, plan or {}, entries)
+    if kind == "pfsensefix":  # the approved PHP, run by the host's own PHP as the patch identity
+        scripts = {e["name"]: {"base64": base64.b64encode(e["script"].encode()).decode(), "sha256": e["script_sha256"]}
+                   for e in entries}  # fmt: skip
+        return PFSENSE_PLAYBOOK, {"posture_remediate_scripts": scripts}, {}
+    if kind == "winfix":  # the approved PowerShell, run as the Windows patch identity
+        sha256 = {"posture_remediate_script_sha256": {e["name"]: e["script_sha256"] for e in entries}}
+        return WINFIX_PLAYBOOK, sha256, {f"{e['name']}.ps1": e["script"].encode() for e in entries}
     if kind == "onboard":
         content = {e["name"]: e["benchmark"] for e in entries if e.get("benchmark")}
         extravars: dict[str, Any] = {
@@ -281,7 +300,7 @@ def _batch_run(
         }
         inputs = {f"{e['name']}.sh": e["script"].encode() for e in entries}
         return ONBOARD_PLAYBOOK, extravars, inputs | _benchmark_inputs(ctx, list(content.values()))
-    if kind != "config":
+    if kind not in ("config", "hostfix"):  # both run their approved script with remediate_config_apply.yml
         return PLAYBOOK, _batch_extravars(entries, hosts, kind == "rollback", plan_id, snapshots), {}
     extravars = {
         "posture_remediate_script_sha256": {e["name"]: e["script_sha256"] for e in entries},
@@ -342,6 +361,30 @@ def _start(ctx: ServiceContext, plan_id: str, digest: str, actor: str, names: li
     append_entry(ctx.home.ledger_file, actor=actor, action="apply_started", subject=plan_id, detail=started)
 
 
+def _winfix_result(entry: dict[str, Any], outputs: dict[str, Any], run_status: str) -> dict[str, Any]:
+    """A Windows host-fix plan's host: applied when the approved script ran to its end."""
+    base = {"host": entry["name"], "reboot": "no"}
+    matched, fix = outputs.get("script_matches"), outputs.get("fix")
+    if fix is None:
+        why = "the approved script did not reach the host intact" if matched is None or matched.get("failed") else (
+            f"the run ended ({run_status}) before the script ran")  # fmt: skip
+        return {**base, "status": "untouched" if matched is None or matched.get("failed") else "unknown",
+                "reasons": [why]}  # fmt: skip
+    said = str(fix.get("stdout") or "")
+    lines = [line.removeprefix("posture: ")[:200] for line in said.splitlines() if line.startswith("posture: ")]
+    failed = [line for line in lines if " failed " in line][:20]
+    skipped = [line for line in lines if " skipped " in line][:20]
+    done = sum(1 for line in lines if " done " in line)
+    if fix.get("rc") != 0 or not any(line in ("host fixes done", "undo done") for line in lines):
+        return {**base, "status": "failed", "reasons": failed or [f"the script exited {fix.get('rc')}"],
+                "skipped": skipped, "installed": done}  # fmt: skip
+    return {**base, "status": "applied", "reasons": [], "skipped": skipped, "installed": done}
+
+
+JUDGES = {"config": _config_result, "hostfix": _config_result, "onboard": _onboard_result,
+          "windows": windows_apply.result, "winfix": _winfix_result, "pfsensefix": _winfix_result}  # fmt: skip
+
+
 def _batches(ctx: ServiceContext, plan: dict[str, Any], hosts: tuple[Host, ...], actor: str, state: dict) -> None:
     """Run the batches, appending to state["results"] / state["runs"]; sets state["halted"]."""
     config = load_posture_config(ctx.home).config
@@ -360,14 +403,12 @@ def _batches(ctx: ServiceContext, plan: dict[str, Any], hosts: tuple[Host, ...],
         batch = tuple(current[n] for n in batch_names)
         playbook, extravars, inputs = _batch_run([entries[n] for n in batch_names], current, plan["kind"], plan["plan_id"],
                                                  policy.snapshots, ctx, plan)  # fmt: skip
-        identity = {"onboard": "onboard", "windows": "winpatch"}.get(plan["kind"], "patch")
+        identity = {"onboard": "onboard", "windows": "winpatch", "winfix": "winpatch"}.get(plan["kind"], "patch")
         timeouts = windows_apply.RUN_TIMEOUTS if plan["kind"] == "windows" else None
         outcome, warning = _recorded_run(
             ctx, selection, playbook, batch, actor, extravars, identity=identity, inputs=inputs, timeouts=timeouts
         )
-        judge = {"config": _config_result, "onboard": _onboard_result, "windows": windows_apply.result}.get(
-            plan["kind"], _host_result
-        )
+        judge = JUDGES.get(plan["kind"], _host_result)
         state["runs"].append({"run_id": outcome.run_id, "hosts": batch_names, "warning": warning})
         statuses = {r.host: r.status for r in outcome.hosts}
         for name in batch_names:

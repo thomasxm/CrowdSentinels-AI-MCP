@@ -342,7 +342,8 @@ crowdsentinel posture scan group:linux --layer os_packages --layer config
 # 5. Findings, with KEV, EPSS and SSVC prioritisation and due dates (BOD 26-04, PCI DSS or your own)
 crowdsentinel posture findings list -o table
 
-# 6. Remediation: plan (check mode), approve, apply, verify; roll back if needed
+# 6. Remediation: the fix for every finding, then plan (check mode), approve, apply, verify; roll back if needed
+crowdsentinel posture remediate guidance --host web01 -o summary
 crowdsentinel posture remediate plan group:linux --kev
 crowdsentinel posture remediate show <plan-id>
 crowdsentinel posture remediate approve <plan-id> --sha256 <sha256> --key ~/.ssh/approver_ed25519_sk
@@ -1021,6 +1022,245 @@ that is not in use, unmount it, merge, and mount it again). Once you are
 satisfied with the change, remove the snapshot with `lvremove vg/posture-...`, because a full
 snapshot becomes invalid. Configuration plans are not snapshotted.
 
+## Every finding has a fix
+
+`posture remediate guidance` (MCP `posture_fix_guidance`) gives, for each active finding (most severe
+first, or exactly `--finding <fingerprint>`):
+
+- the change to make, in plain words;
+- the commands a person runs on the host as root or an administrator. Values come only from the
+  finding's own fields (a path, an account, a key's fingerprint, a port) and are quoted for the
+  shell, so a crafted file name cannot run anything when the command is pasted;
+- when posture makes the change itself, the plan that does it: the exact
+  `posture remediate plan host:<host> --layer <layer> --finding <fingerprint>` command and the
+  matching MCP `remediate_plan` call. Otherwise, why it is left to a person.
+
+`posture findings show <fingerprint>` (MCP `posture_finding_show`) includes the same fix. A tool's
+own advice (Lynis's suggested solution, a Nuclei template's remediation and reference link) is kept
+with its finding as untrusted text: shown to the reader, never turned into a command.
+
+```bash
+crowdsentinel posture remediate guidance --host web01 -o summary     # the commands, one finding at a time
+crowdsentinel posture remediate guidance --layer integrity -o table  # one line each, with the plan to use
+crowdsentinel posture remediate guidance --finding 0844c1cf3c110634 -o json
+```
+
+Which plan makes which fix:
+
+- package vulnerabilities: `--layer os_packages` on Linux, `--layer os_patches` on Windows;
+- failed benchmark rules: `--layer config` (the host's own OpenSCAP writes the fix);
+- what posture's own Linux checks find (the integrity, hardening and triage layers) and clear-text
+  services: `--layer integrity`, the host fixes below;
+- what the Windows autostart check finds: `--layer integrity` on Windows hosts; a failed Windows
+  baseline check: `--layer config` on Windows hosts (below);
+- what the pfSense check finds: `--layer config` on pfSense hosts (below);
+- an application's libraries and Active Directory: the commands to run (an application changes
+  through its own release process; posture never writes to AD).
+
+## Host fixes
+
+`posture remediate plan --layer integrity` (MCP `remediate_plan` with `layer: integrity`) fixes what
+posture's own Linux checks found: the integrity, hardening and triage layers, and clear-text
+services the network layer found. It disables, quarantines or restores from the package. It never
+deletes anything, and every change has an undo. The plan goes through the same approval,
+maintenance window, rings and verification as any other. Only findings posture's own scanners
+reported are planned: an imported batch never chooses what posture changes on a host.
+
+- **What it fixes:**
+  - SUID/SGID bits a package does not set, or on a file no package owns, are removed.
+  - Write for everyone is removed from files any account may write; a folder everyone may write
+    gets the sticky bit.
+  - Write for group and others is removed from autostart files, and from what root runs or reads
+    through them, when another account may change them.
+  - Autostart entries, trust files (`/etc/hosts.equiv`, `~/.rhosts`, `~/.shosts`) and the
+    programs, scripts and libraries root runs or loads that no package installed are moved into
+    `/var/lib/crowdsentinel-quarantine/<plan>`. That folder is root-only, the files there are mode
+    000, and a manifest records each file's mode and owner. A unit is stopped and disabled first;
+    a unit file over a packaged unit of the same name is moved without stopping that name (the
+    packaged unit runs on); a systemd drop-in makes systemd reload.
+  - A PAM file that lets someone in with no password loses only the line that does (other PAM
+    files may include it), and only when posture's login judge then finds no way in with no
+    password, every login a password module grants still works (each module judged on its own:
+    a local account is not sssd's), and every service that let someone in with a secret still
+    does; otherwise (a control that jumps over `pam_deny` on every return, for one) a person
+    changes it. A PAM module's lines are disabled under the same rule (an account, session or
+    password line only when it is optional, and only while every service's account, session and
+    password stacks still let someone through, read as libpam runs them), and a stack the judge
+    cannot follow is never changed. A disabled PAM line is followed by a counted no-op
+    (`[default=ignore] pam_permit.so`), so every jump over it still lands where it did.
+  - A PAM module or program no package installed: the PAM lines that load or run it are disabled
+    first, then it is quarantined. Posture's own login judge reads the PAM stacks before and after:
+    an edit that would let anyone in without a password where they could not before (a jump that
+    would now skip a deny line) is refused.
+  - A file that differs from its package (a replaced library, a changed PAM file) is put back from
+    the package (`apt-get install --reinstall`, `dnf reinstall`). The changed copy is kept in
+    quarantine. A configuration file is moved aside first, so the package writes its own again.
+    If the package cannot be reinstalled, the file is left as it was.
+  - Lines are disabled (commented out with posture's mark and the plan id, never removed) in:
+    - a cron file, for a line that downloads and runs code or runs from a temporary folder;
+    - an account's `authorized_keys`, for a key that logs in as root;
+    - a sudo file, for a rule that gives root with no password, to every account or to a service
+      account (found through aliases and continued lines; `visudo` checks the file and then the
+      whole policy, and the old file comes back if it refuses);
+    - an apt source, for `trusted=yes` and the other insecure options; a dnf repository gets
+      `gpgcheck=1` or `sslverify=1`;
+    - `sshd_config`, which gets the safe value first (sshd keeps the first value it reads), or, in
+      a Match block, the safe value in place of the line; `sshd -t` checks it and sshd reloads.
+    A sudo edit that would take posture's own patch account's `NOPASSWD: ALL` rule is refused.
+    Each edit is computed on the controller from the bytes the check read and proved with the
+    scanner's own code: if the scanner would still report the finding, the edit is refused.
+  - An account with user id 0 other than root is locked. An account that is an admin only through
+    its primary group gets `users` as its primary group; a service account is taken out of the
+    admin group. File capabilities are removed.
+  - The unit serving a clear-text port is stopped and disabled (not when inetd serves it, with
+    other services). The processes of an interpreter serving a port for a script no package
+    installed are stopped; any other packaged service is left to its unit's own finding.
+  - Programs no package installed that are not part of an autostart path may be an admin's own
+    tools. They are fixed only when you pick them by finding fingerprint.
+- **Never touched:**
+  - a file a package owns is never quarantined: the plan's check reads each target's package, so
+    a planted name cannot make it move a system file;
+  - root, posture's own scan and patch accounts and the account it logs in as are never locked or
+    moved;
+  - an SSH key posture logs in with is never disabled. Posture knows them from the `.pub` file
+    beside each key file the inventory names (`ansible_ssh_private_key_file`,
+    `posture_patch_private_key_file`, ...); on a host where it cannot tell, root's keys are left to
+    a person.
+- **What it leaves to you, with the reason:** a local dpkg diversion, a listener with no service
+  behind it, a service inetd runs, and a sudo rule posture cannot find in `/etc/sudoers` or
+  `/etc/sudoers.d`. `posture remediate guidance` gives the commands for each.
+- **Safety on the host:**
+  - Each step first checks that its target is still exactly what the plan saw (inode and
+    SHA-256, an account's id, its primary group). If it changed, the step is skipped. A file is
+    changed through a descriptor opened on it and checked (`/proc/self/fd/N`), so a path swapped
+    for a link changes nothing; new bytes are staged in the quarantine folder and moved over the
+    path. A file is moved, and a folder's mode changed, from inside its folder, entered and
+    checked by device:inode, so an account that owns a folder above cannot send the move
+    elsewhere.
+  - A PAM module is moved only when no PAM line loads it any more, by any name or link; a
+    package is reinstalled at its installed version, or, when the archive no longer offers that
+    version, at the version it offers (the plan says so, and the undo then leaves the newer
+    package). Capabilities are dropped with `setcap` on the file named from inside its checked
+    folder.
+  - Edits run first (a PAM line comes out before its module moves), then mode changes (before an
+    account change rewrites `/etc/passwd`), then moves and package copies, then accounts, then
+    units and processes.
+  - The quarantine folder must be root's own and never a link.
+- **Review:** `posture remediate show <plan-id> --script <host>` shows the fix and the undo script.
+  Each edit is also shown as a diff (`changes`). Both scripts' SHA-256s are in the approved plan.
+  MCP withholds the scripts and diffs (they hold host text) and gives their sizes.
+- **Verify:** `posture remediate verify` rescans the layers that report what the plan changed
+  (integrity, and triage or network when the plan addressed their findings).
+- **Undo:** `posture remediate rollback <plan-id>` makes the undo a plan of its own, approved
+  again. It runs in reverse order: a program comes back before the unit that starts it, units are
+  re-enabled and restarted as they were, edited files get their exact old bytes back, accounts
+  get their old lock, expiry and groups, and capabilities are set again. It acts only on steps the
+  fix recorded as done, and only on the very file the fix left; it gives rights back (set-id,
+  write, capabilities) only where every folder above is root's own and no other account may write
+  it, and says so otherwise. A stopped process is not started again: whatever starts it does so
+  once it is back.
+
+```bash
+crowdsentinel posture remediate plan host:web01 --layer integrity
+crowdsentinel posture remediate show <plan-id> --script web01
+crowdsentinel posture remediate approve <plan-id> --sha256 <sha256> --key ~/.ssh/approver_ed25519_sk
+crowdsentinel posture remediate apply <plan-id>
+crowdsentinel posture remediate verify <plan-id>      # rescans the layers the plan changed
+crowdsentinel posture remediate rollback <plan-id>    # if needed: an undo plan, approved again
+```
+
+### Windows host fixes
+
+On Windows hosts (a selection of Windows hosts only: a plan holds hosts of one platform),
+`posture remediate plan --layer integrity` fixes what the Windows autostart check found, as the
+host's Windows patch identity, never deleting, with an undo for every change:
+
+- **A program without a valid signature** (started by an autostart entry, or dropped in a system
+  folder), **or a system program replaced by a copy of another:** a file Windows protects
+  (`SfcIsFileProtected`, such as a replaced logon-screen program) is only put back by System File
+  Checker from the component store, and its entries stay. An unsigned file moves only when an
+  administrator's check also finds it not validly signed (NotSigned, HashMismatch, NotTrusted, or
+  UnknownError with a signer: a certificate Windows does not trust); valid, or not confirmed,
+  changes nothing. A program that is all a Userinit or Shell value lists stays, as does the value
+  (either change could stop anyone logging on). Otherwise the
+  entries that start it are disabled first: a service's start type is set to disabled and the
+  service stopped; a Run-style value is removed, or only that program is taken out of a value that
+  lists several (Winlogon's `Userinit`, LSA packages), never leaving it empty; a scheduled task is
+  disabled; a startup-folder file is moved aside. An entry is changed only when the program is the
+  first path Windows tries for it. Then the file is moved into
+  `C:\ProgramData\CrowdSentinel\Quarantine\<plan>`, owned by Administrators and open only to
+  SYSTEM and Administrators (refused when another account owns it or it is a link), with its
+  descriptor recorded.
+- **Whose entries change.** An entry is changed only when Windows reaches the flagged program
+  for it (the paths it tries first are missing on the host). A program that is one account's own
+  logon shell stays when only that account's registry starts it; a program any other entry starts
+  is fixed, and the plan says that account's Shell value needs fixing by hand. Only a descriptor's
+  DACL is ever written (never its owner, which Windows refuses to set to another account), and a
+  file put back gets it again in its own folder, so its inherited entries come from there.
+- **Something an account that is not an administrator may change** (a program, its folder, a
+  folder of the machine PATH or a startup folder, a service's registry key or its own
+  descriptor): write is taken from those accounts and read and run stay. The new descriptor is
+  computed on the controller and proved with the check's own ACL code; the DACL becomes protected
+  so a parent cannot give the write back. A drive's root is never changed. A missing folder of the
+  machine PATH another account may create is taken out of the PATH.
+- **A program redirected** through Image File Execution Options or silent-exit monitoring: the
+  value that redirects it is removed.
+
+Two read-only runs as the patch identity come first: the autostart check's own collector reads
+every entry (as an administrator, so every task and WMI subscription too), the controller works out
+which entries start what each finding names, and a second run reads each target as it is now (a
+file's SHA-256, descriptor and protection; a value's data; a service's start type and descriptor; a
+task's state). Each step on the host first checks its target is still what the plan saw; the
+scripts are ASCII only (host values travel in base64); a file moves out of, and back into, its
+folder only while posture holds a file of its own open there (NTFS lets no folder above an open
+file be renamed or replaced), and a file moved that is not the one the plan saw stays in
+quarantine for an administrator; the quarantine folders are created already closed, and only
+SYSTEM's and Administrators' files in them are trusted; the undo acts only on steps the fix recorded,
+while the target is still as the fix left it, never through a junction. Entries
+posture does not change (WMI subscriptions, startup scripts, LSA packages ...) are named in the
+plan's notes with what to do. The scripts are PowerShell; `remediate rollback` makes the undo a plan
+approved again.
+
+### Windows baseline
+
+`posture remediate plan --layer config` on Windows hosts sets each failed registry check of the
+configured baseline (HardeningKitty's Microsoft or CIS lists) to the list's recommended value, the
+way HardeningKitty's own apply mode writes it (a number as a DWORD, the joined values as a
+multi-string, its exceptions as strings). The check comes from posture's pinned list, never from
+the finding's text. Settings HardeningKitty leaves to Intune are never written; the administrator
+checks (audit policy, user rights) are left to a person with the commands. The value as it was is
+kept, and the undo writes it back or removes a value that was not there.
+
+### pfSense fixes
+
+`posture remediate plan --layer config` on pfSense hosts (declared FreeBSD; a selection of them
+only) fixes what the pfSense check found, through pfSense's own configuration code, as the patch
+identity:
+
+- a WAN rule that passes any source to anything is disabled (kept, as the GUI disables it), but
+  never when posture's own SSH session comes in on that rule's interface or through a tunnel
+  (OpenVPN, WireGuard, IPsec and the like, whose own traffic may come in by that rule), or when
+  that cannot be told;
+- the web interface moves to HTTPS when a certificate is configured (not on its default port with
+  the anti-lockout rule off, where 443 may not be let in), and the filter reloads with it;
+- SNMP with the community `public` is turned off;
+- SSH takes keys only when an administrator (uid 0, `page-all`, or a member of a group granting it)
+  holds a key.
+
+A read-only check reads each target with the host's own PHP first (a rule's SHA-256 and tracker,
+the certificate, the keys) and runs the pfSense check's own reader again: a rule is planned only
+while the check still finds it there. The fix, PHP written by posture, checks each rule is still
+byte for byte what the plan saw and has the same tracker in the live configuration, records the
+step under `/cf/conf` before it changes anything (no record, no change), saves with
+`write_config()` (pfSense keeps the previous revision in its own history), reads each change back
+from the saved `config.xml` and reloads what changed. The undo acts only on recorded steps, and
+only while each setting is still as the fix left it, and clears the records it acted on.
+
+Left to a person, with the steps: an account that accepts the factory password (posture never
+chooses a password), a WAN rule that opens the firewall's own web interface or SSH (how it is
+managed from outside: limit its source first), and the anti-lockout rule of a one-interface
+firewall (turning it off can lock you out).
+
 ## Windows updates
 
 `posture remediate plan --layer os_patches` (MCP `remediate_plan` with `layer: os_patches`) plans
@@ -1425,8 +1665,8 @@ that is not pfSense is not run for this layer.
   which only a person (or a shell) can write to. For a Locksmith report it supplies the forest, the
   time and `complete` like the CLI does, so ask the person who ran it; an empty report names no
   forest of its own.
-- AD remediation is guidance only (`crowdsentinel posture remediate guidance`, MCP
-  `posture_ad_guidance`). Posture never writes to the directory. The guidance covers posture's own
+- AD remediation is guidance only (`crowdsentinel posture remediate guidance --layer active_directory`, MCP
+  `posture_fix_guidance` or `posture_ad_guidance`). Posture never writes to the directory. The guidance covers posture's own
   AD findings and those imported from PingCastle, Locksmith and BloodHound:
   - where the tool reports an issue posture's own checks know (Locksmith's ESC1-4, ESC9 and ESC15,
     BloodHound's unconstrained delegation and Kerberoastable Tier Zero accounts, PingCastle's
