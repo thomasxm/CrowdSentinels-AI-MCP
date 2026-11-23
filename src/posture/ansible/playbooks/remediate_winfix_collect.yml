@@ -1,0 +1,16 @@
+---
+# Windows host fix planning, first step (src/posture/remediation/win_fix.py): everything Windows
+# starts by itself, read with the autostart check's own collector (windows_autostart_tasks.yml), as
+# the host's Windows patch identity (an administrator: it reads every task, WMI subscription and
+# key). Read-only: the controller works out which entries run what each finding names.
+- name: Posture Windows host fix plan (autostart entries, read-only)
+  hosts: all
+  gather_facts: false
+  pre_tasks:
+    - name: Posture scope pin
+      ansible.builtin.import_tasks: scope_pin.yml
+    - name: Posture Windows patch identity
+      ansible.builtin.import_tasks: winpatch_identity.yml
+  tasks:
+    - name: Posture Windows autostart collector
+      ansible.builtin.import_tasks: windows_autostart_tasks.yml

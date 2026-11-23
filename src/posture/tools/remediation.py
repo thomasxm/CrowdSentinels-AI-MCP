@@ -85,7 +85,11 @@ def _register_plan_tools(mcp: FastMCP, ctx: ServiceContext) -> None:
         or set, each edit proved with the scanner's own code; accounts locked or taken out of admin
         groups; clear-text services stopped. The plan holds the exact fix and undo scripts per host,
         and `remediate_rollback` makes the undo a plan of its own; `posture_fix_guidance` says which
-        findings it covers) or `onboard` (prepare
+        findings it covers; on Windows hosts it disables what starts an unsigned or replaced program
+        and moves it aside, has System File Checker restore a protected one, takes write from
+        accounts that are not administrators and removes redirects, in PowerShell with an undo; a
+        plan holds hosts of one platform). `config` on Windows hosts sets the baseline's failed
+        registry checks to their recommended values (with the old values kept for the undo) or `onboard` (prepare
         targets as the organisation's admin account, posture_onboard_user: the scan and patch accounts, their
         keys, sudo rules, the SSH user CA; the plan holds the exact script per host). Package plans: findings that have a fix (narrow with KEV,
         SSVC decisions, a due date, severities or finding fingerprints). Runs as a job: a check-mode

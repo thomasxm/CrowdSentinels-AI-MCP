@@ -19,25 +19,61 @@ def plan(
     acknowledged: frozenset[str],
     layer: str = "os_packages",
 ) -> dict:
-    if layer == "config":
-        from src.posture.remediation.config_plan import make_config_plan
-
-        return make_config_plan(ctx, selector, actor, criteria, acknowledged)
+    if layer == "config":  # failed benchmark rules: OpenSCAP's fixes (Linux) or the baseline's values (Windows)
+        return _benchmark_fixes(ctx, selector, actor, criteria, acknowledged)
     if layer == "os_patches":  # Windows cumulative updates (src/posture/remediation/windows_plan.py)
         from src.posture.remediation.windows_plan import make_windows_plan
 
         return make_windows_plan(ctx, selector, actor, criteria, acknowledged)
-    if (
-        layer == "integrity"
-    ):  # disable or quarantine what the integrity layer found (src/posture/remediation/host_fix.py)
-        from src.posture.remediation.host_fix import make_host_fix_plan
-
-        return make_host_fix_plan(ctx, selector, actor, criteria, acknowledged)
+    if layer == "integrity":  # host fixes: Linux (host_fix.py) or Windows (win_fix.py), by the hosts selected
+        return _host_fixes(ctx, selector, actor, criteria, acknowledged)
     if layer == "onboard":  # prepare targets: accounts, keys, sudo rules (src/posture/onboarding.py)
         from src.posture.onboarding import make_plan as make_onboard_plan
 
         return make_onboard_plan(ctx, selector, actor)
     return make_plan(ctx, selector, actor, criteria, acknowledged)
+
+
+def _windows_only(ctx: ServiceContext, selector: str, acknowledged: frozenset[str]) -> tuple[bool, list]:
+    """(the selection's runnable hosts are all Windows hosts, its Windows hosts)."""
+    from src.posture import scanning
+
+    selection = scanning._select(ctx, selector, acknowledged)
+    runnable, _rows = scanning.scan_plan(ctx, selection, acknowledged, windows=True)
+    windows = [h for h in runnable if h.is_windows]
+    return bool(windows) and len(windows) == len(runnable), windows
+
+
+def _benchmark_fixes(
+    ctx: ServiceContext, selector: str, actor: str, criteria: Criteria, acknowledged: frozenset[str]
+) -> dict:
+    from src.posture.remediation.config_plan import make_config_plan
+    from src.posture.remediation.win_baseline import make_baseline_plan
+
+    only, windows = _windows_only(ctx, selector, acknowledged)
+    if only:
+        return make_baseline_plan(ctx, selector, actor, criteria, acknowledged)
+    return _later(make_config_plan(ctx, selector, actor, criteria, acknowledged), windows)
+
+
+def _later(result: dict, windows: list) -> dict:
+    later = [{"host": h.name, "status": "not_planned", "detail": "a Windows host: plan the Windows hosts on their own "
+              "(a plan holds hosts of one platform)"} for h in windows]  # fmt: skip
+    return {**result, "not_planned": [*result.get("not_planned", []), *later]}
+
+
+def _host_fixes(
+    ctx: ServiceContext, selector: str, actor: str, criteria: Criteria, acknowledged: frozenset[str]
+) -> dict:
+    """A host-fix plan holds hosts of one platform: Windows hosts get a Windows plan when the
+    selection has no Linux host; otherwise the Linux plan names the Windows hosts as not planned."""
+    from src.posture.remediation.host_fix import make_host_fix_plan
+    from src.posture.remediation.win_fix import make_win_fix_plan
+
+    only, windows = _windows_only(ctx, selector, acknowledged)
+    if only:
+        return make_win_fix_plan(ctx, selector, actor, criteria, acknowledged)
+    return _later(make_host_fix_plan(ctx, selector, actor, criteria, acknowledged), windows)
 
 
 def _policy(ctx: ServiceContext) -> Any:

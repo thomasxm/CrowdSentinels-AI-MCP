@@ -40,10 +40,10 @@ def _plan(finding: dict[str, Any], layer: str) -> dict[str, Any]:
                                                             "fingerprints": [fingerprint[:16]]}}}  # fmt: skip
 
 
-def advise(finding: dict[str, Any]) -> dict[str, Any]:
-    """One finding's fix (see the module's docstring)."""
+def advise(finding: dict[str, Any], checks: dict | None = None) -> dict[str, Any]:
+    """One finding's fix (see the module's docstring); `checks`: the Windows baseline's checks."""
     item = _base(finding)
-    change, commands, layer, why = _route(finding)
+    change, commands, layer, why = _route(finding, checks)
     untrusted = {k: v for k, v in ((finding.get("posture") or {}).get("untrusted") or {}).items()
                  if k in ("title", "advice")}  # fmt: skip
     reference = (finding.get("rule") or {}).get("reference") or (finding.get("vulnerability") or {}).get("reference")
@@ -62,12 +62,12 @@ def _base(finding: dict[str, Any]) -> dict[str, Any]:
             "target": package.get("path") or package.get("name")}  # fmt: skip
 
 
-def _route(finding: dict[str, Any]) -> tuple[str, list[str], str | None, str | None]:
+def _route(finding: dict[str, Any], checks: dict | None = None) -> tuple[str, list[str], str | None, str | None]:
     scanners, rule = _scanners(finding), str((finding.get("rule") or {}).get("id") or "")
     if finding.get("vulnerability"):
         return guidance_tools.os_package(finding)
     if any(s.startswith(("windows-autostart", "hardeningkitty")) for s in scanners):
-        return _windows(finding)
+        return _windows(finding, checks)
     if "pfsense" in scanners:
         return _pfsense(finding)
     if finding["posture"].get("layer") == "active_directory":
@@ -94,10 +94,23 @@ def _route(finding: dict[str, Any]) -> tuple[str, list[str], str | None, str | N
     )
 
 
-def _windows(finding: dict[str, Any]) -> tuple[str, list[str], str | None, str | None]:
+def _windows(finding: dict[str, Any], checks: dict | None) -> tuple[str, list[str], str | None, str | None]:
     from src.posture.remediation import guidance_windows
 
-    return guidance_windows.route(finding)
+    return guidance_windows.route(finding, checks)
+
+
+def _baseline(ctx: ServiceContext, findings: list[dict[str, Any]]) -> dict | None:
+    """The Windows baseline's checks, when a finding needs them (None when the pack is not here)."""
+    if not any(str((f.get("rule") or {}).get("id") or "").startswith("hardeningkitty.") for f in findings):
+        return None
+    from src.posture.remediation.win_baseline import _checks
+    from src.posture.service import PostureError
+
+    try:
+        return _checks(ctx)
+    except (PostureError, OSError, ValueError):
+        return None
 
 
 def _pfsense(finding: dict[str, Any]) -> tuple[str, list[str], str | None, str | None]:
@@ -137,11 +150,13 @@ def guidance(
                 found.append(findings_show(ctx, prefix))
             except FindingsError as exc:
                 raise FindingsError(f"{prefix}: {exc}") from exc
-        items = [advise(f) for f in found]
+        checks = _baseline(ctx, found)
+        items = [advise(f, checks) for f in found]
         return {"total": len(items), "returned": len(items), "offset": 0, "items": items, "note": NOTE}
     limit = max(1, min(limit, MAX_ITEMS))
     result = findings_query(ctx, make_filters(hosts=hosts, layers=layers, severities=severities, limit=limit,
                                               offset=max(0, offset)))  # fmt: skip
-    items = [advise(f) for f in result["findings"]]
+    checks = _baseline(ctx, result["findings"])
+    items = [advise(f, checks) for f in result["findings"]]
     return {"total": result["total"], "returned": len(items), "offset": result.get("offset", 0), "items": items,
             "note": NOTE}  # fmt: skip

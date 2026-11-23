@@ -106,10 +106,11 @@ def _register_plan(sub: Any, output_parent: argparse.ArgumentParser) -> None:
         "--layer",
         choices=["os_packages", "os_patches", "config", "integrity", "onboard"],
         default="os_packages",
-        help="os_packages (package updates, default), os_patches (Windows updates), config (fix failed OpenSCAP "
-        "rules with the host's bash fixes), integrity (fix what posture's own Linux checks found: quarantine, "
-        "restore from the package, disable lines, lock accounts; with an undo) or onboard (prepare targets: scan "
-        "and patch accounts, keys, sudo rules; as posture_onboard_user)",
+        help="os_packages (package updates, default), os_patches (Windows updates), config (failed benchmark "
+        "rules: the host's OpenSCAP fixes on Linux, the baseline's values on Windows), integrity (fix what "
+        "posture's own checks found: quarantine, restore from the package or by System File Checker, disable "
+        "entries and lines, narrow permissions, lock accounts; with an undo) or onboard (prepare targets: scan and "
+        "patch accounts, keys, sudo rules; as posture_onboard_user)",
     )
     plan.add_argument("--kev", action="store_true", help="only findings in CISA KEV")
     plan.add_argument("--decision", action="append", default=[], metavar="SSVC", help="act | attend | track* | track")

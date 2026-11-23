@@ -16,7 +16,13 @@ QUARANTINE = r"C:\ProgramData\CrowdSentinel\Quarantine"
 # Users, Users, Interactive, Anonymous, Guests, Network
 BROAD_SIDS = ("S-1-1-0", "S-1-5-11", "S-1-5-32-545", "S-1-5-4", "S-1-5-7", "S-1-5-32-546", "S-1-5-2")
 _QUOTES = "'\u2018\u2019\u201a\u201b"
-WHY = "posture's Windows plans install updates only: run the commands"
+AUTOMATED = (
+    "persistence.replaced_program",
+    "persistence.unsigned_autorun",
+    "integrity.unsigned_system_file",
+    "persistence.hijackable_autorun",
+    "persistence.redirected_program",
+)  # the Windows host-fix plan
 _WINDOWS_PATH = re.compile(r"[A-Za-z]:\\[^\x00-\x1f\"<>|*?]{1,1000}")
 
 
@@ -49,32 +55,50 @@ def _narrow(path: str) -> str:
             "Set-Acl -LiteralPath $p -AclObject $acl")  # fmt: skip
 
 
-def route(finding: dict[str, Any]) -> tuple[str, list[str], str | None, str | None]:
+def route(finding: dict[str, Any], checks: dict | None = None) -> tuple[str, list[str], str | None, str | None]:
+    """(change, commands, the plan layer that makes it, why not): the Windows host-fix plan
+    (`--layer integrity`) for the autostart findings, the baseline plan (`--layer config`) for a
+    failed registry check of the baseline (`checks`: posture's pinned lists, by (list, rule id))."""
     rule = str((finding.get("rule") or {}).get("id") or "")
-    path = _path(finding)
     if rule.startswith("hardeningkitty."):
-        return _benchmark()
+        return _benchmark(finding, checks)
+    path = _path(finding)
+    layer = "integrity" if rule in AUTOMATED else None
+    why = None if layer else "inventory: nothing to fix"
     if path is None:
-        return ("Find the autostart entry the finding names and disable it (Task Scheduler, services.msc, regedit).",
-                [], None, "its target is a registry entry or task, not a file posture can name safely")  # fmt: skip
+        return ("Disable what the entry starts (a redirect is removed; a service's registry key and its own "
+                "permissions lose write for accounts that are not administrators).", [], layer, why)  # fmt: skip
     if rule == "persistence.replaced_program":
-        return ("Put Windows' own copy back (System File Checker restores it from the component store).",
-                [f"sfc /scanfile={path}"], None, WHY)  # fmt: skip
+        return ("Put Windows' own copy back (System File Checker restores it from the component store); a copy "
+                "of a program that is not Windows' own is moved aside and what starts it disabled.",
+                [f"sfc /scanfile={path}"], layer, why)  # fmt: skip
     if rule in ("persistence.unsigned_autorun", "integrity.unsigned_system_file"):
-        return ("Stop what starts it, then move the unsigned program into a quarantine folder only administrators "
-                "may read (kept, not deleted). A file Windows protects is restored instead (`sfc /scanfile`).",
+        return ("Disable what starts it, then move the unsigned program into a folder only SYSTEM and "
+                "Administrators may open (kept, not deleted). A file Windows protects is restored instead.",
                 [f"Get-AuthenticodeSignature -LiteralPath {quoted(path)} | Format-List Status, SignerCertificate",
-                 f"Get-CimInstance Win32_Service | Where-Object PathName -like ('*' + {quoted(path.rsplit(chr(92), 1)[-1])} + '*')"
-                 " | Stop-Service -Force -PassThru | Set-Service -StartupType Disabled",
-                 *_quarantine(path)], None, WHY)  # fmt: skip
+                 *_quarantine(path)], layer, why)  # fmt: skip
     if rule == "persistence.hijackable_autorun":
-        return ("Take write away from the broad groups (Users, Authenticated Users, Everyone ...) on it; read and "
-                "run stay.", [f"icacls {quoted(path)}", _narrow(path)], None,
-                WHY)  # fmt: skip
-    return ("Disable the autostart entry, or move the program it runs into quarantine.", _quarantine(path), None,
-            WHY)  # fmt: skip
+        return ("Take write away from the accounts that are not administrators (Users, Authenticated Users, "
+                "Everyone ...) on it and on its folder; read and run stay. A missing folder of the machine PATH "
+                "leaves the PATH.", [f"icacls {quoted(path)}", _narrow(path)], layer, why)  # fmt: skip
+    return "Review it: posture could not name what it starts.", [], layer, why
 
 
-def _benchmark() -> tuple[str, list[str], str | None, str | None]:
-    return ("Set the setting to the baseline's recommended value (the finding names both), by Group Policy or "
-            "in the registry.", [], None, "the recommended value is in the finding's text")  # fmt: skip
+def _benchmark(finding: dict[str, Any], checks: dict | None) -> tuple[str, list[str], str | None, str | None]:
+    from src.posture.remediation.win_baseline import value_of
+
+    rule = finding.get("rule") or {}
+    check = (checks or {}).get((str(rule.get("ruleset") or ""), str(rule.get("id") or "")))
+    if check is None:
+        return ("Set the setting to the baseline's recommended value (the finding names both), by Group Policy "
+                "or in the registry.", [], None, "an administrator check, or the baseline's list is not available")  # fmt: skip
+    wanted = value_of(check)
+    if wanted is None:
+        return "HardeningKitty leaves this setting to Intune: set it there.", [], None, "an Intune setting"
+    kind, data = wanted
+    value = ("@(" + ", ".join(quoted(v) for v in data.split("\0")) + ")" if kind == "MultiString"
+             else data if kind == "DWord" else quoted(data))  # fmt: skip
+    key = quoted(f"HKLM:\\{check.path}")
+    return (f"Set {check.name} to the baseline's value ({check.recommended}).",
+            [f"New-Item -Path {key} -Force | Out-Null; New-ItemProperty -Path {key} -Name {quoted(check.item)} "
+             f"-PropertyType {kind} -Value {value} -Force | Out-Null"], "config", None)  # fmt: skip

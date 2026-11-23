@@ -1051,8 +1051,10 @@ Which plan makes which fix:
 - failed benchmark rules: `--layer config` (the host's own OpenSCAP writes the fix);
 - what posture's own Linux checks find (the integrity, hardening and triage layers) and clear-text
   services: `--layer integrity`, the host fixes below;
-- an application's libraries, Active Directory, pfSense and Windows settings: the commands to run
-  (an application changes through its own release process; posture never writes to AD).
+- what the Windows autostart check finds: `--layer integrity` on Windows hosts; a failed Windows
+  baseline check: `--layer config` on Windows hosts (below);
+- an application's libraries, Active Directory and pfSense: the commands to run (an application
+  changes through its own release process; posture never writes to AD).
 
 ## Host fixes
 
@@ -1140,6 +1142,49 @@ crowdsentinel posture remediate apply <plan-id>
 crowdsentinel posture remediate verify <plan-id>      # rescans the layers the plan changed
 crowdsentinel posture remediate rollback <plan-id>    # if needed: an undo plan, approved again
 ```
+
+### Windows host fixes
+
+On Windows hosts (a selection of Windows hosts only: a plan holds hosts of one platform),
+`posture remediate plan --layer integrity` fixes what the Windows autostart check found, as the
+host's Windows patch identity, never deleting, with an undo for every change:
+
+- **A program without a valid signature** (started by an autostart entry, or dropped in a system
+  folder), **or a system program replaced by a copy of another:** the entries that start it are
+  disabled first: a service's start type is set to disabled and the service stopped; a Run-style
+  value is removed, or only that program is taken out of a comma-separated list such as
+  Winlogon's `Userinit`; a scheduled task is disabled; a startup-folder file is moved aside. Then
+  the file is moved into `C:\ProgramData\CrowdSentinel\Quarantine\<plan>`, which only SYSTEM
+  and Administrators may open, with its descriptor recorded. A file Windows protects
+  (`SfcIsFileProtected`, such as a replaced logon-screen program) is put back by System File
+  Checker from the component store instead; the replacement is kept for the undo.
+- **Something an account that is not an administrator may change** (a program, its folder, a
+  folder of the machine PATH or a startup folder, a service's registry key or its own
+  descriptor): write is taken from those accounts and read and run stay. The new descriptor is
+  computed on the controller and proved with the check's own ACL code; the DACL becomes protected
+  so a parent cannot give the write back. A missing folder of the machine PATH another account may
+  create is taken out of the PATH.
+- **A program redirected** through Image File Execution Options or silent-exit monitoring: the
+  value that redirects it is removed.
+
+Two read-only runs as the patch identity come first: the autostart check's own collector reads
+every entry (as an administrator, so every task and WMI subscription too), the controller works out
+which entries start what each finding names, and a second run reads each target as it is now (a
+file's SHA-256, descriptor and protection; a value's data; a service's start type and descriptor; a
+task's state). Each step on the host first checks its target is still what the plan saw. Entries
+posture does not change (WMI subscriptions, startup scripts, LSA packages ...) are named in the
+plan's notes with what to do. The scripts are PowerShell; `remediate rollback` makes the undo a plan
+approved again.
+
+### Windows baseline
+
+`posture remediate plan --layer config` on Windows hosts sets each failed registry check of the
+configured baseline (HardeningKitty's Microsoft or CIS lists) to the list's recommended value, the
+way HardeningKitty's own apply mode writes it (a number as a DWORD, the joined values as a
+multi-string, its exceptions as strings). The check comes from posture's pinned list, never from
+the finding's text. Settings HardeningKitty leaves to Intune are never written; the administrator
+checks (audit policy, user rights) are left to a person with the commands. The value as it was is
+kept, and the undo writes it back or removes a value that was not there.
 
 ## Windows updates
 
