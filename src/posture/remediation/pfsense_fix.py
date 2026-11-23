@@ -212,18 +212,34 @@ function crowdsentinel_rule($i, $tracker) {{  // the rule at $i in the live conf
     global $config;
     return isset($config['filter']['rule'][$i]) && (string)($config['filter']['rule'][$i]['tracker'] ?? '') === $tracker;
 }}
+function crowdsentinel_session() {{  // this SSH session's "client port server port": sudo clears it from our
+    // environment, so it is read from the nearest process above that still has it (procstat -e)
+    $conn = trim((string)getenv('SSH_CONNECTION'));
+    for ($pid = getmypid(), $hop = 0; $conn === '' && $pid > 1 && $hop < 16; $hop++) {{
+        $ppid = (int)trim((string)shell_exec('/bin/ps -o ppid= -p ' . (int)$pid . ' 2>/dev/null'));
+        if ($ppid <= 1) {{ break; }}
+        $env = (string)shell_exec('/usr/bin/procstat -e ' . $ppid . ' 2>/dev/null');
+        if (preg_match('/(?:^|\\s)SSH_CONNECTION=(\\S+ [0-9]+ \\S+ [0-9]+)/', $env, $m)) {{ $conn = $m[1]; }}
+        $pid = $ppid;
+    }}
+    return preg_split('/\\s+/', $conn);
+}}
 function crowdsentinel_own_way($ifaces) {{  // this session comes in on one of these interfaces, or that cannot be told
-    $conn = preg_split('/\\s+/', trim((string)getenv('SSH_CONNECTION')));
+    $conn = crowdsentinel_session();
     if (count($conn) !== 4 || !filter_var($conn[0], FILTER_VALIDATE_IP) || !filter_var($conn[2], FILTER_VALIDATE_IP)) {{
         return true;
     }}
+    $six = strpos($conn[0], ':') !== false;
     $route = [];
-    exec('/sbin/route -n get ' . escapeshellarg($conn[0]) . ' 2>/dev/null', $route, $rc);
+    exec('/sbin/route -n get ' . ($six ? '-inet6 ' : '') . escapeshellarg($conn[0]) . ' 2>/dev/null', $route, $rc);
     $out = '';
     foreach ($route as $line) {{ if (preg_match('/^\\s*interface:\\s*(\\S+)/', $line, $m)) {{ $out = $m[1]; }} }}
     if ($rc !== 0 || $out === '') {{ return true; }}
+    // a tunnel (OpenVPN, WireGuard, IPsec, GRE, PPP servers...) is carried over some interface, perhaps
+    // this one, perhaps let in by this very rule: never cut
+    if (preg_match('/^(ovpn|wg|tun|tap|ipsec|enc|gif|gre|l2tp|pptp|poes|ppp|ng)/', $out)) {{ return true; }}
     foreach (explode(',', (string)$ifaces) as $iface) {{
-        $real = (string)get_real_interface(trim($iface));
+        $real = (string)get_real_interface(trim($iface), $six ? 'inet6' : 'all');
         $addresses = [];
         exec('/sbin/ifconfig ' . escapeshellarg($real) . ' 2>/dev/null', $addresses, $rc);
         if ($real === '' || $real === $out || $rc !== 0) {{ return true; }}
@@ -254,6 +270,9 @@ if ($crowdsentinel_failed) {{ echo "posture: some steps failed\\n"; exit(1); }}
 echo "posture: {done}\\n";
 """
 
+UNDONE = """    if (!$crowdsentinel_failed) {{ crowdsentinel_unreceipt(array_keys($crowdsentinel_did)); }}  // undone: a later undo
+    // acts on them only after a new fix
+""".format()
 _OWN = "posture's own session comes in on this rule's interface (or that could not be told): disable it by hand"
 
 
@@ -344,7 +363,7 @@ def scripts(plan_id: str, host: str, items: list[dict[str, Any]]) -> tuple[str, 
            *(_saved(n, s, True) for n, s in numbered), TAIL.format(done="host fixes done")]  # fmt: skip
     undo = [HEAD.format(what="undo", plan=plan_id, host=name), *reversed([_php_undo(n, s) for n, s in numbered]),
             SAVE.format(plan=plan_id, unsaved=""), *(_saved(n, s, False) for n, s in numbered),
-            TAIL.format(done="undo done")]  # fmt: skip
+            UNDONE, TAIL.format(done="undo done")]  # fmt: skip
     return "".join(fix), "".join(undo)
 
 

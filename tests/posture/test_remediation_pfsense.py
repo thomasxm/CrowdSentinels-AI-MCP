@@ -70,8 +70,14 @@ function filter_configure() { file_put_contents('/w/events', "filter\\n", FILE_A
 function send_event($e) { file_put_contents('/w/events', "$e\\n", FILE_APPEND); }
 function services_snmpd_configure() { file_put_contents('/w/events', "snmp\\n", FILE_APPEND); }
 """
-INTERFACES = "<?php\nfunction get_real_interface($i) { return ['wan' => 'em0', 'lan' => 'em1'][$i] ?? ''; }\n"
-ROUTE = "#!/bin/sh\n[ \"$3\" = 198.51.100.7 ] && echo '  interface: em0' || echo '  interface: em1'\n"
+INTERFACES = (
+    "<?php\nfunction get_real_interface($i, $f = 'all') { return ['wan' => 'em0', 'lan' => 'em1'][$i] ?? ''; }\n"
+)
+ROUTE = ("#!/bin/sh\ncase \"$3\" in 198.51.100.7) echo '  interface: em0';; 198.51.100.9) echo '  interface: ovpns1';;\n"
+         "*) echo '  interface: em1';; esac\n")  # fmt: skip
+# sudo clears SSH_CONNECTION: the script finds it in a process above it (ps, procstat -e)
+PS = '#!/bin/sh\n[ "$4" = 4242 ] && echo 1 || echo 4242\n'
+PROCSTAT = "#!/bin/sh\nprintf '  PID COMM ENVIRONMENT\\n 4242 sudo PATH=/bin %s USER=patch\\n' \"$(cat /w/parent-env 2>/dev/null)\"\n"
 IFCONFIG = ("#!/bin/sh\ncase \"$1\" in em0) echo '\tinet 203.0.113.1 netmask 0xffffff00';;\n"
             "em1) echo '\tinet 192.0.2.1 netmask 0xffffff00';; *) exit 1;; esac\n")  # fmt: skip
 LAN = "192.0.2.50 50000 192.0.2.1 22"  # posture's SSH session, from the LAN side
@@ -89,10 +95,10 @@ def _sandbox(tmp_path: Path) -> None:
     """pfSense's files in the sandbox, each written once (a test changes them between runs)."""
     for name, text in (("config.xml", CONFIG), ("config.inc", STUBS), ("interfaces.inc", INTERFACES),
                        ("util.inc", "<?php\n"), ("filter.inc", "<?php\n"), ("services.inc", "<?php\n"),
-                       ("route", ROUTE), ("ifconfig", IFCONFIG)):  # fmt: skip
+                       ("route", ROUTE), ("ifconfig", IFCONFIG), ("ps", PS), ("procstat", PROCSTAT)):  # fmt: skip
         if not (tmp_path / name).exists():
             (tmp_path / name).write_text(text)
-    for name in ("route", "ifconfig"):
+    for name in ("route", "ifconfig", "ps", "procstat"):
         (tmp_path / name).chmod(0o755)
 
 
@@ -104,10 +110,11 @@ def _php(script: str, tmp_path: Path, *args: str, session: str = LAN) -> subproc
     if subprocess.run(["docker", "image", "inspect", IMAGE], capture_output=True, check=False).returncode:
         pytest.skip(f"the {IMAGE} image is not here (docker pull {IMAGE})")
     _sandbox(tmp_path)
-    for real, here in (("/cf/conf/", "/w/"), ("/sbin/route", "/w/route"), ("/sbin/ifconfig", "/w/ifconfig")):
+    for real, here in (("/cf/conf/", "/w/"), ("/sbin/route", "/w/route"), ("/sbin/ifconfig", "/w/ifconfig"),
+                       ("/bin/ps", "/w/ps"), ("/usr/bin/procstat", "/w/procstat")):  # fmt: skip
         script = script.replace(real, here)
     (tmp_path / "script.php").write_text(script)
-    return subprocess.run(["docker", "run", "--rm", "--network", "none", "-v", f"{tmp_path}:/w", "-w", "/w",
+    return subprocess.run(["docker", "run", "--rm", "--init", "--network", "none", "-v", f"{tmp_path}:/w", "-w", "/w",
                            "-e", f"SSH_CONNECTION={session}", "--user", f"{os.getuid()}:{os.getgid()}", IMAGE,
                            "php", "-d", "include_path=/w", "/w/script.php", *args],
                           capture_output=True, text=True, timeout=120, check=False)  # fmt: skip
@@ -173,7 +180,9 @@ def test_each_fix_and_its_undo_through_pfsenses_own_config(tmp_path, monkeypatch
 
 @pytest.mark.container_runtime  # PHP with SimpleXML, as pfSense ships it
 @pytest.mark.parametrize(
-    "session", [WAN, "198.51.100.7 50000 192.0.2.1 22", ""], ids=["wan", "routed-in-by-wan", "unknown"]
+    "session",
+    [WAN, "198.51.100.7 50000 192.0.2.1 22", "198.51.100.9 50000 192.0.2.1 22", ""],
+    ids=["wan", "routed-in-by-wan", "through-a-vpn-tunnel", "unknown"],
 )
 def test_a_rule_on_the_interface_posture_comes_in_on_is_never_disabled(tmp_path, monkeypatch, session):
     items, _ = _planned(tmp_path, [_finding(*ALL[0])], monkeypatch)
@@ -273,3 +282,24 @@ def test_an_answer_that_cannot_be_read_is_that_hosts_row(monkeypatch):
             None, None, (SimpleNamespace(name="fw1", host_id="fw1"),), "t", {"fw1": [{"t": "ssh"}]}
         )
         assert isinstance(got["fw1"], str), facts
+
+
+@pytest.mark.container_runtime  # PHP with SimpleXML, as pfSense ships it
+@pytest.mark.parametrize(("parent", "disabled"), [(f"SSH_CONNECTION={LAN}", True), (f"SSH_CONNECTION={WAN}", False)],
+                         ids=["lan-session-above", "wan-session-above"])  # fmt: skip
+def test_the_session_is_found_above_sudo_which_clears_it(tmp_path, monkeypatch, parent, disabled):
+    items, _ = _planned(tmp_path, [_finding(*ALL[0])], monkeypatch)
+    (tmp_path / "parent-env").write_text(parent)
+    ran = _php(pfsense_fix.scripts(PLAN, "fw1", items)[0], tmp_path, session="")
+    assert ("1 done filter rule 1 disabled" in ran.stdout) is disabled, ran.stdout + ran.stderr
+
+
+@pytest.mark.container_runtime  # PHP with SimpleXML, as pfSense ships it
+def test_an_undo_clears_the_receipts_it_acted_on(tmp_path, monkeypatch):
+    items, _ = _planned(tmp_path, [_finding(*f) for f in ALL[1:3]], monkeypatch)
+    fix, undo = pfsense_fix.scripts(PLAN, "fw1", items)
+    assert _php(fix, tmp_path).returncode == 0
+    done = tmp_path / "crowdsentinel-posture" / PLAN / "done"
+    assert done.read_text().split() == ["1", "2"]
+    assert _php(undo, tmp_path).returncode == 0 and done.read_text() == "", "a later undo acts only after a new fix"
+    assert "not as the fix left it" in _php(undo, tmp_path).stdout
