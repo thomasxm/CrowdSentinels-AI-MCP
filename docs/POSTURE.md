@@ -1301,8 +1301,10 @@ each upstream, its readiness and what it offers.
 holds password hashes, keys and shared secrets, and none of them leaves the host: the reader
 prints facts only, and checks pfSense's documented factory password on the host with its own
 crypt. Findings (scanner `pfsense`, layer `config`):
-- an enabled account that still accepts the factory password (critical for an administrator: uid
-  0, or a member of `admins` or of a group with `page-all`);
+- an enabled account that still accepts the factory password, unless it has expired and is not uid
+  0 (pfSense locks those out, but never root). It is critical
+  for an administrator, which follows how pfSense grants it: uid 0, or `page-all` held by the
+  account, by a group it belongs to, or by the `all` group;
 - an inbound WAN rule that passes any source to any destination, on every protocol or every
   TCP/UDP port;
 - an inbound WAN rule that lets any source reach the firewall itself over TCP on its web
@@ -1317,12 +1319,25 @@ crypt. Findings (scanner `pfsense`, layer `config`):
 Rules are read as pfSense's own filter code reads them:
 - ports apply to tcp, udp and tcp/udp only, so an ICMP, ESP or UDP rule never reaches the web
   interface or SSH, and a rule with no protocol passes every port;
-- a floating rule keeps its direction, and one that only goes out lets nothing in;
-- `<not/>` inverts its address.
+- a floating rule keeps its direction when `<floating>` is `yes` (one that only goes out lets
+  nothing in), and is inbound otherwise;
+- interface names are compared exactly, and a floating rule on `any` (or on none) applies to WAN;
+- a rule whose type is not block, reject or match passes, as pfSense treats older rules;
+- `<not/>` inverts its address;
+- the anti-lockout rule's ports include 80 for the redirect to HTTPS, unless that is turned off.
 
-Port aliases are not expanded; such a rule is not judged. An account whose password hash costs
-more than pfSense writes (bcrypt above cost 12, sha512-crypt above 20000 rounds) is not tried, and
-a list longer than 2000 entries is cut. Both are said, and the host is then partial.
+A rule's destination port is read as pfSense writes it:
+- a service name is its port, from the host's own services database;
+- a port alias is expanded, aliases inside it too (to four levels);
+- `0` (empty to pfSense) gets no port statement, so the rule passes every port;
+- anything else, such as a name no alias has, makes pfSense skip the rule, so it is not judged;
+- a URL alias, whose ports are on the host, is not judged.
+
+Some things are not tried, and are said, and the host is then partial:
+- an account whose password hash costs more than pfSense writes (bcrypt above cost 12,
+  sha512-crypt above 20000 rounds);
+- the factory-password checks past 60 seconds in all;
+- a list longer than 2000 entries is cut.
 
 Nothing is copied to or written on the host. The reader runs as the scan identity, with no
 privilege change. On a stock pfSense the configuration is root's, so scan as an account that may

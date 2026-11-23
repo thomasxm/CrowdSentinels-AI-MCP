@@ -45,6 +45,8 @@ _NAMES = {
 }
 _SELF = {"(self)", "wanip", "wan"}  # the firewall itself, as pfSense's rules name it
 _PORT = re.compile(r"[0-9]{1,5}")  # ASCII digits only
+MAX_ALIAS_DEPTH = 4  # port aliases inside port aliases posture follows
+MAX_ALIAS_ENTRIES = 2048  # entries of one alias
 _WITH_PORTS = {"tcp", "udp", "tcp/udp"}  # the protocols pfSense applies ports to
 _TCP = {"tcp", "tcp/udp"}
 
@@ -90,8 +92,9 @@ def _items(value: Any) -> list[dict[str, Any]]:
 
 def _on_wan(rule: dict[str, Any]) -> bool:
     """A rule on WAN: its interface list names wan, or it is floating on any interface (filter.inc
-    gives a floating rule whose interface is empty or `any` no interface clause: every one)."""
-    interface = str(rule.get("interface") or "").lower()
+    gives a floating rule whose interface is empty or `any` no interface clause: every one). Names
+    are compared as filter.inc compares them: exactly."""
+    interface = str(rule.get("interface") or "")
     return "wan" in interface.split(",") or (bool(rule.get("floating")) and interface in ("", "any"))
 
 
@@ -117,55 +120,113 @@ def _span(port: Any) -> tuple[int, int] | None:
     return (first, last) if first is not None and last is not None else None
 
 
-def _every_port(destination: dict[str, Any]) -> bool:
-    """No port, or 1-65535, for which filter.inc writes no port statement at all."""
-    return not destination.get("port") or _span(destination.get("port")) == (1, 65535)
+Reach = tuple[frozenset[int], bool]  # (the management ports a port names, whether it names every port)
+
+
+class _Ports:
+    """A rule's destination port as filter.inc reads it (filter_generate_user_rule, alias_expand): a
+    number or range, or a port alias (expanded here, each alias once). None: nothing to judge (a
+    port pfSense skips the rule for, a URL alias, nesting past MAX_ALIAS_DEPTH, or a cycle)."""
+
+    def __init__(self, facts: dict[str, Any], wanted: set[int]) -> None:
+        self.aliases, self.wanted = _dict(facts.get("aliases")), wanted
+        self.memo: dict[str, Reach | None] = {}
+
+    def _span(self, text: str) -> Reach | None:
+        span = _span(text)
+        if span is None or not 1 <= span[0] <= span[1] <= 65535:
+            return None
+        return frozenset(p for p in self.wanted if span[0] <= p <= span[1]), span == (1, 65535)
+
+    def reach(self, port: Any) -> Reach | None:
+        """As filter_generate_user_rule: no port, or "0" (empty to PHP), passes every port; a port or
+        range is itself; a port alias is what it holds; anything else pfSense skips the rule for
+        (an unresolvable port alias): None, nothing to judge."""
+        text = str(port) if isinstance(port, str | int) and not isinstance(port, bool) else ""
+        if text in ("", "0"):
+            return frozenset(self.wanted), True
+        if text in self.aliases:
+            return self.alias(text, 0)
+        return self._span(text)
+
+    def alias(self, name: str, depth: int) -> Reach | None:
+        if name in self.memo:
+            return self.memo[name]
+        self.memo[name] = None  # a cycle: not judged
+        alias = _dict(self.aliases.get(name))
+        if "url" in str(alias.get("type") or "").lower() or depth >= MAX_ALIAS_DEPTH:
+            return None
+        covered: set[int] = set()
+        every = False
+        for entry in str(alias.get("entries") or "").split()[:MAX_ALIAS_ENTRIES]:
+            got = self.alias(entry, depth + 1) if entry in self.aliases else self._span(entry)
+            if got is None and entry in self.aliases:
+                return None
+            if got is not None:
+                covered |= got[0]
+                every = every or got[1]
+        self.memo[name] = frozenset(covered), every
+        return self.memo[name]
 
 
 def _inbound(rule: dict[str, Any]) -> bool:
-    """An interface rule is always inbound; a floating one keeps its direction (empty: both)."""
-    return not rule.get("floating") or str(rule.get("direction") or "any").lower() in ("in", "any")
+    """An interface rule is always inbound; a floating one keeps its direction (empty: both) when
+    <floating> is `yes`, and is inbound otherwise (filter.inc)."""
+    if not rule.get("floating") or str(rule.get("floating_value", "yes")) != "yes":
+        return True
+    return str(rule.get("direction") or "any").lower() in ("in", "any")
 
 
-def _all_ports(rule: dict[str, Any], destination: dict[str, Any]) -> bool:
+def _all_ports(rule: dict[str, Any], destination: dict[str, Any], ports: _Ports) -> bool:
     """Whether the rule passes every port of what it passes: no protocol (all), or tcp/udp unrestricted."""
     protocol = str(rule.get("protocol") or "any").lower()
-    return protocol == "any" or (protocol in _WITH_PORTS and _every_port(destination))
+    reach = ports.reach(destination.get("port")) if protocol in _WITH_PORTS else None
+    return protocol == "any" or (reach is not None and reach[1])
 
 
-def _management(rule: dict[str, Any], destination: dict[str, Any], wanted: set[int]) -> str | None:
+def _management(rule: dict[str, Any], destination: dict[str, Any], ports: _Ports) -> str | None:
     """What of the firewall's TCP management the rule reaches ('every port', 'port N'), or None."""
     protocol = str(rule.get("protocol") or "any").lower()
-    if protocol == "any" or (protocol in _TCP and _every_port(destination)):
+    if protocol == "any":
         return "every port"
-    span = _span(destination.get("port")) if protocol in _TCP else None
-    if span is None or not any(span[0] <= p <= span[1] for p in wanted):
+    reach = ports.reach(destination.get("port")) if protocol in _TCP else None
+    if reach is None or not (reach[0] or reach[1]):
         return None
-    return f"port {str(destination.get('port'))[:16]}"
+    return "every port" if reach[1] else f"port {str(destination.get('port'))[:16]}"
+
+
+def _lockout(facts: dict[str, Any], ports: set[int]) -> set[int]:
+    """The anti-lockout rule's ports (filter_get_antilockout_ports): management's, and 80 for the
+    redirect to HTTPS unless it is turned off."""
+    webgui = _dict(facts.get("webgui"))
+    redirect = webgui.get("protocol") == "https" and webgui.get("redirect", True) is not False
+    return ports | ({80} if redirect else set())
 
 
 def _rules(host_id: str, facts: dict[str, Any]) -> list[dict[str, Any]]:
     found, ports = [], _ports(facts)
+    reach = _Ports(facts, ports)
     for n, rule in enumerate(_items(facts.get("rules")), 1):
         source, destination = _dict(rule.get("source")), _dict(rule.get("destination"))
-        if rule.get("type") != "pass" or rule.get("disabled") or not _on_wan(rule) or not _inbound(rule):
+        blocks = str(rule.get("type") or "") in ("block", "reject", "match")  # any other type passes (filter.inc)
+        if blocks or rule.get("disabled") or not _on_wan(rule) or not _inbound(rule):
             continue
         if not source.get("any") or source.get("not"):
             continue
         label = f"config.xml filter rule {n}" + (f" ({str(rule.get('descr'))[:60]})" if rule.get("descr") else "")
         if destination.get("any") and not destination.get("not"):
-            if _all_ports(rule, destination):
+            if _all_ports(rule, destination, reach):
                 found.append(_finding(host_id, "network.wan_any_rule", "high", label,
                                       f"{label}: a WAN rule passes any source to any destination"))  # fmt: skip
         elif str(destination.get("network") or "").lower() in _SELF and not destination.get("not"):
-            what = _management(rule, destination, ports)
+            what = _management(rule, destination, reach)
             if what:
                 found.append(_finding(host_id, "network.wan_management", "high", label,
                                       f"{label}: any source on WAN reaches the firewall itself on {what} (its web "
                                       "interface or SSH)"))  # fmt: skip
     webgui = _dict(facts.get("webgui"))
     if webgui.get("antilockout") and _number(facts.get("interfaces")) == 1:
-        listed = ", ".join(str(p) for p in sorted(ports))
+        listed = ", ".join(str(p) for p in sorted(_lockout(facts, ports)))
         found.append(_finding(host_id, "network.wan_management", "high", "config.xml webgui anti-lockout",
                               f"pfSense has one interface and its anti-lockout rule is on: any source on WAN "
                               f"reaches the web interface and SSH (TCP {listed})"))  # fmt: skip
@@ -190,7 +251,7 @@ def limits(facts: dict[str, Any]) -> list[str]:
     listed = facts.get("cut")
     cut = [str(c)[:16] for c in (listed if isinstance(listed, list) else [])[:8]]
     unchecked = [str(u.get("name") or "?")[:32] for u in _items(facts.get("users")) if u.get("unchecked")]
-    return [f"the {c} list was cut at {MAX_ITEMS}" for c in cut] + (
+    return [f"the {c} list was cut short" for c in dict.fromkeys(cut)] + (
         [f"the factory password was not tried on {', '.join(unchecked[:5])} (a costly hash)"] if unchecked else [])  # fmt: skip
 
 
@@ -198,9 +259,9 @@ def judge(host_id: str, facts: dict[str, Any]) -> list[dict[str, Any]]:
     """The findings the facts give."""
     found = []
     for user in _items(facts.get("users")):
-        if user.get("factory") and not user.get("disabled"):
-            admin = (user.get("admin") is True or str(user.get("uid")) == "0"
-                     or "admins" in str(user.get("groups") or "").split(","))  # fmt: skip
+        locked = user.get("expired") and str(user.get("uid")) != "0"  # auth.inc locks expired accounts, not uid 0
+        if user.get("factory") and not user.get("disabled") and not locked:
+            admin = user.get("admin") is True or str(user.get("uid")) == "0"  # page-all, as auth.inc grants it
             name = str(user.get("name") or "?")[:64]
             found.append(_finding(host_id, "access.default_password", "critical" if admin else "high",
                                   f"config.xml user {name}", f"the account {name} still accepts pfSense's factory "

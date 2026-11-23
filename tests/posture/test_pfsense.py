@@ -43,18 +43,19 @@ def _planted(text: str) -> str:
     return text.replace("<outbound>", forward)
 
 
-def _read(tmp_path: Path, text: str) -> dict:
+def _read(tmp_path: Path, text: str, image: str = IMAGE) -> dict:
     """The reader's facts for this config.xml, run by PHP as the host's PHP would run it."""
     if shutil.which("docker") is None:
         pytest.skip("docker is not installed")
-    if subprocess.run(["docker", "image", "inspect", IMAGE], capture_output=True, check=False).returncode:  # noqa: S607
-        pytest.skip(f"the {IMAGE} image is not here (docker pull {IMAGE})")
+    if subprocess.run(["docker", "image", "inspect", image], capture_output=True, check=False).returncode:  # noqa: S607
+        pytest.skip(f"the {image} image is not here (docker pull {image})")
     conf = tmp_path / "cf/conf"
     conf.mkdir(parents=True)
     (conf / "config.xml").write_text(text)
     done = subprocess.run(  # noqa: S603
         ["docker", "run", "--rm", "--network", "none", "-v", f"{tmp_path / 'cf'}:/cf:ro", "-v", f"{READER}:/r.php:ro",  # noqa: S607
-         IMAGE, "php", "/r.php"], capture_output=True, text=True, timeout=120, check=False,
+         *(["-v", "/etc/services:/etc/services:ro"] if Path("/etc/services").is_file() else []),  # pfSense has one
+         image, "php", "/r.php"], capture_output=True, text=True, timeout=120, check=False,
     )  # fmt: skip
     assert done.returncode == 0, done.stderr
     return pfsense.parse(done.stdout)
@@ -68,8 +69,9 @@ def _rules(found: list[dict]) -> set[tuple[str, str]]:
 class TestReader:
     def test_the_factory_configuration(self, tmp_path):
         facts = _read(tmp_path, FACTORY.read_text())
-        assert facts["users"] == [{"name": "admin", "uid": "0", "disabled": False, "groups": "admins", "shell": True,
-                                   "admin": True, "factory": True, "unchecked": False}], "the factory password"  # fmt: skip
+        admin = {"name": "admin", "uid": "0", "disabled": False, "groups": "admins", "shell": True, "admin": True,
+                 "expired": False, "factory": True, "unchecked": False}  # fmt: skip
+        assert facts["users"] == [admin], "the factory password"
         assert facts["cut"] == [] and facts["interfaces"] == 2 and pfsense.limits(facts) == []
         assert facts["webgui"]["protocol"] == "https" and not facts["ssh"]["enabled"] and not facts["snmp"]["enabled"]
         assert _rules(pfsense.judge("h", facts)) == {("access.default_password", "critical")}
@@ -101,7 +103,6 @@ class TestReader:
             "<protocol>udp</protocol><destination><network>(self)</network><port>443</port></destination>",
             "<protocol>icmp</protocol><destination><any></any></destination>",
             "<protocol>tcp</protocol><destination><network>(self)</network><not></not><port>443</port></destination>",
-            "<protocol>tcp</protocol><destination><network>(self)</network><port>\u00b2</port></destination>",
             "<floating>yes</floating><direction>out</direction><gateway>WAN2</gateway><destination><any></any>"
             "</destination>",
         ))  # fmt: skip
@@ -138,6 +139,29 @@ class TestReader:
         assert ("network.wan_management", "high") in _rules(pfsense.judge("h", facts))
         noal = _read(tmp_path / "b", text.replace("<webgui>", "<webgui><noantilockout></noantilockout>"))
         assert ("network.wan_management", "high") not in _rules(pfsense.judge("h", noal))
+
+    def test_ports_as_filter_inc_writes_them(self, tmp_path):
+        """A service name is its port (the host's own services database); a port alias is expanded;
+        "0" is no port at all; anything else pfSense skips the rule for (an unresolvable alias)."""
+
+        def rule(port: str) -> str:
+            return ("<rule><type>pass</type><interface>wan</interface><protocol>tcp</protocol><source><any></any>"
+                    f"</source><destination><network>(self)</network><port>{port}</port></destination></rule>")  # fmt: skip
+
+        aliases = ("<aliases><alias><name>Mgmt</name><type>port</type><address>443 2222</address></alias>"
+                   "<alias><name>Web</name><type>port</type><address>Mgmt 80</address></alias>"
+                   "<alias><name>Other</name><type>port</type><address>5000:5100</address></alias></aliases>")  # fmt: skip
+        cases = {"https": True, "Web": True, "Other": False, "0": True, "http": False,  # skipped by pfSense:
+                 "\u00b2": False, "NoSuch": False, "http-alt": False, "00": False, "ms-wbt-server": False}  # fmt: skip
+        for port, expected in cases.items():
+            text = (
+                FACTORY.read_text()
+                .replace("<filter>", "<filter>" + rule(port))
+                .replace("<filter>", aliases + "<filter>", 1)
+            )
+            facts = _read(tmp_path / f"p{abs(hash(port))}", text)
+            found = ("network.wan_management", "high") in _rules(pfsense.judge("h", facts))
+            assert found is expected, port
 
     def test_hashes_it_does_not_try_and_the_old_md5_field(self, tmp_path):
         text = FACTORY.read_text()
@@ -241,7 +265,7 @@ class TestJudge:
 
     def test_what_the_reader_cut_is_said(self):
         facts = {**self.BASE, "cut": ["rules", "users"], "users": [{"name": "slow", "unchecked": True}]}
-        assert pfsense.limits(facts) == ["the rules list was cut at 2000", "the users list was cut at 2000",
+        assert pfsense.limits(facts) == ["the rules list was cut short", "the users list was cut short",
                                          "the factory password was not tried on slow (a costly hash)"]  # fmt: skip
 
     def test_hostile_facts_are_bounded(self):
@@ -262,3 +286,73 @@ def test_the_collector_writes_nothing_and_reads_only_facts():
         assert not re.search(rf"(?:^|[\s;|&]){program}\s", plain), program
     reader = READER.read_text()
     assert "LIBXML_NONET" in reader and "file_put_contents" not in reader and "config.inc" not in reader
+
+
+class TestFollowUps:
+    """The third review of PR #37's follow-ups, each as filter.inc and auth.inc have it."""
+
+    BASE = TestJudge.BASE
+
+    def _rule(self, **more):
+        return {"interface": "wan", "type": "pass", "protocol": "tcp", "source": {"any": True},
+                "destination": {"any": True}, **more}  # fmt: skip
+
+    @pytest.mark.parametrize(
+        ("more", "expected"),
+        [({"type": ""}, True), ({"type": "legacy"}, True), ({"type": "reject"}, False), ({"type": "match"}, False),
+         ({"floating": True, "floating_value": "1", "direction": "out", "interface": "wan"}, True),
+         ({"floating": True, "floating_value": "yes", "direction": "out", "interface": "wan"}, False),
+         ({"floating": True, "interface": "ANY"}, False), ({"interface": "WAN"}, False)],
+    )  # fmt: skip
+    def test_types_floating_values_and_names(self, more, expected):
+        found = pfsense.judge("h", {**self.BASE, "rules": [self._rule(**more)]})
+        assert any(f["rule"]["id"] == "network.wan_any_rule" for f in found) is expected
+
+    def test_an_expired_account_cannot_log_in_but_uid_0_still_can(self):
+        users = [{"name": "old", "uid": "2000", "factory": True, "expired": True}]
+        assert pfsense.judge("h", {**self.BASE, "users": users}) == []
+        admin = [{"name": "admin", "uid": "0", "factory": True, "expired": True}]
+        assert _rules(pfsense.judge("h", {**self.BASE, "users": admin})) == {("access.default_password", "critical")}
+
+    def test_administrators_by_privilege_not_by_group_name(self):
+        users = [{"name": "ops", "uid": "2000", "groups": "admins", "factory": True, "admin": False}]
+        assert _rules(pfsense.judge("h", {**self.BASE, "users": users})) == {("access.default_password", "high")}
+
+    def test_the_anti_lockout_rule_lists_the_redirect(self):
+        facts = {**self.BASE, "interfaces": 1, "webgui": {"protocol": "https", "port": "", "antilockout": True}}
+        (found,) = pfsense.judge("h", facts)
+        assert "TCP 80, 443" in found["title"]
+        facts["webgui"] = {**facts["webgui"], "redirect": False}
+        assert "TCP 443)" in pfsense.judge("h", facts)[0]["title"]
+
+    @pytest.mark.container_runtime
+    def test_hashes_pfsense_writes_and_the_ones_at_the_limits(self, tmp_path):
+        code = ("foreach (['$2y$10$', '$2b$10$', '$2y$12$'] as $p) echo crypt('pfsense', $p . str_repeat('a', 22)), \"\\n\";"
+                "echo crypt('pfsense', '$6$rounds=0000020000$abcdefgh$'), \"\\n\", crypt('pfsense', '$1$abcdefgh$'), \"\\n\","
+                " crypt('pfsense', 'ab'), \"\\n\";")  # fmt: skip
+        hashes = subprocess.run(["docker", "run", "--rm", "--network", "none", IMAGE, "php", "-r", code],  # noqa: S607
+                                capture_output=True, text=True, timeout=120, check=True).stdout.split()  # fmt: skip
+        text = FACTORY.read_text()
+        admin = re.search(r"<user>.*?</user>", text, re.S)[0]  # type: ignore[index]
+        users = ""
+        for n, hashed in enumerate(hashes):
+            user = admin.replace("<name>admin</name>", f"<name>h{n}</name>").replace(
+                "<uid>0</uid>", f"<uid>{4000 + n}</uid>"
+            )
+            field = (
+                "bcrypt-hash" if hashed.startswith("$2") else ("sha512-hash" if hashed.startswith("$6") else "password")
+            )
+            users += re.sub(r"<sha512-hash>.*?</sha512-hash>", f"<{field}>{hashed}</{field}>", user)
+        facts = _read(tmp_path, text.replace("</user>", "</user>" + users, 1))
+        assert all(u["factory"] for u in facts["users"] if u["name"].startswith("h")), facts["users"]
+
+
+@pytest.mark.container_runtime
+@pytest.mark.parametrize(
+    "image", ["php:7.3-cli", "php:7.4-cli"]
+)  # pfSense 2.4.5 ships PHP 7.3, 2.5.2 and 2.6.0 PHP 7.4
+def test_the_reader_runs_on_older_pfsense_php(tmp_path, image):
+    alias = "<aliases><alias><name>Web</name><type>port</type><address>80 443 https</address></alias></aliases>"
+    facts = _read(tmp_path, FACTORY.read_text().replace("<filter>", alias + "<filter>", 1), image)
+    assert facts["aliases"]["Web"]["entries"] == "80 443 443"
+    assert _rules(pfsense.judge("h", facts)) == {("access.default_password", "critical")}
