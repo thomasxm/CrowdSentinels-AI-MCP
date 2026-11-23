@@ -14,6 +14,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+from src.posture.scanners import logins
 from src.posture.scanners.integrity import MAX_PATH
 
 MAX_ENTRY_BYTES = 1 << 20  # what the host sends of each file
@@ -88,6 +89,18 @@ class Collected:
     socket_lines: bool = False  # the socket list holds a line posture cannot read
     sockets: str | None = None  # ok, or why there is no socket list
     snaps: list[str] = field(default_factory=list)  # mount points of the snap images snapd mounted
+    trust: dict[str, logins.Marks] = field(default_factory=dict)  # trust file -> a link or not, whose home holds it
+    cut_trust: bool = False
+    trust_lines: int = 0
+    homes: dict[str, list[tuple[str, str]]] = field(default_factory=dict)  # trust file -> the accounts, while read
+
+
+MAX_TRUST_LINES = 10000  # trust lines the collector sends at most (more: said, `cut_trust`)
+
+
+def number(text: str) -> int | None:
+    """A count or a request number the host sent: ASCII digits only, at most 18 of them."""
+    return int(text) if text.isascii() and text.isdigit() and len(text) <= 18 else None
 
 
 def _identity(found: Collected, rest: str) -> None:
@@ -96,14 +109,14 @@ def _identity(found: Collected, rest: str) -> None:
 
 
 def _expected(found: Collected, rest: str) -> None:
-    if rest.isdigit():
+    if (count := number(rest)) is not None:
         found.repeated += found.expected is not None
-        found.expected = int(rest)
+        found.expected = count
 
 
 def _size(found: Collected, rest: str) -> None:
     size, _, path = rest.partition("\t")
-    found.sizes[path[:MAX_PATH]] = int(size) if size.isdigit() else -1
+    found.sizes[path[:MAX_PATH]] = value if (value := number(size)) is not None else -1
 
 
 def _entry(found: Collected, rest: str) -> None:
@@ -143,6 +156,25 @@ def _listener(found: Collected, rest: str) -> None:
 def _cut(found: Collected, rest: str) -> None:
     found.cut_listeners = found.cut_listeners or rest == "listeners"
     found.socket_lines = found.socket_lines or rest == "socketlines"
+    found.cut_trust = found.cut_trust or rest == "trust"
+
+
+def _trust(found: Collected, rest: str) -> None:
+    """A trust file: user id (- for /etc's), account (base64), l (a link) or f, link count, path."""
+    found.trust_lines += 1
+    if found.trust_lines > MAX_TRUST_LINES:  # the collector's own bound, held here too
+        found.cut_trust = True
+        return
+    parts = rest.split("\t", 4)
+    links = number(parts[3]) if len(parts) == 5 else None
+    if len(parts) != 5 or not parts[4].startswith("/") or parts[2] not in ("l", "f") or links is None:
+        found.broken += 1
+        return
+    path, name = parts[4][:MAX_PATH], (b64(parts[1], 256) if parts[1] else "") or ""
+    found.trust.setdefault(path, logins.Marks(parts[2] == "l", links))
+    accounts = found.homes.setdefault(path, [])
+    if number(parts[0]) is not None and name:
+        accounts.append((name, parts[0]))
 
 
 _COLLECTED: dict[str, Callable[[Collected, str], None]] = {
@@ -156,6 +188,7 @@ _COLLECTED: dict[str, Callable[[Collected, str], None]] = {
     "P": _sockets,
     "L": _listener,
     "T": _cut,
+    "U": _trust,
     "S": lambda found, rest: found.snaps.append(rest) if _SNAP_MOUNT.fullmatch(rest) else None,
 }
 
@@ -167,6 +200,10 @@ def parse(output: dict[str, Any] | None) -> Collected:
         kind, _, rest = line.partition("\t")
         if (reader := _COLLECTED.get(kind)) is not None:
             reader(found, rest)
+    for path, accounts in found.homes.items():  # each trust file's accounts, gathered once (linear in lines)
+        mark = found.trust[path]
+        found.trust[path] = logins.Marks(mark.link, mark.links, tuple(dict.fromkeys(accounts)))
+    found.homes = {}
     return found
 
 
@@ -253,9 +290,9 @@ def answers(output: dict[str, Any] | None) -> Answers:
     for line in lines(output):
         parts = line.split("\t")
         reader = _ANSWERS.get(parts[0])
-        if reader is None or len(parts) < 2 or not parts[1].isdigit():
+        n = number(parts[1]) if len(parts) >= 2 else None
+        if reader is None or n is None:
             continue
-        n = int(parts[1])
         if parts[0] in _ONCE:
             once[n] = once.get(n, 0) + 1
         reader(found, n, parts)

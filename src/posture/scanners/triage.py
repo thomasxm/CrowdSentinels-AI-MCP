@@ -263,7 +263,7 @@ _RUNNER_ARGS = {"sudo": {"-u", "-g", "-C", "-h", "-p", "-r", "-t", "-U", "-D", "
                 "unshare": {"-S", "-G", "-R", "-w", "--setuid", "--setgid", "--root", "--wd", "--map-user", "--map-group"},
                 "setpriv": {"--reuid", "--regid", "--ruid", "--rgid", "--euid", "--egid", "--groups", "--inh-caps",
                             "--ambient-caps", "--bounding-set", "--securebits"},
-                "watch": {"-n", "--interval", "-d", "--differences"}, "chrt": {"-T", "-P", "-D"},
+                "watch": {"-n", "--interval", "-q", "--equexit"}, "chrt": {"-T", "-P", "-D"},
                 "flock": {"-w", "-E", "--wait", "--timeout", "--conflict-exit-code"}}  # fmt: skip
 _SU_SHORT_ARGS = "sgGwc"  # su's short options that take a value
 _SU_LONG = {"--shell": "s", "--group": "g", "--supp-group": "G", "--whitelist-environment": "w", "--command": "c",
@@ -276,31 +276,86 @@ MAX_LINE = (
 )
 
 
+# the shell's own launchers that no distribution ships as programs (RHEL's /usr/bin/command is a
+# wrapper that runs its arguments: past a launcher it still runs the program after it)
+_SHELL_RUNNERS = frozenset({"exec", "builtin"})
+
+
+# short options whose value follows them (attached, or for some the next word): sudo's, and watch's
+# from procps-ng's own option string `+bCced::ghq:n:prtwvx` (-d's value is optional, attached only)
+_VALUE_LETTERS = {"sudo": set("acugChprtUDRT"), "watch": set("dqn")}
+# of those, the ones whose value is the next word when none is attached (sudo's h:: and watch's d::
+# take theirs attached only: sudo's option string +Aa:BbC:c:D:Eeg:Hh::..., watch's +bCced::ghq:n:...)
+_NEXT_VALUE = {"sudo": set("acugCprtUDRT"), "watch": set("qn")}
+
+
+def _value_next(name: str, option: str) -> bool:
+    """A short-option cluster whose value letter comes last, so its value is the next word (`-Eu svc`)."""
+    if option.startswith("--") or len(option) < 2:
+        return False
+    for at, letter in enumerate(option[1:], 1):
+        if letter in _VALUE_LETTERS.get(name, set()):
+            return at == len(option) - 1 and letter in _NEXT_VALUE.get(name, set())
+    return False
+
+
+def _letters(name: str, options: list[str]) -> set[str]:
+    """The short options a launcher was given, cluster by cluster as getopt reads them: a letter
+    that takes a value ends its cluster (`-uservice` is -u service)."""
+    found: set[str] = set()
+    for option in options:
+        if option.startswith("--") or not option.startswith("-"):
+            continue
+        for letter in option[1:]:
+            found.add(letter)
+            if letter in _VALUE_LETTERS.get(name, set()):
+                break
+    return found
+
+
+def _long(options: list[str], full: str) -> bool:
+    """A long option given in full or as any prefix getopt_long accepts (four characters or more)."""
+    return any(len(o) >= 4 and full.startswith(o.split("=", 1)[0]) for o in options)
+
+
+def _to_shell(name: str, options: list[str]) -> bool:
+    """Whether a launcher hands the rest of its words to a shell, where exec and builtin are the
+    shell's own again: RHEL's command wrapper, `sudo -s` or `-i` ($SHELL -c), watch without -x."""
+    if name == "sudo":
+        return bool({"s", "i"} & _letters(name, options)) or _long(options, "--shell") or "--login" in options
+    if name == "watch":
+        return "x" not in _letters(name, options) and not _long(options, "--exec")
+    return name == "command"
+
+
 def _walk(words: list[str], keywords: bool = True) -> tuple[list[str], list[str]]:
     """The words of a command from its program on (shell keywords, variable assignments and
     launchers with their options and arguments skipped), and the command strings launchers carry
     (`env -S S`, `flock FILE -c S`). Walks by index: a million assignments cost one pass. A caller
     that has removed the shell's reserved words itself (scanners/shell_read.py) turns `keywords` off:
     then a quoted `'fi'` is a command named fi."""
-    i, n, inner = 0, len(words), list[str]()
+    i, n, inner, launched = 0, len(words), list[str](), False
     while i < n:
         word = words[i]
         name = word.rsplit("/", 1)[-1]
-        if (keywords and word in SHELL_WORDS) or re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", word):
+        if (keywords and word in SHELL_WORDS and not launched) or re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", word):
             i += 1
             continue
-        if name not in RUNNERS:
-            return words[i:], inner
-        i += 1
+        if name not in RUNNERS or (launched and name in _SHELL_RUNNERS):
+            return words[i:], inner  # past a launcher, the shell's own words are programs it execs (`env exec`)
+        launched = launched or name not in (*_SHELL_RUNNERS, "command")  # command runs its words in a shell
+        i, options = i + 1, []
         while i < n and words[i].startswith("-"):
             option = words[i]
+            options.append(option)
             if name == "env" and option in ("-S", "--split-string") and i + 1 < n:
                 inner.append(words[i + 1])
             elif name == "env" and option.startswith("--split-string="):
                 inner.append(option.split("=", 1)[1])
             elif name == "env" and option.startswith("-S") and len(option) > 2:  # -SCOMMAND
                 inner.append(option[2:])
-            i += 2 if option in _RUNNER_ARGS.get(name, set()) else 1
+            i += 2 if option in _RUNNER_ARGS.get(name, set()) or _value_next(name, option) else 1
+        launched = launched and not _to_shell(name, options)
         if name in ("timeout", "chroot", "flock", "chrt", "taskset") and i < n:
             i += 1  # the duration, the new root, the lock file, the priority, the CPU mask
         if name == "flock" and i < n and words[i] in ("-c", "--command"):  # flock FILE -c COMMAND

@@ -258,22 +258,30 @@ def _grype_score(vuln: dict[str, Any]) -> tuple[float | None, str | None]:
 
 
 def grype_observations(
-    report: dict[str, Any], host_id: str, layer: str = LAYER, paths: Paths | None = None
+    report: dict[str, Any],
+    host_id: str,
+    layer: str = LAYER,
+    paths: Paths | None = None,
+    identity: Callable[[Any], tuple[str, str] | None] | None = None,
 ) -> list[dict[str, Any]]:
     """`paths`: as for trivy_observations. In an application layer, an advisory naming one CVE is
-    filed under it (see _cve_ids); OS findings keep Grype's own ids."""
+    filed under it (see _cve_ids); OS findings keep Grype's own ids. `identity`: the name and
+    version the inventory has for a component Grype names by a package URL of its own."""
     matches = [m for m in report.get("matches") or [] if isinstance(m, dict)]
     ids = _cve_ids(matches) if layer != LAYER else {}
     seen, found = set(), []
     for n, match in enumerate(matches):
         vuln, artifact = match.get("vulnerability") or {}, match.get("artifact") or {}
         issue = ids.get(n, vuln.get("id"))
-        for path in paths(artifact.get("purl")) if paths else (None,):
+        ref = artifact.get("purl") or {k: artifact.get(k) for k in ("type", "name", "version")}  # no purl: by these
+        for path in paths(ref) if paths else (None,):
             key = (issue, artifact.get("name"), artifact.get("version"), path)
             if not all(key[:3]) or key in seen:
                 continue
             seen.add(key)
-            found.append(_grype_observation({**vuln, "id": issue}, artifact, host_id, layer, path))
+            own = identity(ref) if identity else None
+            named = {**artifact, "name": own[0], "version": own[1], "purl": None} if own else artifact
+            found.append(_grype_observation({**vuln, "id": issue}, named, host_id, layer, path))
     return found
 
 
