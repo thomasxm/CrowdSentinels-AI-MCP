@@ -1006,6 +1006,7 @@ class TestRoundFive:
         assert "rc=$?; how=installed" in fix and '[ "$rc" -ne 0 ] || [ ! -e "$2" ]' in fix
         assert 'mark "$1" "upgraded"' in fix and "never written over the newer package" in undo
         assert "apt-get install --only-upgrade -y -q" in fix, "--reinstall can only reinstall the installed version"
+        assert "if grep -q -E 'cannot be downloaded" in fix, "apt says it cannot be downloaded and exits 0 (seen live)"
 
 
 class TestRoundSix:
