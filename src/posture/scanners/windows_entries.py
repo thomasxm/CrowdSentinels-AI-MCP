@@ -21,7 +21,7 @@ MAX_TEXT = 4096
 MAX_ENV = 1024  # environment names posture keeps (and the folders Windows' own paths use, always)
 _KNOWN_ENV = {"systemroot", "windir", "systemdrive", "programfiles", "programfiles(x86)", "programw6432",
               "commonprogramfiles", "commonprogramfiles(x86)", "commonprogramw6432", "programdata", "allusersprofile",
-              "public", "path"}  # fmt: skip
+              "public", "path", "comspec", "temp", "tmp", "driverdata"}  # fmt: skip
 MAX_BLOB = 90000  # characters of a cached task's actions (the collector sends at most 64 KiB, base64)
 _PROGRAMS = re.compile(r"(?i)\.(?:exe|com|scr|pif)$")
 _LIBRARIES = re.compile(r"(?i)\.(?:dll|ocx|cpl|sys|drv|ax|acm|tlb)$")
@@ -275,8 +275,10 @@ def _wmi(entry: Entry, found: Starts, env: dict[str, str]) -> None:
         found.notes.append("it runs script code kept in the subscription, which posture does not read")
     if entry.x:
         found.targets.append(Target("script", (wc.windows_path(entry.x, env),)))
-    if entry.tg:  # ExecutablePath runs, given the template as its command line: the template's first word is argv[0]
-        _command(f'"{entry.tg}" {_after_first_word(entry.c or "")}', found, env)
+    if entry.tg:  # ExecutablePath runs, given the template as its whole command line: read both ways
+        _command(f'"{entry.tg}" {_after_first_word(entry.c or "")}', found, env)  # its first word argv[0]
+        _command(f'"{entry.tg}" {entry.c or ""}', found, env)  # cmd and others read the whole line (/c x.bat)
+        found.targets = list(dict.fromkeys(found.targets))
     elif entry.c:
         _command(entry.c, found, env)
 

@@ -195,6 +195,8 @@ class _Judge:
         else the folders down to it from the nearest one that does."""
         above = self.files.get(parent(path).lower())
         if above is not None and above.kind == "d":
+            if above.sd is None:
+                self.unread.add(path.lower())  # who may create it is not known
             return self.writers(above, acl.FOLDER_ADD_FOLDER if folder else acl.FOLDER_ADD_FILE, None)
         return self.writers(info, acl.FOLDER_ADD_FOLDER, None) if info.up else []
 
@@ -221,6 +223,8 @@ class _Judge:
         info = self.file(path)
         if info is None:
             return
+        if info.sd is None:
+            self.unread.add(path.lower())  # a folder whose descriptor was not read
         who = (self.writers(info, acl.FOLDER_ADD_FILE, entry.o) if info.kind == "d"
                else self.creatable(path, info, folder=True) if info.kind == "n" else [])  # fmt: skip
         if who:
@@ -234,7 +238,7 @@ class _Judge:
         if info.sd is None:
             self.unread.add(path.lower())  # its descriptor was not read: who may change it is not known
         if (above := self.files.get(parent(path).lower())) is None or above.kind == "x" or above.sd is None:
-            self.unread.add(parent(path).lower())  # nor who may add to its folder
+            self.unread.add(path.lower())  # nor who may add to its folder (its findings are under its own path)
         if who := self.writers(info, acl.FILE_WRITE, entry.o):
             self.add("persistence.hijackable_autorun", path, f"{label} {verb} {path}, which {_who(who)} may change",
                      entry.m)  # fmt: skip

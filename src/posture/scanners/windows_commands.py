@@ -224,6 +224,20 @@ def _file(word: str, found: _Found) -> None:
         found.notes.append(f"it runs {path[:100]!r}, relative to a folder posture does not know")
 
 
+def _scripts(code: str) -> list[str]:
+    """The .ps1 paths a PowerShell command names (each .ps1 back to the drive before it, in its
+    quoted part): linear, at most MAX_FILES of them."""
+    found: list[str] = []
+    for end in (m.end() for m in re.finditer(r"(?i)\.ps1", code)):
+        if len(found) >= MAX_FILES:
+            break
+        start = max(code.rfind(c, 0, end) for c in "'\";|&") + 1
+        drive = re.search(r"[A-Za-z]:\\", code[start:end])
+        if drive:
+            found.append(code[start + drive.start() : end])
+    return found
+
+
 def _abbrev(arg: str, full: str, shortest: str) -> bool:
     """Whether a PowerShell parameter word names `full` (any prefix of it at least as long as `shortest`)."""
     return len(arg) >= len(shortest) and full.startswith(arg)
@@ -243,7 +257,7 @@ def _powershell(args: list[str], found: _Found) -> None:
             found.notes.append("it runs an encoded PowerShell command, which posture does not read")
             return
         if _abbrev(arg, "-command", "-c"):
-            for script in re.findall(r"[A-Za-z]:\\[^'\";|&]+?\.ps1", " ".join(args[i + 1 :]))[:MAX_FILES]:
+            for script in _scripts(" ".join(args[i + 1 :])):
                 _file(script, found)
             found.notes.append("it runs a PowerShell command given on its command line, which posture does not read")
             return

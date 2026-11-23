@@ -404,6 +404,35 @@ class TestJudge:
         assert ((target,) in [t.candidates for t in we.starts(we.Entry(m="wmi", k="r", n="X", c=template), ENV).targets]
                 or target.endswith(".dll")), "without ExecutablePath the template alone runs"  # fmt: skip
 
+    def test_a_wmi_consumer_running_cmd_with_a_batch_file(self):
+        """Microsoft's documented form: ExecutablePath cmd.exe, CommandLineTemplate `/c <batch file>`."""
+        entry = we.Entry(m="wmi", k="r", n="X", c="/c C:\\ProgramData\\u\\evil.bat",
+                         tg="C:\\Windows\\System32\\cmd.exe")  # fmt: skip
+        assert ("C:\\ProgramData\\u\\evil.bat",) in [t.candidates for t in we.starts(entry, ENV).targets]
+        blank = we.Entry(
+            m="wmi", k="r", n="X", c=" C:\\ProgramData\\u\\evil.vbs", tg="C:\\Windows\\System32\\wscript.exe"
+        )
+        assert ("C:\\ProgramData\\u\\evil.vbs",) in [t.candidates for t in we.starts(blank, ENV).targets]
+
+    def test_held_folders_and_creatable_paths_key_their_findings(self):
+        entry = {"m": "run", "k": "K", "n": "x", "c": "C:\\Vendor\\svc.exe"}
+        collected = we.parse(_collection([entry]))
+        answer = judge.parse_files(json.dumps({"v": 1, "files": [
+            {"p": "C:\\Vendor\\svc.exe", "e": "f", "s": "Valid", "sd": SYS_FILE},
+            {"p": "C:\\Vendor", "e": "d"}]}), None)  # fmt: skip
+        _, gaps, _ = judge.judge("h", collected, answer, False, frozenset({"c:\\vendor\\svc.exe"}))
+        assert gaps == ["1 files with findings the scan identity may no longer read"], "its folder was not read"
+
+    def test_command_scripts_are_found_in_linear_time_and_bounded(self):
+        import time
+
+        code = "powershell -Command " + "; ".join(f"& C:\\s\\{i}.ps1" for i in range(500))
+        found = wc.runs(code, ENV)
+        assert len(found.files) <= wc.MAX_FILES + 1 and ("C:\\s\\0.ps1",) in found.files
+        start = time.process_time()
+        wc.runs("powershell -Command " + "C:\\" + "a" * 8000, ENV)
+        assert time.process_time() - start < 0.5
+
     def test_regsvr32_and_command_scripts_keep_the_file_bound(self):
         found = wc.runs("regsvr32 " + " ".join(f"C:\\x\\{i}.dll" for i in range(500)), ENV)
         assert len(found.files) <= wc.MAX_FILES and any("more programs and files" in n for n in found.notes)
