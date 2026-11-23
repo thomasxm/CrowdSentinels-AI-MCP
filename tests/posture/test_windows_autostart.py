@@ -764,3 +764,26 @@ def test_past_the_cut_what_was_looked_up_is_still_judged():
     answer = judge.parse_files(json.dumps({"v": 1, "files": files}), None)
     found, _gaps, _denied = judge.judge("h", collected, answer, cut)
     assert any(f["package"]["path"] == "C:\\A7" and "machine PATH" in f["title"] for f in found)
+
+
+class TestCmdStartAndCall:
+    """cmd's start and call run the command they are given; Windows PowerShell 5.1's first operand
+    is a command (pwsh 7's a file)."""
+
+    @pytest.mark.parametrize(
+        ("line", "runs"),
+        [("cmd /c start /min C:\\Users\\Public\\x.exe", "C:\\Users\\Public\\x.exe"),
+         ('cmd.exe /c start "" "C:\\Program Files\\V\\x.exe" -a', "C:\\Program Files\\V\\x.exe"),
+         ("cmd /c start /D C:\\tmp /B C:\\u\\y.exe", "C:\\u\\y.exe"),
+         ("cmd /c call C:\\u\\b.bat x", "C:\\u\\b.bat"),
+         ("cmd /c @start /wait C:\\u\\z.exe & echo ok", "C:\\u\\z.exe"),
+         ("powershell.exe -NoProfile \"& 'C:\\Program Files\\V\\x.ps1' -Arg 1\"", "C:\\Program Files\\V\\x.ps1"),
+         ("powershell.exe C:\\V\\s0.ps1; C:\\V\\s1.ps1", "C:\\V\\s1.ps1"),
+         ("pwsh.exe C:\\V\\p.ps1", "C:\\V\\p.ps1")],
+    )  # fmt: skip
+    def test_what_runs_is_named(self, line, runs):
+        assert (runs,) in wc.runs(line, ENV).files, line
+
+    @pytest.mark.parametrize("line", ["cmd /c call :label", "cmd /c start", 'cmd /c start "title only"'])
+    def test_nothing_runs(self, line):
+        assert wc.runs(line, ENV).files[1:] == (), line

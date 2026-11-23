@@ -310,10 +310,10 @@ def _powershell(args: list[str], found: _Found, windows_powershell: bool = True)
             i += 1
             continue
         if re.search(r"(?i)\.ps1$", word) or "\\" in word:
-            _file(word, found)  # its script (pwsh: -File by default; powershell 5.1 runs it as a command)
-        else:
-            for script in _scripts(" ".join(args[i:])) if windows_powershell else ():
-                _file(script, found)  # 5.1: the operands are a command (`powershell.exe -File x.ps1`, `& 'x.ps1'`)
+            _file(word, found)  # its script (pwsh: -File by default)
+        for script in _scripts(" ".join(args[i:])) if windows_powershell else ():
+            _file(script, found)  # 5.1: its operands are a command (`& 'C:\\x.ps1' -Arg`, `-File x.ps1`, a script)
+        if not re.search(r"(?i)\.ps1$", word):
             found.notes.append("it runs a PowerShell command given on its command line, which posture does not read")
         return
 
@@ -353,8 +353,35 @@ def _cmd(rest: str, found: _Found, depth: int) -> None:
     if len(inner) >= 2 and inner.startswith('"') and inner.endswith('"'):
         inner = inner[1:-1]
     for part in re.split(r"\s*(?:&&|\|\||&|\|)\s*", inner):
-        if part.strip():
-            _read(part, found, depth + 1)
+        command = _cmd_builtin(part)
+        if command:
+            _read(command, found, depth + 1)
+
+
+_START_VALUES = ("/d", "/node", "/affinity")  # start's options that take the next word
+
+
+def _cmd_builtin(part: str) -> str | None:
+    """What cmd runs for one of its commands: after `start` (its window title, the first quoted
+    word, and its options skipped) or `call` (a label runs nothing), the command they are given;
+    any other command itself. None: nothing runs (`start` alone opens an interactive cmd)."""
+    text = part.strip().lstrip("@").strip()
+    word, _, rest = text.partition(" ")
+    if word.lower() == "call":
+        rest = rest.strip()
+        return None if not rest or rest.startswith(":") else rest
+    if word.lower() != "start":
+        return text or None
+    rest = rest.strip()
+    if rest.startswith('"'):  # the window title
+        end = rest.find('"', 1)
+        rest = rest[end + 1 :].strip() if end > 0 else ""
+    while rest.startswith("/"):
+        option, _, after = rest.partition(" ")
+        rest = after.strip()
+        if option.lower() in _START_VALUES:
+            rest = rest.partition(" ")[2].strip() if not rest.startswith('"') else rest[rest.find('"', 1) + 1 :].strip()
+    return rest or None
 
 
 def _interpreter(name: str, rest: str, found: _Found, depth: int) -> None:
