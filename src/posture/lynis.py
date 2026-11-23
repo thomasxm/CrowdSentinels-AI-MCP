@@ -68,6 +68,20 @@ def _held(ctx: ServiceContext, host: Host) -> list[dict[str, Any]]:
             return held
 
 
+CARRIED = " (kept: not re-checked without root)"
+
+
+def _sticky(found: list[dict[str, Any]], held: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """A finding a root run raised stays a root run's, even when a run without root sees it again:
+    one rule may cover objects only root can check beside ones anyone can (FILE-7524's permissions)."""
+    rooted = {
+        str((f.get("rule") or {}).get("id")) for f in held if (f.get("rule") or {}).get("ruleset") == lynis.ROOT_RULESET
+    }
+    return [
+        {**f, "rule": {**f["rule"], "ruleset": lynis.ROOT_RULESET}} if f["rule"]["id"] in rooted else f for f in found
+    ]
+
+
 def _carried(host: Host, held: list[dict[str, Any]], executed: frozenset[str], seen: set[str]) -> list[dict[str, Any]]:
     """The active findings a run without root cannot judge, carried forward as still present: those a
     root run raised (a test it runs may still see nothing without root: sshd -T prints nothing to an
@@ -79,9 +93,12 @@ def _carried(host: Host, held: list[dict[str, Any]], executed: frozenset[str], s
         test = rule_id.removeprefix("lynis.").split(":")[0]
         if not rule_id or rule_id in seen or (rule.get("ruleset") != lynis.ROOT_RULESET and test in executed):
             continue
+        title = str(finding.get("title") or rule.get("name") or rule_id).removesuffix(CARRIED)
+        advice = (finding.get("untrusted") or {}).get("advice") or finding.get("advice")
         carried.append({"host_id": host.host_id, "layer": lynis.LAYER, "confidence": "medium",
                         "rule": {k: rule[k] for k in ("id", "name", "ruleset", "severity", "reference") if k in rule},
-                        "title": str(finding.get("title") or rule.get("name") or rule_id)[:300]})  # fmt: skip
+                        **({"advice": str(advice)[:200]} if advice else {}),
+                        "title": title[: 300 - len(CARRIED)] + CARRIED})  # fmt: skip
     return carried
 
 
@@ -101,6 +118,8 @@ def _judge(host: Host, outputs: dict[str, Any], collected: Path,
     found = lynis.findings(host.host_id, report["items"], root=full)
     warnings = sum(1 for item in report["items"] if item["kind"] == "warning")
     index = f", hardening index {report['hardening_index']}" if report["hardening_index"] is not None else ""
+    if not full:
+        found = _sticky(found, held or [])
     carried = (
         [] if full else _carried(host, held or [], report["executed"] or frozenset(), {f["rule"]["id"] for f in found})
     )

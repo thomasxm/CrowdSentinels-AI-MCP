@@ -191,3 +191,21 @@ def test_what_a_test_found_is_kept_with_its_finding():
                                         b"details[]=nonsense\nhardening_index=59"))  # fmt: skip
     (finding,) = [f for f in lynis.findings("h1", report["items"]) if "AUTH-9230" in f["title"]]
     assert "SHA_CRYPT_MIN_ROUNDS: 0 (expected 5000)" in finding["title"]
+
+
+def test_a_root_finding_stays_a_root_finding_when_a_run_without_root_sees_it_again():
+    """FILE-7524 covers /etc/crontab (anyone may stat it) and /root/.ssh (only root): seeing it again
+    without root must not let a later run without root close it."""
+    from src.posture import lynis as layer
+
+    held = [{"rule": {"id": "lynis.FILE-7524:abcd1234", "ruleset": lynis.ROOT_RULESET, "name": "n", "severity": "low"},
+             "title": "Lynis FILE-7524: x", "untrusted": {"advice": "restrict"}},
+            {"rule": {"id": "lynis.KRNL-6000:abcd1234", "ruleset": lynis.ROOT_RULESET, "name": "k", "severity": "low"},
+             "title": "Lynis KRNL-6000: y"}]  # fmt: skip
+    found = [{"rule": {"id": "lynis.FILE-7524:abcd1234", "ruleset": "lynis"}}]
+    assert layer._sticky(found, held)[0]["rule"]["ruleset"] == lynis.ROOT_RULESET
+    host = type("H", (), {"host_id": "h1"})()
+    (carried,) = layer._carried(host, held, frozenset({"FILE-7524", "KRNL-6000"}), {"lynis.FILE-7524:abcd1234"})
+    assert carried["title"].endswith(layer.CARRIED) and carried["rule"]["id"] == "lynis.KRNL-6000:abcd1234"
+    again = layer._carried(host, [{**held[1], "title": carried["title"]}], frozenset(), set())[0]["title"]
+    assert again.count(layer.CARRIED) == 1, "never stacked"
