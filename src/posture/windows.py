@@ -14,7 +14,7 @@ from typing import Any
 
 from src.posture import platform_scan
 from src.posture.inventory.models import Host
-from src.posture.scanners import windows_os
+from src.posture.scanners import windows_apps, windows_os
 from src.posture.service import ServiceContext, _recorded_run
 
 PLAYBOOK = "collect_windows_os.yml"
@@ -39,12 +39,16 @@ def _assess(db: Any, host: Host, inventory: dict[str, Any]) -> platform_scan.Jud
     found = windows_os.findings(host.host_id, product, version, fixes)
     kbs = sorted({f["kb"] for f in fixes}, key=int)
     remedy = f"; latest needed update KB{kbs[-1]}" if kbs else ""
-    complete = inventory["ubr"] >= lowest
-    note = "" if complete else (f"; partial: the host predates the data's oldest release ({oldest}), so older "
-                                "missing fixes are not listed and none are retired")  # fmt: skip
-    detail = (
-        f"{product} {version}: {len(found)} CVEs without their fix{remedy}; {len(inventory['apps'])} applications{note}"
-    )
+    matched, unlisted = windows_apps.match(db, inventory["products"])
+    for app in matched:
+        found += windows_os.findings(host.host_id, app.product, app.version, app.fixes)
+    complete = inventory["ubr"] >= lowest and not unlisted
+    note = "" if inventory["ubr"] >= lowest else (f"; partial: the host predates the data's oldest release ({oldest}), "
+                                                  "so older missing fixes are not listed and none are retired")  # fmt: skip
+    note += f"; partial: no security update data for {', '.join(unlisted)}" if unlisted else ""
+    apps = "".join(f"; {a.product} {a.version}: {len(a.fixes)} CVEs without their fix" for a in matched)
+    detail = (f"{product} {version}: {len(fixes)} CVEs without their fix{remedy}{apps}; "
+              f"{len(inventory['apps'])} applications{note}")  # fmt: skip
     coverage = {
         "host_id": host.host_id,
         "host_name": host.fqdn or host.name,
