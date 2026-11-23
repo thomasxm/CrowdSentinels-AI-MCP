@@ -275,10 +275,10 @@ class TestLayer:
 def test_windows_hosts_get_config_and_os_packages_only(configured_home, monkeypatch):
     from src.posture import scanning
 
-    assert scanning.platform_flags(("config",)) == (True, False)
+    assert scanning.platform_flags(("config",)) == (True, True), "FreeBSD hosts: pfSense's configuration"
     assert scanning.platform_flags(("os_packages",)) == (True, True)
     assert scanning.platform_flags(("kernel", "lynis")) == (False, False)
-    assert ("windows", "config") in scanning._PLATFORMS and ("freebsd", "config") not in scanning._PLATFORMS
+    assert ("windows", "config") in scanning._PLATFORMS and ("freebsd", "config") in scanning._PLATFORMS  # pfSense
 
 
 def test_the_playbook_reads_the_registry_only():

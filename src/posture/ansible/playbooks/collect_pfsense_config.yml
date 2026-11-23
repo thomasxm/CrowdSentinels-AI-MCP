@@ -1,0 +1,24 @@
+---
+# pfSense configuration facts (src/posture/pfsense.py, src/posture/scanners/pfsense.py), read-only,
+# as the scan identity, on hosts declared FreeBSD (`posture_platform: freebsd`). pfSense ships no
+# Python: one `raw` command run by /bin/sh. On a host whose /etc/platform says pfSense, the reader
+# files/pfsense_facts.php goes down the command line as base64, decoded by the host's own PHP (the
+# one program it needs), which reads /cf/conf/config.xml and prints facts only: no password hash,
+# key or shared secret leaves the host (the factory password is checked there, with the host's own
+# crypt). Nothing is copied to or written on the host; on any other host it says so.
+- name: Posture pfSense configuration facts (read-only)
+  hosts: all
+  gather_facts: false
+  pre_tasks:
+    - name: Posture scope pin
+      ansible.builtin.import_tasks: scope_pin.yml
+  tasks:
+    - name: "collect: pfsense"
+      ansible.builtin.raw: >-
+        if [ "$(cat /etc/platform 2>/dev/null)" = pfSense ] && [ -x /usr/local/bin/php ]; then
+        printf '%s' '{{ lookup("ansible.builtin.file", "files/pfsense_facts.php") | b64encode }}'
+        | /usr/local/bin/php -r 'eval("?>" . base64_decode(stream_get_contents(STDIN)));';
+        else echo '{"v": 1, "error": "not pfsense"}'; fi
+      args:
+        executable: /bin/sh
+      changed_when: false

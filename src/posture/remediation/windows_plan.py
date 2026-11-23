@@ -70,6 +70,9 @@ def _wanted(ctx: ServiceContext, hosts: tuple[Host, ...], criteria: Criteria) ->
     return found
 
 
+_OS_FIX = re.compile(r"(?:10\.0|6\.[0-3])\.[0-9]{4,5}\.[0-9]{1,6}")  # a Windows build: what a Windows update fixes
+
+
 def _take(
     found: dict[str, dict[str, Any]], finding: dict[str, Any], by_id: dict[str, Host], criteria: Criteria
 ) -> None:
@@ -77,6 +80,10 @@ def _take(
     fix, fingerprint = posture.get("fix") or {}, str(posture.get("fingerprint") or "")
     host_id = str((finding.get("host") or {}).get("id") or "").lower()
     kbs = [str(r) for r in posture.get("control_refs") or [] if re.fullmatch(r"KB[0-9]{6,8}", str(r))]
+    package = str((finding.get("package") or {}).get("name") or "")
+    os_fix = _OS_FIX.fullmatch(str(fix.get("version") or "")) is not None
+    if not os_fix or (package and not package.startswith("Windows ")):  # Exchange, SQL, Office: their own updates
+        return
     if host_id not in by_id or not kbs or fix.get("state") != "fixed" or not _wanted_fingerprint(fingerprint, criteria):
         return
     entry = found.setdefault(host_id, {"kb": None, "ubr": -1, "build": None, "fingerprints": []})

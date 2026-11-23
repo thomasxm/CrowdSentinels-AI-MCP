@@ -35,7 +35,7 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
-from src.posture.scanners import interpreted
+from src.posture.scanners import interpreted, logins
 from src.posture.scanners import provenance_refs as refs
 from src.posture.scanners.integrity import INTEGRITY, MAX_PATH, _rule, _verify_entries
 from src.posture.scanners.provenance_host import MAX_ENTRY_BYTES, Answer, Answers, Collected, Listener, answers, parse
@@ -177,6 +177,8 @@ class _Planner:
 
     def dangling(self, collected: Collected) -> None:
         for link, target in collected.dangling.items():
+            if link in collected.trust:
+                continue  # a trust file that is a link: ruserok refuses it, whatever it points at
             self.ask("S", link)  # the link itself (who made it), and where its target would be made
             self.ask("P", target)
             if link.startswith("/etc/systemd/system/"):
@@ -207,6 +209,9 @@ def plan(collected: Collected) -> Plan:
             planner.entry(mechanism, path, text, loader, share)
         planner.dangling(collected)
         planner.listeners(collected)
+        if any(mechanism == "pam" for mechanism, _p, _t in collected.entries):
+            for path in logins.FACTS:  # what pam_securetty and pam_nologin read
+                planner.ask("P", path)
     except refs.Over as exc:
         found.over = str(exc)
     finally:
@@ -281,7 +286,9 @@ _NAMES = {"persistence.unowned_autorun": "Autostart entry or program no package 
           "persistence.unowned_listener": "Listening program or unit no package installed",
           "persistence.namespaced_listener": "Listening program in another mount namespace",
           "persistence.untraced_listener": "Listening interpreter whose code posture cannot name",
-          "persistence.untraced_autorun": "Autostart entry whose code posture cannot name"}  # fmt: skip
+          "persistence.untraced_autorun": "Autostart entry whose code posture cannot name",
+          "access.passwordless_login": "A login service lets someone in with no password",  # pragma: allowlist secret
+          "access.host_trust": "A trust file lets someone log in with no password"}  # fmt: skip
 _INFO = ("persistence.namespaced_listener", "persistence.untraced_listener", "persistence.untraced_autorun")
 _RANK = {"info": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
 
@@ -350,6 +357,13 @@ class _Judge:
                 return None
         return None
 
+    def exists(self, path: str) -> bool | None:
+        """There, not there, or not known (not asked, or not answered)."""
+        n = self.index.get(f"P {path}", -1)
+        if n in self.got.files or n in self.got.unreadable:
+            return True
+        return False if n in self.got.missing else None
+
     def nameless(self, path: str) -> bool:
         """The path is really a file whose name holds a line feed: no package's file has one."""
         return self.index.get(f"P {path}", -1) in self.got.linefeed
@@ -359,8 +373,8 @@ class _Judge:
             self.add("persistence.unowned_autorun", path, f"{mechanism} entry {path}, read by root, is really a file "
                      "whose name holds a line feed, which no package's file has")  # fmt: skip
         own = self.answer(path)
-        if own is None or own.real in ("/dev/null", ""):
-            return
+        if mechanism == "trust" or own is None or own.real in ("/dev/null", ""):
+            return  # a trust file is judged by who it lets in (logins.py): ruserok refuses one others may change
         run_as = _run_as(mechanism, path, own)
         if (
             run_as == "0"
@@ -560,6 +574,8 @@ class _Judge:
     def dangling(self) -> None:
         """A link to nothing in an autostart folder: who made it, and who may create what it points at."""
         for link, target in self.collected.dangling.items():
+            if link in self.collected.trust:
+                continue  # a trust file that is a link: ruserok refuses it, whatever it points at
             made = self.got.files.get(self.index.get(f"S {link}", -1))
             near = self.got.nearest.get(self.index.get(f"P {target}", -1))
             helper = self.answer(f"{HELPER_STATE}/{link.removeprefix('/etc/systemd/system/')}")
@@ -594,7 +610,15 @@ def judge(host_id: str, outputs: dict[str, Any], planned: Plan | None = None) ->
         judge_.reference(mechanism, path, ref)
     judge_.listeners()
     judge_.dangling()
+    ways_in, unknown = logins.findings(
+        collected.entries, collected.trust, judge_.answer, judge_.exists, judge_.packaged_why
+    )
+    for rule, path, title, severity in ways_in:
+        judge_.add(rule, path, title, severity)
     found = _collection_gaps(output, collected) + _lookup_gaps(outputs, collected, planned, got)
+    found += [f"autorun: {why}" for why in unknown] + (
+        ["autorun: more trust files than posture reads"] if collected.cut_trust else []
+    )
     if planned.unnamed or judge_.unnamed:
         found.append(
             f"autorun: {planned.unnamed + judge_.unnamed} referenced paths have names posture cannot look up exactly"

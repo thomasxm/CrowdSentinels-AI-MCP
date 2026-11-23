@@ -35,6 +35,7 @@ from src.posture.scanners.provenance_paths import (
     _bare,
     _found,
     _ref,
+    through_root,
 )
 from src.posture.scanners.provenance_state import (
     ASSIGNMENT,
@@ -44,6 +45,7 @@ from src.posture.scanners.provenance_state import (
     Spent,
     charge,
     fallback_budget,
+    last_redirects,
     opened_file,
     redirected,
 )
@@ -51,7 +53,6 @@ from src.posture.scanners.triage import _inner, _program
 
 _FD_PATH = re.compile(r"/dev/stdin|/dev/fd/(\d{1,4})|/proc/(?:self|thread-self)/fd/(\d{1,4})")
 _PROC = re.compile(r"/proc/(?:self|thread-self|\d{1,10})/(root|cwd)(/.*)?")  # a process's root or folder
-_PROC_ROOTS = re.compile(r"(?:/proc/(?:self|thread-self|\d{1,10})/root(?=/|$))+")  # any number of them, one match
 # words before a command word that leave it the shell's own command (a builtin runs, not a PATH file)
 _OWN_RUNNERS = frozenset({"command", "builtin", "time"})
 _GLOB = re.compile(r"[*?]|\[[^/]*\]")
@@ -119,9 +120,19 @@ def _output(at: _At) -> tuple[str, ...] | None:
     return _reads(at, "0") if passes and not at.state.shadowed else None
 
 
+def _fd_file(at: _At, fd: str) -> str | None:
+    """The file descriptor `fd` is open on: the command's own redirection when it has one (a
+    here-document there wins over an older `exec N<file`), else the file the script opened."""
+    if fd in last_redirects(at.command):
+        return opened_file(at.command, fd)
+    return at.state.fd_files.get(fd)
+
+
 def _fd_of(path: str) -> str | None:
     """The descriptor a path names (/dev/stdin, /dev/fd/N, /proc/self/fd/N, written any way)."""
-    match = _FD_PATH.fullmatch(posixpath.normpath("/" + path.lstrip("/"))) if path.startswith("/") else None
+    match = (
+        _FD_PATH.fullmatch(through_root(posixpath.normpath("/" + path.lstrip("/")))) if path.startswith("/") else None
+    )
     return None if match is None else (match[1] or match[2] or "0")
 
 
@@ -131,8 +142,8 @@ def _paths(word: str, at: _At, folder: tuple[list[str], bool] | None = None) -> 
     folder posture does not know, another kernel view, a glob in a folder's name."""
     if word.startswith("/"):
         normal = posixpath.normpath("/" + word.lstrip("/"))
-        if (roots := _PROC_ROOTS.match(normal)) is not None:  # /proc/self/root/x is /x, however many times
-            normal = normal[roots.end() :] or "/"
+        roots = (rooted := through_root(normal)) != normal  # /proc/self/root/x is /x, however many times
+        normal = rooted
         if (proc := _PROC.fullmatch(normal)) is not None:  # what is left is a folder: relative to it
             return _paths((proc[2] or "/").lstrip("/") or ".", at, folder)
         if normal.startswith("/proc/"):
@@ -167,7 +178,7 @@ def _code_file(word: str, code: interpreted.Code, folder: tuple[list[str], bool]
     found = [note(f"it runs code from {word[:100]!r}, a name posture cannot be sure of")] if word in at.unsure else []
     for value in at.variants(word):
         if (fd := _fd_of(value)) is not None:
-            file = opened_file(at.command, fd) or at.state.fd_files.get(fd)
+            file = _fd_file(at, fd)
             found += (
                 [_ref(RUN, file)] if file and file.startswith("/") else _code_text(_reads(at, fd), program, value, at)
             )
@@ -276,7 +287,7 @@ def _runs(program: str, words: list[str], at: _At, root: str | None) -> list[Ref
         paths, said = _paths(words[words.index("-p") + 1], at)
         return [_ref(RUN, p) for p in paths] + said
     if (fd := _fd_of(program)) is not None:
-        file = opened_file(at.command, fd) or at.state.fd_files.get(fd)
+        file = _fd_file(at, fd)
         found = (
             [_ref(RUN, file)]
             if file and file.startswith("/")
@@ -377,6 +388,22 @@ def _own_path(path: tuple[str, ...] | None, at: _At) -> tuple[tuple[str, ...] | 
     return tuple(dict.fromkeys(folders)), [] if known else [note("it runs with a PATH posture cannot be sure of")]
 
 
+def _own_words(texts: list[str]) -> list[str]:
+    """The words from the shell's own command on: assignments, `command` and `builtin` (and their
+    options) before it taken off (`X=1 trap S EXIT` keeps S as a trap does)."""
+    i = 0
+    while i < len(texts):
+        if ASSIGNMENT.match(texts[i]):
+            i += 1
+        elif texts[i] in ("command", "builtin"):
+            i += 1
+            while i < len(texts) and texts[i].startswith("-"):
+                i += 1
+        else:
+            break
+    return texts[i:]
+
+
 def _simple(at: _At) -> list[Ref]:
     """What one simple command runs: its program (each value a `$NAME` program may have), the
     command strings it carries (`eval S`, `su -c S`, `find -exec ...`, `env -S S`) or keeps (`trap`,
@@ -389,7 +416,7 @@ def _simple(at: _At) -> list[Ref]:
     at.state.assign(words)
     at.state.open_fds(at.command)
     found += [r for inner in _inner(texts, substitutions=False, interpreters=False) for r in _inner_shell(inner, at)]
-    found += _kept(texts, at) + _environment(texts, at)
+    found += _kept(_own_words(texts), at) + _environment(texts, at)
     program = _program(texts, keywords=False)
     if not program and any(t.rsplit("/", 1)[-1] == "xargs" for t in texts):  # `xargs env`: the program is xargs's input
         found.append(note("it runs a program xargs reads from its input, which posture cannot name"))

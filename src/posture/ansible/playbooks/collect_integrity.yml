@@ -202,6 +202,13 @@
               /root/.bashrc /root/.profile /root/.bash_profile /root/.bash_login /root/.bash_logout
             [ -d /root ] && { [ -r /root ] && [ -x /root ] || printf 'unreadable\t/root\n'; }
             folder pam /etc/pam.d 1; m=pam; each /etc/pam.conf
+            # the trust files ruserok(3) reads (and sshd's host-based login): /etc's, and each account's
+            m=trust; each /etc/hosts.equiv /etc/ssh/shosts.equiv
+            getent passwd 2>/dev/null | cut -d: -f6 | sort -u | while IFS= read -r h; do
+              case "$h" in /*) ;; *) continue ;; esac
+              case "$h" in *"$tab"*) printf 'oddname\t%s\n' "$h"; continue ;; esac
+              m=trust; each "${h%/}/.rhosts" "${h%/}/.shosts"
+            done
             m=preload; each /etc/ld.so.preload
             m=libpath; each /etc/ld.so.conf; folder libpath /etc/ld.so.conf.d 1
             for d in /etc/udev/rules.d /run/udev/rules.d /usr/lib/udev/rules.d $lib/udev/rules.d; do folder udev "$d" 1; done
@@ -219,7 +226,7 @@
               folder config "$d" 1
             done
           }
-          list=$(entries | awk -F'\t' '!seen[$2]++')
+          list=$(entries | awk -F'\t' '!seen[($1 == "trust") "\t" $2]++')  # a trust file is also judged as its other mechanism
           printf 'N\t%s\n' "$(printf '%s\n' "$list" | grep -c /)"
           # E<TAB>mechanism<TAB>content (base64 of the first MiB, one line)<TAB>path, and Z<TAB>size<TAB>path
           # (the path last: a file cannot fake a line); 7 MiB of E lines at most, under the runner's 8 MiB
@@ -236,6 +243,22 @@
             printf 'E\t%s\t%s\t%s\n' "$mech" "$(head -c 1048576 -- "$path" 2>/dev/null | base64 -w0)" "$path"
           done | head -c 7340032
           echo
+          # trust files: U<TAB>user id (- for /etc's)<TAB>account (base64)<TAB>l (a link: ruserok refuses it) or
+          # f<TAB>its link count (hard-linked: refused too)<TAB>path, one line per account whose home holds it
+          {
+            for f in /etc/hosts.equiv /etc/ssh/shosts.equiv; do
+              if [ -L "$f" ]; then printf 'U\t-\t\tl\t1\t%s\n' "$f"
+              elif [ -e "$f" ]; then printf 'U\t-\t\tf\t%s\t%s\n' "$(stat -c %h -- "$f" 2>/dev/null || echo 0)" "$f"; fi
+            done
+            getent passwd 2>/dev/null | while IFS=: read -r name _pw uid _gid _gecos home _shell; do
+              case "$home" in /*) ;; *) continue ;; esac
+              for f in "${home%/}/.rhosts" "${home%/}/.shosts"; do
+                if [ -L "$f" ]; then kind=l; links=1; elif [ -e "$f" ]; then kind=f; links=$(stat -c %h -- "$f" 2>/dev/null || echo 0)
+                else continue; fi
+                printf 'U\t%s\t%s\t%s\t%s\t%s\n' "$uid" "$(printf '%s' "$name" | base64 -w0)" "$kind" "$links" "$f"
+              done
+            done
+          } | awk 'NR <= 10000; END { if (NR > 10000) print "T\ttrust" }'
           # snaps: their read-only images snapd mounted from its own store (S<TAB>mount point), the
           # second package manager's truth for the units and programs it installs
           awk '{ split($0, half, " - "); split(half[2], f, " ") }

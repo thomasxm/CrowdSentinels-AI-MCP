@@ -417,6 +417,20 @@ Every command takes `-o json|table|summary`.
     - `persistence.untraced_autorun` (info): code root runs that posture cannot name, such as a
       module found by searching, code read from a pipe, or a script relative to an unknown
       folder. It is reported only for entries that are not their package's own unchanged file.
+    - `access.passwordless_login`: a PAM service whose auth stack lets someone in with no
+      password. Posture runs every stack in `/etc/pam.d` the way libpam does (its control flags,
+      includes, substacks, jumps, and the lines libpam keeps as failing ones). Each module
+      returns what its source returns to someone with no password. A module posture does not
+      know may return anything, and a stack counts only when it lets the caller in whatever such
+      modules return. The finding names the line that decides it. It is high when that line's
+      file is not its package's own, unchanged; a vendor's stack as shipped is shown as info.
+    - `access.host_trust`: a trust file that lets someone log in with no password:
+      `/etc/hosts.equiv`, or an account's `~/.rhosts`. Each counts only where glibc's ruserok
+      would honour it: a regular file, not hard-linked, owned by root or the account, and
+      writable by no one else. It is high when it trusts any host and a service lets someone in
+      through it; medium for named hosts; low when no service reads it now. sshd's
+      `/etc/ssh/shosts.equiv` and `~/.shosts` are reported with the condition that sshd's
+      HostbasedAuthentication is on.
   - What is judged differently:
     - A settings file a package's own unchanged script reads into root's shell (`.`, `source`)
       is judged by its text. If no package installed it, it is high when it runs commands and
@@ -463,6 +477,14 @@ Every command takes `-o json|table|summary`.
   - **Requirements:** the host needs the OpenSCAP scanner (`openscap-scanner`). Verdicts count in
     full only when the evaluation runs as root.
 - `network`: nmap, only if the scope allows network scanning.
+  - Each open port is an info finding. A clear-text service the version scan names (telnet,
+    rlogin, rsh, rexec, FTP, TFTP, VNC, POP3, IMAP) is `network.cleartext.*`, at that service's
+    severity.
+  - A port that accepts a connection and closes it at once is one nmap reports as `tcpwrapped`
+    (or `unknown`). Such a port takes the name nmap's own port registry (`nmap-services`) gives it.
+    If that name is a clear-text service, the finding is `network.cleartext_possible.*`, at low
+    severity. TCP wrappers in front of rsh do this, but so do a service refusing this sender and a
+    firewall that completes every handshake.
 - `kernel`: kernel-hardening-checker on the host's kernel configuration and settings.
 - `systemd`: `systemd-analyze security` for running services with little sandboxing.
 - `binaries`: checksec on service executables and setuid/setgid files.
@@ -1260,10 +1282,56 @@ refuses an upstream whose tools were left out of `tools.bundled` (for `trivy`: `
 uses an allowed tool. `posture upstream list` (over MCP, `posture_doctor`'s upstreams check) shows
 each upstream, its readiness and what it offers.
 
+## pfSense
+
+`--layer config` on a host declared FreeBSD (`posture_platform: freebsd`) that is pfSense (its
+`/etc/platform` says so) reads `/cf/conf/config.xml` with the host's own PHP. The configuration
+holds password hashes, keys and shared secrets, and none of them leaves the host: the reader
+prints facts only, and checks pfSense's documented factory password on the host with its own
+crypt. Findings (scanner `pfsense`, layer `config`):
+- an enabled account that still accepts the factory password (critical for an administrator: uid
+  0, or a member of `admins` or of a group with `page-all`);
+- an inbound WAN rule that passes any source to any destination, on every protocol or every
+  TCP/UDP port;
+- an inbound WAN rule that lets any source reach the firewall itself over TCP on its web
+  interface's or SSH's port, or on every port;
+- a pfSense with one interface whose anti-lockout rule is on: pfSense then opens the web interface
+  and SSH on WAN to any source;
+- the web interface over plain HTTP;
+- SNMP on with the community `public`;
+- SSH taking passwords;
+- WAN port forwards from any source (info, for review).
+
+Rules are read as pfSense's own filter code reads them:
+- ports apply to tcp, udp and tcp/udp only, so an ICMP, ESP or UDP rule never reaches the web
+  interface or SSH, and a rule with no protocol passes every port;
+- a floating rule keeps its direction, and one that only goes out lets nothing in;
+- `<not/>` inverts its address.
+
+Port aliases are not expanded; such a rule is not judged. An account whose password hash costs
+more than pfSense writes (bcrypt above cost 12, sha512-crypt above 20000 rounds) is not tried, and
+a list longer than 2000 entries is cut. Both are said, and the host is then partial.
+
+Nothing is copied to or written on the host. The reader runs as the scan identity, with no
+privilege change. On a stock pfSense the configuration is root's, so scan as an account that may
+read it (pfSense's `admin` is uid 0). Otherwise the row says it may not read it. A FreeBSD host
+that is not pfSense is not run for this layer.
+
 ## Windows and Active Directory
 
 - The scan identity is a non-administrator account in Remote Management Users; PSRP certificates
   are validated.
+- `--layer os_packages` on a Windows host matches its build against Microsoft's security updates
+  (the `msrc` feed). It also checks Exchange Server, SQL Server and Office LTSC (Click-to-Run),
+  each by the version the product itself reports, not its Uninstall entry, which security updates
+  do not change:
+  - Exchange: `ExSetup.exe`'s file version, against the fix for its cumulative update;
+  - SQL Server: each instance's patch level, against the fix on its line (GDR or CU);
+  - Office LTSC: Click-to-Run's version, against the fix for its edition and platform.
+
+  A product whose line Microsoft's data does not list (an older cumulative update, a version older
+  than the data's months) is said in the row, and the host is then partial. Microsoft 365 Apps are
+  not matched, because their fixes are channel releases.
 - Settings that only an administrator can read (audit policy, user rights, security options, ASR)
   need an opt-in audit identity per host: `posture_audit_user` and `posture_audit_password_file` in
   the inventory. A domain account is used, because UAC filters local administrators over the
