@@ -342,10 +342,9 @@ def _other_types_kept(before: dict[str, bytes], after: dict[str, bytes]) -> bool
         stacks_before = logins.services(read, kind)
         stacks_after = logins.services({p.rsplit("/", 1)[-1]: _text(c).split("\n") for p, c in after.items()}, kind)
         changed = {name for name, stack in stacks_before.items() if stack != stacks_after.get(name)}
-        for name in changed:
-            if any(service == name for service, _reading in was) and not any(
-                service == name and reading.endswith("/ignore") for service, reading in now
-            ):
+        for name in changed:  # per account: a directory module letting its own users through stands in for none
+            whos = {reading.split("/")[0] for service, reading in was if service == name}
+            if any((name, f"{who}/ignore") not in now for who in whos):
                 return False
     return True
 

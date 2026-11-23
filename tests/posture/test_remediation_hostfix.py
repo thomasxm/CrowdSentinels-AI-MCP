@@ -1004,6 +1004,7 @@ class TestRoundFive:
                                               "manager": "dpkg", "package": "libx", "mode": "644", "uid": "0", "gid": "0"}])  # fmt: skip
         assert "rc=$?; how=installed" in fix and '[ "$rc" -ne 0 ] || [ ! -e "$2" ]' in fix
         assert 'mark "$1" "upgraded"' in fix and "never written over the newer package" in undo
+        assert "apt-get install --only-upgrade -y -q" in fix, "--reinstall can only reinstall the installed version"
 
 
 class TestRoundSix:
@@ -1051,3 +1052,9 @@ class TestRoundEight:
         assert list(linux_edits.pam(beside, "/lib/x86_64-linux-gnu/security/pam_vendor.so", PLAN)) == [
             "/etc/pam.d/sshd"
         ]
+
+    def test_sssd_never_stands_in_for_a_local_account_in_a_changed_stack(self):
+        sshd = (b"@include common-auth\n@include common-account\nsession optional pam_vendor.so\nsession optional pam_sss.so\n"
+                b"session optional pam_motd.so motd=/run/motd.dynamic\n")  # fmt: skip
+        files = {**TestRoundFive.BASE, "/etc/pam.d/sshd": sshd}
+        assert linux_edits.pam(files, "/lib/x86_64-linux-gnu/security/pam_vendor.so", PLAN) is None

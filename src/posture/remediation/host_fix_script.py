@@ -166,7 +166,7 @@ restore_pkg() {{  # <n> <path> <inode> <sha256> <dpkg|rpm> <package> <mode>: the
       -o Dpkg::Options::=--force-confold "$6=$ver" > "$Q/$1.log" 2>&1  # the installed version first
     rc=$?; how=installed
     if [ "$rc" -ne 0 ] && grep -q -E 'cannot be downloaded|Version .* was not found' "$Q/$1.log"; then  # no longer offered:
-      DEBIAN_FRONTEND=noninteractive apt-get install --reinstall -y -q -o Dpkg::Options::=--force-confmiss \\
+      DEBIAN_FRONTEND=noninteractive apt-get install --only-upgrade -y -q -o Dpkg::Options::=--force-confmiss \\
         -o Dpkg::Options::=--force-confold "$6" >> "$Q/$1.log" 2>&1  # the version apt offers (the plan says so)
       rc=$?; how=upgraded
     fi
