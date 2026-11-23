@@ -31,11 +31,19 @@ foreach ($wanted as $request) {
                       'tracker' => substr((string)$rule->tracker, 0, 32), 'disabled' => isset($rule->disabled)];
     } elseif ($kind === 'webgui') {
         $answers[] = ['ok' => true, 'protocol' => substr((string)$config->system->webgui->protocol, 0, 8),
-                      'cert' => trim((string)$config->system->webgui->{'ssl-certref'}) !== ''];
+                      'cert' => trim((string)$config->system->webgui->{'ssl-certref'}) !== '',
+                      'port' => substr(trim((string)$config->system->webgui->port), 0, 8),
+                      'antilockout' => !isset($config->system->webgui->noantilockout)];
     } elseif ($kind === 'ssh') {
-        $keys = 0;
+        $keys = 0;  // administrators (uid 0, page-all, or the admins group) that hold a key and may log in
         foreach ($config->system->user as $user) {
-            if (trim((string)$user->authorizedkeys) !== '' && !isset($user->disabled)) {
+            $privileges = [];
+            foreach ($user->priv as $priv) {
+                $privileges[] = (string)$priv;
+            }
+            $admin = (string)$user->uid === '0' || in_array('page-all', $privileges, true)
+                || in_array('admins', explode(',', (string)$user->groupname), true);
+            if ($admin && trim((string)$user->authorizedkeys) !== '' && !isset($user->disabled)) {
                 $keys++;
             }
         }

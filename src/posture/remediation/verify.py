@@ -73,7 +73,9 @@ def _same_profile(ctx: ServiceContext, plan: dict[str, Any]) -> bool:
     return all(e.get("profile") in configured for e in plan["hosts"] if e.get("script"))
 
 
-def _rescan(ctx: ServiceContext, host: str, actor: str, layers: tuple[str, ...] | str = ("os_packages",)) -> dict[str, Any]:
+def _rescan(
+    ctx: ServiceContext, host: str, actor: str, layers: tuple[str, ...] | str = ("os_packages",)
+) -> dict[str, Any]:
     """{scanned, detail}: a full rescan of one host's layers (a host-fix plan names the ones that
     report what it changed); a refusal (stale data, scope) is a result, never an exception that
     would hide the hosts already rescanned."""

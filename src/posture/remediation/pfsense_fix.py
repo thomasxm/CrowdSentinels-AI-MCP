@@ -33,12 +33,14 @@ from src.posture.findings.store import ACTIVE_STATES, Filters
 from src.posture.inventory.models import Host
 from src.posture.remediation import plans
 from src.posture.remediation.planner import Criteria, require_policy
+from src.posture.scanners import pfsense as pfsense_scanner
 from src.posture.service import ServiceContext, _new_run_id, _recorded_run, _sha256, findings_query, read_limited
 
 CHECK = "remediate_pfsense_check.yml"
-_RULE = re.compile(r"config\.xml filter rule ([0-9]{1,4})(?: \(.*\))?")
+_RULE = re.compile(r"config\.xml filter rule ([0-9]{1,4})(?: \(.*\))?", re.DOTALL)
+KEYONLY = ("", "enabled", "both")  # the values pfSense writes for sshdkeyonly: nothing else reaches the undo
+MAX_SCRIPT = 64 << 10  # bytes: the script travels on the command line (FreeBSD's argument limit)
 _SHA = re.compile(r"[0-9a-f]{64}")
-_TRACKER = re.compile(r"[0-9]{0,20}")
 BY_HAND = {
     "access.default_password": "give the account a new password now (System > User Manager, or at the console "  # pragma: allowlist secret (a rule id)
     "`pfSsh.php playback changepassword <account>`): posture never chooses a password",
@@ -67,12 +69,16 @@ def _wanted(ctx: ServiceContext, hosts: tuple[Host, ...], criteria: Criteria) ->
 
 def intents(findings: list[dict[str, Any]], notes: list[str]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """(what to change per finding, the check's requests)."""
-    found, requests = [], []
+    found: list[dict[str, Any]] = []
+    requests: list[dict[str, Any]] = []
+    asked: dict[str, int] = {}
 
     def ask(request: dict[str, Any]) -> int:
-        if request not in requests:
+        key = json.dumps(request, sort_keys=True)
+        if key not in asked:
+            asked[key] = len(requests)
             requests.append(request)
-        return requests.index(request)
+        return asked[key]
 
     for finding in findings:
         rule = str((finding.get("rule") or {}).get("id") or "")
@@ -81,7 +87,14 @@ def intents(findings: list[dict[str, Any]], notes: list[str]) -> tuple[list[dict
         numbered = _RULE.fullmatch(path)
         if rule in ("network.wan_any_rule", "network.wan_management") and numbered:
             found.append(
-                {"op": "rule_off", "fp": fp, "n": int(numbered[1]), "ask": ask({"t": "rule", "n": int(numbered[1])})}
+                {
+                    "op": "rule_off",
+                    "fp": fp,
+                    "n": int(numbered[1]),
+                    "rule": rule,
+                    "label": path,
+                    "ask": ask({"t": "rule", "n": int(numbered[1])}),
+                }
             )
         elif rule == "config.webgui_http":
             found.append({"op": "https", "fp": fp, "ask": ask({"t": "webgui"})})
@@ -97,16 +110,20 @@ def intents(findings: list[dict[str, Any]], notes: list[str]) -> tuple[list[dict
     return found, requests
 
 
-def steps(wanted: list[dict[str, Any]], answers: list[Any], notes: list[str]) -> list[dict[str, Any]]:
+def steps(wanted: list[dict[str, Any]], answers: list[Any], notes: list[str],
+          now: set[tuple[str, str]] | None = None) -> list[dict[str, Any]]:  # fmt: skip
+    """The steps from what the host says now; `now`: the (rule, label) of the WAN rule findings the
+    pfSense check's own reader gives now (a rule is disabled only while it is still one)."""
     out: dict[str, dict[str, Any]] = {}
     for intent in wanted:
-        fact = (
-            answers[intent["ask"]] if intent["ask"] < len(answers) and isinstance(answers[intent["ask"]], dict) else {}
-        )
+        fact = answers[intent["ask"]] if intent["ask"] < len(answers) else None
         op = intent["op"]
         key = f"{op}:{intent.get('n', '')}"
-        if not fact.get("ok"):
-            notes.append(f"{key}: not read ({fact.get('why') or 'no answer'})")
+        if not isinstance(fact, dict) or fact.get("ok") is not True:
+            notes.append(f"{key}: not read")
+            continue
+        if op == "rule_off" and now is not None and (intent["rule"], intent["label"]) not in now:
+            notes.append(f"filter rule {intent['n']}: not the rule the scan found there any more: re-scan the host")
             continue
         if key in out:
             out[key]["findings"].append(intent["fp"])
@@ -120,93 +137,138 @@ def steps(wanted: list[dict[str, Any]], answers: list[Any], notes: list[str]) ->
 def _step(intent: dict[str, Any], fact: dict[str, Any], notes: list[str]) -> dict[str, Any] | None:
     op = intent["op"]
     if op == "rule_off":
-        if not fact.get("exists") or fact.get("disabled"):
+        if fact.get("exists") is not True or fact.get("disabled") is True:
             notes.append(f"filter rule {intent['n']}: gone or already disabled; nothing to do")
             return None
-        if not _SHA.fullmatch(str(fact.get("sha256") or "")) or not _TRACKER.fullmatch(str(fact.get("tracker") or "")):
-            notes.append(f"filter rule {intent['n']}: not read safely; disable it by hand")
+        tracker = str(fact.get("tracker") or "")
+        if not _SHA.fullmatch(str(fact.get("sha256") or "")) or not re.fullmatch(r"[0-9]{1,20}", tracker):
+            notes.append(f"filter rule {intent['n']}: it has no tracker (or was not read safely): disable it by hand")
             return None
-        return {"op": op, "index": intent["n"] - 1, "sha256": fact["sha256"], "tracker": fact.get("tracker") or ""}
+        return {"op": op, "index": intent["n"] - 1, "sha256": fact["sha256"], "tracker": tracker}
     if op == "https":
         if fact.get("protocol") != "http":
             return None
-        if not fact.get("cert"):
+        if fact.get("cert") is not True:
             notes.append("webgui: no certificate is configured for it: pick one in System > Advanced > Admin Access")
+            return None
+        if not fact.get("port") and fact.get("antilockout") is not True:
+            notes.append("webgui: on its default port with the anti-lockout rule off, HTTPS (443) may not be let in: "
+                         "change it by hand")  # fmt: skip
             return None
         return {"op": op}
     if op == "snmp_off":
-        return {"op": op} if fact.get("enabled") and fact.get("public") else None
-    if not fact.get("enabled") or fact.get("keyonly") in ("enabled", "both"):
+        return {"op": op} if fact.get("enabled") is True and fact.get("public") is True else None
+    keyonly, keys = fact.get("keyonly"), fact.get("keys")
+    if fact.get("enabled") is not True or keyonly in ("enabled", "both"):
         return None
-    if int(fact.get("keys") or 0) < 1:
+    if keyonly not in KEYONLY or not isinstance(keys, int) or isinstance(keys, bool):
+        notes.append("ssh: its settings were not read safely: set keys only by hand")
+        return None
+    if keys < 1:
         notes.append("ssh: no administrator holds a key: add one in System > User Manager before keys only")
         return None
-    return {"op": op, "keyonly": str(fact.get("keyonly") or "")[:16]}
+    return {"op": op, "keyonly": keyonly}
 
 
 HEAD = """<?php
-// CrowdSentinel posture pfSense fixes (plan {plan}) for {host}: run as root, once approved.
+// CrowdSentinel posture pfSense {what} (plan {plan}) for {host}: run as root, once approved.
 require_once("config.inc");
 require_once("util.inc");
 require_once("filter.inc");
 require_once("services.inc");
 global $config;
-$xml = simplexml_load_file('/cf/conf/config.xml');
-$rules = [];
-foreach ($xml->filter->rule as $r) {{ $rules[] = $r; }}
-$failed = false;
-$changed = [];
-function report($n, $what, $text) {{ echo "posture: $n $what $text\\n"; }}
-"""
-
-TAIL = """if ($changed) {{
-    write_config('CrowdSentinel posture {plan}');
-    if (isset($changed['filter'])) {{ filter_configure(); }}
-    if (isset($changed['webgui'])) {{ send_event('service restart webgui'); }}
-    if (isset($changed['ssh'])) {{ send_event('service restart sshd'); }}
-    if (isset($changed['snmp'])) {{ services_snmpd_configure(); }}
+$crowdsentinel_xml = simplexml_load_file('/cf/conf/config.xml');
+$crowdsentinel_rules = [];
+foreach ($crowdsentinel_xml->filter->rule as $r) {{ $crowdsentinel_rules[] = $r; }}
+$crowdsentinel_failed = false;
+$crowdsentinel_changed = [];
+$crowdsentinel_dir = '/var/db/crowdsentinel-posture/{plan}';
+if (!is_dir($crowdsentinel_dir)) {{ @mkdir($crowdsentinel_dir, 0700, true); }}
+function crowdsentinel_report($n, $what, $text) {{ echo "posture: $n $what $text\\n"; }}
+function crowdsentinel_done($n) {{  // the fix did this step: recorded, and the undo acts only on what it did
+    global $crowdsentinel_dir;
+    file_put_contents($crowdsentinel_dir . '/done', "$n\\n", FILE_APPEND);
 }}
-if ($failed) {{ echo "posture: some fixes failed\\n"; exit(1); }}
-echo "posture: host fixes done\\n";
+function crowdsentinel_did($n) {{
+    global $crowdsentinel_dir;
+    $done = @file($crowdsentinel_dir . '/done', FILE_IGNORE_NEW_LINES);
+    return is_array($done) && in_array((string)$n, $done, true);
+}}
+function crowdsentinel_rule($i, $tracker) {{  // the rule at $i in the live configuration is the one the plan saw
+    global $config;
+    return isset($config['filter']['rule'][$i]) && (string)($config['filter']['rule'][$i]['tracker'] ?? '') === $tracker;
+}}
+"""
+
+TAIL = """if ($crowdsentinel_changed) {{
+    write_config('CrowdSentinel posture {plan}');
+    if (isset($crowdsentinel_changed['filter'])) {{ filter_configure(); }}
+    if (isset($crowdsentinel_changed['webgui'])) {{ send_event('service restart webgui'); }}
+    if (isset($crowdsentinel_changed['ssh'])) {{ send_event('service restart sshd'); }}
+    if (isset($crowdsentinel_changed['snmp'])) {{ services_snmpd_configure(); }}
+}}
+if ($crowdsentinel_failed) {{ echo "posture: some steps failed\\n"; exit(1); }}
+echo "posture: {done}\\n";
 """
 
 
-def _php(n: int, s: dict[str, Any], undo: bool) -> str:
+def _php_fix(n: int, s: dict[str, Any]) -> str:
     op = s["op"]
-    if op == "rule_off" and not undo:
-        i = int(s["index"])
-        return (f"if (isset($rules[{i}]) && hash('sha256', $rules[{i}]->asXML()) === '{s['sha256']}' && "
-                f"isset($config['filter']['rule'][{i}])) {{ $config['filter']['rule'][{i}]['disabled'] = true; "
-                f"$changed['filter'] = 1; report({n}, 'done', 'filter rule {i + 1} disabled'); }} "
-                f"else {{ report({n}, 'skipped', 'filter rule {i + 1} changed since the plan'); }}\n")  # fmt: skip
+    if op == "rule_off":
+        i, sha, tracker = int(s["index"]), s["sha256"], s["tracker"]
+        return (f"if (isset($crowdsentinel_rules[{i}]) && hash('sha256', $crowdsentinel_rules[{i}]->asXML()) === '{sha}' "
+                f"&& crowdsentinel_rule({i}, '{tracker}')) {{ $config['filter']['rule'][{i}]['disabled'] = true; "
+                f"$crowdsentinel_changed['filter'] = 1; crowdsentinel_done({n}); "
+                f"crowdsentinel_report({n}, 'done', 'filter rule {i + 1} disabled'); }} "
+                f"else {{ crowdsentinel_report({n}, 'skipped', 'filter rule {i + 1} changed since the plan'); }}\n")  # fmt: skip
+    if op == "https":
+        return ("$config['system']['webgui']['protocol'] = 'https'; $crowdsentinel_changed['webgui'] = 1; "
+                f"crowdsentinel_done({n}); crowdsentinel_report({n}, 'done', 'web interface over https');\n")  # fmt: skip
+    if op == "snmp_off":
+        return ("unset($config['snmpd']['enable']); $crowdsentinel_changed['snmp'] = 1; "
+                f"crowdsentinel_done({n}); crowdsentinel_report({n}, 'done', 'SNMP off');\n")  # fmt: skip
+    return ("$config['system']['ssh']['sshdkeyonly'] = 'enabled'; $crowdsentinel_changed['ssh'] = 1; "
+            f"crowdsentinel_done({n}); crowdsentinel_report({n}, 'done', 'SSH keys only');\n")  # fmt: skip
+
+
+def _php_undo(n: int, s: dict[str, Any]) -> str:
+    op = s["op"]
     if op == "rule_off":
         i, tracker = int(s["index"]), s["tracker"]
-        same = f"(string)($config['filter']['rule'][{i}]['tracker'] ?? '') === '{tracker}'" if tracker else "true"
-        return (f"if (isset($config['filter']['rule'][{i}]) && {same}) {{ unset($config['filter']['rule'][{i}]['disabled']); "
-                f"$changed['filter'] = 1; report({n}, 'done', 'filter rule {i + 1} enabled again'); }} "
-                f"else {{ report({n}, 'skipped', 'filter rule {i + 1} is not the one the plan changed'); }}\n")  # fmt: skip
-    if op == "https":
-        value = "http" if undo else "https"
-        return (f"$config['system']['webgui']['protocol'] = '{value}'; $changed['webgui'] = 1; "
-                f"report({n}, 'done', 'web interface over {value}');\n")  # fmt: skip
-    if op == "snmp_off":
-        change = "$config['snmpd']['enable'] = true" if undo else "unset($config['snmpd']['enable'])"
-        return f"{change}; $changed['snmp'] = 1; report({n}, 'done', 'SNMP {'on' if undo else 'off'}');\n"
-    old = s["keyonly"]
-    change = ((f"$config['system']['ssh']['sshdkeyonly'] = '{old}'" if old else "unset($config['system']['ssh']['sshdkeyonly'])")
-              if undo else "$config['system']['ssh']['sshdkeyonly'] = 'enabled'")  # fmt: skip
-    return f"{change}; $changed['ssh'] = 1; report({n}, 'done', 'SSH {'as before' if undo else 'keys only'}');\n"
+        now = f"crowdsentinel_rule({i}, '{tracker}') && !empty($config['filter']['rule'][{i}]['disabled'])"
+        change = f"unset($config['filter']['rule'][{i}]['disabled']); $crowdsentinel_changed['filter'] = 1"
+        what = f"filter rule {i + 1} enabled again"
+    elif op == "https":
+        now = "($config['system']['webgui']['protocol'] ?? '') === 'https'"
+        change = "$config['system']['webgui']['protocol'] = 'http'; $crowdsentinel_changed['webgui'] = 1"
+        what = "web interface over http again"
+    elif op == "snmp_off":
+        now = "!isset($config['snmpd']['enable'])"
+        change = "$config['snmpd']['enable'] = true; $crowdsentinel_changed['snmp'] = 1"
+        what = "SNMP on again"
+    else:
+        old = s["keyonly"] if s["keyonly"] in KEYONLY else ""
+        now = "($config['system']['ssh']['sshdkeyonly'] ?? '') === 'enabled'"
+        change = ((f"$config['system']['ssh']['sshdkeyonly'] = '{old}'" if old else "unset($config['system']['ssh']['sshdkeyonly'])")
+                  + "; $crowdsentinel_changed['ssh'] = 1")  # fmt: skip
+        what = "SSH as before"
+    return (f"if (crowdsentinel_did({n}) && {now}) {{ {change}; crowdsentinel_report({n}, 'done', '{what}'); }} "
+            f"else {{ crowdsentinel_report({n}, 'skipped', 'not as the fix left it'); }}\n")  # fmt: skip
 
 
 def scripts(plan_id: str, host: str, items: list[dict[str, Any]]) -> tuple[str, str]:
-    head = HEAD.format(plan=plan_id, host=re.sub(r"[^A-Za-z0-9._-]", "_", host))
-    fix = [head, *(_php(n, s, False) for n, s in enumerate(items, 1)), TAIL.format(plan=plan_id)]
-    undo = [head, *reversed([_php(n, s, True) for n, s in enumerate(items, 1)]), TAIL.format(plan=plan_id)]
+    name = re.sub(r"[^A-Za-z0-9._-]", "_", host)
+    fix = [HEAD.format(what="fixes", plan=plan_id, host=name), *(_php_fix(n, s) for n, s in enumerate(items, 1)),
+           TAIL.format(plan=plan_id, done="host fixes done")]  # fmt: skip
+    undo = [HEAD.format(what="undo", plan=plan_id, host=name),
+            *reversed([_php_undo(n, s) for n, s in enumerate(items, 1)]), TAIL.format(plan=plan_id, done="undo done")]  # fmt: skip
     return "".join(fix), "".join(undo)
 
 
 def _facts(ctx: ServiceContext, selection: Any, hosts: tuple[Host, ...], actor: str,
            requests: dict[str, list[dict[str, Any]]]) -> dict[str, Any]:  # fmt: skip
+    """{host: (the answers in order, the WAN rule findings the check's own reader gives now), or
+    why not}: one read-only run."""
     asking = tuple(h for h in hosts if requests[h.name])
     if not asking:
         return {}
@@ -216,14 +278,18 @@ def _facts(ctx: ServiceContext, selection: Any, hosts: tuple[Host, ...], actor: 
     statuses = {r.host: r.status for r in run.hosts}
     found: dict[str, Any] = {}
     for host in asking:
+        outputs = run.outputs.get(host.name) or {}
         try:
-            answer = json.loads(str(((run.outputs.get(host.name) or {}).get("facts") or {}).get("stdout") or ""))
-        except ValueError:
-            answer = {}
-        ok = not run.unexpected_hosts and statuses.get(host.name) == "ok" and isinstance(answer.get("a"), list)
-        found[host.name] = (
-            answer["a"] if ok else f"the check did not run ({answer.get('error') or statuses.get(host.name)})"
-        )
+            answer = json.loads(str((outputs.get("facts") or {}).get("stdout") or ""))
+            facts = pfsense_scanner.parse(str((outputs.get("pfsense") or {}).get("stdout") or ""))
+            now = {(f["rule"]["id"], f["package"]["path"]) for f in pfsense_scanner.judge(host.host_id, facts)}
+        except (ValueError, RecursionError, TypeError, KeyError, AttributeError, pfsense_scanner.PfsenseError):
+            answer, now = None, None
+        answers = answer.get("a") if isinstance(answer, dict) else None
+        if run.unexpected_hosts or statuses.get(host.name) != "ok" or not isinstance(answers, list) or now is None:
+            found[host.name] = "the check did not run, or its answer could not be read"
+            continue
+        found[host.name] = (answers, now)
     return found
 
 
@@ -257,15 +323,19 @@ def make_pfsense_plan(ctx: ServiceContext, selector: str, actor: str, criteria: 
         wanted_here, _requests, notes = planned[host.name]
         base_entry = {"name": host.name, "host_id": host.host_id, "connect_target": host.connect_target, "manual": [],
                       "findings": sorted(f["posture"]["fingerprint"] for f in wanted[host.host_id.lower()])}  # fmt: skip
-        got = answers.get(host.name, [])
-        if not isinstance(got, list):
+        got = answers.get(host.name, ([], set()))
+        if isinstance(got, str):
             entries.append({**base_entry, "status": "failed", "reasons": [got], "notes": notes, "rules": []})
             continue
-        items = steps(wanted_here, got, notes)
+        items = steps(wanted_here, got[0], notes, got[1])
         if not items:
             entries.append({**base_entry, "status": "nothing_to_do", "reasons": [], "notes": notes, "rules": []})
             continue
         fix, undo = scripts(plan_id, host.name, items)
+        if len(fix.encode()) > MAX_SCRIPT or len(undo.encode()) > MAX_SCRIPT:
+            entries.append({**base_entry, "status": "refused", "reasons": [f"the script is over {MAX_SCRIPT} bytes: plan "
+                            "fewer findings (--finding)"], "notes": notes, "rules": []})  # fmt: skip
+            continue
         entries.append({**base_entry, "status": "ready", "reasons": [], "notes": notes, "actions": items,
                         "rules": [s["op"] + (f" {s['index'] + 1}" if "index" in s else "") for s in items],
                         "findings": sorted({f for s in items for f in s["findings"]}),

@@ -62,8 +62,8 @@ def _benchmark_fixes(
 
 
 def _later(result: dict, windows: list) -> dict:
-    later = [{"host": h.name, "status": "not_planned", "detail": "plan the Windows or pfSense hosts on their own "
-              "(a plan holds hosts of one platform)"} for h in windows]  # fmt: skip
+    later = [{"host": h.name, "status": "not_planned", "detail": "a Windows or FreeBSD host: a plan holds hosts of one "
+              "platform (Windows: their own selection; pfSense: `--layer config`)"} for h in windows]  # fmt: skip
     return {**result, "not_planned": [*result.get("not_planned", []), *later]}
 
 

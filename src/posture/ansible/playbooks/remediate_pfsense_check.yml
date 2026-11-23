@@ -9,6 +9,16 @@
     - name: Posture scope pin
       ansible.builtin.import_tasks: scope_pin.yml
   tasks:
+    - name: "collect: pfsense"  # the pfSense check's own reader: the rules are judged again as they are now
+      ansible.builtin.raw: >-
+        if [ "$(cat /etc/platform 2>/dev/null)" = pfSense ] && [ -x /usr/local/bin/php ]; then
+        printf '%s' '{{ lookup("ansible.builtin.file", "files/pfsense_facts.php") | b64encode }}'
+        | /usr/local/bin/php -r 'eval("?>" . base64_decode(stream_get_contents(STDIN)));';
+        else echo '{"v": 1, "error": "not pfsense"}'; fi
+      args:
+        executable: /bin/sh
+      changed_when: false
+
     - name: "collect: facts"
       ansible.builtin.raw: >-
         if [ "$(cat /etc/platform 2>/dev/null)" = pfSense ] && [ -x /usr/local/bin/php ]; then

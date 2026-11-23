@@ -21,7 +21,7 @@ IMAGE = "php:8.2-cli"
 FACTS = Path(pfsense_fix.__file__).parents[1] / "ansible/playbooks/files/pfsense_fix_facts.php"
 CONFIG = """<?xml version="1.0"?>
 <pfsense><system><webgui><protocol>http</protocol><ssl-certref>5f1</ssl-certref></webgui>
-<ssh><enable>enabled</enable></ssh><user><name>admin</name><authorizedkeys>c3NoLWVkMjU1MTk=</authorizedkeys></user></system>
+<ssh><enable>enabled</enable></ssh><user><name>admin</name><uid>0</uid><authorizedkeys>c3NoLWVkMjU1MTk=</authorizedkeys></user></system>
 <snmpd><enable/><rocommunity>public</rocommunity></snmpd>
 <filter><rule><tracker>1700000001</tracker><type>pass</type><interface>wan</interface><descr>any</descr></rule>
 <rule><tracker>1700000002</tracker><type>pass</type><interface>lan</interface></rule></filter></pfsense>
@@ -44,11 +44,11 @@ def _finding(rule: str, path: str) -> dict:
 
 
 def _sandbox(tmp_path: Path) -> dict[str, str]:
-    (tmp_path / "config.xml").write_text(CONFIG)
-    (tmp_path / "config.json").write_text(json.dumps(ARRAY))
-    (tmp_path / "config.inc").write_text(STUBS)
-    for name in ("util.inc", "filter.inc", "services.inc"):
-        (tmp_path / name).write_text("<?php\n")
+    """pfSense's files in the sandbox, each written once (a test changes them between runs)."""
+    for name, text in (("config.xml", CONFIG), ("config.json", json.dumps(ARRAY)), ("config.inc", STUBS),
+                       ("util.inc", "<?php\n"), ("filter.inc", "<?php\n"), ("services.inc", "<?php\n")):  # fmt: skip
+        if not (tmp_path / name).exists():
+            (tmp_path / name).write_text(text)
     return {"POSTURE_CONFIG_JSON": str(tmp_path / "config.json"), "POSTURE_SAVED": str(tmp_path / "saved.json"),
             "PATH": "/usr/bin:/bin"}  # fmt: skip
 
@@ -61,7 +61,8 @@ def _php(script: str, tmp_path: Path, *args: str) -> subprocess.CompletedProcess
     if subprocess.run(["docker", "image", "inspect", IMAGE], capture_output=True, check=False).returncode:
         pytest.skip(f"the {IMAGE} image is not here (docker pull {IMAGE})")
     env = _sandbox(tmp_path)
-    (tmp_path / "script.php").write_text(script.replace("/cf/conf/config.xml", "/w/config.xml"))
+    script = script.replace("/cf/conf/config.xml", "/w/config.xml").replace("/var/db/crowdsentinel-posture", "/w/done")
+    (tmp_path / "script.php").write_text(script)
     return subprocess.run(["docker", "run", "--rm", "--network", "none", "-v", f"{tmp_path}:/w", "-w", "/w",
                            "-e", "POSTURE_CONFIG_JSON=/w/config.json", "-e", "POSTURE_SAVED=/w/saved.json",
                            "--user", f"{os.getuid()}:{os.getgid()}", IMAGE, "php", "-d", "include_path=/w",
@@ -74,7 +75,8 @@ def test_the_check_reads_each_target_by_the_hosts_own_php(tmp_path):
     ran = _php(FACTS.read_text(), tmp_path, base64.b64encode(json.dumps(requests).encode()).decode())
     rule, gone, webgui, ssh, snmp = json.loads(ran.stdout)["a"]
     assert len(rule["sha256"]) == 64 and rule["tracker"] == "1700000001" and not rule["disabled"]
-    assert gone == {"ok": True, "exists": False} and webgui == {"ok": True, "protocol": "http", "cert": True}
+    assert gone == {"ok": True, "exists": False}
+    assert webgui == {"ok": True, "protocol": "http", "cert": True, "port": "", "antilockout": True}
     assert ssh["keys"] == 1 and ssh["enabled"] and snmp == {"ok": True, "enabled": True, "public": True}
 
 
@@ -122,3 +124,69 @@ def test_what_posture_will_not_risk_is_left_to_a_person():
                              notes) == [] and "no administrator holds a key" in notes[-1]  # fmt: skip
     assert pfsense_fix.steps([{"op": "https", "fp": "f", "ask": 0}], [{"ok": True, "protocol": "http", "cert": False}],
                              notes) == [] and "no certificate" in notes[-1]  # fmt: skip
+
+
+def _ruled(tmp_path):
+    """The fix and undo of one WAN rule, as planned now."""
+    findings = [_finding("network.wan_any_rule", "config.xml filter rule 1 (any)")]
+    notes: list[str] = []
+    wanted, requests = pfsense_fix.intents(findings, notes)
+    facts = json.loads(
+        _php(FACTS.read_text(), tmp_path, base64.b64encode(json.dumps(requests).encode()).decode()).stdout
+    )
+    return pfsense_fix.steps(
+        wanted, facts["a"], notes, {("network.wan_any_rule", "config.xml filter rule 1 (any)")}
+    ), notes
+
+
+@pytest.mark.container_runtime  # PHP with SimpleXML, as pfSense ships it
+def test_the_undo_reopens_only_what_the_fix_closed(tmp_path):
+    items, _ = _ruled(tmp_path)
+    (tmp_path / "config.json").write_text(json.dumps({**ARRAY, "filter": {"rule": [{**ARRAY["filter"]["rule"][0], "disabled": True},
+                                                                                     ARRAY["filter"]["rule"][1]]}}))  # fmt: skip
+    fix, undo = pfsense_fix.scripts("plan-20261123T000000Z-0000abcd", "fw1", items)
+    (tmp_path / "config.xml").write_text(CONFIG.replace("<descr>any</descr>", "<descr>any</descr><disabled/>"))
+    assert "skipped" in _php(fix, tmp_path).stdout, "an admin disabled it after the plan: the fix skips it"
+    ran = _php(undo, tmp_path)
+    assert "not as the fix left it" in ran.stdout and not (tmp_path / "saved.json").exists(), (
+        "and the undo leaves it shut"
+    )
+
+
+@pytest.mark.container_runtime  # PHP with SimpleXML, as pfSense ships it
+def test_a_rule_whose_tracker_differs_in_the_live_configuration_is_left_alone(tmp_path):
+    items, _ = _ruled(tmp_path)
+    moved = {**ARRAY, "filter": {"rule": [{**ARRAY["filter"]["rule"][1]}, {**ARRAY["filter"]["rule"][0]}]}}
+    (tmp_path / "config.json").write_text(json.dumps(moved))  # config.cache out of step with config.xml
+    fix, _ = pfsense_fix.scripts("plan-20261123T000000Z-0000abcd", "fw1", items)
+    assert "skipped" in _php(fix, tmp_path).stdout and not (tmp_path / "saved.json").exists()
+
+
+def test_a_rule_the_scan_no_longer_finds_there_is_not_planned():
+    wanted = [
+        {
+            "op": "rule_off",
+            "fp": "f",
+            "n": 1,
+            "rule": "network.wan_any_rule",
+            "label": "config.xml filter rule 1 (any)",
+            "ask": 0,
+        }
+    ]
+    fact = [{"ok": True, "exists": True, "sha256": "a" * 64, "tracker": "1", "disabled": False}]
+    notes: list[str] = []
+    assert pfsense_fix.steps(wanted, fact, notes, set()) == [] and "re-scan" in notes[0]
+
+
+def test_host_values_never_reach_the_php_and_odd_answers_are_notes():
+    notes: list[str] = []
+    hostile = [{"ok": True, "enabled": True, "keyonly": "'.`id`.'", "keys": 1}]
+    assert (
+        pfsense_fix.steps([{"op": "ssh_keys", "fp": "f", "ask": 0}], hostile, notes) == []
+        and "not read safely" in notes[-1]
+    )
+    for odd in ([], None, 1, "x", [{"ok": True, "enabled": True, "keyonly": "", "keys": "9" * 5000}]):
+        pfsense_fix.steps([{"op": "ssh_keys", "fp": "f", "ask": 0}], odd if isinstance(odd, list) else [odd], notes)
+    assert pfsense_fix.steps([{"op": "rule_off", "fp": "f", "n": 1, "rule": "network.wan_any_rule", "label": "x", "ask": 0}],
+                             [{"ok": True, "exists": True, "sha256": "a" * 64, "tracker": "", "disabled": False}],
+                             notes) == [] and "no tracker" in notes[-1]  # fmt: skip
