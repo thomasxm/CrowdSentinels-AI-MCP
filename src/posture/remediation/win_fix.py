@@ -147,17 +147,7 @@ def _intents(plan: _Plan, finding: dict[str, Any]) -> list[dict[str, Any]]:
         return _file_access(plan, fp, path)
     intents = [{"op": "file", "fp": fp, "path": path, "rule": rule, "ask": plan.ask({"t": "file", "p": path})}]
     if rule != "integrity.unsigned_system_file":
-        for entry, earlier in plan.starting(path):
-            if (
-                entry.m == "user_run"
-                and entry.k.rstrip("\\").lower().endswith("\\winlogon")
-                and entry.n.lower() in ("shell", "userinit")
-            ):
-                plan.kept.add(path.lower())  # one account's own logon shell: moving it leaves them no desktop
-                plan.note(
-                    f"{entry.k}\\{entry.n}", f"{path} is this account's logon shell: fix it by hand (the program stays)"
-                )
-                continue
+        _own_shell(plan, path)
         for entry, earlier in plan.starting(path):  # changed only if Windows reaches `path` for it (the
             # paths it tries first are missing on the host, read with the facts)
             asks = [plan.ask({"t": "file", "p": c}) for c in earlier if _WINDOWS_PATH.fullmatch(c)][:MAX_EARLIER]
@@ -168,6 +158,26 @@ def _intents(plan: _Plan, finding: dict[str, Any]) -> list[dict[str, Any]]:
                 continue
             intents += [{**i, "earlier": asks} for i in _entry_off(plan, fp, entry, path)]
     return intents
+
+
+def _own_shell(plan: _Plan, path: str) -> None:
+    """A program that is one account's own logon shell (a Shell or Userinit value in its own Winlogon
+    key) stays, so that account still gets a desktop; but only when nothing outside that account's
+    own registry starts it: an account cannot shield a service's program by naming it its shell."""
+    starting = [entry for entry, _earlier in plan.starting(path)]
+    shells = [e for e in starting if e.m == "user_run" and e.n.lower() in ("shell", "userinit")
+              and e.k.rstrip("\\").lower().endswith("\\winlogon")]  # fmt: skip
+    if not shells:
+        return
+    hive = shells[0].k.split("\\", 2)[:2]
+    if all(e.m == "user_run" and e.k.split("\\", 2)[:2] == hive for e in starting):
+        plan.kept.add(path.lower())  # moving it leaves that account no desktop
+        plan.note(
+            f"{shells[0].k}\\{shells[0].n}", f"{path} is this account's logon shell: fix it by hand (the program stays)"
+        )
+    else:
+        plan.note(f"{shells[0].k}\\{shells[0].n}", f"{path} is also an account's logon shell: that account gets no "
+                  "desktop until its Shell value is fixed by hand")  # fmt: skip
 
 
 def _entry_off(plan: _Plan, fp: str, entry: we.Entry, path: str) -> list[dict[str, Any]]:

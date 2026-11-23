@@ -631,3 +631,14 @@ def test_one_account_s_own_logon_shell_is_kept():
              "n": "Shell", "c": kiosk}]  # fmt: skip
     plan = _plan_with(user, [_finding("persistence.unsigned_autorun", kiosk)], _facts)
     assert plan.steps == [] and any("logon shell" in n for n in plan.notes)
+
+
+def test_an_account_cannot_shield_a_service_s_program_by_naming_it_its_shell():
+    updater = "C:\\ProgramData\\Updater\\updater.exe"
+    entries = [{"m": "service", "k": "HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\Updater", "n": "Updater",
+                "c": updater, "t": 16, "s": 2},
+               {"m": "user_run", "k": "HKEY_USERS\\S-1-5-21-1-2-3-1001\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon",
+                "n": "Shell", "c": f'cmd.exe /c start explorer.exe & start "" "{updater}"'}]  # fmt: skip
+    plan = _plan_with(entries, [_finding("persistence.unsigned_autorun", updater)], _facts)
+    assert "quarantine" in [s["op"] for s in plan.steps] and "service_off" in [s["op"] for s in plan.steps]
+    assert any("gets no desktop until its Shell value is fixed by hand" in n for n in plan.notes)
