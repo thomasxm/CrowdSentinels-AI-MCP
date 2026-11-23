@@ -358,7 +358,9 @@ Every command takes `-o json|table|summary`.
   posture's pinned Syft (install it once: `crowdsentinel posture tools install syft`). Syft is copied to
   a temporary directory on the host, run there without network, and removed. It lists what the
   package database does not: npm, pip, gem, Composer and Maven dependencies (including jars inside
-  jars), and the modules built into Go and Rust binaries. Trivy and Grype match that inventory on the
+  jars), the modules built into Go and Rust binaries, and WordPress plugins. A package Syft records
+  with no package URL, only its type, name, version and CPE (a WordPress plugin is one), is kept
+  when it has a CPE and matched by Grype through it. Trivy and Grype match that inventory on the
   controller, and the vulnerabilities land in the `app_dependencies` layer, one finding per lockfile,
   jar or binary they were found in. Components inside files an OS package installed are left to the
   OS scan, as Trivy and Grype do in their own file system scans. The inventory is kept with the host's

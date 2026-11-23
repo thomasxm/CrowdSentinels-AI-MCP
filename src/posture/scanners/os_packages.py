@@ -268,7 +268,8 @@ def grype_observations(
     for n, match in enumerate(matches):
         vuln, artifact = match.get("vulnerability") or {}, match.get("artifact") or {}
         issue = ids.get(n, vuln.get("id"))
-        for path in paths(artifact.get("purl")) if paths else (None,):
+        ref = artifact.get("purl") or {k: artifact.get(k) for k in ("type", "name", "version")}  # no purl: by these
+        for path in paths(ref) if paths else (None,):
             key = (issue, artifact.get("name"), artifact.get("version"), path)
             if not all(key[:3]) or key in seen:
                 continue
