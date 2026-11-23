@@ -79,15 +79,24 @@ def exchange(db: sqlite3.Connection, version: str) -> Matched | None:
 
 
 def sql_server(db: sqlite3.Connection, version: str) -> Matched | None:
-    """SQL Server: the fixes on the instance's line (GDR or CU, by the thousands of the build)."""
+    """SQL Server: the fixes on the instance's line (GDR or CU, as Microsoft names its fixes)."""
     have = _sql_key(version)
     rows = [r for r in _rows(db, "product LIKE ?", "Microsoft SQL Server %") if _sql_key(r[3])[0] == have[0]]
     if not rows:
         return None
     gdr = [r for r in rows if "(GDR)" in r[0]]
+    cu = [r for r in rows if "(GDR)" not in r[0]]
     newest_gdr = max((_sql_key(r[3]) for r in gdr), default=None)
-    on_gdr = newest_gdr is not None and (have <= newest_gdr or len(gdr) == len(rows))
-    return _missing(gdr if on_gdr else [r for r in rows if "(GDR)" not in r[0]], version, _sql_key)
+    lowest_cu = min((_sql_key(r[3]) for r in cu), default=None)
+    if newest_gdr is None or lowest_cu is None:
+        on_gdr = newest_gdr is not None
+    else:  # at most the newest GDR fix, or nearer it than the lowest CU fix (a GDR newer than the data)
+        on_gdr = have <= newest_gdr or have[1] - newest_gdr[1] < lowest_cu[1] - have[1]
+    found = _missing(gdr if on_gdr else cu, version, _sql_key)
+    if found is None:
+        return None
+    family = re.sub(r"\s*\(?CU ?[0-9]+\)?$|\s*\(GDR\)$", "", found.product)  # Microsoft renames the CU monthly
+    return Matched(f"{family} ({'GDR' if on_gdr else 'CU'} line)", found.version, found.fixes)
 
 
 def office(db: sqlite3.Connection, version: str, releases: str, platform: str) -> Matched | None:

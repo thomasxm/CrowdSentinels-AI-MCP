@@ -87,7 +87,7 @@ class TestLines:
     def test_match_says_what_the_data_does_not_list(self, db):
         found, unlisted = apps.match(db, {"exchange": "15.02.1544.014", "sql": [("MSSQLSERVER", "15.0.4430.1")],
                                           "office": ("16.0.19000.20000", "O365ProPlusRetail", "x64")})  # fmt: skip
-        assert [m.product for m in found] == [SQL19_CU]
+        assert [m.product for m in found] == ["Microsoft SQL Server 2019 for x64-based Systems (CU line)"]
         assert unlisted == ["Exchange Server 15.02.1544.014"], "Microsoft 365 Apps: channel releases, not judged"
 
 
@@ -117,6 +117,18 @@ class TestReview:
     def test_the_line_is_microsofts_own_not_the_thousands(self, sql, version, kb):
         assert [f["kb"] for f in apps.sql_server(sql, version).fixes] == [kb]
 
+    def test_a_gdr_newer_than_the_data_stays_on_the_gdr_line(self, sql):
+        assert apps.sql_server(sql, "17.0.1165.2").fixes == [], "installed after the data was fetched"
+        assert [f["kb"] for f in apps.sql_server(sql, "17.0.4006.2").fixes] == ["5130003"], "CU1: the CU line"
+
+    def test_the_product_name_stays_the_same_month_after_month(self, sql):
+        assert (
+            apps.sql_server(sql, "17.0.4085.5").product == "Microsoft SQL Server 2025 for x64-based Systems (CU line)"
+        )
+        assert (
+            apps.sql_server(sql, "17.0.1100.1").product == "Microsoft SQL Server 2025 for x64-based Systems (GDR line)"
+        )
+
     def test_patched_on_either_line(self, sql):
         assert apps.sql_server(sql, "17.0.5045.3").fixes == [] and apps.sql_server(sql, "17.0.1155.3").fixes == []
 
@@ -128,8 +140,13 @@ class TestReview:
         assert apps.sql_server(sql, "13.3.6455.2").fixes == []
 
     def test_a_document_listing_one_fix_twice_under_one_key_keeps_the_higher(self, tmp_path):
-        document = _document([("CVE-2026-10003", "21", "Release Notes", "16.0.14334.21048"),
-                              ("CVE-2026-10003", "21", "Release Notes", "16.0.14334.20900")], {"21": OFFICE})  # fmt: skip
+        document = _document(
+            [
+                ("CVE-2026-10003", "21", "Release Notes", "16.0.14334.20900"),
+                ("CVE-2026-10003", "21", "Release Notes", "16.0.14334.21048"),
+            ],
+            {"21": OFFICE},
+        )  # fmt: skip (lower first)
         path = tmp_path / "doc.json"
         path.write_text(json.dumps(document))
         assert [r[6] for r in msrc.parse_document(path, "2026-Nov")] == ["16.0.14334.21048"]
@@ -219,9 +236,11 @@ def test_a_hosts_products_join_its_os_row_and_an_unlisted_one_keeps_it_partial(d
         json.dumps({**base, "sql": [{"name": "MSSQLSERVER", "version": "15.0.4430.1"}]})
     )
     row, found, coverage = windows._assess(db, host, with_sql)
-    assert [f["package"]["name"] for f in found] == [SQL19_CU] and row["status"] == "scanned" and coverage["complete"]
+    sql_line = "Microsoft SQL Server 2019 for x64-based Systems (CU line)"
+    assert [f["package"]["name"] for f in found] == [sql_line] and row["status"] == "scanned" and coverage["complete"]
     assert (
-        "Microsoft SQL Server 2019 for x64-based Systems (CU32) 15.0.4430.1: 1 CVEs without their fix" in row["detail"]
+        "Microsoft SQL Server 2019 for x64-based Systems (CU line) 15.0.4430.1: 1 CVEs without their fix"
+        in row["detail"]
     )
     old_exchange = windows_os.parse_inventory(json.dumps({**base, "exchange": "15.02.1544.014"}))
     row, found, coverage = windows._assess(db, host, old_exchange)
