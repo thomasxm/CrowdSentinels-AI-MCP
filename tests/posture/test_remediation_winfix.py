@@ -9,11 +9,14 @@ and each hostile value is shown to stay one string."""
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
 import secrets
 import shutil
 import subprocess
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from tests.posture.test_windows_autostart import ADMINS, SERVICE_KEY, SERVICE_SD, USERS_MODIFY, _collection
@@ -117,9 +120,7 @@ def test_the_undo_reverses_the_order():
     fix, undo = scripts("plan-20261123T000000Z-0000abcd", "h1", STEPS)
     numbers = [line.split("Report ")[1].split()[0] for line in undo.splitlines() if line.startswith("try {")]
     assert numbers == sorted(numbers, key=int, reverse=True)
-    assert (
-        fix.count("\ntry { $") + fix.count("\ntry { Disable") == len(STEPS) - 0 or fix.count("try {") == len(STEPS) + 1
-    )
+    assert sum(line.startswith("try {") for line in fix.splitlines()) == len(STEPS) + 1, "each step's, and the folder's"
 
 
 # --- the planner ---------------------------------------------------------------------------------
@@ -330,7 +331,8 @@ def test_a_list_value_never_loses_its_last_program_and_a_multi_string_only_its_e
     only = [{"m": "winlogon", "k": WINLOGON, "n": "Userinit", "c": f"{TOOL},"}]
     plan = _plan_with(only, [_finding("persistence.unsigned_autorun", TOOL)],
                       lambda r: {**_facts(r), "data": _b64(f"{TOOL},")} if r["t"] == "value" else _facts(r))  # fmt: skip
-    assert [s["op"] for s in plan.steps] == ["quarantine"] and any("is all it lists" in n for n in plan.notes)
+    assert plan.steps == [] and any("is all it lists" in n and "the program stays" in n for n in plan.notes), (
+        "neither the value nor the program it starts: either would stop anyone logging on")  # fmt: skip
     lsa_key = "HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Lsa\\OSConfig"  # pragma: allowlist secret
     ssp = "C:\\Windows\\System32\\labssp.dll"
     lsa = [{"m": "lsa", "k": lsa_key, "n": "Security Packages", "l": "labssp"}]
@@ -368,9 +370,9 @@ def test_a_baseline_value_that_cannot_pass_its_own_check_is_never_written():
     from src.posture.scanners.hardeningkitty import Check
 
     order = Check(
-        "18.6.18.1", "Cat", "Cipher order", "SOFTWARE\\Policies\\x", "Functions", "", "TLS_RSA_", "notcontains", "high"
+        "18.6.18", "Cat", "Cipher order", "SOFTWARE\\Policies\\x", "Functions", "", "TLS_RSA_", "notcontains", "high"
     )
-    caption = Check("2.3.7.4", "Cat", "Caption", "SOFTWARE\\x", "LegalNoticeCaption", "", "", "!=", "low")
+    caption = Check("2.3.7", "Cat", "Caption", "SOFTWARE\\x", "LegalNoticeCaption", "", "", "!=", "low")
     assert value_of(order) is None and value_of(caption) is None
 
 
@@ -379,3 +381,107 @@ def test_the_undo_acts_only_on_what_the_fix_recorded():
     for line in undo.splitlines():
         if line.startswith("try {"):
             assert "(Left " in line, line[:80]
+
+
+def test_a_replaced_program_is_put_back_even_though_its_copy_is_signed():
+    """A replaced program is a byte-for-byte copy of a signed Microsoft program: an administrator's
+    check says Valid, and it is still the finding."""
+    sethc = "C:\\Windows\\System32\\sethc.exe"
+    plan = _plan_with([], [_finding("persistence.replaced_program", sethc)],
+                      lambda r: {**_facts(r), "protected": True, "sig": "Valid"})  # fmt: skip
+    assert [s["op"] for s in plan.steps] == ["sfc"]
+
+
+def test_only_a_signature_an_administrator_finds_not_valid_moves_a_file():
+    def with_sig(sig, signer=False):
+        return _plan_with(ENTRIES, [_finding("persistence.unsigned_autorun", TOOL)],
+                          lambda r: {**_facts(r), "sig": sig, "signer": signer} if r["t"] == "file" else _facts(r))  # fmt: skip
+
+    for unconfirmed in ("UnknownError", "", None, "NotSupportedFileFormat"):
+        plan = with_sig(unconfirmed)
+        assert plan.steps == [] and any("could not confirm it is unsigned" in n for n in plan.notes), unconfirmed
+    for confirmed, signer in (("NotSigned", False), ("HashMismatch", False), ("UnknownError", True)):
+        assert "quarantine" in [s["op"] for s in with_sig(confirmed, signer).steps], confirmed
+
+
+def test_a_host_string_that_cannot_become_a_script_is_that_hosts_row():
+    plan = win_fix._Plan(we.parse(_collection(ENTRIES, elevated=True)))
+    plan.steps = [{"op": "acl", "kind": "file", "path": "C:\\x", "sddl": "D:\ud800", "new": "D:", "findings": ["f"]}]
+    host = SimpleNamespace(name="h1", host_id="h1", connect_target="h1")
+    with pytest.raises(win_fix.MAX_HOST_ERRORS):  # make_win_fix_plan turns it into a failed row for this host
+        win_fix._entry("plan-20261123T000000Z-0000abcd", host, [], plan, None)
+    assert "except MAX_HOST_ERRORS as exc:\n            entries.append(_entry(" in Path(win_fix.__file__).read_text()
+
+
+# --- the quarantine steps, run by pwsh (Linux paths; NTFS's own rules are the lab's to show) --------
+
+ACL_STUBS = r"""
+function Get-Acl { $o = [pscustomobject]@{ Sddl = 'O:BAD:(A;;FA;;;BA)' }
+    $o | Add-Member -MemberType ScriptMethod -Name SetSecurityDescriptorSddlForm -Value { param($a, $b) } -PassThru }
+function Set-Acl { }
+"""
+
+
+def _run_step(tmp_path: Path, script: str, number: int) -> str:
+    """The script's head and its step `number`, run by pwsh with $Q in tmp_path."""
+    lines = script.splitlines()
+    head = "\n".join(lines[: next(i for i, line in enumerate(lines) if line.startswith(("try {", "if (-not")))])
+    step = next(line for line in lines if line.startswith("try {") and f"Report {number} " in line)
+    body = f"{head}\n$Q = '{tmp_path / 'q'}'\n$Done = Join-Path $Q 'done'\n{ACL_STUBS}\n{step}\n"
+    (tmp_path / "step.ps1").write_text(body)
+    ran = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-File", str(tmp_path / "step.ps1")],
+                         capture_output=True, text=True, timeout=120)  # fmt: skip
+    return ran.stdout + ran.stderr
+
+
+@pytest.mark.skipif(not _pwsh_starts(), reason="no pwsh that starts here")
+def test_the_quarantine_moves_only_through_real_folders_and_its_undo_puts_back(tmp_path):
+    (tmp_path / "q").mkdir()
+    folder = tmp_path / "Startup"
+    folder.mkdir()
+    tool = folder / "agent.exe"
+    tool.write_bytes(b"MZ planted")
+    digest = hashlib.sha256(b"MZ planted").hexdigest()
+    step = [{"op": "quarantine", "path": str(tool), "sha256": digest, "sddl": USERS_MODIFY}]
+    fix, undo = scripts("plan-20261123T000000Z-0000abcd", "h1", step, root=str(tmp_path))
+    out = _run_step(tmp_path, fix, 1)
+    assert "posture: 1 done" in out and not tool.exists() and (tmp_path / "q" / "1").read_bytes() == b"MZ planted", out
+    out = _run_step(tmp_path, undo, 1)
+    assert "posture: 1 done" in out and tool.read_bytes() == b"MZ planted", out
+    assert not list(folder.glob("*.pin")), "the pin is gone once the file is back"
+
+
+@pytest.mark.skipif(not _pwsh_starts(), reason="no pwsh that starts here")
+def test_a_folder_swapped_for_a_link_is_never_moved_through(tmp_path):
+    (tmp_path / "q").mkdir()
+    real, elsewhere = tmp_path / "Startup", tmp_path / "Programs"
+    elsewhere.mkdir()
+    (elsewhere / "agent.exe").write_bytes(b"MZ someone else's")
+    real.symlink_to(elsewhere, target_is_directory=True)  # the user swapped Startup for a link
+    digest = hashlib.sha256(b"MZ someone else's").hexdigest()  # even with the very bytes the plan saw
+    fix, _ = scripts("plan-20261123T000000Z-0000abcd", "h1", [{"op": "quarantine", "path": str(real / "agent.exe"),
+                                                              "sha256": digest, "sddl": USERS_MODIFY}], root=str(tmp_path))  # fmt: skip
+    out = _run_step(tmp_path, fix, 1)
+    assert "posture: 1 skipped" in out and (elsewhere / "agent.exe").exists(), out
+    (tmp_path / "planted.exe").write_bytes(b"MZ x")
+    (tmp_path / "link.exe").symlink_to(tmp_path / "planted.exe")
+    fix, _ = scripts("plan-20261123T000000Z-0000abcd", "h1", [{"op": "quarantine", "path": str(tmp_path / "link.exe"),
+                                                              "sha256": hashlib.sha256(b"MZ x").hexdigest(), "sddl": ""}], root=str(tmp_path))  # fmt: skip
+    assert "posture: 1 skipped" in _run_step(tmp_path, fix, 1), "a link itself is never taken for the file"
+
+
+@pytest.mark.skipif(not _pwsh_starts(), reason="no pwsh that starts here")
+def test_the_undo_never_puts_back_through_a_folder_now_a_link(tmp_path):
+    (tmp_path / "q").mkdir()
+    folder, system = tmp_path / "Startup", tmp_path / "System32"
+    folder.mkdir()
+    system.mkdir()
+    (folder / "agent.exe").write_bytes(b"MZ planted")
+    step = [{"op": "quarantine", "path": str(folder / "agent.exe"),
+             "sha256": hashlib.sha256(b"MZ planted").hexdigest(), "sddl": USERS_MODIFY}]  # fmt: skip
+    fix, undo = scripts("plan-20261123T000000Z-0000abcd", "h1", step, root=str(tmp_path))
+    assert "posture: 1 done" in _run_step(tmp_path, fix, 1)
+    folder.rmdir()
+    folder.symlink_to(system, target_is_directory=True)  # Startup swapped for a link to a system folder
+    out = _run_step(tmp_path, undo, 1)
+    assert "posture: 1 skipped" in out and not list(system.iterdir()) and (tmp_path / "q" / "1").exists(), out

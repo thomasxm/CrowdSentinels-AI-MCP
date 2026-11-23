@@ -83,7 +83,8 @@ class Collected:
     cut: bool
     unread: tuple[tuple[str, str | None], ...]  # tasks the identity may not open: (path, cached actions)
     unread_cut: bool  # more such tasks than the collector reads
-    unsigned: tuple[tuple[str, str], ...]  # system-folder executables without a valid signature
+    unsigned: tuple[tuple[str, str, bool], ...]  # system-folder executables without a valid signature: (path,
+    # status, whether a signer certificate came with it)
     gaps: tuple[str, ...]  # places that could not be read
     user_gaps: tuple[str, ...]
     denied: tuple[str, ...] = ()  # places only an administrator may read (the audit identity reads them)
@@ -154,7 +155,9 @@ def parse(stdout: str) -> Collected:
         ),
         unread_cut=doc.get("unread_cut") is True,
         unsigned=tuple(
-            (str(u.get("p") or ""), str(u.get("s") or "")) for u in _list(doc.get("unsigned")) if isinstance(u, dict)
+            (str(u.get("p") or ""), str(u.get("s") or ""), u.get("b") is True)
+            for u in _list(doc.get("unsigned"))
+            if isinstance(u, dict)
         ),
         gaps=tuple(str(g)[:300] for g in _list(doc.get("gaps"))),
         user_gaps=tuple(str(g)[:300] for g in _list(doc.get("user_gaps"))),

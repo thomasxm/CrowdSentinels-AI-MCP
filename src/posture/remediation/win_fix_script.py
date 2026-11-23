@@ -9,9 +9,12 @@ value's data, a descriptor, a service's start type) and is skipped and named oth
 
 Nothing is deleted: a file moves into `C:\\ProgramData\\CrowdSentinel\\Quarantine\\<plan>`, a folder
 owned by Administrators that only SYSTEM and Administrators may open (refused when another account
-owns it or it is a link), with its descriptor recorded. Each step the fix completes is recorded
-there with what the target is after it; the undo acts only on recorded steps, only while the
-target is still exactly what the fix left, and never puts a file back through a junction.
+owns it or it is a link, and checked after icacls), with its descriptor recorded. A file is held
+open from its hash to its move, and a file goes back only into its own folder while posture holds
+a file of its own open there: NTFS lets no folder above an open file be renamed or replaced, so
+the path checked is the path used. Each step the fix completes is recorded there with what the
+target is after it; the undo acts only on recorded steps, only while the target is still exactly
+what the fix left, and never through a junction.
 """
 
 from __future__ import annotations
@@ -44,8 +47,8 @@ function Put-Value([string]$K, [string]$N, [string]$Kind, [string]$Data) {{
     $key = [Microsoft.Win32.Registry]::LocalMachine.CreateSubKey((Hklm $K))
     $value = switch ($Kind) {{
         'MultiString' {{ [string[]]($Data -split [char]0) }}
-        'DWord' {{ if ($Data.StartsWith('-')) {{ [int]$Data }} else {{ [int][uint32]$Data }} }}
-        'QWord' {{ if ($Data.StartsWith('-')) {{ [long]$Data }} else {{ [long][uint64]$Data }} }}
+        'DWord' {{ if ($Data.StartsWith('-')) {{ [int]$Data }} else {{ [BitConverter]::ToInt32([BitConverter]::GetBytes([uint32]$Data), 0) }} }}
+        'QWord' {{ if ($Data.StartsWith('-')) {{ [long]$Data }} else {{ [BitConverter]::ToInt64([BitConverter]::GetBytes([uint64]$Data), 0) }} }}
         default {{ $Data }}
     }}
     $key.SetValue($N, $value, [Microsoft.Win32.RegistryValueKind]$Kind)
@@ -56,15 +59,24 @@ function Owner-Ok([string]$P) {{
     $owner = (Get-Acl -LiteralPath $P).GetOwner([Security.Principal.SecurityIdentifier]).Value
     return @('S-1-5-32-544', 'S-1-5-18') -contains $owner
 }}
+function Linked([string]$P) {{ ([IO.File]::GetAttributes($P) -band [IO.FileAttributes]::ReparsePoint) -ne 0 }}
 function No-Junction([string]$P) {{  # no folder from the drive down to P is a link or junction
-    $d = Split-Path -LiteralPath $P -Parent
+    $d = [IO.Path]::GetDirectoryName($P)
     while ($d) {{
-        if ((Test-Path -LiteralPath $d) -and ((Get-Item -LiteralPath $d -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {{ return $false }}
-        $up = Split-Path -LiteralPath $d -Parent
-        if ($up -eq $d) {{ break }}
-        $d = $up
+        if ([IO.Directory]::Exists($d) -and (Linked $d)) {{ return $false }}
+        $d = [IO.Path]::GetDirectoryName($d)
     }}
     return $true
+}}
+function Hash-Of($Stream) {{ -join ([Security.Cryptography.SHA256]::Create().ComputeHash($Stream) | ForEach-Object {{ $_.ToString('x2') }}) }}
+# A file held open (and deleted when closed) in a folder: while it is open, NTFS lets no folder from
+# the drive down to it be renamed or replaced, so a path checked then stays the path used.
+function Pin([string]$Folder) {{
+    $name = [IO.Path]::Combine($Folder, 'crowdsentinel-' + [guid]::NewGuid().ToString('N') + '.pin')
+    $pin = New-Object IO.FileStream($name, [IO.FileMode]::CreateNew, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None, 4096, [IO.FileOptions]::DeleteOnClose)
+    if ([IO.File]::Exists($name) -and (No-Junction $name)) {{ return $pin }}
+    $pin.Dispose()
+    return $null
 }}
 function Mark([int]$N, [string]$After) {{ Add-Content -LiteralPath $Done -Value ("$N|" + $After) }}
 function Left([int]$N) {{
@@ -77,23 +89,34 @@ function Key-Open([string]$K) {{  # a key of HKLM, open to read and change its p
     [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey((Hklm $K), [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree,
         [Security.AccessControl.RegistryRights]'ChangePermissions, ReadPermissions')
 }}
+function Admins-Only([string]$P) {{  # its owner and every entry of its DACL: SYSTEM or Administrators
+    $a = Get-Acl -LiteralPath $P
+    $sids = @($a.Access | ForEach-Object {{ $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value }})
+    return (Owner-Ok $P) -and $sids.Count -gt 0 -and -not ($sids | Where-Object {{ @('S-1-5-32-544', 'S-1-5-18') -notcontains $_ }})
+}}
 function Make-Quarantine {{
-    foreach ($d in @($Root, $Q)) {{
+    $top = [IO.Path]::GetDirectoryName($Root)
+    if (-not (No-Junction $Root)) {{ throw "posture: a folder above $Root is a link: nothing changed" }}
+    foreach ($d in @($top, $Root, $Q)) {{
         if (Test-Path -LiteralPath $d) {{
             if (-not (Owner-Ok $d)) {{ throw "posture: $d is owned by another account, or is a link: nothing changed" }}
         }} else {{
             New-Item -ItemType Directory -Path $d | Out-Null
         }}
     }}
-    & icacls.exe $Root /setowner '*S-1-5-32-544' | Out-Null
-    & icacls.exe $Root /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
-    if (-not (Owner-Ok $Root) -or -not (Owner-Ok $Q)) {{ throw "posture: the quarantine folder is not the administrators' own" }}
+    foreach ($d in @($Root, $Q)) {{
+        & icacls.exe $d /setowner '*S-1-5-32-544' | Out-Null
+        if ($LASTEXITCODE -ne 0) {{ throw "posture: icacls could not make $d the administrators' own" }}
+        & icacls.exe $d /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
+        if ($LASTEXITCODE -ne 0) {{ throw "posture: icacls could not close $d to other accounts" }}
+        if (-not (Admins-Only $d)) {{ throw "posture: $d is not open to SYSTEM and Administrators only" }}
+    }}
 }}
 """
 
 FIX_START = """try {{ Make-Quarantine }} catch {{ Write-Output "posture: $($_.Exception.Message)"; exit 3 }}
 """
-UNDO_START = """if (-not (Test-Path -LiteralPath $Q) -or -not (Owner-Ok $Root) -or -not (Owner-Ok $Q)) {{
+UNDO_START = """if (-not (Test-Path -LiteralPath $Q) -or -not (No-Junction $Q) -or -not (Admins-Only $Root) -or -not (Admins-Only $Q)) {{
     Write-Output 'posture: no fix of this plan was kept here'; exit 3
 }}
 """
@@ -115,11 +138,18 @@ def _t(value: Any) -> str:
 
 def _fix(n: int, s: dict[str, Any]) -> str:
     op = s["op"]
-    if op == "quarantine":
-        return (f"try {{ $p = {_t(s['path'])}; if ((Test-Path -LiteralPath $p -PathType Leaf) -and (Sha $p) -eq '{s['sha256']}') {{ "
+    if op == "quarantine":  # the file held open from its hash to its move: no folder above it changes meanwhile
+        kept = f"(Join-Path $Q '{n}')"
+        return (f"try {{ $p = {_t(s['path'])}; $h = $null; if (-not (Test-Path -LiteralPath $p -PathType Leaf) -or (Linked $p)) "
+                f"{{ Report {n} skipped \"$p changed since the plan\" }} else {{ try {{ "
+                f"$h = [IO.File]::Open($p, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]'Read, Delete'); "
+                f"if ((Hash-Of $h) -eq '{s['sha256']}' -and (No-Junction $p)) {{ "
                 f"Add-Content -LiteralPath (Join-Path $Q 'manifest') -Value (\"{n}|\" + $p + '|' + (Get-Acl -LiteralPath $p).Sddl); "
-                f"Move-Item -LiteralPath $p -Destination (Join-Path $Q '{n}'); Mark {n} (Sha (Join-Path $Q '{n}')); Report {n} done $p }} "
-                f"else {{ Report {n} skipped \"$p changed since the plan\" }} }} catch {{ Fail {n} $p $_ }}")  # fmt: skip
+                f"Move-Item -LiteralPath $p -Destination {kept}; $h.Dispose(); $h = $null; "
+                f"if ((Sha {kept}) -eq '{s['sha256']}') {{ Mark {n} '{s['sha256']}'; Report {n} done $p }} "
+                f"else {{ Move-Item -LiteralPath {kept} -Destination $p; $script:failed = $true; Report {n} failed \"$($p): not the file the plan saw; put back\" }} }} "
+                f"else {{ Report {n} skipped \"$p changed since the plan\" }} }} finally {{ if ($h) {{ $h.Dispose() }} }} }} }} "
+                f"catch {{ Fail {n} $p $_ }}")  # fmt: skip
     if op == "sfc":
         return (f"try {{ $p = {_t(s['path'])}; if ((Sha $p) -eq '{s['sha256']}') {{ "
                 f"Copy-Item -LiteralPath $p -Destination (Join-Path $Q '{n}'); & sfc.exe /scanfile=$p | Out-Null; "
@@ -166,10 +196,14 @@ def _undo(n: int, s: dict[str, Any]) -> str:
     op = s["op"]
     if op in ("quarantine", "sfc"):
         kept = f"(Join-Path $Q '{n}')"
-        if op == "quarantine":
-            check = f"(Left {n}) -and (Test-Path -LiteralPath {kept}) -and (Sha {kept}) -eq (Left {n}) -and -not (Test-Path -LiteralPath $p) -and (No-Junction $p)"
-            back = (f"$a = Get-Acl -LiteralPath {kept}; $a.SetSecurityDescriptorSddlForm({_t(s['sddl'])}, 'Access'); "
-                    f"Set-Acl -LiteralPath {kept} -AclObject $a; Move-Item -LiteralPath {kept} -Destination $p")  # fmt: skip
+        if op == "quarantine":  # back only into its own folder, pinned while it is checked and the file moves
+            return (f"try {{ $p = {_t(s['path'])}; $pin = $null; $f = [IO.Path]::GetDirectoryName($p); "
+                    f"if (-not ((Left {n}) -and (Test-Path -LiteralPath {kept}) -and (Sha {kept}) -eq (Left {n}) -and [IO.Directory]::Exists($f) "
+                    f"-and -not (Test-Path -LiteralPath $p))) {{ Report {n} skipped \"$p is not as the fix left it\" }} else {{ try {{ "
+                    f"$pin = Pin $f; if ($null -eq $pin -or -not (No-Junction $p) -or (Linked $f)) {{ Report {n} skipped \"$($p): a folder above it is a link now\" }} "
+                    f"else {{ $a = Get-Acl -LiteralPath {kept}; $a.SetSecurityDescriptorSddlForm({_t(s['sddl'])}, 'Access'); "
+                    f"Set-Acl -LiteralPath {kept} -AclObject $a; Move-Item -LiteralPath {kept} -Destination $p; Report {n} done $p }} }} "
+                    f"finally {{ if ($pin) {{ $pin.Dispose() }} }} }} }} catch {{ Fail {n} $p $_ }}")  # fmt: skip
         else:
             check = f"(Left {n}) -and (Test-Path -LiteralPath {kept}) -and (Sha $p) -eq (Left {n})"
             back = (f"& takeown.exe /f $p | Out-Null; & icacls.exe $p /grant '*S-1-5-32-544:F' | Out-Null; "

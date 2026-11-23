@@ -58,6 +58,8 @@ VALUE_KINDS = {"run", "user_run", "ifeo", "silent_exit", "cmd_autorun", "appinit
                "print_monitor", "time_provider", "profiler", "winlogon"}  # entries that are a registry value  # fmt: skip
 SEPARATORS = {"winlogon": ",", "appinit": " "}  # values that list several programs in one string
 REGISTRY_KINDS = {"String", "ExpandString", "MultiString", "DWord", "QWord"}
+UNSIGNED = ("persistence.unsigned_autorun", "integrity.unsigned_system_file")
+NOT_VALID = ("NotSigned", "HashMismatch", "NotTrusted")  # an administrator's check says it is not validly signed
 MAX_STEPS = 300
 MAX_HOST_ERRORS = (KeyError, TypeError, ValueError, IndexError, AttributeError, RecursionError, binascii.Error,
                    UnicodeError)  # fmt: skip
@@ -101,6 +103,7 @@ class _Plan:
         self._asked: dict[str, int] = {}
         self.verdict: dict[str, str] = {}  # a flagged file: move, protected, valid, gone
         self.missing: set[str] = set()  # paths the facts say are not there
+        self.kept: set[str] = set()  # flagged files an entry needs and posture cannot change: they stay
         self._starts: dict[str, list[we.Entry]] | None = None
 
     def ask(self, request: dict[str, str]) -> int:
@@ -223,15 +226,22 @@ def _file_step(plan: _Plan, intent: dict[str, Any], fact: dict[str, Any]) -> Non
     if not _SHA.fullmatch(str(fact.get("sha256") or "")):
         plan.note(path, "its content was not read; left alone")
         return
-    if intent["rule"] != "startup" and fact.get("sig") == "Valid":
-        plan.verdict[path.lower()] = "valid"
-        plan.note(path, "its signature is valid when an administrator reads it (the scan identity could not check "
-                        "it): nothing to fix")  # fmt: skip
-        return
+    if intent["rule"] in UNSIGNED:  # a replaced program is a copy of a signed one: its signature says nothing
+        sig = fact.get("sig")
+        if sig == "Valid":
+            plan.verdict[path.lower()] = "valid"
+            plan.note(path, "its signature is valid when an administrator reads it (the scan identity could not "
+                            "check it): nothing to fix")  # fmt: skip
+            return
+        if not (sig in NOT_VALID or (sig == "UnknownError" and fact.get("signer") is True)):
+            plan.verdict[path.lower()] = "unconfirmed"
+            plan.note(path, f"an administrator's check could not confirm it is unsigned ({str(sig)[:40]}): left alone")
+            return
     protected = fact.get("protected") is True and intent["rule"] != "startup"
     plan.verdict[path.lower()] = "protected" if protected else "move"
     plan.steps.append({"op": "sfc" if protected else "quarantine", "path": path, "sha256": fact["sha256"],
-                       "sddl": str(fact.get("sddl") or ""), "findings": [intent["fp"]]})  # fmt: skip
+                       "sddl": str(fact.get("sddl") or ""), "findings": [intent["fp"]],
+                       **({"for": intent["for"]} if "for" in intent else {})})  # fmt: skip
 
 
 def _service_step(plan: _Plan, intent: dict[str, Any], fact: dict[str, Any]) -> None:
@@ -242,12 +252,12 @@ def _service_step(plan: _Plan, intent: dict[str, Any], fact: dict[str, Any]) -> 
     if start == 4:
         plan.note(intent["name"], "already disabled; nothing to do")
         return
-    plan.steps.append({"op": "service_off", "name": intent["name"], "start": start,
+    plan.steps.append({"op": "service_off", "name": intent["name"], "start": start, "for": intent["for"],
                        "running": fact.get("running") is True, "findings": [intent["fp"]]})  # fmt: skip
 
 
 def _task_step(plan: _Plan, intent: dict[str, Any], fact: dict[str, Any]) -> None:
-    plan.steps.append({"op": "task_off", "path": intent["path"], "name": intent["name"],
+    plan.steps.append({"op": "task_off", "path": intent["path"], "name": intent["name"], "for": intent["for"],
                        "enabled": fact.get("enabled") is True, "findings": [intent["fp"]]})  # fmt: skip
 
 
@@ -266,7 +276,8 @@ def _value_step(plan: _Plan, intent: dict[str, Any], fact: dict[str, Any]) -> No
         plan.note(where, "its value is of a kind posture does not write back; left alone")
         return
     kind, data = read
-    base = {"key": intent["key"], "value": intent["value"], "kind": kind, "data": data, "findings": [intent["fp"]]}
+    base = {"key": intent["key"], "value": intent["value"], "kind": kind, "data": data, "findings": [intent["fp"]],
+            **({"for": intent["for"]} if "for" in intent else {})}  # fmt: skip
     entry: we.Entry | None = intent.get("entry")
     separator = "\0" if kind == "MultiString" else SEPARATORS.get(entry.m if entry else "")
     if intent["op"] == "value_remove" or separator is None:
@@ -279,8 +290,9 @@ def _value_step(plan: _Plan, intent: dict[str, Any], fact: dict[str, Any]) -> No
         plan.note(where, f"posture could not find which part starts {intent['for']}")
         return
     if not kept:
-        plan.note(where, f"{intent['for']} is all it lists: emptying it could stop the machine starting or anyone "
-                         "logging on: fix it by hand")  # fmt: skip
+        plan.kept.add(intent["for"].lower())
+        plan.note(where, f"{intent['for']} is all it lists: emptying it, or moving the program, could stop the "
+                         "machine starting or anyone logging on: fix it by hand (the program stays)")  # fmt: skip
         return
     new = separator.join(kept) + (separator if text.endswith(separator) and separator != "\0" else "")
     plan.steps.append({"op": "value_set", **base, "new": base64.b64encode(new.encode()).decode()})
@@ -358,6 +370,9 @@ def _host_steps(plan: _Plan, intents: list[dict[str, Any]], answers: list[Any]) 
     for intent in sorted(intents, key=lambda i: _ORDER.get(i["op"], 9)):
         fact = answers[intent["ask"]] if intent["ask"] < len(answers) else {"ok": False, "why": "no answer"}
         _step(plan, intent, fact)
+    if plan.kept:  # a program an entry needs and posture cannot change: neither it nor its other entries change
+        plan.steps = [s for s in plan.steps if str(s.get("for") or s.get("path") or "").lower() not in plan.kept
+                      or (s["op"] not in ("quarantine", "sfc") and "for" not in s)]  # fmt: skip
 
 
 def _entry(
@@ -474,7 +489,13 @@ def make_win_fix_plan(ctx: ServiceContext, selector: str, actor: str, criteria: 
                 _host_steps(plan_here[0], plan_here[1], answers)
             except MAX_HOST_ERRORS as exc:
                 why = f"the host's answer could not be read ({type(exc).__name__})"
-        entries.append(_entry(plan_id, host, wanted[host.host_id.lower()], plan_here[0] if plan_here else None, why))
+        try:  # a host's text that cannot become a script (a lone surrogate) is that host's row
+            entries.append(
+                _entry(plan_id, host, wanted[host.host_id.lower()], plan_here[0] if plan_here else None, why)
+            )
+        except MAX_HOST_ERRORS as exc:
+            entries.append(_entry(plan_id, host, wanted[host.host_id.lower()], None,
+                                  f"the host's answer could not be read ({type(exc).__name__})"))  # fmt: skip
     now, policy = ctx.now(), config.remediation
     document = {
         "plan_version": 1, "plan_id": plan_id, "kind": "winfix", "mode": "fix", "created_at": now.isoformat(),

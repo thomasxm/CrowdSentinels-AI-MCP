@@ -44,9 +44,11 @@
                           $folder = $item.PSIsContainer
                           $sddl = (Get-Acl -LiteralPath $p).Sddl
                           $hash = if ($folder) { '-' } else { (Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash.ToLower() }
-                          $sig = if ($folder) { '-' } else { [string](Get-AuthenticodeSignature -LiteralPath $p).Status }
+                          $signature = if ($folder) { $null } else { Get-AuthenticodeSignature -LiteralPath $p }
+                          $sig = if ($folder) { '-' } else { [string]$signature.Status }
                           [ordered]@{ ok = $true; exists = $true; folder = $folder; sha256 = $hash; sddl = $sddl
-                                      protected = [Posture.Sfc]::SfcIsFileProtected([IntPtr]::Zero, $p); sig = $sig }
+                                      protected = [Posture.Sfc]::SfcIsFileProtected([IntPtr]::Zero, $p); sig = $sig
+                                      signer = [bool]($signature -and $signature.SignerCertificate) }
                       }
                       'value' {
                           $sub = Hive ([string]$r.k)
