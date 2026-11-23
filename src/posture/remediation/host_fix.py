@@ -228,7 +228,7 @@ def _file_step(plan: _Plan, action: dict[str, Any], seen: dict[str, Any]) -> Non
         plan.step({"op": "restore_pkg", "path": path, "manager": package[1], "package": package[2], **_file(seen)},
                          action["finding"], rule=action["rule"])  # fmt: skip
         plan.note(package[2], "reinstalled at its installed version; when the archive no longer offers that version, "
-                  "at the version it offers (an upgrade of that package)")  # fmt: skip
+                  "upgraded to the version it offers (with any of its dependencies that version needs)")  # fmt: skip
         return
     if seen["packaged"] != "no":  # quarantine
         plan.note(path, "a package owns it now; posture never quarantines a package's file "

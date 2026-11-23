@@ -612,7 +612,8 @@ class TestSteps:
         (step,) = plan.steps
         assert step["op"] == "restore_pkg" and step["findings"] == ["f1", "f2"]
         assert plan.notes == ["libpam-modules: reinstalled at its installed version; when the archive no longer offers "
-                              "that version, at the version it offers (an upgrade of that package)"]  # fmt: skip
+                              "that version, upgraded to the version it offers (with any of its dependencies that version "
+                              "needs)"]  # fmt: skip
 
     def test_a_pam_module_is_moved_after_its_lines_are_out(self, tmp_path):
         pam_dir = tmp_path / "pam.d"
