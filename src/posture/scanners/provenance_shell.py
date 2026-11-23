@@ -49,7 +49,7 @@ from src.posture.scanners.provenance_state import (
     opened_file,
     redirected,
 )
-from src.posture.scanners.triage import _inner, _program
+from src.posture.scanners.triage import _inner, _program, program_at
 
 _FD_PATH = re.compile(r"/dev/stdin|/dev/fd/(\d{1,4})|/proc/(?:self|thread-self)/fd/(\d{1,4})")
 _PROC = re.compile(r"/proc/(?:self|thread-self|\d{1,10})/(root|cwd)(/.*)?")  # a process's root or folder
@@ -417,11 +417,13 @@ def _simple(at: _At) -> list[Ref]:
     at.state.open_fds(at.command)
     found += [r for inner in _inner(texts, substitutions=False, interpreters=False) for r in _inner_shell(inner, at)]
     found += _kept(_own_words(texts), at) + _environment(texts, at)
-    program = _program(texts, keywords=False)
+    placed = program_at(texts, keywords=False)
+    program = [text for _k, text in placed]
     if not program and any(t.rsplit("/", 1)[-1] == "xargs" for t in texts):  # `xargs env`: the program is xargs's input
         found.append(note("it runs a program xargs reads from its input, which posture cannot name"))
-    if program:
-        found += _command(words, len(texts) - len(program), at)
+    if program:  # its words as written (a value attached to its option, `--exec=/x`, as that value)
+        own = tuple(words[k] if words[k].text == text else replace(words[k], text=text) for k, text in placed)
+        found += _command(own, 0, at)
     at.state.follow(program or texts)
     return found
 

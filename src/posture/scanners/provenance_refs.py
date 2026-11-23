@@ -51,7 +51,7 @@ from src.posture.scanners.provenance_paths import (  # the names other modules u
 )
 from src.posture.scanners.provenance_shell import commands_run, note, shell
 from src.posture.scanners.provenance_state import entry_budget
-from src.posture.scanners.triage import _command, _cron_kind, _program
+from src.posture.scanners.triage import _command, _cron_kind, program_at
 
 __all__ = ["BUDGET", "FOLDER", "MAX_CANDIDATE", "MAX_DIRS", "NAMED", "PATH_DIRS", "READ", "RUN", "SHELL_FILES", "SOURCED",
            "UNTRACED", "Budget", "Over", "Ref", "commands_run", "folders", "references", "shell", "trusted"]  # fmt: skip
@@ -102,14 +102,14 @@ def _direct(command: str, dirs: tuple[str, ...]) -> list[Ref]:
 def _fills_what_runs(argv: list[str], marks: list[bool]) -> bool:
     """Whether systemd fills in what runs: the program after any launchers (`env ${PROG}`), a path
     it is given, or a shell's command string; a mere argument ($MAINPID) is not."""
-    program = _program(argv, keywords=False)
-    first = len(argv) - len(program)
-    if program and marks[first]:
+    placed = program_at(argv, keywords=False)
+    program = [text for _k, text in placed]
+    if program and marks[placed[0][0]]:
         return True
     if any(mark and word.startswith("/") for word, mark in zip(argv, marks)):
         return True
     if program and interpreted.is_shell(program[0]):
-        return any(marks[first + 1 :])
+        return any(marks[k] for k, _text in placed[1:])
     return not program and any(marks)
 
 
