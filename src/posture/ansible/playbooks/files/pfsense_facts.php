@@ -6,29 +6,74 @@
 // still accept pfSense's documented factory password (checked here, with the host's own crypt), and
 // the WAN rules and port forwards that pass traffic. Reads /cf/conf/config.xml with SimpleXML
 // (never pfSense's own config library, which writes a cache) and /etc/version.
-const FACTORY_PASSWORD = 'pfsense';  // the default pfSense documents for its admin account
+const FACTORY_PASSWORD = 'pfsense';  // pragma: allowlist secret (the default pfSense documents for admin)
 const MAX_ITEMS = 2000;
+const MAX_BCRYPT_COST = 12;  // pfSense writes cost 10; a costlier hash is not tried (said)
+const MAX_SHA_ROUNDS = 20000;  // sha512-crypt's default is 5000
 
-function text($node): string {
-    return $node === null ? '' : substr(trim((string)$node), 0, 256);
+function text($node, int $limit = 256): string {
+    return $node === null ? '' : substr(trim((string)$node), 0, $limit);
 }
 
-function factory(SimpleXMLElement $user): bool {
+function cheap(string $hash): bool {
+    if (preg_match('/^\$2[abxy]?\$([0-9]{2})\$/', $hash, $m)) {
+        return (int)$m[1] <= MAX_BCRYPT_COST;
+    }
+    if (preg_match('/^\$[56]\$rounds=([0-9]{1,12})\$/', $hash, $m)) {
+        return (int)$m[1] <= MAX_SHA_ROUNDS;
+    }
+    return true;
+}
+
+// 'yes' when an account accepts the factory password, 'no', or 'unchecked' (a costly hash)
+function factory(SimpleXMLElement $user): string {
+    $answer = 'no';
     foreach (['bcrypt-hash', 'sha512-hash', 'password'] as $field) {
         $hash = text($user->{$field});
-        if ($hash !== '' && hash_equals($hash, crypt(FACTORY_PASSWORD, $hash))) {
-            return true;
+        if ($hash === '') {
+            continue;
+        }
+        if (!cheap($hash)) {
+            $answer = 'unchecked';
+        } elseif (hash_equals($hash, crypt(FACTORY_PASSWORD, $hash))) {
+            return 'yes';
         }
     }
-    return false;
+    return $answer;
+}
+
+// the uids of administrators: members of `admins` or of a group with page-all (auth.inc)
+function admin_uids(SimpleXMLElement $system): array {
+    $uids = [];
+    $groups = 0;
+    foreach ($system->group as $group) {
+        if (++$groups > MAX_ITEMS) {
+            break;
+        }
+        $privileges = [];
+        foreach ($group->priv as $priv) {
+            $privileges[] = text($priv, 64);
+        }
+        if (text($group->name, 64) !== 'admins' && !in_array('page-all', $privileges, true)) {
+            continue;
+        }
+        $members = 0;
+        foreach ($group->member as $member) {
+            if (++$members > MAX_ITEMS) {
+                break;
+            }
+            $uids[text($member, 16)] = true;
+        }
+    }
+    return $uids;
 }
 
 function endpoint($node): array {
     if ($node === null) {
         return ['any' => false, 'network' => '', 'address' => '', 'port' => '', 'not' => false];
     }
-    return ['any' => isset($node->any), 'network' => text($node->network), 'address' => text($node->address),
-            'port' => text($node->port), 'not' => isset($node->not)];
+    return ['any' => isset($node->any), 'network' => text($node->network, 64), 'address' => text($node->address, 64),
+            'port' => text($node->port, 32), 'not' => isset($node->not)];
 }
 
 if (!function_exists('simplexml_load_file')) {
@@ -47,43 +92,55 @@ if ($config === false) {
     exit(0);
 }
 $system = $config->system;
+$admins = admin_uids($system);
+$cut = [];
 $users = [];
 foreach ($system->user as $user) {
     if (count($users) >= MAX_ITEMS) {
+        $cut[] = 'users';
         break;
     }
     $privileges = [];
     foreach ($user->priv as $priv) {
-        $privileges[] = text($priv);
+        $privileges[] = text($priv, 64);
     }
-    $users[] = ['name' => text($user->name), 'uid' => text($user->uid), 'disabled' => isset($user->disabled),
-                'groups' => text($user->groupname), 'shell' => in_array('user-shell-access', $privileges, true),
-                'factory' => factory($user)];
+    $uid = text($user->uid, 16);
+    $factory = factory($user);
+    $users[] = ['name' => text($user->name, 64), 'uid' => $uid, 'disabled' => isset($user->disabled),
+                'groups' => text($user->groupname, 128), 'shell' => in_array('user-shell-access', $privileges, true),
+                'admin' => isset($admins[$uid]) || in_array('page-all', $privileges, true),
+                'factory' => $factory === 'yes', 'unchecked' => $factory === 'unchecked'];
 }
 $rules = [];
 foreach ($config->filter->rule as $rule) {
     if (count($rules) >= MAX_ITEMS) {
+        $cut[] = 'rules';
         break;
     }
-    $rules[] = ['interface' => text($rule->interface), 'type' => text($rule->type), 'disabled' => isset($rule->disabled),
-                'floating' => isset($rule->floating), 'protocol' => text($rule->protocol),
-                'ipprotocol' => text($rule->ipprotocol), 'source' => endpoint($rule->source),
-                'destination' => endpoint($rule->destination), 'descr' => text($rule->descr)];
+    $rules[] = ['interface' => text($rule->interface, 128), 'type' => text($rule->type, 16),
+                'disabled' => isset($rule->disabled), 'floating' => isset($rule->floating),
+                'direction' => text($rule->direction, 8), 'protocol' => text($rule->protocol, 16),
+                'ipprotocol' => text($rule->ipprotocol, 8), 'source' => endpoint($rule->source),
+                'destination' => endpoint($rule->destination), 'descr' => text($rule->descr, 64)];
 }
 $forwards = [];
 foreach ($config->nat->rule as $rule) {
     if (count($forwards) >= MAX_ITEMS) {
+        $cut[] = 'forwards';
         break;
     }
-    $forwards[] = ['interface' => text($rule->interface), 'disabled' => isset($rule->disabled),
-                   'protocol' => text($rule->protocol), 'source' => endpoint($rule->source),
-                   'destination' => endpoint($rule->destination), 'target' => text($rule->target),
-                   'local_port' => text($rule->{'local-port'}), 'descr' => text($rule->descr)];
+    $forwards[] = ['interface' => text($rule->interface, 128), 'disabled' => isset($rule->disabled),
+                   'protocol' => text($rule->protocol, 16), 'source' => endpoint($rule->source),
+                   'destination' => endpoint($rule->destination), 'target' => text($rule->target, 64),
+                   'local_port' => text($rule->{'local-port'}, 32), 'descr' => text($rule->descr, 64)];
 }
+$interfaces = $config->interfaces;
 $version = is_readable('/etc/version') ? substr(trim((string)file_get_contents('/etc/version')), 0, 64) : '';
-echo json_encode([
+$answer = json_encode([
     'v' => 1,
     'version' => $version,
+    'interfaces' => $interfaces === null ? 0 : $interfaces->children()->count(),
+    'cut' => $cut,
     'webgui' => ['protocol' => text($system->webgui->protocol), 'port' => text($system->webgui->port),
                  'antilockout' => !isset($system->webgui->noantilockout)],
     'ssh' => ['enabled' => text($system->ssh->enable) === 'enabled', 'keyonly' => text($system->ssh->sshdkeyonly),
@@ -94,4 +151,6 @@ echo json_encode([
     'users' => $users,
     'rules' => $rules,
     'forwards' => $forwards,
-], JSON_UNESCAPED_SLASHES), "\n";
+], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE
+   | (defined('JSON_INVALID_UTF8_SUBSTITUTE') ? JSON_INVALID_UTF8_SUBSTITUTE : 0));  // a cut may split a character
+echo $answer === false ? json_encode(['v' => 1, 'error' => 'unencodable']) : $answer, "\n";

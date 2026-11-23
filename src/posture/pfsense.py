@@ -22,6 +22,7 @@ _REASONS = {
     "unreadable": "the scan identity may not read /cf/conf/config.xml",
     "unparsable": "/cf/conf/config.xml is not XML posture can read",
     "no simplexml": "the host's PHP has no SimpleXML",
+    "unencodable": "the reader could not write its answer",
 }
 
 
@@ -39,11 +40,15 @@ def _judged(host: Host, outputs: dict[str, Any]) -> tuple[dict[str, Any], list[d
     except pfsense.PfsenseError as exc:
         reason = _REASONS.get(str(exc), str(exc))
         return _row(host, "not_run" if str(exc) == "not pfsense" else "failed", reason), [], None
-    found = pfsense.judge(host.host_id, facts)
+    try:
+        found, limits = pfsense.judge(host.host_id, facts), pfsense.limits(facts)
+    except (TypeError, ValueError, AttributeError, KeyError, RecursionError):  # facts not in the reader's form
+        return _row(host, "failed", "the host's answer is not in the reader's form"), [], None
     version = str(facts.get("version") or "unknown version")[:64]
-    rules = sum(1 for _ in facts.get("rules") or [])
-    detail = f"pfSense {version}: {len(found)} findings from {rules} filter rules and the system settings"
-    coverage = {"host_id": host.host_id, "host_name": host.fqdn or host.name, "layer": pfsense.LAYER, "complete": True}
+    detail = (f"pfSense {version}: {len(found)} findings from {pfsense.rule_count(facts)} filter rules and the "
+              "system settings" + "".join(f"; {limit}" for limit in limits))  # fmt: skip
+    coverage = {"host_id": host.host_id, "host_name": host.fqdn or host.name, "layer": pfsense.LAYER,
+                "complete": not limits}  # fmt: skip
     return _row(host, "scanned", detail, len(found)), found, coverage
 
 

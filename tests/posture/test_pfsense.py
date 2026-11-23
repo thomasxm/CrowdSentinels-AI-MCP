@@ -68,7 +68,8 @@ class TestReader:
     def test_the_factory_configuration(self, tmp_path):
         facts = _read(tmp_path, FACTORY.read_text())
         assert facts["users"] == [{"name": "admin", "uid": "0", "disabled": False, "groups": "admins", "shell": True,
-                                   "factory": True}], "the factory admin accepts the documented password"  # fmt: skip
+                                   "admin": True, "factory": True, "unchecked": False}], "the factory password"  # fmt: skip
+        assert facts["cut"] == [] and facts["interfaces"] == 2 and pfsense.limits(facts) == []
         assert facts["webgui"]["protocol"] == "https" and not facts["ssh"]["enabled"] and not facts["snmp"]["enabled"]
         assert _rules(pfsense.judge("h", facts)) == {("access.default_password", "critical")}
 
@@ -86,6 +87,57 @@ class TestReader:
         assert facts["users"][0]["factory"] is False
         assert "$6$" not in json.dumps(facts) and "hash" not in json.dumps(facts), "no password hash leaves the host"
 
+    def test_rules_as_filter_inc_reads_them(self, tmp_path):
+        """ICMP, ESP and UDP carry no TCP management; a floating rule out lets nothing in; NOT the
+        firewall keeps it out; a port Python calls a digit is not one."""
+
+        def rule(body: str) -> str:
+            return f"<rule><type>pass</type><interface>wan</interface>{body}<source><any></any></source></rule>"
+
+        rules = "".join(rule(b) for b in (
+            "<protocol>icmp</protocol><icmptype>echoreq</icmptype><destination><network>wanip</network></destination>",
+            "<protocol>esp</protocol><destination><network>(self)</network></destination>",
+            "<protocol>udp</protocol><destination><network>(self)</network><port>443</port></destination>",
+            "<protocol>icmp</protocol><destination><any></any></destination>",
+            "<protocol>tcp</protocol><destination><network>(self)</network><not></not><port>443</port></destination>",
+            "<protocol>tcp</protocol><destination><network>(self)</network><port>\u00b2</port></destination>",
+            "<floating>yes</floating><direction>out</direction><gateway>WAN2</gateway><destination><any></any>"
+            "</destination>",
+        ))  # fmt: skip
+        facts = _read(tmp_path, FACTORY.read_text().replace("<filter>", "<filter>" + rules))
+        assert _rules(pfsense.judge("h", facts)) == {("access.default_password", "critical")}
+
+    def test_admins_by_group_hash_costs_cuts_and_text(self, tmp_path):
+        text = FACTORY.read_text()
+        admin = re.search(r"<user>.*?</user>", text, re.S)[0]  # type: ignore[index]
+        ops = admin.replace("<name>admin</name>", "<name>ops</name>").replace("<uid>0</uid>", "<uid>2000</uid>")
+        ops = re.sub(r"<groupname>.*?</groupname>", "", ops)
+        costly = ops.replace("<name>ops</name>", "<name>slow</name>").replace("<uid>2000</uid>", "<uid>2001</uid>")
+        costly = re.sub(r"<sha512-hash>.*?</sha512-hash>", "<bcrypt-hash>$2y$31$" + "a" * 53 + "</bcrypt-hash>", costly)
+        text = text.replace("</user>", "</user>" + ops + costly, 1)
+        text = re.sub(
+            r"(<name>admins</name>.*?)<member>0</member>",
+            r"\1<member>0</member><member>2000</member>",
+            text,
+            count=1,
+            flags=re.S,
+        )  # fmt: skip (in admins, not in all)
+        text = text.replace("<filter>", "<filter><rule><descr>" + "a" + "\u00e9" * 130 + "</descr></rule>")
+        facts = _read(tmp_path, text)
+        users = {u["name"]: u for u in facts["users"]}
+        assert users["ops"]["admin"] and users["ops"]["factory"] and users["slow"]["unchecked"]
+        found = pfsense.judge("h", facts)
+        assert ("access.default_password", "critical") in _rules(found) and len(found) == 2, "ops is an administrator"
+        assert pfsense.limits(facts) == ["the factory password was not tried on slow (a costly hash)"]
+
+    def test_a_single_interface_pfsense_opens_its_management_on_wan(self, tmp_path):
+        text = re.sub(r"<lan>.*?</lan>", "", FACTORY.read_text(), count=1, flags=re.S)
+        facts = _read(tmp_path, text)
+        assert facts["interfaces"] == 1
+        assert ("network.wan_management", "high") in _rules(pfsense.judge("h", facts))
+        noal = _read(tmp_path / "b", text.replace("<webgui>", "<webgui><noantilockout></noantilockout>"))
+        assert ("network.wan_management", "high") not in _rules(pfsense.judge("h", noal))
+
     def test_a_configuration_it_cannot_read_is_said(self, tmp_path):
         with pytest.raises(pfsense.PfsenseError, match="unparsable"):
             _read(tmp_path, "<pfsense><unclosed>")
@@ -97,7 +149,7 @@ class TestJudge:
             "users": [], "rules": [], "forwards": []}  # fmt: skip
 
     def _rule(self, **destination):
-        return {"interface": "wan", "type": "pass", "disabled": False, "source": {"any": True},
+        return {"interface": "wan", "type": "pass", "disabled": False, "protocol": "tcp", "source": {"any": True},
                 "destination": {"any": False, "network": "", "port": "", "not": False, **destination}}  # fmt: skip
 
     def test_a_clean_configuration_gives_nothing(self):
@@ -131,6 +183,36 @@ class TestJudge:
     def test_an_answer_it_did_not_write_is_an_error(self, stdout):
         with pytest.raises(pfsense.PfsenseError):
             pfsense.parse(stdout)
+
+    @pytest.mark.parametrize(
+        ("rule", "expected"),
+        [({"protocol": "icmp"}, set()), ({"protocol": "udp", "destination": {"network": "(self)", "port": "443"}}, set()),
+         ({"protocol": "tcp", "destination": {"any": True, "port": "443"}}, set()),
+         ({"protocol": "tcp", "destination": {"any": True}}, {"network.wan_any_rule"}),
+         ({"protocol": "", "destination": {"any": True, "port": "443"}}, {"network.wan_any_rule"}),
+         ({"floating": True, "direction": "out"}, set()), ({"floating": True, "direction": "any"}, {"network.wan_any_rule"}),
+         ({"protocol": "tcp", "destination": {"network": "(self)", "port": "\u00b2"}}, set()),
+         ({"protocol": "tcp", "destination": {"network": "(self)", "port": "9" * 5000}}, set()),
+         ({"protocol": "tcp", "destination": {"network": "(self)", "not": True}}, set()),
+         ({"protocol": "icmp", "destination": {"network": "wanip"}}, set()),
+         ({"protocol": "tcp/udp", "destination": {"network": "wanip", "port": "443"}}, {"network.wan_management"})],
+    )  # fmt: skip
+    def test_protocols_directions_and_ports(self, rule, expected):
+        full = {"interface": "wan", "type": "pass", "source": {"any": True}, "destination": {"any": True}, **rule}
+        assert {f["rule"]["id"] for f in pfsense.judge("h", {**self.BASE, "rules": [full]})} == expected
+
+    @pytest.mark.parametrize("facts", [{"rules": 5}, {"rules": True}, {"webgui": {"port": "\u00b2"}},
+                                       {"ssh": {"enabled": True, "port": "9" * 5000}}, {"cut": 5}, {"interfaces": "1"},
+                                       {"users": [{"unchecked": True, "name": 5}]}])  # fmt: skip
+    def test_facts_in_any_shape_never_raise(self, facts):
+        found = pfsense.judge("h", {**self.BASE, **facts})
+        assert isinstance(found, list) and isinstance(pfsense.limits({**self.BASE, **facts}), list)
+        assert pfsense.rule_count({**self.BASE, **facts}) in (0, 1)
+
+    def test_what_the_reader_cut_is_said(self):
+        facts = {**self.BASE, "cut": ["rules", "users"], "users": [{"name": "slow", "unchecked": True}]}
+        assert pfsense.limits(facts) == ["the rules list was cut at 2000", "the users list was cut at 2000",
+                                         "the factory password was not tried on slow (a costly hash)"]  # fmt: skip
 
     def test_hostile_facts_are_bounded(self):
         facts = {**self.BASE, "rules": [self._rule(any=True)] * 100_000, "users": "x", "forwards": [1, "x", None]}
