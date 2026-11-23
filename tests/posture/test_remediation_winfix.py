@@ -621,3 +621,13 @@ def test_the_undo_sets_the_descriptor_again_once_the_file_is_back_in_its_folder(
     _fix, undo = scripts("plan-20261123T000000Z-0000abcd", "h1", [STEPS[-2]])
     line = next(line for line in undo.splitlines() if line.startswith("try {") and "Report 1 " in line)
     assert line.index("Move-Item -LiteralPath (Join-Path $Q '1') -Destination $p; Set-Dacl $p") > 0
+
+
+def test_one_account_s_own_logon_shell_is_kept():
+    """A Shell value in one account's own Winlogon key gives it its own shell (a kiosk user): moving the
+    program leaves them no desktop."""
+    kiosk = "C:\\Kiosk\\kiosk.exe"
+    user = [{"m": "user_run", "k": "HKEY_USERS\\S-1-5-21-1-2-3-1001\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon",
+             "n": "Shell", "c": kiosk}]  # fmt: skip
+    plan = _plan_with(user, [_finding("persistence.unsigned_autorun", kiosk)], _facts)
+    assert plan.steps == [] and any("logon shell" in n for n in plan.notes)

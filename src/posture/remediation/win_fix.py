@@ -147,6 +147,17 @@ def _intents(plan: _Plan, finding: dict[str, Any]) -> list[dict[str, Any]]:
         return _file_access(plan, fp, path)
     intents = [{"op": "file", "fp": fp, "path": path, "rule": rule, "ask": plan.ask({"t": "file", "p": path})}]
     if rule != "integrity.unsigned_system_file":
+        for entry, earlier in plan.starting(path):
+            if (
+                entry.m == "user_run"
+                and entry.k.rstrip("\\").lower().endswith("\\winlogon")
+                and entry.n.lower() in ("shell", "userinit")
+            ):
+                plan.kept.add(path.lower())  # one account's own logon shell: moving it leaves them no desktop
+                plan.note(
+                    f"{entry.k}\\{entry.n}", f"{path} is this account's logon shell: fix it by hand (the program stays)"
+                )
+                continue
         for entry, earlier in plan.starting(path):  # changed only if Windows reaches `path` for it (the
             # paths it tries first are missing on the host, read with the facts)
             asks = [plan.ask({"t": "file", "p": c}) for c in earlier if _WINDOWS_PATH.fullmatch(c)][:MAX_EARLIER]
