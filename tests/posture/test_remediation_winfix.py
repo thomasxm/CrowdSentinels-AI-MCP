@@ -652,3 +652,14 @@ def test_a_kept_program_windows_protects_is_still_put_back_in_place():
     plan = _plan_with(shell, [_finding("persistence.replaced_program", osk)],
                       lambda r: {**_facts(r), "protected": True} if r["t"] == "file" else _facts(r))  # fmt: skip
     assert [s["op"] for s in plan.steps] == ["sfc"]
+
+
+def test_a_shared_folder_is_never_narrowed_only_for_a_program_that_moves_out_of_it():
+    """Seen live on the DC: a planted program in the Public folder was quarantined and its Run value
+    removed, and the plan also narrowed the Public folder itself (every user's by design)."""
+    public = "C:\\Users\\Public"
+    plan = _plan_with(ENTRIES, [_finding("persistence.unsigned_autorun", TOOL), _finding("persistence.hijackable_autorun", TOOL)],
+                      lambda r: {**_facts(r), "sddl": USERS_MODIFY, "folder": r["p"] == public} if r["t"] == "file" else _facts(r))  # fmt: skip
+    assert not [s for s in plan.steps if s["op"] == "acl" and s.get("path") == public]
+    (moved,) = [s for s in plan.steps if s["op"] == "quarantine" and s["path"] == TOOL]
+    assert len(moved["findings"]) == 2, "both findings settled by the move"

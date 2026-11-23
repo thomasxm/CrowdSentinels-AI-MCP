@@ -452,6 +452,13 @@ def _host_steps(plan: _Plan, intents: list[dict[str, Any]], answers: list[Any]) 
                 credit[moved[st["path"].lower()]] += st["findings"]
         plan.steps = [{**st, "findings": sorted({*st["findings"], *credit.get(i, [])})} for i, st in enumerate(plan.steps)
                       if not (st["op"] == "acl" and st["kind"] == "file" and st["path"].lower() in moved)]  # fmt: skip
+        # nor does its folder, when the folder is narrowed only for files that move (C:\\Users\\Public is
+        # every user's by design: a planted program there is moved and its entries disabled, the
+        # folder left as Windows made it)
+        settled = {f for st in plan.steps if st["op"] == "quarantine" for f in st["findings"]}
+        parents = {judge.parent(path).lower() for path in moved}
+        plan.steps = [st for st in plan.steps if not (st["op"] == "acl" and st["kind"] == "file"
+                      and st["path"].lower() in parents and set(st["findings"]) <= settled)]  # fmt: skip
 
 
 def _entry(
