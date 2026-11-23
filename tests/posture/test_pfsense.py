@@ -37,7 +37,7 @@ def _planted(text: str) -> str:
             <source><address>198.51.100.7</address></source><destination><any></any></destination></rule>"""
     text = text.replace("<filter>", rules)
     forward = """<rule><interface>wan</interface><protocol>tcp</protocol><source><any></any></source>
-            <destination><network>wanip</network><port>3389</port></destination><target>192.168.1.20</target>
+            <destination><network>wanip</network><port>3389</port></destination><target>198.51.100.20</target>
             <local-port>3389</local-port></rule>
         <outbound>"""
     return text.replace("<outbound>", forward)
