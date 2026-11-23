@@ -755,6 +755,9 @@ class TestTwelfthReview:
             ["sudo", "-Es"],
             ["sudo", "-n", "-s"],
             ["watch", "-n5x"],
+            ["watch", "-dx"],
+            ["watch", "-tdx"],
+            ["watch", "-d", "-n", "5"],
         ):  # fmt: skip (-n5x: -n's value is 5x)
             assert _program([*shell, "exec", "/tmp/x"]) == ["/tmp/x"], shell
         for program in (["sudo", "-uservice"], ["watch", "--exe"], ["watch", "-xn5"], ["env"]):

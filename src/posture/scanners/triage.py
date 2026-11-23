@@ -263,7 +263,7 @@ _RUNNER_ARGS = {"sudo": {"-u", "-g", "-C", "-h", "-p", "-r", "-t", "-U", "-D", "
                 "unshare": {"-S", "-G", "-R", "-w", "--setuid", "--setgid", "--root", "--wd", "--map-user", "--map-group"},
                 "setpriv": {"--reuid", "--regid", "--ruid", "--rgid", "--euid", "--egid", "--groups", "--inh-caps",
                             "--ambient-caps", "--bounding-set", "--securebits"},
-                "watch": {"-n", "--interval", "-d", "--differences"}, "chrt": {"-T", "-P", "-D"},
+                "watch": {"-n", "--interval", "-q", "--equexit"}, "chrt": {"-T", "-P", "-D"},
                 "flock": {"-w", "-E", "--wait", "--timeout", "--conflict-exit-code"}}  # fmt: skip
 _SU_SHORT_ARGS = "sgGwc"  # su's short options that take a value
 _SU_LONG = {"--shell": "s", "--group": "g", "--supp-group": "G", "--whitelist-environment": "w", "--command": "c",
@@ -281,7 +281,9 @@ MAX_LINE = (
 _SHELL_RUNNERS = frozenset({"exec", "builtin"})
 
 
-_VALUE_LETTERS = {"sudo": set("ugChprtUDRT"), "watch": set("n")}  # short options whose value follows them
+# short options whose value follows them (attached, or for some the next word): sudo's, and watch's
+# from procps-ng's own option string `+bCced::ghq:n:prtwvx` (-d's value is optional, attached only)
+_VALUE_LETTERS = {"sudo": set("acugChprtUDRT"), "watch": set("dqn")}
 
 
 def _letters(name: str, options: list[str]) -> set[str]:
