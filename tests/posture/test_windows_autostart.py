@@ -779,7 +779,11 @@ class TestCmdStartAndCall:
          ("cmd /c @start /wait C:\\u\\z.exe & echo ok", "C:\\u\\z.exe"),
          ("powershell.exe -NoProfile \"& 'C:\\Program Files\\V\\x.ps1' -Arg 1\"", "C:\\Program Files\\V\\x.ps1"),
          ("powershell.exe C:\\V\\s0.ps1; C:\\V\\s1.ps1", "C:\\V\\s1.ps1"),
-         ("pwsh.exe C:\\V\\p.ps1", "C:\\V\\p.ps1")],
+         ("pwsh.exe C:\\V\\p.ps1", "C:\\V\\p.ps1"),
+         ('cmd /c start /min "" C:\\u\\t.exe', "C:\\u\\t.exe"),
+         ('cmd /c start /wait "" "C:\\Program Files\\V\\x.exe" /S', "C:\\Program Files\\V\\x.exe"),
+         ('cmd /c start /D"C:\\Program Files\\V" C:\\u\\d.exe', "C:\\u\\d.exe"),
+         ("cmd /c start/min C:\\u\\m.exe", "C:\\u\\m.exe"), ("cmd /c call start C:\\u\\c.exe", "C:\\u\\c.exe")],
     )  # fmt: skip
     def test_what_runs_is_named(self, line, runs):
         assert (runs,) in wc.runs(line, ENV).files, line

@@ -358,30 +358,64 @@ def _cmd(rest: str, found: _Found, depth: int) -> None:
             _read(command, found, depth + 1)
 
 
-_START_VALUES = ("/d", "/node", "/affinity")  # start's options that take the next word
+_START_VALUES = ("node", "affinity", "machine")  # start's options that take a value (and /D, its folder)
+_BUILTIN = re.compile(r"(?i)(start|call)(?=[\s/\"]|$)")
 
 
 def _cmd_builtin(part: str) -> str | None:
     """What cmd runs for one of its commands: after `start` (its window title, the first quoted
-    word, and its options skipped) or `call` (a label runs nothing), the command they are given;
-    any other command itself. None: nothing runs (`start` alone opens an interactive cmd)."""
+    word among its switches, and its options skipped) or `call` (a label runs nothing), the
+    command they are given; any other command itself. None: nothing runs (`start` alone opens an
+    interactive cmd). `call start x` is read through: one pass over the text, however nested."""
     text = part.strip().lstrip("@").strip()
-    word, _, rest = text.partition(" ")
-    if word.lower() == "call":
-        rest = rest.strip()
-        return None if not rest or rest.startswith(":") else rest
-    if word.lower() != "start":
-        return text or None
-    rest = rest.strip()
-    if rest.startswith('"'):  # the window title
-        end = rest.find('"', 1)
-        rest = rest[end + 1 :].strip() if end > 0 else ""
-    while rest.startswith("/"):
-        option, _, after = rest.partition(" ")
-        rest = after.strip()
-        if option.lower() in _START_VALUES:
-            rest = rest.partition(" ")[2].strip() if not rest.startswith('"') else rest[rest.find('"', 1) + 1 :].strip()
-    return rest or None
+    while (match := _BUILTIN.match(text)) is not None:
+        rest = text[match.end() :].strip()
+        if match[1].lower() == "call":
+            if not rest or rest.startswith(":"):
+                return None
+            text = rest
+            continue
+        text = _after_start(rest)
+        if not text:
+            return None
+    return text or None
+
+
+def _after_start(rest: str) -> str:
+    """start's command: its switches (/MIN, /D path, /NODE n ...) and its title skipped (by index)."""
+    i, n, titled = 0, len(rest), False
+    while i < n:
+        while i < n and rest[i].isspace():
+            i += 1
+        if i < n and rest[i] == '"' and not titled:  # the title: the first quoted word among the switches
+            end = rest.find('"', i + 1)
+            if end < 0:
+                return ""  # an unbalanced title: nothing cmd can run
+            i, titled = end + 1, True
+            continue
+        if i >= n or rest[i] != "/":
+            return rest[i:]
+        if rest[i + 1 : i + 2].lower() == "d":  # /D path, /Dpath or /D"path with blanks"
+            i = _value_end(rest, i + 2)
+            continue
+        j = i + 1
+        while j < n and rest[j].isalpha():
+            j += 1
+        i = _value_end(rest, j) if rest[i + 1 : j].lower() in _START_VALUES else j
+    return ""
+
+
+def _value_end(rest: str, i: int) -> int:
+    """Where one option value ends: attached or after blanks, quoted or not."""
+    n = len(rest)
+    while i < n and rest[i].isspace():
+        i += 1
+    if i < n and rest[i] == '"':
+        end = rest.find('"', i + 1)
+        return end + 1 if end > 0 else n
+    while i < n and not rest[i].isspace():
+        i += 1
+    return i
 
 
 def _interpreter(name: str, rest: str, found: _Found, depth: int) -> None:
