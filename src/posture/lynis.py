@@ -68,18 +68,18 @@ def _held(ctx: ServiceContext, host: Host) -> list[dict[str, Any]]:
             return held
 
 
-CARRIED = " (kept: not re-checked without root)"
+CARRIED = " (kept: only a root run may close it)"
+GENERIC = "See screen output or log file"  # Lynis's details for a test that reports several objects as one
 
 
 def _sticky(found: list[dict[str, Any]], held: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """A finding a root run raised stays a root run's, even when a run without root sees it again:
-    one rule may cover objects only root can check beside ones anyone can (FILE-7524's permissions)."""
-    rooted = {
-        str((f.get("rule") or {}).get("id")) for f in held if (f.get("rule") or {}).get("ruleset") == lynis.ROOT_RULESET
-    }
-    return [
-        {**f, "rule": {**f["rule"], "ruleset": lynis.ROOT_RULESET}} if f["rule"]["id"] in rooted else f for f in found
-    ]
+    """A root run's finding that a run without root sees again stays a root run's only when it stands
+    for several objects (Lynis's generic details: FILE-7524 covers /etc/crontab, which anyone may
+    stat, beside /root/.ssh, which only root may); any other finding is what this run saw."""
+    held_rules = (f.get("rule") or {} for f in held)
+    rooted = {str(rule.get("id")) for rule in held_rules if rule.get("ruleset") == lynis.ROOT_RULESET}
+    return [{**f, "rule": {**f["rule"], "ruleset": lynis.ROOT_RULESET}}
+            if f["rule"]["id"] in rooted and GENERIC in str(f.get("title") or "") else f for f in found]  # fmt: skip
 
 
 def _carried(host: Host, held: list[dict[str, Any]], executed: frozenset[str], seen: set[str]) -> list[dict[str, Any]]:

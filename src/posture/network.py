@@ -164,8 +164,8 @@ def scan_network(
         "targets": sorted(by_address),
         "max_rate": settings.max_rate,
         "ports": "all" if settings.all_ports else f"top {settings.top_ports}",
-        # every port shares one --max-rate: about 65535 / rate seconds per host, one batch after another
-        **({"estimated_minutes": -(-len(by_address) * 65535 // settings.max_rate // 60)} if settings.all_ports else {}),
+        # every port shares one --max-rate: at least 65535 / rate seconds per host, one batch after another
+        **({"at_least_minutes": -(-len(by_address) * 65535 // settings.max_rate // 60)} if settings.all_ports else {}),
     }
     append_entry(ctx.home.ledger_file, actor=actor, action="network_scan_started", subject=run_id, detail=detail)
     results, failed = _batches(binary, sorted(by_address), settings)
