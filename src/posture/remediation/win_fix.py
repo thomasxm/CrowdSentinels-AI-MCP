@@ -68,6 +68,8 @@ MAX_HOST_ERRORS = (KeyError, TypeError, ValueError, IndexError, AttributeError, 
 PATH_KEY = r"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Session Manager\Environment"
 _WINDOWS_PATH = re.compile(r"[A-Za-z]:\\[^\x00-\x1f\"<>|*?]{0,1000}")
 _DRIVE_ROOT = re.compile(r"[A-Za-z]:\\?")
+# folders every user may write by design (Windows makes them so): narrowing one breaks that for everyone
+_SHARED = re.compile(r"[A-Za-z]:\\(?:Users\\Public(?:\\[^\\]+)?|ProgramData|Windows\\Temp)", re.IGNORECASE)
 _SHA = re.compile(r"[0-9a-f]{64}")
 _B64 = re.compile(r"[A-Za-z0-9+/]*={0,2}")
 
@@ -377,6 +379,10 @@ def _access_step(plan: _Plan, intent: dict[str, Any], fact: dict[str, Any]) -> N
     target = str(intent.get("path") or intent.get("key") or intent.get("name"))
     if kind == "file" and _DRIVE_ROOT.fullmatch(target):
         plan.note(target, "a drive's root: posture never changes its permissions (they pass to everything on it)")
+        return
+    if kind == "file" and fact.get("folder") is True and _SHARED.fullmatch(target.rstrip("\\")):
+        plan.note(target, "a folder every user may write by design: posture never narrows it; move the program "
+                          "out of it (to a folder only administrators may change)")  # fmt: skip
         return
     sddl = str(fact.get("sddl") or "")
     descriptor = acl.parse(sddl, plan.collected.domain_sid)

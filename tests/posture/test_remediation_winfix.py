@@ -207,7 +207,8 @@ def test_a_redirect_is_removed_and_a_missing_path_folder_leaves_the_path():
 def test_a_writable_program_and_its_folder_are_narrowed_with_their_old_descriptor_kept():
     plan = _plan([_finding("persistence.hijackable_autorun", TOOL)], _facts)
     narrowed = [s for s in plan.steps if s["op"] == "acl"]
-    assert [s["path"] for s in narrowed] == [TOOL, "C:\\Users\\Public"]
+    assert [s["path"] for s in narrowed] == [TOOL], "the Public folder is every user's by design: never narrowed"
+    assert any("every user may write by design" in n for n in plan.notes)
     assert all(s["sddl"] == USERS_MODIFY and not acl.writers(acl.parse(s["new"], DOMAIN), win_acl.WANTED["file"],
                                                              frozenset(ADMINS)) for s in narrowed)  # fmt: skip
 
@@ -663,3 +664,39 @@ def test_a_shared_folder_is_never_narrowed_only_for_a_program_that_moves_out_of_
     assert not [s for s in plan.steps if s["op"] == "acl" and s.get("path") == public]
     (moved,) = [s for s in plan.steps if s["op"] == "quarantine" and s["path"] == TOOL]
     assert len(moved["findings"]) == 2, "both findings settled by the move"
+
+
+def test_folders_shared_by_design_are_never_narrowed():
+    from src.posture.remediation.win_fix import _SHARED
+
+    for shared in ("C:\\Users\\Public", "c:\\users\\public\\Desktop", "C:\\ProgramData", "C:\\Windows\\Temp"):
+        assert _SHARED.fullmatch(shared), shared
+    for own in ("C:\\ProgramData\\Vendor", "C:\\Users\\Public\\Desktop\\x", "C:\\Tools", "C:\\Windows\\System32"):
+        assert not _SHARED.fullmatch(own), own
+
+
+def test_a_program_in_a_shared_folder_is_still_narrowed_the_folder_never():
+    tool = "C:\\Users\\Public\\Desktop\\tool.exe"
+    run = [{"m": "run", "k": RUN_KEY, "n": "tool", "c": tool}]
+
+    def facts(r):
+        if r["t"] == "file":
+            return {**_facts(r), "sddl": USERS_MODIFY, "folder": r["p"] != tool, "sig": "Valid"}
+        return {"ok": True, "exists": True, "kind": "String", "data": _b64(tool)}
+
+    plan = _plan_with(run, [_finding("persistence.hijackable_autorun", tool)], facts)
+    assert [s["path"] for s in plan.steps if s["op"] == "acl"] == [tool]
+    assert any("every user may write by design" in n for n in plan.notes)
+
+
+def test_a_writable_program_s_own_folder_is_narrowed_too():
+    tool = "C:\\Tools\\agent.exe"
+    run = [{"m": "run", "k": RUN_KEY, "n": "agent", "c": tool}]
+
+    def facts(r):
+        if r["t"] == "file":
+            return {**_facts(r), "sddl": USERS_MODIFY, "folder": r["p"] != tool, "sig": "Valid"}
+        return {"ok": True, "exists": True, "kind": "String", "data": _b64(tool)}
+
+    plan = _plan_with(run, [_finding("persistence.hijackable_autorun", tool)], facts)
+    assert [s["path"] for s in plan.steps if s["op"] == "acl"] == [tool, "C:\\Tools"]
