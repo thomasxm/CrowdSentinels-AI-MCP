@@ -174,8 +174,8 @@ def _facts(request: dict) -> dict:
         }
     if kind == "svc":
         return {"ok": True, "exists": True, "start": 2, "running": True, "sddl": SERVICE_SD, "image": TOOL}
-    if kind == "task":
-        return {"ok": True, "exists": True, "enabled": True}
+    if kind == "task":  # only the one task, asked for by its folder: a full path reads as gone
+        return {"ok": True, "exists": (request["p"], request["n"]) == ("\\", "LabTask"), "enabled": True}
     return {"ok": True, "exists": True, "sddl": SERVICE_KEY}
 
 
@@ -740,11 +740,20 @@ def test_a_task_is_asked_for_and_disabled_in_its_own_folder():
 def test_a_task_folder_is_the_scheduler_path_without_the_name():
     assert win_fix.task_folder("\\LabTask", "LabTask") == "\\"
     assert win_fix.task_folder("\\Microsoft\\Windows\\Lab\\Run", "Run") == "\\Microsoft\\Windows\\Lab\\"
-    assert win_fix.task_folder("\\Lab\\", "Other") == "\\Lab\\"  # already a folder
-    assert win_fix.task_folder("\\Lab", "") == "\\Lab\\"
+    assert win_fix.task_folder("\\Lab\\Lab", "Lab") == "\\Lab\\"
+    assert win_fix.task_folder("\\Lab\\it's [x64]", "it's [x64]") == "\\Lab\\"
+    # no guessing: a path that does not end with the name names no task posture can find
+    for path, name in (("\\LabLab", "Lab"), ("\\A\\B", "C"), ("\\Lab\\", "Other"), ("\\Lab", ""), ("Lab", "Lab")):
+        assert win_fix.task_folder(path, name) is None, (path, name)
 
 
-def test_a_task_gone_is_named_by_its_full_path(tmp_path):
+def test_the_approver_sees_which_task_is_disabled():
+    step = {"op": "task_off", "path": "\\Vendor\\", "name": "Updater", "enabled": True, "findings": ["f"]}
+    assert win_fix._rule(step) == "task_off \\Vendor\\Updater"
+    assert win_fix._rule({"op": "quarantine", "path": TOOL, "findings": ["f"]}) == f"quarantine {TOOL}"
+
+
+def test_a_task_gone_is_named_by_its_full_path():
     def facts(request):
         return {"ok": True, "exists": False} if request["t"] == "task" else _facts(request)
 
