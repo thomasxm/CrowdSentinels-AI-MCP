@@ -302,7 +302,9 @@ def test_verify_rescans_windows_hosts_with_the_os_packages_scan(monkeypatch):
     verify._rescan(None, "dc1", "tester", "os_packages")
     assert asked == [("os_packages",)]
     source = __import__("inspect").getsource(verify.verify_plan)
-    assert '{"config": "config"}.get(str(plan.get("kind")), "os_packages")' in source, "a Windows update plan rescans os_packages"
+    assert '{"config": "config"}.get(str(plan.get("kind")), "os_packages")' in source, (
+        "a Windows update plan rescans os_packages"
+    )
     assert '"os_patches"' not in source, "never the os_patches layer name"
 
 
@@ -343,3 +345,48 @@ def test_has_windows_patch_identity_needs_psrp_a_patch_user_and_its_password():
     assert replace(host, patch_user="").has_windows_patch_identity is False
     for connection in ("winrm", "ssh", None):  # updates go over PSRP only
         assert _host("w1", connection=connection).has_windows_patch_identity is False
+
+
+def test_the_approver_is_told_which_language_a_fix_script_is_in():
+    from src.posture.output_remediation import _language
+
+    assert _language("#!/bin/bash\nset -e\n") == "bash script"
+    assert _language("#!/usr/bin/env bash\n") == "bash script"
+    assert _language("#!/bin/sh\n") == "sh script"
+    assert _language("anything", "pfsensefix") == "PHP script"
+    assert _language("# CrowdSentinel posture Windows host fixes (plan p)\n", "winfix") == "PowerShell script"
+    assert _language("", None) == "script" and _language("#!", None) == "script"
+
+
+def test_every_script_plan_shows_its_real_script_as_a_table():
+    # from the generators themselves: a header change, or a host entry without rules, must not break the view
+    from src.posture.output_remediation import _show_table
+    from src.posture.remediation import pfsense_fix
+    from src.posture.remediation.win_fix_script import scripts as win_scripts
+
+    win, _ = win_scripts(
+        "plan-x", "dc01", [{"op": "task_off", "path": "\\", "name": "Lab", "enabled": True, "findings": ["f"]}]
+    )
+    php = pfsense_fix.HEAD
+    cases = [
+        ("winfix", win, ["task_off \\Lab"], "PowerShell script"),
+        ("pfsensefix", php, ["rule x"], "PHP script"),
+        ("hostfix", "#!/bin/bash\n", ["quarantine /x"], "bash script"),
+        ("onboard", "#!/bin/bash\n", None, "bash script"),
+    ]
+    for kind, script, rules, label in cases:
+        host = {"name": "h1", "status": "ready", "script": script, "script_sha256": "a" * 64, "findings": ["f"]}
+        host = {**host, **({"rules": rules} if rules else {"apply": ["write /etc/sudoers.d/crowdsentinel-scan"]})}
+        plan = {"kind": kind, "hosts": [host]}
+        data = {
+            "plan_id": "p",
+            "state": "pending_approval",
+            "sha256": "b" * 64,
+            "created_by": "me",
+            "created_at": "t",
+            "expires_at": "t",
+            "selector": "all",
+            "plan": plan,
+        }
+        text = _show_table(data)
+        assert f"h1: {label} aaaaaaaaaaaa" in text and "exact changes:" in text, (kind, text)

@@ -245,7 +245,7 @@ def _cmd_approve(args: argparse.Namespace) -> int:
         if commands._policy(ctx).approval_backend == "itsm_webhook":  # before asking anyone to confirm
             raise plans.PlanError(plans.ITSM_ONLY)
         document, _ = plans.load(ctx.home, args.plan_id)
-        if document.get("kind") in ("config", "hostfix", "onboard"):  # the approver sees exactly what will run as root
+        if document.get("kind") in ("config", "hostfix", "onboard", "winfix", "pfsensefix"):  # exactly what will run
             print(_scripts(document), file=sys.stderr)
         if not commands.needs_key(ctx):
             _confirm_at_terminal(args.plan_id, args.sha256)
