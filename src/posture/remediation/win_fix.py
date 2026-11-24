@@ -69,7 +69,8 @@ PATH_KEY = r"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Session Manager
 _WINDOWS_PATH = re.compile(r"[A-Za-z]:\\[^\x00-\x1f\"<>|*?]{0,1000}")
 _DRIVE_ROOT = re.compile(r"[A-Za-z]:\\?")
 # folders every user may write by design (Windows makes them so): narrowing one breaks that for everyone
-_SHARED = re.compile(r"[A-Za-z]:\\(?:Users\\Public(?:\\[^\\]+)?|ProgramData|Windows\\Temp)", re.IGNORECASE)
+_SHARED = re.compile(r"[A-Za-z]:\\(?:Users\\Public(?:\\(?!Desktop\Z)[^\\]+)?|ProgramData|Windows\\Temp)",
+                     re.IGNORECASE)  # Public\Desktop is not users' to write by default: narrowed when it is  # fmt: skip
 _SHA = re.compile(r"[0-9a-f]{64}")
 _B64 = re.compile(r"[A-Za-z0-9+/]*={0,2}")
 
@@ -215,7 +216,7 @@ def _service_access(plan: _Plan, fp: str, label: str) -> list[dict[str, Any]]:
 
 
 def _file_access(plan: _Plan, fp: str, path: str) -> list[dict[str, Any]]:
-    intents = [{"op": "access", "fp": fp, "path": path, "ask": plan.ask({"t": "file", "p": path})}]
+    intents = [{"op": "access", "fp": fp, "path": path, "about": path, "ask": plan.ask({"t": "file", "p": path})}]
     folder = judge.parent(path)
     if folder and folder != path:
         intents.append({"op": "access", "fp": fp, "path": folder, "ask": plan.ask({"t": "file", "p": folder})})
@@ -381,8 +382,12 @@ def _access_step(plan: _Plan, intent: dict[str, Any], fact: dict[str, Any]) -> N
         plan.note(target, "a drive's root: posture never changes its permissions (they pass to everything on it)")
         return
     if kind == "file" and fact.get("folder") is True and _SHARED.fullmatch(target.rstrip("\\")):
-        plan.note(target, "a folder every user may write by design: posture never narrows it; move the program "
-                          "out of it (to a folder only administrators may change)")  # fmt: skip
+        if intent.get("about") == target:  # the finding is the folder itself (the machine PATH, a startup place)
+            plan.note(target, "a folder every user may write by design, where Windows looks for programs: posture "
+                              "never narrows it; take it out of the machine PATH (or that startup place) by hand")  # fmt: skip
+        else:
+            plan.note(target, "a folder every user may write by design: posture never narrows it; move the program "
+                              "out of it (to a folder only administrators may change)")  # fmt: skip
         return
     sddl = str(fact.get("sddl") or "")
     descriptor = acl.parse(sddl, plan.collected.domain_sid)

@@ -669,14 +669,15 @@ def test_a_shared_folder_is_never_narrowed_only_for_a_program_that_moves_out_of_
 def test_folders_shared_by_design_are_never_narrowed():
     from src.posture.remediation.win_fix import _SHARED
 
-    for shared in ("C:\\Users\\Public", "c:\\users\\public\\Desktop", "C:\\ProgramData", "C:\\Windows\\Temp"):
+    for shared in ("C:\\Users\\Public", "c:\\users\\public\\Documents", "C:\\ProgramData", "C:\\Windows\\Temp"):
         assert _SHARED.fullmatch(shared), shared
-    for own in ("C:\\ProgramData\\Vendor", "C:\\Users\\Public\\Desktop\\x", "C:\\Tools", "C:\\Windows\\System32"):
+    for own in ("C:\\ProgramData\\Vendor", "C:\\Users\\Public\\Desktop", "C:\\Users\\Public\\Desktop\\x", "C:\\Tools",
+                "C:\\Windows\\System32"):  # fmt: skip
         assert not _SHARED.fullmatch(own), own
 
 
 def test_a_program_in_a_shared_folder_is_still_narrowed_the_folder_never():
-    tool = "C:\\Users\\Public\\Desktop\\tool.exe"
+    tool = "C:\\Users\\Public\\Documents\\tool.exe"
     run = [{"m": "run", "k": RUN_KEY, "n": "tool", "c": tool}]
 
     def facts(r):
@@ -700,3 +701,13 @@ def test_a_writable_program_s_own_folder_is_narrowed_too():
 
     plan = _plan_with(run, [_finding("persistence.hijackable_autorun", tool)], facts)
     assert [s["path"] for s in plan.steps if s["op"] == "acl"] == [tool, "C:\\Tools"]
+
+
+def test_a_shared_folder_in_the_path_is_named_as_such():
+    entries = [{"m": "path", "k": "environment", "n": "Path", "d": "C:\\ProgramData"}]
+
+    def facts(r):
+        return {**_facts(r), "exists": True, "folder": True, "sddl": USERS_MODIFY} if r["t"] == "file" else _facts(r)
+
+    plan = _plan_with(entries, [_finding("persistence.hijackable_autorun", "C:\\ProgramData")], facts)
+    assert any("take it out of the machine PATH" in n for n in plan.notes)
