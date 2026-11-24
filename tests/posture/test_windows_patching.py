@@ -302,7 +302,9 @@ def test_verify_rescans_windows_hosts_with_the_os_packages_scan(monkeypatch):
     verify._rescan(None, "dc1", "tester", "os_packages")
     assert asked == [("os_packages",)]
     source = __import__("inspect").getsource(verify.verify_plan)
-    assert '{"config": "config"}.get(str(plan.get("kind")), "os_packages")' in source, "a Windows update plan rescans os_packages"
+    assert '{"config": "config"}.get(str(plan.get("kind")), "os_packages")' in source, (
+        "a Windows update plan rescans os_packages"
+    )
     assert '"os_patches"' not in source, "never the os_patches layer name"
 
 
@@ -343,3 +345,15 @@ def test_has_windows_patch_identity_needs_psrp_a_patch_user_and_its_password():
     assert replace(host, patch_user="").has_windows_patch_identity is False
     for connection in ("winrm", "ssh", None):  # updates go over PSRP only
         assert _host("w1", connection=connection).has_windows_patch_identity is False
+
+
+def test_the_approver_is_told_which_language_a_fix_script_is_in():
+    from src.posture.output_remediation import _language
+
+    assert _language("#!/bin/bash\nset -e\n") == "bash script"
+    assert _language("#!/bin/sh\n") == "sh script"
+    assert _language("<?php\n// pfSense\n") == "PHP script"
+    assert (
+        _language("# CrowdSentinel posture Windows host fixes (plan p)\n$ErrorActionPreference = 'Stop'\n")
+        == "PowerShell script"
+    )

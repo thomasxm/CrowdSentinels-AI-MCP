@@ -18,6 +18,17 @@ def _helpers() -> tuple[Any, Any]:
     return _table, _key_values
 
 
+def _language(script: str) -> str:
+    """What the approver is about to sign: a shell script names its interpreter, pfSense's is PHP, and a
+    Windows one (posture's own header, no #!) is PowerShell."""
+    first = (script.strip().splitlines() or [""])[0]
+    if first.startswith("#!"):
+        return f"{first.split()[0].rsplit('/', 1)[-1]} script"
+    if first.startswith("<?php"):
+        return "PHP script"
+    return "PowerShell script"
+
+
 def _host_rows(plan: dict[str, Any]) -> list[tuple]:
     rows = []
     for host in plan.get("hosts", []):
@@ -106,8 +117,8 @@ def _show_table(data: dict[str, Any]) -> str:
     )
     hosts = table(("STATUS", "HOST", "OS", "PACKAGES", "FINDINGS", "REBOOT", "DETAIL"), _host_rows(data["plan"]))
     apply = [f"  {h['name']}: {' '.join(h.get('apply', []))}" for h in data["plan"]["hosts"] if h.get("apply")]
-    apply += [f"  {h['name']}: bash script {h['script_sha256'][:12]} fixing {', '.join(h['rules'])} (full text: -o json)"
-              for h in data["plan"]["hosts"] if h.get("script")]  # fmt: skip
+    apply += [f"  {h['name']}: {_language(h['script'])} {h['script_sha256'][:12]} fixing {', '.join(h['rules'])} "
+              "(full text: -o json)" for h in data["plan"]["hosts"] if h.get("script")]  # fmt: skip
     if data["plan"].get("kind") == "windows":
         return "\n".join([head, hosts, "Windows update to install:", *_windows_lines(data["plan"])])
     return "\n".join([head, hosts, "exact packages to install:", *apply] if apply else [head, hosts])
