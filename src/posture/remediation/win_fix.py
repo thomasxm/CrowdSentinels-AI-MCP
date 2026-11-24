@@ -183,6 +183,14 @@ def _own_shell(plan: _Plan, path: str) -> None:
                   "desktop until its Shell value is fixed by hand")  # fmt: skip
 
 
+def task_folder(path: str, name: str) -> str:
+    """The folder of a scheduled task, as Get-ScheduledTask -TaskPath takes it ('\\' or '\\A\\B\\'). The
+    collector records the scheduler's own path, which ends with the task's name ('\\LabTask')."""
+    if name and path.lower().endswith("\\" + name.lower()):
+        path = path[: len(path) - len(name)]
+    return path if path.endswith("\\") else path + "\\"
+
+
 def _entry_off(plan: _Plan, fp: str, entry: we.Entry, path: str) -> list[dict[str, Any]]:
     """Disabling one entry that starts `path` (applied only when the file is moved aside)."""
     base = {"fp": fp, "for": path}
@@ -190,8 +198,9 @@ def _entry_off(plan: _Plan, fp: str, entry: we.Entry, path: str) -> list[dict[st
         name = entry.k.rstrip("\\").rsplit("\\", 1)[-1]
         return [{**base, "op": "service_off", "name": name, "ask": plan.ask({"t": "svc", "n": name})}]
     if entry.m == "task":
-        return [{**base, "op": "task_off", "path": entry.k, "name": entry.n,
-                 "ask": plan.ask({"t": "task", "p": entry.k, "n": entry.n})}]  # fmt: skip
+        folder = task_folder(entry.k, entry.n)
+        return [{**base, "op": "task_off", "path": folder, "name": entry.n,
+                 "ask": plan.ask({"t": "task", "p": folder, "n": entry.n})}]  # fmt: skip
     if entry.m == "startup" and entry.x and _WINDOWS_PATH.fullmatch(entry.x):
         return [
             {**base, "op": "file", "path": entry.x, "rule": "startup", "ask": plan.ask({"t": "file", "p": entry.x})}
@@ -238,6 +247,8 @@ _ORDER = {"file": 0, "access": 1, "key_access": 1, "service_access": 1, "path_en
 def _step(plan: _Plan, intent: dict[str, Any], fact: dict[str, Any]) -> None:
     op = intent["op"]
     target = str(intent.get("path") or intent.get("name") or intent.get("key"))
+    if op == "task_off":
+        target = f"{intent['path']}{intent['name']}"  # the task as Task Scheduler names it
     if not isinstance(fact, dict) or fact.get("ok") is not True:
         plan.note(target, f"not read ({str((fact or {}).get('why') if isinstance(fact, dict) else 'no answer')[:60]})")
         return
