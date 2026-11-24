@@ -18,15 +18,16 @@ def _helpers() -> tuple[Any, Any]:
     return _table, _key_values
 
 
-def _language(script: str) -> str:
-    """What the approver is about to sign: a shell script names its interpreter, pfSense's is PHP, and a
-    Windows one (posture's own header, no #!) is PowerShell."""
-    first = (script.strip().splitlines() or [""])[0]
-    if first.startswith("#!"):
-        return f"{first.split()[0].rsplit('/', 1)[-1]} script"
-    if first.startswith("<?php"):
-        return "PHP script"
-    return "PowerShell script"
+_LANGUAGE = {"winfix": "PowerShell script", "pfsensefix": "PHP script"}  # every other script plan is a shell script
+
+
+def _language(script: str, kind: str | None = None) -> str:
+    """What the approver is about to sign: the plan kind's language, else the interpreter the script names."""
+    if kind in _LANGUAGE:
+        return _LANGUAGE[kind]
+    words = ((script.strip().splitlines() or [""])[0].removeprefix("#!")).split()
+    program = (words[1] if len(words) > 1 and words[0].endswith("/env") else words[0]) if words else ""
+    return f"{program.rsplit('/', 1)[-1]} script" if program else "script"
 
 
 def _host_rows(plan: dict[str, Any]) -> list[tuple]:
@@ -116,12 +117,15 @@ def _show_table(data: dict[str, Any]) -> str:
         ]
     )
     hosts = table(("STATUS", "HOST", "OS", "PACKAGES", "FINDINGS", "REBOOT", "DETAIL"), _host_rows(data["plan"]))
+    kind = data["plan"].get("kind")
     apply = [f"  {h['name']}: {' '.join(h.get('apply', []))}" for h in data["plan"]["hosts"] if h.get("apply")]
-    apply += [f"  {h['name']}: {_language(h['script'])} {h['script_sha256'][:12]} fixing {', '.join(h['rules'])} "
-              "(full text: -o json)" for h in data["plan"]["hosts"] if h.get("script")]  # fmt: skip
-    if data["plan"].get("kind") == "windows":
+    apply += [f"  {h['name']}: {_language(h['script'], kind)} {h['script_sha256'][:12]}"
+              + (f" fixing {', '.join(h['rules'])}" if h.get("rules") else "") + " (full text: show --script HOST)"
+              for h in data["plan"]["hosts"] if h.get("script")]  # fmt: skip
+    if kind == "windows":
         return "\n".join([head, hosts, "Windows update to install:", *_windows_lines(data["plan"])])
-    return "\n".join([head, hosts, "exact packages to install:", *apply] if apply else [head, hosts])
+    heading = "exact packages to install:" if kind in ("packages", "rollback", None) else "exact changes:"
+    return "\n".join([head, hosts, heading, *apply] if apply else [head, hosts])
 
 
 def _windows_lines(plan: dict[str, Any]) -> list[str]:
