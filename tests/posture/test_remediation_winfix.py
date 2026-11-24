@@ -140,7 +140,7 @@ ENTRIES = [
     {"m": "winlogon", "k": WINLOGON, "n": "Userinit", "c": f"C:\\Windows\\system32\\userinit.exe,{TOOL},"},
     {"m": "service", "k": SERVICE_REG, "n": "LabSvc",
      "c": f'"{TOOL}" -run', "t": 16, "s": 2, "kd": SERVICE_KEY, "sd": SERVICE_SD},
-    {"m": "task", "k": "\\", "n": "LabTask", "c": f"{TOOL} /x", "s": True},
+    {"m": "task", "k": "\\LabTask", "n": "LabTask", "c": f"{TOOL} /x", "s": True},  # as the collector records it
     {"m": "ifeo", "k": IFEO, "n": "Debugger", "c": "C:\\Windows\\System32\\cmd.exe"},
     {"m": "path", "k": "environment", "n": "Path", "d": "C:\\LabMissing"},
 ]  # fmt: skip
@@ -174,8 +174,8 @@ def _facts(request: dict) -> dict:
         }
     if kind == "svc":
         return {"ok": True, "exists": True, "start": 2, "running": True, "sddl": SERVICE_SD, "image": TOOL}
-    if kind == "task":
-        return {"ok": True, "exists": True, "enabled": True}
+    if kind == "task":  # only the one task, asked for by its folder: a full path reads as gone
+        return {"ok": True, "exists": (request["p"], request["n"]) == ("\\", "LabTask"), "enabled": True}
     return {"ok": True, "exists": True, "sddl": SERVICE_KEY}
 
 
@@ -711,3 +711,51 @@ def test_a_shared_folder_in_the_path_is_named_as_such():
 
     plan = _plan_with(entries, [_finding("persistence.hijackable_autorun", "C:\\ProgramData")], facts)
     assert any("take it out of the machine PATH" in n for n in plan.notes)
+
+
+def test_a_task_is_asked_for_and_disabled_in_its_own_folder():
+    # the collector records the scheduler's path, name included ("\\LabTask"); Get-ScheduledTask and
+    # Disable-ScheduledTask take the folder ("\\") and the name: given the full path, every task read as gone
+    asked = []
+
+    def facts(request):
+        asked.append(request)
+        return _facts(request)
+
+    plan = _plan([_finding("persistence.unsigned_autorun", TOOL)], facts)
+    assert {"t": "task", "p": "\\", "n": "LabTask"} in [
+        {k: r[k] for k in ("t", "p", "n")} for r in asked if r["t"] == "task"
+    ]
+    task = next(s for s in win_fix._merge(plan.steps) if s["op"] == "task_off")
+    assert (task["path"], task["name"]) == ("\\", "LabTask")
+    fix, undo = scripts("plan-x", "dc01", win_fix._merge(plan.steps))
+    folder, name = (base64.b64encode(v.encode()).decode() for v in ("\\", "LabTask"))
+    assert f"$tp = (T '{folder}'); $tn = (T '{name}'); Disable-ScheduledTask -TaskPath $tp -TaskName $tn" in fix
+    assert (
+        f"$tp = (T '{folder}'); $tn = (T '{name}'); " in undo
+        and "Enable-ScheduledTask -TaskPath $tp -TaskName $tn" in undo
+    )
+
+
+def test_a_task_folder_is_the_scheduler_path_without_the_name():
+    assert win_fix.task_folder("\\LabTask", "LabTask") == "\\"
+    assert win_fix.task_folder("\\Microsoft\\Windows\\Lab\\Run", "Run") == "\\Microsoft\\Windows\\Lab\\"
+    assert win_fix.task_folder("\\Lab\\Lab", "Lab") == "\\Lab\\"
+    assert win_fix.task_folder("\\Lab\\it's [x64]", "it's [x64]") == "\\Lab\\"
+    # no guessing: a path that does not end with the name names no task posture can find
+    for path, name in (("\\LabLab", "Lab"), ("\\A\\B", "C"), ("\\Lab\\", "Other"), ("\\Lab", ""), ("Lab", "Lab")):
+        assert win_fix.task_folder(path, name) is None, (path, name)
+
+
+def test_the_approver_sees_which_task_is_disabled():
+    step = {"op": "task_off", "path": "\\Vendor\\", "name": "Updater", "enabled": True, "findings": ["f"]}
+    assert win_fix._rule(step) == "task_off \\Vendor\\Updater"
+    assert win_fix._rule({"op": "quarantine", "path": TOOL, "findings": ["f"]}) == f"quarantine {TOOL}"
+
+
+def test_a_task_gone_is_named_by_its_full_path():
+    def facts(request):
+        return {"ok": True, "exists": False} if request["t"] == "task" else _facts(request)
+
+    plan = _plan([_finding("persistence.unsigned_autorun", TOOL)], facts)
+    assert any(n.startswith("\\LabTask: no longer there") for n in plan.notes), plan.notes

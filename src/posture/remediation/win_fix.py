@@ -183,6 +183,22 @@ def _own_shell(plan: _Plan, path: str) -> None:
                   "desktop until its Shell value is fixed by hand")  # fmt: skip
 
 
+def task_folder(path: str, name: str) -> str | None:
+    """The folder of a scheduled task, as Get-ScheduledTask -TaskPath takes it ('\\' or '\\A\\B\\'). The
+    collector records the scheduler's own path, which ends with the task's name ('\\LabTask'); a path
+    that does not (no collector of ours sends one) is no task posture can name: None."""
+    if not name or not path.startswith("\\") or not path.endswith("\\" + name):
+        return None
+    return path[: len(path) - len(name)]
+
+
+def _rule(step: dict[str, Any]) -> str:
+    """One step as the plan's text view lists it for the approver: a task by folder and name."""
+    if step["op"] == "task_off":
+        return f"task_off {step['path']}{step['name']}"
+    return f"{step['op']} {step.get('path') or step.get('name') or (step.get('key', '') + chr(92) + step.get('value', ''))}"
+
+
 def _entry_off(plan: _Plan, fp: str, entry: we.Entry, path: str) -> list[dict[str, Any]]:
     """Disabling one entry that starts `path` (applied only when the file is moved aside)."""
     base = {"fp": fp, "for": path}
@@ -190,8 +206,14 @@ def _entry_off(plan: _Plan, fp: str, entry: we.Entry, path: str) -> list[dict[st
         name = entry.k.rstrip("\\").rsplit("\\", 1)[-1]
         return [{**base, "op": "service_off", "name": name, "ask": plan.ask({"t": "svc", "n": name})}]
     if entry.m == "task":
-        return [{**base, "op": "task_off", "path": entry.k, "name": entry.n,
-                 "ask": plan.ask({"t": "task", "p": entry.k, "n": entry.n})}]  # fmt: skip
+        folder = task_folder(entry.k, entry.n)
+        if folder is None:
+            plan.note(
+                f"task {entry.k}", f"it starts {path}, and its path does not end with its name: disable it by hand"
+            )
+            return []
+        return [{**base, "op": "task_off", "path": folder, "name": entry.n,
+                 "ask": plan.ask({"t": "task", "p": folder, "n": entry.n})}]  # fmt: skip
     if entry.m == "startup" and entry.x and _WINDOWS_PATH.fullmatch(entry.x):
         return [
             {**base, "op": "file", "path": entry.x, "rule": "startup", "ask": plan.ask({"t": "file", "p": entry.x})}
@@ -238,6 +260,8 @@ _ORDER = {"file": 0, "access": 1, "key_access": 1, "service_access": 1, "path_en
 def _step(plan: _Plan, intent: dict[str, Any], fact: dict[str, Any]) -> None:
     op = intent["op"]
     target = str(intent.get("path") or intent.get("name") or intent.get("key"))
+    if op == "task_off":
+        target = f"{intent['path']}{intent['name']}"  # the task as Task Scheduler names it
     if not isinstance(fact, dict) or fact.get("ok") is not True:
         plan.note(target, f"not read ({str((fact or {}).get('why') if isinstance(fact, dict) else 'no answer')[:60]})")
         return
@@ -487,7 +511,7 @@ def _entry(
     except NotAscii as exc:
         return {**base, "status": "refused", "reasons": [str(exc)], "notes": plan.notes, "rules": []}
     return {**base, "status": "ready", "reasons": [], "notes": plan.notes, "actions": steps,
-            "rules": [f"{s['op']} {s.get('path') or s.get('name') or (s.get('key', '') + chr(92) + s.get('value', ''))}" for s in steps],
+            "rules": [_rule(s) for s in steps],
             "findings": sorted({f for s in steps for f in s["findings"]}),
             "script": fix, "script_sha256": hashlib.sha256(fix.encode()).hexdigest(),
             "undo": undo, "undo_sha256": hashlib.sha256(undo.encode()).hexdigest()}  # fmt: skip
