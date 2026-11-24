@@ -207,7 +207,8 @@ def test_a_redirect_is_removed_and_a_missing_path_folder_leaves_the_path():
 def test_a_writable_program_and_its_folder_are_narrowed_with_their_old_descriptor_kept():
     plan = _plan([_finding("persistence.hijackable_autorun", TOOL)], _facts)
     narrowed = [s for s in plan.steps if s["op"] == "acl"]
-    assert [s["path"] for s in narrowed] == [TOOL, "C:\\Users\\Public"]
+    assert [s["path"] for s in narrowed] == [TOOL], "the Public folder is every user's by design: never narrowed"
+    assert any("every user may write by design" in n for n in plan.notes)
     assert all(s["sddl"] == USERS_MODIFY and not acl.writers(acl.parse(s["new"], DOMAIN), win_acl.WANTED["file"],
                                                              frozenset(ADMINS)) for s in narrowed)  # fmt: skip
 
@@ -652,3 +653,61 @@ def test_a_kept_program_windows_protects_is_still_put_back_in_place():
     plan = _plan_with(shell, [_finding("persistence.replaced_program", osk)],
                       lambda r: {**_facts(r), "protected": True} if r["t"] == "file" else _facts(r))  # fmt: skip
     assert [s["op"] for s in plan.steps] == ["sfc"]
+
+
+def test_a_shared_folder_is_never_narrowed_only_for_a_program_that_moves_out_of_it():
+    """Seen live on the DC: a planted program in the Public folder was quarantined and its Run value
+    removed, and the plan also narrowed the Public folder itself (every user's by design)."""
+    public = "C:\\Users\\Public"
+    plan = _plan_with(ENTRIES, [_finding("persistence.unsigned_autorun", TOOL), _finding("persistence.hijackable_autorun", TOOL)],
+                      lambda r: {**_facts(r), "sddl": USERS_MODIFY, "folder": r["p"] == public} if r["t"] == "file" else _facts(r))  # fmt: skip
+    assert not [s for s in plan.steps if s["op"] == "acl" and s.get("path") == public]
+    (moved,) = [s for s in plan.steps if s["op"] == "quarantine" and s["path"] == TOOL]
+    assert len(moved["findings"]) == 2, "both findings settled by the move"
+
+
+def test_folders_shared_by_design_are_never_narrowed():
+    from src.posture.remediation.win_fix import _SHARED
+
+    for shared in ("C:\\Users\\Public", "c:\\users\\public\\Documents", "C:\\ProgramData", "C:\\Windows\\Temp"):
+        assert _SHARED.fullmatch(shared), shared
+    for own in ("C:\\ProgramData\\Vendor", "C:\\Users\\Public\\Desktop", "C:\\Users\\Public\\Desktop\\x", "C:\\Tools",
+                "C:\\Windows\\System32"):  # fmt: skip
+        assert not _SHARED.fullmatch(own), own
+
+
+def test_a_program_in_a_shared_folder_is_still_narrowed_the_folder_never():
+    tool = "C:\\Users\\Public\\Documents\\tool.exe"
+    run = [{"m": "run", "k": RUN_KEY, "n": "tool", "c": tool}]
+
+    def facts(r):
+        if r["t"] == "file":
+            return {**_facts(r), "sddl": USERS_MODIFY, "folder": r["p"] != tool, "sig": "Valid"}
+        return {"ok": True, "exists": True, "kind": "String", "data": _b64(tool)}
+
+    plan = _plan_with(run, [_finding("persistence.hijackable_autorun", tool)], facts)
+    assert [s["path"] for s in plan.steps if s["op"] == "acl"] == [tool]
+    assert any("every user may write by design" in n for n in plan.notes)
+
+
+def test_a_writable_program_s_own_folder_is_narrowed_too():
+    tool = "C:\\Tools\\agent.exe"
+    run = [{"m": "run", "k": RUN_KEY, "n": "agent", "c": tool}]
+
+    def facts(r):
+        if r["t"] == "file":
+            return {**_facts(r), "sddl": USERS_MODIFY, "folder": r["p"] != tool, "sig": "Valid"}
+        return {"ok": True, "exists": True, "kind": "String", "data": _b64(tool)}
+
+    plan = _plan_with(run, [_finding("persistence.hijackable_autorun", tool)], facts)
+    assert [s["path"] for s in plan.steps if s["op"] == "acl"] == [tool, "C:\\Tools"]
+
+
+def test_a_shared_folder_in_the_path_is_named_as_such():
+    entries = [{"m": "path", "k": "environment", "n": "Path", "d": "C:\\ProgramData"}]
+
+    def facts(r):
+        return {**_facts(r), "exists": True, "folder": True, "sddl": USERS_MODIFY} if r["t"] == "file" else _facts(r)
+
+    plan = _plan_with(entries, [_finding("persistence.hijackable_autorun", "C:\\ProgramData")], facts)
+    assert any("take it out of the machine PATH" in n for n in plan.notes)

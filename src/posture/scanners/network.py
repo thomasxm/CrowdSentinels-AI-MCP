@@ -44,7 +44,8 @@ def _text(value: str | None, limit: int = 120) -> str:
 
 
 def parse(xml: bytes, ports_named: dict[tuple[str, int], str] | None = None) -> dict[str, dict[str, Any]]:
-    """{address: {"up": bool, "ports": [{proto, port, service, product, version, registered}]}}.
+    """{address: {"up": bool, "timedout": bool, "ports": [{proto, port, service, product, version,
+    registered}]}}: a host nmap's host timeout ended was not fully scanned.
     `ports_named`: nmap's port registry, for a port whose service the version scan could not name
     (tcpwrapped: TCP wrappers cut the probe short; the service behind still runs)."""
     if len(xml) > MAX_XML_BYTES:
@@ -87,7 +88,8 @@ def parse(xml: bytes, ports_named: dict[tuple[str, int], str] | None = None) -> 
                 "version": _text(service.get("version") if service is not None else "", 60),
             })  # fmt: skip
         hosts[address] = {"up": status is not None and status.get("state") == "up",
-                          "ports": [p for p in ports if 0 < p["port"] < 65536]}  # fmt: skip
+                          "ports": [p for p in ports if 0 < p["port"] < 65536],
+                          "timedout": host.get("timedout") == "true"}  # nmap's host timeout ended it: partial  # fmt: skip
     return hosts
 
 

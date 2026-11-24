@@ -1,0 +1,17 @@
+---
+# The Windows autostart file lookups again (windows_files_tasks.yml), as the host's audit identity
+# (audit_identity.yml: an administrator account over PSRP, only on hosts that name one), for the
+# paths the audit run's entries start: an administrator checks catalog signatures that a domain
+# scan account cannot on a domain controller (UnknownError there), and reads files only
+# administrators may. Read-only, as collect_windows_files.yml.
+- name: Posture Windows autostart files as the audit identity (read-only)
+  hosts: all
+  gather_facts: false
+  pre_tasks:
+    - name: Posture scope pin
+      ansible.builtin.import_tasks: scope_pin.yml
+    - name: Posture audit identity
+      ansible.builtin.import_tasks: audit_identity.yml
+  tasks:
+    - name: Posture Windows autostart file lookups
+      ansible.builtin.import_tasks: windows_files_tasks.yml

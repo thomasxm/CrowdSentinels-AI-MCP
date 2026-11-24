@@ -12,8 +12,10 @@ place the scan identity may read was read; what only an administrator may read (
 the task cache, a few keys and files) and what only another account may read (its own registry
 while it is not logged on, its startup folder) are said in the row, not counted against the host.
 On a host that names an audit identity (posture_audit_user) the same collector also runs as that
-administrator (audit_windows_autostart.yml); its findings are scanner `windows-autostart-admin`,
-which only such a run retires, and there every place counts.
+administrator (audit_windows_autostart.yml), and so do the file lookups for the paths its entries
+start (audit_windows_files.yml): an administrator checks catalog signatures that a domain scan
+account cannot on a domain controller, and reads files only administrators may. Its findings are
+scanner `windows-autostart-admin`, which only such a run retires, and there every place counts.
 """
 
 from __future__ import annotations
@@ -34,6 +36,7 @@ PLAYBOOK = "collect_windows_autostart.yml"
 AUDIT_PLAYBOOK = "audit_windows_autostart.yml"  # the same collector as the host's audit identity
 ADMIN_SCANNER = "windows-autostart-admin"  # its findings: only an audit run retires them
 FILES_PLAYBOOK = "collect_windows_files.yml"
+AUDIT_FILES_PLAYBOOK = "audit_windows_files.yml"  # the same lookups as the host's audit identity
 SCANNER = "windows-autostart"
 MAX_USER_GAPS = 3  # per-account notes shown in a row
 
@@ -94,20 +97,32 @@ def _audited(
 
 
 def _lookups(
-    ctx: ServiceContext, selection: Any, wanted: dict[str, list[str]], hosts: tuple[Host, ...], actor: str
+    ctx: ServiceContext,
+    selection: Any,
+    wanted: dict[str, list[str]],
+    hosts: tuple[Host, ...],
+    actor: str,
+    audit: bool = False,
 ) -> tuple[dict[str, dict[str, Any]], str | None]:
-    """({host: its file-lookup output}, warning) for every host that names paths."""
+    """({host: its file-lookup output}, warning) for every host that names paths; `audit`: as the
+    host's audit identity (an administrator checks catalog signatures a domain scan account cannot
+    on a domain controller, and reads files only administrators may), else as the scan identity. A
+    host whose run failed is left out (its admin view is then partial: nothing it found retires)."""
     wanted = {name: paths for name, paths in wanted.items() if paths}
     if not wanted:
         return {}, None
     files = {name: f"paths-{n}.txt" for n, name in enumerate(sorted(wanted))}
     inputs = {files[name]: base64.b64encode(json.dumps({"p": paths}).encode()) for name, paths in wanted.items()}
     chosen = tuple(h for h in hosts if h.name in wanted)
-    run, warning = _recorded_run(ctx, selection, FILES_PLAYBOOK, chosen, actor, {"posture_collect_paths": files},
+    run, warning = _recorded_run(ctx, selection, AUDIT_FILES_PLAYBOOK if audit else FILES_PLAYBOOK, chosen, actor,
+                                 {"posture_collect_paths": files}, identity="audit" if audit else "scan",
                                  inputs=inputs)  # fmt: skip
     if run.status == "scope_violation" or run.unexpected_hosts:
         return {}, "the file lookup touched hosts outside the selection: nothing it read is used"
-    return {h.name: run.outputs.get(h.name, {}).get("files") or {} for h in chosen}, warning
+    ok = {r.host for r in run.hosts if r.status == "ok"}
+    return {
+        h.name: run.outputs.get(h.name, {}).get("files") or {} for h in chosen if not audit or h.name in ok
+    }, warning
 
 
 def _held(ctx: ServiceContext, host: Host) -> frozenset[str]:
@@ -191,14 +206,20 @@ def scan_windows_autostart(
             continue
         read[host.name] = (collected, *judge.plan(collected))
     planned = {n: judge.plan(c) for n, c in audited.items()}
-    wanted = {n: list(dict.fromkeys([*read[n][1], *planned.get(n, ([], False))[0]])) if n in read else planned[n][0]
-              for n in {*read, *planned}}  # fmt: skip
+    wanted = {n: read[n][1] for n in read}  # the audit run's paths are checked as the audit identity only
     answers, second = _lookups(ctx, selection, wanted, hosts, actor)
-    warning = "; ".join(w for w in (warning, third, second) if w) or None
+    as_admin, fourth = _lookups(ctx, selection, {n: p[0] for n, p in planned.items()}, hosts, actor, audit=True)
+    warning = "; ".join(w for w in (warning, third, second, fourth) if w) or None
     found: dict[str, tuple[list, list]] = {SCANNER: ([], []), ADMIN_SCANNER: ([], [])}
     for host in (h for h in reached if h.name in read or h.name in audited):
         own = read[host.name][0] if host.name in read else audited[host.name]
-        files = _files(own, (answers.get(host.name) or None) if wanted[host.name] else {})
+        files = _files(own, (answers.get(host.name) or None) if wanted.get(host.name) else {})
+        admin_files = (
+            _files(audited[host.name], (as_admin.get(host.name) or None) if planned[host.name][0] else {})
+            if host.name in audited
+            else files
+        )
+        # no audit lookup: the admin view is partial (nothing retires), never judged on the scan account's answers
         held = _held(ctx, host)
         parts, statuses, seen = [], [], set()
         for scanner, collected, cut in (
@@ -208,7 +229,7 @@ def scan_windows_autostart(
             if collected is None:
                 continue
             admin = scanner == ADMIN_SCANNER
-            detail, status, more, covered = _judged(host, collected, cut, files, admin, held)
+            detail, status, more, covered = _judged(host, collected, cut, admin_files if admin else files, admin, held)
             parts.append(f"as the audit identity: {detail}" if admin else detail)
             statuses.append(status)
             found[scanner][0].extend(more)

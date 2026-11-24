@@ -40,6 +40,7 @@ TASK_FILES = frozenset(
         "onboard_identity.yml",
         "winpatch_identity.yml",
         "windows_autostart_tasks.yml",
+        "windows_files_tasks.yml",
     }
 )  # imported by plays, never run alone
 BUILTIN_PLAYBOOKS = frozenset(p.name for p in PLAYBOOK_DIR.glob("*.yml")) - TASK_FILES
