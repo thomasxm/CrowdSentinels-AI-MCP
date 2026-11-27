@@ -121,6 +121,14 @@ def show(ctx: ServiceContext, plan_id: str) -> dict[str, Any]:
     return {**_row(ctx, plan_id), "status": plans.status(ctx.home, plan_id, ctx.now(), _policy(ctx)), "plan": document}
 
 
+def status(ctx: ServiceContext, plan_id: str) -> dict[str, Any]:
+    """A plan's state and apply outcome (the CLI's `remediate status`, MCP's `remediate_status`)."""
+    from src.posture.remediation.apply import applied
+
+    row = show(ctx, plan_id)
+    return {k: row[k] for k in ("plan_id", "state", "sha256", "ready_hosts")} | {"apply": applied(ctx, plan_id)}
+
+
 def approve(ctx: ServiceContext, plan_id: str, sha256: str, actor: str, key_file: Path | None) -> dict[str, Any]:
     record = plans.approve(ctx.home, plan_id, sha256, actor, ctx.now(), _policy(ctx), key_file)
     return {**_row(ctx, plan_id), "approval": record}

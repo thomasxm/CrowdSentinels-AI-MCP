@@ -255,18 +255,10 @@ def _cmd_approve(args: argparse.Namespace) -> int:
     return _run(args, "remediate_decision", action, lambda data: data["state"] == "approved")
 
 
-def status(ctx: Any, plan_id: str) -> dict[str, Any]:
-    """A plan's state and apply outcome (the CLI's `remediate status`, MCP's `remediate_status`)."""
-    from src.posture.remediation.apply import applied
-
-    row = _commands().show(ctx, plan_id)
-    return {k: row[k] for k in ("plan_id", "state", "sha256", "ready_hosts")} | {"apply": applied(ctx, plan_id)}
-
-
 def _cmd_status(args: argparse.Namespace) -> int:
     from src.posture.cli import _run
 
-    return _run(args, "remediate_status", lambda _svc, ctx: status(ctx, args.plan_id), lambda _data: True)
+    return _run(args, "remediate_status", lambda _svc, ctx: _commands().status(ctx, args.plan_id), lambda _data: True)
 
 
 def _cmd_guidance(args: argparse.Namespace) -> int:

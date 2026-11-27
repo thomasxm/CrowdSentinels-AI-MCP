@@ -58,7 +58,7 @@ def apply_server_version(mcp, version):
 
 
 class SearchMCPServer:
-    def __init__(self, engine_type):
+    def __init__(self, engine_type, terminal=False):
         # Set engine type
         self.engine_type = engine_type
         self.name = "crowdsentinel-mcp-server"
@@ -68,7 +68,8 @@ class SearchMCPServer:
         # Configure logging with file output for debugging
         # Logs go to: <tmpdir>/crowdsentinel/mcp-server.log
         # Override with CROWDSENTINEL_LOG_FILE environment variable
-        configure_logging("crowdsentinel")
+        # `terminal` only for HTTP: over stdio the client owns stdout and shares our /dev/tty
+        configure_logging("crowdsentinel", terminal=terminal)
         self.logger = logging.getLogger("crowdsentinel.server")
         self.logger.info(f"Initialising {self.name}, Version: {VERSION}")
 
@@ -346,9 +347,10 @@ def run_search_server(engine_type, transport, host, port, path):
         path: URL path prefix for HTTP transports
     """
 
-    server = SearchMCPServer(engine_type=engine_type)
+    http = transport in ["streamable-http", "sse"]
+    server = SearchMCPServer(engine_type=engine_type, terminal=http)
 
-    if transport in ["streamable-http", "sse"]:
+    if http:
         server.logger.info(f"Starting {server.name} with {transport} transport on {host}:{port}{path}")
         server.logger.info("Logs visible in this terminal - tool calls will appear here")
 
@@ -363,7 +365,8 @@ def run_search_server(engine_type, transport, host, port, path):
 
         server.mcp.run(transport=transport, host=host, port=port, path=path, middleware=middleware)
     else:
-        # stdio transport - logs go to file since stdout/stderr are captured by MCP client
+        # stdio transport - logs go to stderr and the file: the client reads stdout as JSON-RPC
+        # and shares our terminal, so neither is touched
         log_file = get_log_file_path()
         server.logger.info(f"Starting {server.name} with {transport} transport")
         server.logger.info(f"View logs: tail -f {log_file}")
@@ -430,7 +433,10 @@ def opensearch_mcp_server():
 if __name__ == "__main__":
     # Require crowdsentinel-mcp-server or crowdsentinel-opensearch-mcp-server as the first argument
     if len(sys.argv) <= 1 or sys.argv[1] not in ["crowdsentinel-mcp-server", "crowdsentinel-opensearch-mcp-server"]:
-        print("Error: First argument must be 'crowdsentinel-mcp-server' or 'crowdsentinel-opensearch-mcp-server'")
+        print(
+            "Error: First argument must be 'crowdsentinel-mcp-server' or 'crowdsentinel-opensearch-mcp-server'",
+            file=sys.stderr,
+        )
         sys.exit(1)
 
     # Determine engine type based on the first argument

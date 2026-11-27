@@ -184,7 +184,8 @@ def main(argv: Sequence[str] | None = None) -> None:
     log_file = posture_log_file(ctx.home, os.environ)
     ensure_private_dir(log_file.parent)
     os.environ[LOG_FILE_ENV] = str(log_file)  # configure_logging reads this; this process is posture-only
-    configure_logging("crowdsentinel-posture")
+    # Terminal output only for HTTP: over stdio the client owns stdout and shares our /dev/tty
+    configure_logging("crowdsentinel-posture", terminal=args.transport in HTTP_TRANSPORTS)
     logger = logging.getLogger("crowdsentinel-posture.server")
     logger.info("Starting %s %s (%s), home %s", SERVER_NAME, __version__, args.transport, ctx.home.root)
     if args.transport not in HTTP_TRANSPORTS:

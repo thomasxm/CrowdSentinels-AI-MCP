@@ -1,7 +1,6 @@
 import functools
 import inspect
 import logging
-import os
 import time
 from collections.abc import Callable
 from typing import Any, TypeVar
@@ -13,36 +12,9 @@ from src.utils import limit_response_size_if_needed
 
 T = TypeVar("T")
 
-# Get the tool logger
+# Get the tool logger. configure_logging routes it to the log file, and to the terminal only for
+# the HTTP transports: over stdio, fd 1 is the JSON-RPC stream, so nothing here writes to it.
 _tool_logger = logging.getLogger("crowdsentinel.tools")
-
-# ANSI colour codes for direct terminal output
-_CYAN = "\033[36m"
-_GREEN = "\033[32m"
-_RED = "\033[31m"
-_RESET = "\033[0m"
-_BOLD = "\033[1m"
-
-
-def _direct_terminal_write(message: str, colour: str = "") -> None:
-    """
-    Write directly to the terminal, bypassing all Python I/O layers.
-
-    Uses os.write() to file descriptor 1 (stdout) which cannot be
-    intercepted by uvicorn or any other framework.
-    """
-    try:
-        # Format with colour if provided
-        if colour:
-            formatted = f"{colour}{message}{_RESET}\n"
-        else:
-            formatted = f"{message}\n"
-
-        # Write directly to stdout file descriptor (1)
-        os.write(1, formatted.encode("utf-8"))
-    except Exception:
-        # Silently fail if writing isn't possible
-        pass
 
 
 def _truncate_value(value: Any, max_length: int = 100) -> str:
@@ -137,12 +109,10 @@ def _extract_result_summary(result: Any) -> str:
 
 
 def _log_tool_call(tool_name: str, kwargs: dict) -> None:
-    """Log a tool invocation to file and terminal."""
+    """Log a tool invocation (file; terminal too under HTTP)."""
     params_str = _format_params(kwargs)
     call_msg = f">>> CALL: {tool_name} | {params_str}"
     _tool_logger.info(call_msg)
-    # Direct write to terminal using os.write() - bypasses all redirection
-    _direct_terminal_write(call_msg, _CYAN)
 
 
 def _log_tool_done(tool_name: str, start_time: float, result: Any) -> None:
@@ -151,7 +121,6 @@ def _log_tool_done(tool_name: str, start_time: float, result: Any) -> None:
     summary = _extract_result_summary(result)
     done_msg = f"<<< DONE: {tool_name} | {elapsed:.2f}s | {summary}"
     _tool_logger.info(done_msg)
-    _direct_terminal_write(done_msg, _GREEN)
 
 
 def _log_tool_fail(tool_name: str, start_time: float, error: Exception) -> list[TextContent]:
@@ -159,7 +128,6 @@ def _log_tool_fail(tool_name: str, start_time: float, error: Exception) -> list[
     elapsed = time.time() - start_time
     fail_msg = f"!!! FAIL: {tool_name} | {elapsed:.2f}s | {type(error).__name__}: {error}"
     _tool_logger.error(fail_msg)
-    _direct_terminal_write(fail_msg, _RED)
     return [TextContent(type="text", text=f"Unexpected error in {tool_name}: {str(error)}")]
 
 

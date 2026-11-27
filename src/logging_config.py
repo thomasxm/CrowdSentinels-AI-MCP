@@ -26,7 +26,7 @@ DEFAULT_LOG_FILE = DEFAULT_LOG_DIR / "mcp-server.log"
 # Environment variable to override log location
 LOG_FILE_ENV = "CROWDSENTINEL_LOG_FILE"
 LOG_LEVEL_ENV = "CROWDSENTINEL_LOG_LEVEL"
-LOG_TO_TTY_ENV = "CROWDSENTINEL_LOG_TO_TTY"  # Set to "false" to disable TTY logging
+LOG_TO_TTY_ENV = "CROWDSENTINEL_LOG_TO_TTY"  # "false": terminal output (terminal=True only) goes to fd 1, not /dev/tty
 
 
 # ANSI Colour codes for terminal output
@@ -230,32 +230,6 @@ class TTYHandler(logging.StreamHandler):
         super().close()
 
 
-class StderrHandler(logging.StreamHandler):
-    """
-    Logging handler that writes to stderr with immediate flushing.
-
-    Used in HTTP mode where TTY is not available. Forces immediate
-    flush to ensure logs appear in real-time alongside uvicorn output.
-    """
-
-    def __init__(self):
-        # Use stdout for HTTP mode - uvicorn passes stdout through
-        # while stderr may be redirected
-        super().__init__(sys.stdout)
-
-    def emit(self, record: logging.LogRecord):
-        """Emit a record and immediately flush."""
-        try:
-            super().emit(record)
-            self.flush()
-        except (ValueError, OSError):
-            # Stream closed or unavailable
-            pass
-        except Exception:
-            # Any other error - don't crash
-            pass
-
-
 class DirectStdoutHandler(logging.Handler):
     """
     Logging handler that writes directly to file descriptor 1 (stdout).
@@ -284,16 +258,21 @@ class DirectStdoutHandler(logging.Handler):
             pass
 
 
-def configure_logging(name: str = "crowdsentinel") -> logging.Logger:
+def configure_logging(name: str = "crowdsentinel", *, terminal: bool = False) -> logging.Logger:
     """
     Configure comprehensive logging for the MCP server.
 
     Logs are written to:
-    1. TTY/stderr: Direct terminal output with colours
-    2. File: <tmpdir>/crowdsentinel/mcp-server.log (always available)
+    1. File: <tmpdir>/crowdsentinel/mcp-server.log (always)
+    2. stdio (the default): stderr, plain text, as any MCP stdio server logs. The client that
+       started the server captures it; it reads fd 1 as the JSON-RPC stream and shares its own
+       /dev/tty with the server (writes there paint over its screen), so neither is touched.
+    3. `terminal=True` (HTTP transports, which a person runs in their own terminal): /dev/tty with
+       colours, else fd 1.
 
     Args:
         name: Logger name (default: crowdsentinel)
+        terminal: Log to the terminal instead of stderr (HTTP transports only)
 
     Returns:
         Configured logger instance
@@ -301,7 +280,7 @@ def configure_logging(name: str = "crowdsentinel") -> logging.Logger:
     Environment Variables:
         CROWDSENTINEL_LOG_FILE: Override log file path
         CROWDSENTINEL_LOG_LEVEL: Set log level (DEBUG, INFO, WARNING, ERROR)
-        CROWDSENTINEL_LOG_TO_TTY: Set to "false" to disable terminal logging
+        CROWDSENTINEL_LOG_TO_TTY: Set to "false" to send terminal output to fd 1 instead of /dev/tty
     """
     log_file = get_log_file_path()
     log_level = get_log_level()
@@ -318,7 +297,7 @@ def configure_logging(name: str = "crowdsentinel") -> logging.Logger:
     # Coloured formatter for terminal
     coloured_formatter = ColouredFormatter(use_colours=True)
 
-    # Plain formatter for terminal (no colours)
+    # Plain formatter for stderr (no colours: the client keeps it as a log)
     plain_formatter = ColouredFormatter(use_colours=False)
 
     # Get root logger for the application
@@ -343,6 +322,14 @@ def configure_logging(name: str = "crowdsentinel") -> logging.Logger:
     file_handler.setLevel(logging.DEBUG)  # Capture everything in file
     file_handler.setFormatter(file_formatter)
     root_logger.addHandler(file_handler)
+
+    if not terminal:
+        stderr_handler = logging.StreamHandler(sys.stderr)
+        stderr_handler.setLevel(log_level)
+        stderr_handler.setFormatter(plain_formatter)
+        root_logger.addHandler(stderr_handler)
+        root_logger.info(f"Logging to stderr and file: {log_file}")
+        return root_logger
 
     # Terminal handler - try TTY first, fall back to direct stdout for HTTP mode
     tty_stream = _get_tty_stream()
