@@ -269,6 +269,28 @@ async def test_mcp_remediation_tools_exist_only_when_enabled_and_approve_only_si
         assert queued["kind"] == "remediate_plan" and queued["status"] == "queued"
 
 
+@pytest.mark.asyncio
+async def test_remediate_status_is_the_same_over_mcp_and_the_cli(remediating, monkeypatch, capsys):
+    """`status` lives in the remediation commands (an MCP tool never runs CLI code); both front
+    ends return the plan's state and its stored apply outcome."""
+    from src.cli.main import main
+    from src.posture.server import build_server
+
+    ctx, plan_id, _runs = remediating
+    _mark_applied(ctx, plan_id)
+    async with Client(build_server()) as client:
+        over_mcp = json.loads((await client.call_tool("remediate_status", {"plan_id": plan_id}))[0].text)
+    monkeypatch.setattr(sys, "argv", ["crowdsentinel", "posture", "remediate", "status", plan_id, "-o", "json"])
+    with pytest.raises(SystemExit) as exit_info:
+        main()
+    over_cli = json.loads(capsys.readouterr().out)
+
+    assert exit_info.value.code == 0
+    assert over_mcp["plan_id"] == plan_id
+    assert over_mcp["apply"]["hosts"] == [{"host": "rocky9", "status": "applied", "reasons": []}]
+    assert {k: over_cli[k] for k in over_mcp} == over_mcp
+
+
 class TestReviewFixes:
     def test_editing_the_kind_to_rollback_makes_the_plan_tampered(self, remediating):
         from src.posture.config.loader import load_posture_config

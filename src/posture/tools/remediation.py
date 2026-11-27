@@ -134,12 +134,7 @@ def _register_plan_tools(mcp: FastMCP, ctx: ServiceContext) -> None:
         """A plan's state and, once applied, the outcome per host (applied, failed, untouched,
         unknown, not_started), whether the apply halted, and reboot needs (posture never reboots)."""
 
-        def read() -> dict[str, Any]:
-            from src.posture.cli_remediate import status
-
-            return status(ctx, plan_id)
-
-        return _guarded(read)
+        return _guarded(lambda: commands.status(ctx, plan_id))
 
 
 def _register_apply_tools(mcp: FastMCP, ctx: ServiceContext) -> None:

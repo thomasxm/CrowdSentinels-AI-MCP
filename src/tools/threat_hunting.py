@@ -1,9 +1,13 @@
 """Threat Hunting Tools for incident response and threat detection."""
 
+import logging
+
 from fastmcp import FastMCP
 
 from src.storage.auto_capture import auto_capture_elasticsearch_results
 from src.utils import limit_response_size
+
+logger = logging.getLogger("crowdsentinel.tools.threat_hunting")
 
 
 def _platform_for_index(index: str) -> str:
@@ -604,7 +608,7 @@ class ThreatHuntingTools:
             # Use _hunt_stage helper to avoid calling the MCP-decorated wrapper
             if hunt_previous and adjacent["previous"]:
                 prev_stage_name = adjacent["previous"].name
-                print(f"Hunting for previous stage: {prev_stage_name}")
+                logger.info("Hunting for previous stage: %s", prev_stage_name)
 
                 prev_hunt = _hunt_stage(
                     index=index,
@@ -624,7 +628,7 @@ class ThreatHuntingTools:
             # Use _hunt_stage helper to avoid calling the MCP-decorated wrapper
             if hunt_next and adjacent["next"]:
                 next_stage_name = adjacent["next"].name
-                print(f"Hunting for next stage: {next_stage_name}")
+                logger.info("Hunting for next stage: %s", next_stage_name)
 
                 next_hunt = _hunt_stage(
                     index=index,

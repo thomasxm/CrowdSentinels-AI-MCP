@@ -567,6 +567,8 @@ def _run_child(ctx: ServiceContext, job_id: str) -> dict[str, Any]:
         child = subprocess.Popen(
             [*_cli(), "jobs", "run-one", job_id],
             stdin=subprocess.DEVNULL,
+            stdout=None,  # inherited from the queue runner: logs/jobs.log or the worker unit's journal,
+            stderr=None,  # never an MCP stdio stream (`kick` starts the runner with its output in logs/)
             start_new_session=True,
             env={**os.environ, "CROWDSENTINEL_POSTURE_HOME": str(ctx.home.root)},
         )
