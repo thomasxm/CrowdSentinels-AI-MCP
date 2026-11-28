@@ -548,7 +548,7 @@ Persistent IoC tracking across tools and sessions with cross-source correlation 
 CrowdSentinel (threat hunting and incident response) and Posture (scan and patch) are two platforms, each with its own MCP server. They work together through Elasticsearch and three main links: a handoff of hosts to check, an IR hold on hosts under investigation, and an activity index so hunts don't mistake Posture's scans for an attacker.
 
 <p align="center">
-  <a href="docs/images/crowdsentinel-architecture.png"><img src="docs/images/crowdsentinel-architecture.png" alt="CrowdSentinel + Posture architecture: the CrowdSentinel MCP server reads Elasticsearch/OpenSearch and its data providers (Velociraptor, osquery, Chainsaw, Wireshark, threat intel); Posture runs scope guard, collectors, scanners, findings and signed remediation against the host fleet; they meet in Elasticsearch and through three links: handoff, IR hold and activity index" width="900"/></a>
+  <a href="docs/images/crowdsentinel-architecture.png"><img src="docs/images/crowdsentinel-architecture.png" alt="CrowdSentinel + Posture architecture: the CrowdSentinel MCP server reads Elasticsearch/OpenSearch and its data providers (Velociraptor, osquery, Chainsaw, Wireshark, threat intel); Posture runs scope guard, collectors, scanners, findings and remediation approved by a person against the host fleet; they meet in Elasticsearch and through three main links: handoff, IR hold and activity index" width="900"/></a>
 </p>
 
 <details>
