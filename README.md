@@ -304,6 +304,21 @@ Or configure via Roo Code settings panel: Settings > MCP Servers > Add Server.
 </details>
 
 <details>
+<summary><b>Codex CLI and Continue CLI</b></summary>
+
+After `./setup.sh`, one script adds CrowdSentinel and the Posture server to either client, or both, and removes them again:
+
+```bash
+export ELASTICSEARCH_HOSTS="https://localhost:9200"   # for the CrowdSentinel server;
+export ELASTICSEARCH_API_KEY="your_api_key"          # without these, only Posture is added
+./scripts/mcp-clients.sh add codex        # or: continue, both
+./scripts/mcp-clients.sh remove both      # takes both servers out again
+```
+
+Codex is changed through `codex mcp add/remove`. For Continue, the script edits `~/.continue/config.yaml`: it keeps a timestamped backup and touches only its own two entries. The CrowdSentinel server needs Elasticsearch to be reachable when the client starts it; the script warns if it is not.
+</details>
+
+<details>
 <summary><b>5ire</b></summary>
 
 In 5ire settings (v0.15.0+), add an MCP server with:
