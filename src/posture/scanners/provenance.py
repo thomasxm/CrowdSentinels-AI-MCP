@@ -63,7 +63,13 @@ _ROOT_JOB = re.compile(r"#!/bin/sh\n# atrun uid=0 gid=")
 # Debian's systemd helper records every enablement link it makes (deb-systemd-helper(1)): a link it
 # made is the packaging's, also once the package that asked for it is removed and the link leads nowhere
 HELPER_STATE = "/var/lib/systemd/deb-systemd-helper-enabled"
-SELF_JUDGED = ("systemd", "script", "cron", "config")  # mechanisms whose files are themselves checked against packages
+SELF_JUDGED = (
+    "systemd",
+    "script",
+    "cron",
+    "config",
+    "autoload",
+)  # mechanisms whose files are themselves checked against packages
 _CONFIG_SELF = re.compile(r"^/etc/(?:xinetd\.d|xdg/autostart)/|^/usr/share/dbus-1/system-services/")
 _SYSTEM_CRON = re.compile(r"^/etc/(?:crontab|anacrontab|cron\.d/.+)$")
 _SPOOL = re.compile(r"^/var/spool/cron/(?:crontabs/|tabs/)?([^/]+)$")
@@ -278,6 +284,8 @@ def _self_judged(mechanism: str, path: str) -> bool:
         return path not in refs.SHELL_FILES
     if mechanism == "cron":
         return bool(_SYSTEM_CRON.match(path))
+    if mechanism == "autoload":
+        return True  # a .pth, sitecustomize or site hook is itself the code the interpreter runs
     return mechanism == "systemd" or (mechanism == "config" and bool(_CONFIG_SELF.match(path)))
 
 

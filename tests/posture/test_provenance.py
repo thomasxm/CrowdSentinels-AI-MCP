@@ -204,6 +204,23 @@ class TestLoadersAndConfig:
                                                f"{folder}/other.so": (False, _file("U", 0o644))}})  # fmt: skip
         assert _found(outputs) == {("unowned_autorun", f"{folder}/{bare}"), ("unowned_autorun", f"{folder}/{shadow}")}
 
+    def test_an_unowned_interpreter_autoload_file_is_a_lead_but_a_packaged_one_is_not(self):
+        site = "/usr/local/lib/python3.12/dist-packages"
+        planted, packaged = f"{site}/zz-{_name()}.pth", f"{site}/distutils-precedence.pth"
+        custom = f"{site}/sitecustomize.py"
+        entries = [("autoload", planted, "import os; os.environ.setdefault('X', '1')\n"),
+                   ("autoload", packaged, "import sys\n"),
+                   ("autoload", custom, "import sys\n")]  # fmt: skip
+        table = {planted: _file("U", 0o644, kind="-"), packaged: _file("O", 0o644, kind="-"),
+                 custom: _file("O", 0o644, kind="-")}  # fmt: skip
+        assert _found(_outputs(entries, table)) == {("unowned_autorun", planted)}, (
+            "an unowned .pth/sitecustomize is a lead; a package's own is not")
+
+    def test_a_packaged_autoload_file_any_account_may_change_is_hijackable(self):
+        pth = f"/usr/lib/python3/dist-packages/{_name()}.pth"
+        outputs = _outputs([("autoload", pth, "import sys\n")], {pth: _file("O", 0o666, kind="-")})
+        assert ("hijackable_autorun", pth) in _found(outputs)
+
     def test_udev_apt_sysctl_and_modprobe_programs_in_every_spelling(self):
         tool, hook, piped, installer = _name(), f"/opt/{_name()}", f"/opt/{_name()}", f"/opt/{_name()}"
         entries = [("udev", "/etc/udev/rules.d/90-x.rules", f'ACTION=="add", RUN:="{tool} --x", RUN{{builtin}}+="kmod load"\n'),
