@@ -50,8 +50,13 @@ def _allowed_signers(keys: tuple[Any, ...]) -> str:
 
 def fingerprint(key: str) -> str:
     """The SHA256 fingerprint of a public-key line, for display, or '' if ssh-keygen cannot read it.
-    This is public information (it names which key must sign); no private key is read."""
-    done = _keygen(["-lf", "-"], key.encode(), 5)
+    This is public information (it names which key must sign); no private key is read. It is a
+    display helper, so a missing or slow ssh-keygen yields '' rather than breaking the caller (the
+    approval request): signing and verification keep their hard ssh-keygen requirement elsewhere."""
+    try:
+        done = _keygen(["-lf", "-"], key.encode(), 5)
+    except ApprovalError:
+        return ""
     for token in done.stdout.decode(errors="replace").split():
         if token.startswith("SHA256:"):
             return token
