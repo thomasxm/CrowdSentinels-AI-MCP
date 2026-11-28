@@ -176,3 +176,57 @@ def test_rollback_and_upgrade_reach_the_engine(tmp_path, flag):
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert result.stdout.strip() == f"ARGS posture setup -o summary --non-interactive {flag} --check"
+
+
+def _stubbed_install(tmp_path: Path, engine_exit: int, *args: str) -> tuple[Path, subprocess.CompletedProcess]:
+    """A real (non-check) `./setup.sh --only posture` over a stand-in venv: the engine prints ENGINE
+    and exits engine_exit; the reminder module prints NEXT and the arguments it was given."""
+    root = _bare_checkout(tmp_path, {"crowdsentinel": f"echo ENGINE; exit {engine_exit}", "python": 'echo "NEXT $*"'})
+    stubs = tmp_path / "stubs"
+    stubs.mkdir()
+    (stubs / "uv").write_text("#!/bin/sh\nexit 0\n")  # the venv is a stand-in; nothing to sync
+    (stubs / "uv").chmod(0o755)
+    env = {
+        **os.environ,
+        "HOME": str(tmp_path / "user"),
+        "CROWDSENTINEL_POSTURE_HOME": str(tmp_path / "ph"),
+        "PATH": f"{stubs}:/usr/bin:/bin",
+    }
+    result = subprocess.run(
+        ["bash", str(root / "setup.sh"), "--only", "posture", "--non-interactive", *args],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env=env,
+        stdin=subprocess.DEVNULL,
+    )
+    return root, result
+
+
+@pytest.mark.parametrize(("engine_exit", "reminded"), [(0, True), (4, True), (1, False)])
+def test_the_next_steps_reminder_comes_last_and_keeps_the_exit_code(tmp_path, engine_exit, reminded):
+    root, result = _stubbed_install(tmp_path, engine_exit)
+    assert result.returncode == engine_exit, result.stdout + result.stderr
+    reminder = f"NEXT -I -m src.posture.setup.next_steps --cli {root}/.venv/bin/crowdsentinel --non-interactive"
+    if reminded:
+        assert result.stdout.strip().splitlines()[-2:] == ["ENGINE", reminder]
+    else:
+        assert "NEXT" not in result.stdout
+
+
+def test_the_reminder_gets_the_options_that_choose_the_home(tmp_path):
+    answers = tmp_path / "answers.yaml"
+    answers.write_text("setup_version: 1\n")
+    root, result = _stubbed_install(tmp_path, 0, "--answers", str(answers), "--mode", "user", "--diff")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.strip().splitlines()[-1] == (
+        f"NEXT -I -m src.posture.setup.next_steps --cli {root}/.venv/bin/crowdsentinel "
+        f"--non-interactive --answers {answers} --mode user --diff"
+    )
+
+
+@pytest.mark.parametrize("flag", ["--json", "--rollback", "--uninstall", "--dry-run"])
+def test_no_reminder_after_json_rollback_uninstall_or_a_dry_run(tmp_path, flag):
+    _root, result = _stubbed_install(tmp_path, 0, flag)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "ENGINE" in result.stdout and "NEXT" not in result.stdout
