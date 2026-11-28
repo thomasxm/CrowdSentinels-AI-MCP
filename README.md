@@ -659,6 +659,8 @@ After the hunt, `crowdsentinel posture` finds what is wrong with the hosts invol
 - **A person approves what matters** — when an AI asks (over MCP, or through the gate on the CLI), patch plans, scope imports, IR-hold acknowledgements, tokens and setup need an approver's SSH signature (ideally a FIDO key) over exactly what will happen; on the controller's own CLI these stay administrator actions
 - **IR wins** — hosts under investigation are never touched without a person's acknowledgement (with approver keys set, a signed grant that expires)
 
+First run? `crowdsentinel posture quickstart` is a guided wizard: it asks a few questions, writes your `scope.yaml` and `setup.answers.yaml`, and (on your confirmation) imports the scope and sets the controller up — one box or a whole CIDR fleet.
+
 Read [docs/POSTURE.md](docs/POSTURE.md) before using it, in particular where the approval boundary is in user mode and system mode.
 
 ---
