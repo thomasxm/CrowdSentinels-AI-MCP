@@ -52,6 +52,7 @@ def register(subparsers: Any, output_parent: argparse.ArgumentParser) -> None:
     )
 
     _register_setup(commands, output_parent)
+    _register_quickstart(commands, output_parent)
 
     doctor = commands.add_parser("doctor", parents=[output_parent], help="Readiness checks (exit 1 if not ready)")
     doctor.set_defaults(func=_cmd_doctor)
@@ -246,6 +247,23 @@ def _register_setup(commands: Any, output_parent: argparse.ArgumentParser) -> No
     )
     setup.add_argument("--skip-steps", type=_step_names, default=frozenset(), metavar="A,B", help="skip these steps")
     setup.set_defaults(func=_cmd_setup)
+
+
+def _register_quickstart(commands: Any, output_parent: argparse.ArgumentParser) -> None:
+    quick = commands.add_parser(
+        "quickstart",
+        parents=[output_parent],
+        help="First-run wizard: answer a few questions, write scope.yaml + setup.answers.yaml, then set up",
+        description="Ask a short series of questions, write the two source-of-truth files from the answers "
+        "(scope.yaml and setup.answers.yaml), then import the scope and converge the controller. Re-running "
+        "setup changes nothing already in place. No host is contacted and no secret is read here.",
+    )
+    quick.add_argument(
+        "--out", type=Path, default=Path("posture-config"), metavar="DIR", help="where to write the two files"
+    )
+    quick.add_argument("--write-only", action="store_true", help="write the files and stop (do not import/set up)")
+    quick.add_argument("--yes", action="store_true", help="apply without the final confirmation prompt")
+    quick.set_defaults(func=_cmd_quickstart)
 
 
 def _register_scan(commands: Any, output_parent: argparse.ArgumentParser) -> None:
@@ -772,6 +790,67 @@ def _with_bundle(settings: Any, args: argparse.Namespace) -> Any:
                                  f"this controller is {here[0]} with Python {here[1]}: build one for it")  # fmt: skip
     override = (("tool_store", "local_mirror"), str(path / "mirror"))
     return replace(settings, bundle=path, config_overrides=(*settings.config_overrides, override))
+
+
+def _quickstart_setup_args(answers_path: Path, output: str) -> argparse.Namespace:
+    """A setup namespace for the quickstart apply: converge from the generated answers, nothing else."""
+    return argparse.Namespace(
+        answers=answers_path, bundle=None, bundle_pubkey=None, mode=None, check=False, diff=False, json=False,
+        output=output, purge=False, uninstall=False, yes=False, lock_request=None, steps=None,
+        skip_steps=frozenset(),
+    )  # fmt: skip
+
+
+def _cmd_quickstart(args: argparse.Namespace) -> int:
+    refused = _administrator_only("quickstart")
+    if refused is not None:
+        return refused
+    try:
+        from src.posture import quickstart
+    except ImportError as exc:
+        print(f"posture unavailable ({exc}): {EXTRA_HINT}", file=sys.stderr)
+        return EXIT_USAGE
+
+    def ask(question: str, default: str) -> str:
+        return input(f"{question} [{default}]: ").strip() or default if default else input(f"{question}: ").strip()
+
+    def confirm(question: str, default: bool) -> bool:
+        return quickstart._is_yes(input(f"{question} ({'Y/n' if default else 'y/N'}): "), default)
+
+    def say(heading: str) -> None:
+        print(f"\n{heading}", file=sys.stderr)
+
+    answers = quickstart.prompt_answers(ask, confirm, say)
+    scope_path, answers_path = quickstart.write_files(answers, args.out)
+    print(f"\nWrote:\n  {scope_path}\n  {answers_path}", file=sys.stderr)
+    print(
+        f"\n----- scope.yaml -----\n{scope_path.read_text()}\n----- setup.answers.yaml -----\n{answers_path.read_text()}"
+    )
+
+    next_steps = (f"  crowdsentinel posture scope import {scope_path}\n"
+                  f"  crowdsentinel posture setup --answers {answers_path}\n"
+                  "  crowdsentinel posture doctor")  # fmt: skip
+    if args.write_only:
+        print(f"\nFiles written. When ready, run:\n{next_steps}", file=sys.stderr)
+        return EXIT_OK
+    if not args.yes and not confirm("\nApply now (import the scope and converge the controller)?", False):
+        print(f"\nNot applied. When ready, run:\n{next_steps}", file=sys.stderr)
+        return EXIT_OK
+
+    print("\nImporting scope", file=sys.stderr)
+    rc = _cmd_scope_import(argparse.Namespace(file=scope_path, output=args.output))
+    if rc != EXIT_OK:
+        return rc
+    print("\nConverging the controller", file=sys.stderr)
+    rc = _cmd_setup(_quickstart_setup_args(answers_path, args.output))
+    if rc == 4:  # installed, but a manual action is outstanding (e.g. a posture.yaml.new to merge)
+        print("\nNote: setup left a manual action (exit 4) — review the lines above.", file=sys.stderr)
+    elif rc != EXIT_OK:
+        return rc
+    print("\nReadiness", file=sys.stderr)
+    _cmd_doctor(argparse.Namespace(output=args.output))
+    print("\nNext: put the scan account's PUBLIC key on your hosts, then `check-access` and `scan`.", file=sys.stderr)
+    return EXIT_OK
 
 
 def _cmd_setup(args: argparse.Namespace) -> int:
