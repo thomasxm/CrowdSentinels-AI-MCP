@@ -131,7 +131,11 @@ def prompt_answers(
         a.operators = _split(ask("Local users allowed to drive posture", ""))
     say("Scope — what you are authorised to scan")
     a.authorised_by = ask("Authorised by (name/role or change ticket)", "CHANGE-ME")
-    a.valid_days = int(ask("Validity window in days", "30") or "30")
+    raw_days = (ask("Validity window in days", "30") or "30").strip()
+    if raw_days.isdigit() and int(raw_days) > 0:
+        a.valid_days = int(raw_days)
+    else:
+        say(f"'{raw_days}' is not a whole number of days; using {a.valid_days}")
     a.include_cidrs = _split(ask("Included CIDR(s)", "10.0.0.0/16"))
     a.include_suffixes = _split(ask("Included DNS suffix(es), optional", ""))
     a.include_ad_ous = _split(ask("Included AD OU(s), optional", ""))

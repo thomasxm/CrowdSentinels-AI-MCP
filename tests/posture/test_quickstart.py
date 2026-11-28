@@ -7,6 +7,7 @@ from __future__ import annotations
 import yaml
 
 from src.posture import quickstart
+from src.posture.config.loader import parse_scope
 from src.posture.setup.answers import load_answers
 
 
@@ -68,12 +69,43 @@ def test_rendered_files_are_accepted_by_the_real_parsers(tmp_path):
     assert loaded.posture.scope_file == str(scope_path)  # points at the scope it wrote, by abs path
     assert loaded.posture.inventory_sources == ("/etc/posture/inventory/",)
 
-    # the scope is valid YAML with the expected shape, and the dates are STRINGS not datetimes
+    # the scope parses through the REAL loader (strict pydantic model), not just yaml.safe_load
+    parsed = parse_scope(scope_path.read_bytes(), scope_path)
+    assert [str(c) for c in parsed.include.cidrs] == ["10.0.0.0/16"]
+
+    # the dates are emitted as STRINGS not YAML datetimes, and the window is ordered
     scope = yaml.safe_load(scope_path.read_text())
     assert scope["version"] == 1
-    assert scope["include"]["cidrs"] == ["10.0.0.0/16"]
     assert isinstance(scope["valid_from"], str) and isinstance(scope["valid_until"], str)
     assert scope["valid_until"] > scope["valid_from"]
+
+
+def test_quickstart_setup_namespace_has_everything_cmd_setup_reads():
+    # the apply path hands a built namespace to _cmd_setup; if _cmd_setup grows a new attr read and
+    # this namespace lacks it, apply would AttributeError. Lock the attribute set here.
+    from pathlib import Path
+
+    from src.posture import cli
+
+    ns = cli._quickstart_setup_args(Path("/tmp/setup.answers.yaml"), "summary")
+    for attr in (
+        "answers",
+        "bundle",
+        "bundle_pubkey",
+        "mode",
+        "check",
+        "diff",
+        "json",
+        "output",
+        "purge",
+        "uninstall",
+        "yes",
+        "lock_request",
+        "steps",
+        "skip_steps",
+    ):
+        assert hasattr(ns, attr), attr
+    assert ns.output == "summary" and ns.answers == Path("/tmp/setup.answers.yaml")
 
 
 def test_host_ca_vs_file_pick_the_right_key():
