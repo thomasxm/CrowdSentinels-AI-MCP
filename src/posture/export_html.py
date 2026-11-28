@@ -42,7 +42,7 @@ p.meta{color:var(--muted);margin:0 0 16px;overflow-wrap:anywhere}
 .count{color:var(--muted);font-size:12px;margin-left:auto}
 .scroll{overflow-x:auto;max-width:100%}table{border-collapse:collapse;width:100%;font-size:13px}
 th,td{border-bottom:1px solid var(--line);padding:6px 8px;text-align:left;vertical-align:top;white-space:nowrap}
-th{background:var(--panel);position:sticky;top:52px;cursor:pointer;user-select:none}
+th{background:var(--panel);cursor:pointer;user-select:none}
 th.sorted-asc::after{content:" \\25B2";font-size:10px}th.sorted-desc::after{content:" \\25BC";font-size:10px}
 tbody tr:nth-child(even){background:color-mix(in srgb,var(--panel) 45%,transparent)}
 tbody tr:hover{background:color-mix(in srgb,var(--accent) 12%,transparent)}
