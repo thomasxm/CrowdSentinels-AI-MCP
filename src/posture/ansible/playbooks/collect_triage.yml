@@ -61,6 +61,33 @@
       changed_when: false
       failed_when: false
 
+    # keys sshd reads from a non-default AuthorizedKeysFile: its effective value from `sshd -T` (a
+    # root-level scan), each token expanded per account (%u, %h), the absolute ones listed. Relative
+    # ones live under the homes the keys step already searched. The default locations are skipped here.
+    - name: "collect: authkeys"
+      ansible.builtin.shell:
+        executable: /bin/sh
+        cmd: |
+          set -u
+          conf=$(sshd -T 2>/dev/null) || exit 3  # cannot read the effective config (not root?): a gap, not "none"
+          akf=$(printf '%s\n' "$conf" | sed -n 's/^authorizedkeysfile //p' | head -n1)
+          [ -n "$akf" ] || exit 0
+          for tok in $akf; do
+            case "$tok" in
+              /*) getent passwd | while IFS=: read -r u x1 x2 x3 x4 h x5; do
+                    printf '%s\n' "$tok" | sed -e "s|%h|$h|g" -e "s|%u|$u|g" -e 's|%%|%|g'
+                  done ;;
+            esac
+          done | sort -u | while IFS= read -r p; do
+            case "$p" in */.ssh/authorized_keys|*/.ssh/authorized_keys2) continue ;; esac
+            [ -f "$p" ] || continue
+            find "$p" -maxdepth 0 -type f -printf '==> {{ posture_collect_marker }} %p\t%U\t%m\n' \
+              -exec base64 -w0 -- {} \; -printf '\n' 2>/dev/null
+          done
+      environment: {PATH: /usr/bin:/bin:/usr/sbin:/sbin, LC_ALL: C}
+      changed_when: false
+      failed_when: false
+
     # sudo's own reading of its policy (includes followed, aliases expanded, its grammar exactly):
     # what posture judges (scanners/privilege.py); the files above are read for includes and as a
     # partial fallback on hosts without cvtsudoers

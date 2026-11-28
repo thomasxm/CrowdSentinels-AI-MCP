@@ -33,7 +33,7 @@ from src.posture.service import PostureError, ServiceContext, _recorded_run, ing
 PLAYBOOK = "collect_triage.yml"
 LAYERS = (triage.INTEGRITY, triage.TRIAGE, triage.HARDENING)
 _DENIED = re.compile(r"Permission denied")
-_FILE_SETS = ("keys", "sudo", "cron", "sshd", "sockets")
+_FILE_SETS = ("keys", "authkeys", "sudo", "cron", "sshd", "sockets")
 # One host's judgement runs in its own process, within these bounds, so no host's files can stall
 # or exhaust the controller, whatever they hold. A real host takes about a tenth of a second.
 JUDGE_CPU_SECONDS = 5.0  # processor time (a busy controller does not fail a real host), for any host,
@@ -48,7 +48,7 @@ FAMILIES: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     "accounts": (("passwd", "group"), (triage.INTEGRITY, triage.TRIAGE)),
     # weak or empty password hashes, named: needs /etc/shadow (a root-level scan), passwd for the shell
     "passwords": (("shadow", "passwd"), (triage.INTEGRITY,)),
-    "keys": (("keys",), (triage.INTEGRITY, triage.TRIAGE)),
+    "keys": (("keys", "authkeys", "sshd"), (triage.INTEGRITY, triage.TRIAGE)),
     # every route to root (scanners/privilege.py): the rules, and the admin groups they name
     "sudo": (("sudo", "sudo_policy", "passwd", "group"), (triage.INTEGRITY, triage.TRIAGE)),
     "cron": (("cron",), (triage.INTEGRITY,)),
@@ -158,9 +158,12 @@ def _judge(
     hid = host.host_id
     sshd = triage.read_sshd(listed["sshd"], etc_absent=_reported_absent(outputs, "sshd", "/etc/ssh/sshd_config"))
     sshd_partial = _gap("sshd", outputs, listed, marker, sshd) is not None  # no defaults on a partial read
+    akf_abs = [a for key, args in (sshd.keys if sshd else []) if key == "authorizedkeysfile"
+               for a in args if a.startswith("/")]  # fmt: skip
     found = {"accounts": triage.accounts(hid, text["passwd"]),
              "passwords": triage.passwords(hid, text.get("shadow", ""), text["passwd"]),
-             "keys": triage.keys(hid, listed["keys"], text["passwd"]),
+             "keys": triage.keys(hid, listed["keys"], text["passwd"])
+                     + triage.extra_keys(hid, listed["authkeys"], text["passwd"], akf_abs),
              "sudo": privilege.findings(hid, listed["sudo"], text["passwd"], text.get("group", ""), own, text.get("sudo_policy", "")),
              "cron": triage.cron(hid, listed["cron"]), "caps": triage.capabilities(hid, text.get("caps", "")),
              "sockets": triage.listening(hid, listed["sockets"]), "sshd": triage.sshd(hid, listed["sshd"], partial=sshd_partial, config=sshd)}  # fmt: skip

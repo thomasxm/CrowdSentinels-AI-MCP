@@ -83,6 +83,25 @@ def _route(finding: dict[str, Any], checks: dict | None = None) -> tuple[str, li
         found = guidance_tools.rule(finding, scanner)
         if found is not None:
             return found
+    triage = _triage_guidance(finding, rule)
+    if triage is not None:
+        return triage
+    return (
+        "Follow the reporting tool's advice (below, untrusted text).",
+        [],
+        None,
+        "posture has no fix of its own for it",
+    )
+
+
+def _triage_guidance(finding: dict[str, Any], rule: str) -> tuple[str, list[str], str | None, str | None] | None:
+    """Guidance-only Linux triage findings posture does not auto-fix (it names the exact command)."""
+    if rule == "triage.extra_authorized_key":
+        where = (finding.get("package") or {}).get("path") or "the non-default AuthorizedKeysFile location"
+        return ("Remove the key from the non-default location sshd reads authorized keys from (confirm "
+                "it is meant to be there first; this is not the account's own ~/.ssh/authorized_keys).",
+                [f"grep -n . {shlex.quote(where)}    # then delete the key line"], None,
+                "sshd reads keys from this extra location as well as the default one")  # fmt: skip
     if rule == "triage.weak_password_hash":
         account = str((finding.get("package") or {}).get("name") or "")
         return ("Expire the password so the account must set a new one (a strong hash) at next login: "
@@ -92,12 +111,7 @@ def _route(finding: dict[str, Any], checks: dict | None = None) -> tuple[str, li
     if rule.startswith("triage.") or rule.startswith("persistence."):
         return ("Review it: this is inventory (who may log in, what listens), changed only if it is not wanted.",
                 [], None, "inventory, not a weakness by itself")  # fmt: skip
-    return (
-        "Follow the reporting tool's advice (below, untrusted text).",
-        [],
-        None,
-        "posture has no fix of its own for it",
-    )
+    return None
 
 
 def _windows(finding: dict[str, Any], checks: dict | None) -> tuple[str, list[str], str | None, str | None]:

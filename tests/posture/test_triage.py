@@ -53,6 +53,7 @@ def _outputs(**over) -> dict:
                    + ":1::::::\ntoor:$6$c$" + "h" * 86 + ":1::::::\n"},
         "keys": {"rc": 0, "stdout": _files(("/root/.ssh/authorized_keys", f"ssh-ed25519 {KEY} attacker\n"),
                                            ("/home/scan/.ssh/authorized_keys", f'from="192.0.2.1" ssh-ed25519 {KEY} scan\n'))},
+        "authkeys": {"rc": 0, "stdout": ""},  # no non-default AuthorizedKeysFile in this host's sshd config
         "sudo": {"rc": 0, "stdout": _files(("/etc/sudoers.d/deploy", "deploy ALL=(ALL) \\\n  NOPASSWD: ALL\n"),
                                            ("/etc/sudoers", "root ALL=(ALL:ALL) ALL\n%sudo ALL=(ALL:ALL) ALL\n"))},
         "sudo_policy": {"rc": 0, "stdout": POLICY},
@@ -409,13 +410,30 @@ class TestEvasions:
         listed = [("/etc/ssh/sshd_config", "0", "644", ["Include /opt/ssh/*.conf"])]
         assert "did not read" in triage.sshd_gaps(listed)[0]
 
-    def test_keys_elsewhere_are_a_gap(self):
+    def test_keys_elsewhere_are_listed_or_a_gap(self):
+        # an absolute non-default location is now collected (collect: authkeys) and listed, not a gap
+        assert triage.keys_gap([("/etc/ssh/sshd_config", "0", "644",
+                                 ["AuthorizedKeysFile /etc/ssh/keys.d/%u"])]) is None  # fmt: skip
+        # a relative non-default location (searched under homes) may still be missed
         assert "AuthorizedKeysFile" in triage.keys_gap([("/etc/ssh/sshd_config", "0", "644",
-                                                         ["AuthorizedKeysFile /etc/ssh/keys/%u"])])  # fmt: skip
+                                                         ["AuthorizedKeysFile my_keys/%u"])])  # fmt: skip
         assert "Command" in triage.keys_gap([("/etc/ssh/sshd_config", "0", "644", ["AuthorizedKeysCommand /bin/x"])])
         assert (
             triage.keys_gap([("/etc/ssh/sshd_config", "0", "644", ["AuthorizedKeysFile .ssh/authorized_keys"])]) is None
         )
+
+    def test_a_root_key_in_a_non_default_authorizedkeysfile_is_listed(self):
+        passwd = "root:x:0:0:root:/root:/bin/bash\n"
+        listed = [("/etc/ssh/keys.d/root", "0", "644", [f"ssh-ed25519 {KEY} planted"])]
+        found = triage.extra_keys("h", listed, passwd, ["/etc/ssh/keys.d/%u"])
+        assert [f["rule"]["id"] for f in found] == ["triage.extra_authorized_key"]
+        assert found[0]["rule"]["severity"] == "high" and found[0]["package"]["path"] == "/etc/ssh/keys.d/root"
+        assert "/etc/ssh/keys.d/root" in found[0]["title"] and found[0]["package"]["name"] == "root"
+
+    def test_a_non_default_key_file_matching_no_account_is_skipped(self):
+        passwd = "root:x:0:0:root:/root:/bin/bash\n"
+        listed = [("/etc/ssh/keys.d/nobody_here", "0", "644", [f"ssh-ed25519 {KEY} x"])]
+        assert triage.extra_keys("h", listed, passwd, ["/etc/ssh/keys.d/%u"]) == []
 
     def test_a_home_shared_with_root_is_roots(self):
         passwd = "toolbox:x:1001:1001::/root:/bin/sh\nroot:x:0:0:root:/root:/bin/bash\n"

@@ -265,22 +265,68 @@ def keys(host_id: str, listed: list[tuple[str, str, str, list[str] | None]], pas
         root = any(uid == "0" for _, uid in owners)
         names = [name for name, uid in owners if uid == "0" or not root]
         account = ",".join(names) if names else (path.split("/")[2] if path.count("/") > 2 else "?")
-        who = _text(account, 64)
-        for line in lines or []:
-            if line.lstrip().startswith("#"):
-                continue  # sshd ignores a line that starts with `#` (after blanks): a comment, never a key
-            tokens = line.split()
-            index = next((i for i, token in enumerate(tokens) if KEY_TYPES.fullmatch(token)), None)
-            fingerprint = _fingerprint(tokens[index + 1]) if index is not None and index + 1 < len(tokens) else None
-            if index is None or fingerprint is None:
-                continue
-            options = " with options" if index else ""
-            if root:
-                base = _rule("triage.root_ssh_key", "high",
-                             f"a {tokens[index]} key{options} may log in as {who} (user id 0): {fingerprint}", INTEGRITY)  # fmt: skip
-            else:
-                base = _rule("triage.ssh_key", "info", f"a {tokens[index]} key{options} may log in as {who}", TRIAGE)
-            found.append(_finding(host_id, base, account, fingerprint))
+        found += _key_findings(host_id, account, root, lines)
+    return found
+
+
+def _key_findings(host_id: str, account: str, root: bool, lines: list[str] | None,
+                  where: str = "") -> list[dict[str, Any]]:  # fmt: skip
+    """One finding per authorized key in a file: a key on a user id 0 account is an IR lead, any
+    other an observation. `where` is set for a non-default AuthorizedKeysFile location: its findings
+    use their own rule ids (the default location's fix does not apply there) and carry the file path."""
+    who, site = _text(account, 64), f" ({_text(where, 120)})" if where else ""
+    root_id, obs_id = ("triage.extra_authorized_key", "triage.extra_authorized_key") if where else (
+        "triage.root_ssh_key", "triage.ssh_key")  # fmt: skip
+    out = []
+    for line in lines or []:
+        if line.lstrip().startswith("#"):
+            continue  # sshd ignores a line that starts with `#` (after blanks): a comment, never a key
+        tokens = line.split()
+        index = next((i for i, token in enumerate(tokens) if KEY_TYPES.fullmatch(token)), None)
+        fingerprint = _fingerprint(tokens[index + 1]) if index is not None and index + 1 < len(tokens) else None
+        if index is None or fingerprint is None:
+            continue
+        options = " with options" if index else ""
+        if root:
+            base = _rule(root_id, "high",
+                         f"a {tokens[index]} key{options} may log in as {who} (user id 0){site}: {fingerprint}", INTEGRITY)  # fmt: skip
+        else:
+            base = _rule(obs_id, "info", f"a {tokens[index]} key{options} may log in as {who}{site}", TRIAGE)
+        finding = _finding(host_id, base, account, fingerprint)
+        if where:
+            finding["package"]["path"] = _text(where, 200)
+        out.append(finding)
+    return out
+
+
+def _expand_keys_path(pattern: str, user: str, home: str) -> str:
+    """An AuthorizedKeysFile token with sshd's tokens filled in: %u the account, %h its home, %% a
+    percent. Only these appear in a key path (sshd_config(5) TOKENS for AuthorizedKeysFile)."""
+    out, i = [], 0
+    while i < len(pattern):
+        if pattern[i] == "%" and i + 1 < len(pattern):
+            out.append({"u": user, "h": home.rstrip("/"), "%": "%"}.get(pattern[i + 1], pattern[i : i + 2]))
+            i += 2
+        else:
+            out.append(pattern[i])
+            i += 1
+    return "".join(out)
+
+
+def extra_keys(host_id: str, listed: list[tuple[str, str, str, list[str] | None]], passwd: str,
+               patterns: list[str]) -> list[dict[str, Any]]:  # fmt: skip
+    """Keys in the non-default AuthorizedKeysFile locations sshd reads (the absolute `patterns`),
+    each file mapped to the account whose %u/%h expansion names it. A key readable as a user id 0
+    account is an IR lead, wherever sshd reads it from."""
+    accounts = [(p[0], p[2], p[5]) for p in (line.split(":") for line in passwd.splitlines()) if len(p) >= 7]
+    found = []
+    for path, _uid, _mode, lines in listed:
+        match = next(((name, uid) for (name, uid, home) in accounts for pat in patterns
+                      if _expand_keys_path(pat, name, home) == path), None)  # fmt: skip
+        if match is None:
+            continue
+        name, uid = match
+        found += _key_findings(host_id, name, uid == "0", lines, where=path)
     return found
 
 
@@ -819,6 +865,9 @@ def keys_gap(sshd_listed: list[tuple[str, str, str, list[str] | None]], config: 
             return "sshd runs an AuthorizedKeysCommand: the keys it returns are not listed"
         if key == "authorizedkeysfile":
             files |= set(args)
-    if files - DEFAULT_KEYS_FILE:
-        return "sshd reads keys from another AuthorizedKeysFile: those are not listed"
+    # absolute AuthorizedKeysFile locations are collected (collect: authkeys) and listed by
+    # extra_keys; only a non-default *relative* location (searched under homes by pattern) may be missed
+    relative = {f for f in files if not f.startswith("/") and f not in DEFAULT_KEYS_FILE}
+    if relative:
+        return f"sshd reads keys from another AuthorizedKeysFile posture did not list: {sorted(relative)[0]}"
     return None
