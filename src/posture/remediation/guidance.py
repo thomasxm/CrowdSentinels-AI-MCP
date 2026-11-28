@@ -102,6 +102,19 @@ def _triage_guidance(finding: dict[str, Any], rule: str) -> tuple[str, list[str]
                 "it is meant to be there first; this is not the account's own ~/.ssh/authorized_keys).",
                 [f"grep -n . {shlex.quote(where)}    # then delete the key line"], None,
                 "sshd reads keys from this extra location as well as the default one")  # fmt: skip
+    if rule == "triage.update_held":
+        pkg = str((finding.get("package") or {}).get("name") or "")
+        return ("Release the hold so updates, including security fixes, install again (review which "
+                "upgrades it lets in first).",
+                [f"apt-mark unhold -- {shlex.quote(pkg)}", "apt-get update"], None,
+                "the package is on hold; unholding lets it upgrade")  # fmt: skip
+    if rule == "triage.update_pinned":
+        pkg = str((finding.get("package") or {}).get("name") or "")
+        return ("Remove the apt preference pinning this package to one version (review why it was "
+                "pinned first), then update.",
+                [f"grep -rl {shlex.quote('Package: ' + pkg)} /etc/apt/preferences /etc/apt/preferences.d 2>/dev/null",
+                 "# edit or delete the pin stanza, then: apt-get update"], None,
+                "an apt preferences pin (priority >= 1000) freezes it below newer versions")  # fmt: skip
     if rule == "triage.weak_password_hash":
         account = str((finding.get("package") or {}).get("name") or "")
         return ("Expire the password so the account must set a new one (a strong hash) at next login: "

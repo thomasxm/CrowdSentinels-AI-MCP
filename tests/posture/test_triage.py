@@ -54,6 +54,7 @@ def _outputs(**over) -> dict:
         "keys": {"rc": 0, "stdout": _files(("/root/.ssh/authorized_keys", f"ssh-ed25519 {KEY} attacker\n"),
                                            ("/home/scan/.ssh/authorized_keys", f'from="192.0.2.1" ssh-ed25519 {KEY} scan\n'))},
         "authkeys": {"rc": 0, "stdout": ""},  # no non-default AuthorizedKeysFile in this host's sshd config
+        "apt_hold": {"rc": 0, "stdout": ""}, "dpkg_hold": {"rc": 0, "stdout": ""}, "apt_pref": {"rc": 0, "stdout": ""},
         "sudo": {"rc": 0, "stdout": _files(("/etc/sudoers.d/deploy", "deploy ALL=(ALL) \\\n  NOPASSWD: ALL\n"),
                                            ("/etc/sudoers", "root ALL=(ALL:ALL) ALL\n%sudo ALL=(ALL:ALL) ALL\n"))},
         "sudo_policy": {"rc": 0, "stdout": POLICY},
@@ -445,6 +446,22 @@ class TestEvasions:
         _row, _found, gaps = _judge(_outputs(keys=keys))
         assert gaps["keys"] and "Input/output error" in gaps["keys"]
 
+    def test_held_and_pinned_packages_block_updates(self):
+        pref = ("Package: libxml2\nPin: version 2.9.14-1\nPin-Priority: 1001\n\n"
+                "Package: keep-new\nPin: release a=stable\nPin-Priority: 990\n")  # not a version pin: ignored
+        apt_pref = {"rc": 0, "stdout": _files(("/etc/apt/preferences.d/freeze", pref))}
+        outputs = _outputs(apt_hold={"rc": 0, "stdout": "linux-image-generic\n"},
+                           dpkg_hold={"rc": 0, "stdout": "openssl\tinstall\ncurl\thold\n"}, apt_pref=apt_pref)  # fmt: skip
+        _row, found, gaps = _judge(outputs)
+        rules = _rules(found)
+        assert set(f["package"]["name"] for f in rules["triage.update_held"]) == {"linux-image-generic", "curl"}
+        assert [f["package"]["name"] for f in rules["triage.update_pinned"]] == ["libxml2"]
+        assert gaps["updates"] is None
+
+    def test_a_non_apt_host_leaves_the_updates_family_incomplete(self):
+        _row, _found, gaps = _judge(_outputs(apt_hold={"rc": 127, "stdout": "", "stderr": "apt-mark: not found"}))
+        assert gaps["updates"]
+
     def test_more_risky_capabilities_and_most_severe_kept(self):
         assert triage.capabilities("h", "/tmp/x cap_setfcap=ep\n")
         many = [{"rule": {"severity": "info"}}] * 600 + [{"rule": {"severity": "high"}}]
@@ -461,7 +478,7 @@ class TestEvasions:
         from pathlib import Path
 
         text = (Path(layer.__file__).parent / "ansible" / "playbooks" / "collect_triage.yml").read_text()
-        assert text.count("'-L'") == 4 and "posture_uid0_homes" in text and "base64" in text
+        assert text.count("'-L'") == 5 and "posture_uid0_homes" in text and "base64" in text
 
 
 def test_a_batch_may_not_claim_a_builtin_scanner(configured_home, tmp_path):

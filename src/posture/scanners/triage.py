@@ -236,6 +236,60 @@ def passwords(host_id: str, shadow: str, passwd: str) -> list[dict[str, Any]]:
     return found
 
 
+_PKG_NAME = re.compile(r"[a-z0-9][a-z0-9+.:-]*\Z")  # a package name, optionally arch-qualified (curl:amd64)
+_PREF_FIELD = re.compile(r"^([A-Za-z-]+):\s*(.*)$")
+
+
+def _pinned_packages(preferences: str) -> list[tuple[str, str]]:
+    """(package glob, version) for each apt preferences stanza that pins a package to one version at a
+    priority high enough to hold it there (>= 1000 downgrades/freezes; apt_preferences(5)). Stanzas are
+    blank-line separated; a Package line may name several, and only `Pin: version <v>` freezes a version."""
+    pinned: list[tuple[str, str]] = []
+    for stanza in re.split(r"\n\s*\n", preferences):
+        pkgs, version, priority = "", "", 0
+        for line in stanza.splitlines():
+            match = _PREF_FIELD.match(line.strip())
+            if not match:
+                continue
+            key, value = match[1].lower(), match[2].strip()
+            if key == "package":
+                pkgs = value
+            elif key == "pin" and value.lower().startswith("version "):
+                version = value[len("version "):].strip()  # fmt: skip
+            elif key == "pin-priority":
+                priority = int(value) if re.fullmatch(r"-?\d{1,9}", value) else 0
+        if pkgs and version and priority >= 1000:
+            pinned.extend((_text(name, 100), _text(version, 100)) for name in pkgs.split())
+    return pinned
+
+
+def update_blocked(host_id: str, held: str, selections: str, preferences: str) -> list[dict[str, Any]]:
+    """Packages kept from their updates: held (apt-mark hold or a dpkg `hold` selection) or pinned to
+    one version by apt preferences at priority >= 1000. Security fixes for them will not install.
+    Truth-based: reads the host's own hold state and preference files, judges no package by name."""
+    names = {n.strip() for n in held.splitlines() if _PKG_NAME.fullmatch(n.strip())}
+    names |= {p[0].strip() for line in selections.splitlines() if (p := line.split())[-1:] == ["hold"]
+              and _PKG_NAME.fullmatch(p[0].strip())}  # fmt: skip
+    found = [
+        _finding(
+            host_id,
+            _rule(
+                "triage.update_held",
+                "medium",
+                f"package {name} is held: its updates, including security fixes, will not install",
+                HARDENING,
+            ),
+            name,
+        )
+        for name in sorted(names)
+    ]
+    for name, version in _pinned_packages(preferences):
+        title = (f"package {name} is pinned to version {version} (priority >= 1000): newer versions, "
+                 "including security, will not install")  # fmt: skip
+        found.append(_finding(host_id, _rule("triage.update_pinned", "medium", title, HARDENING), name, version))
+    return found
+
+
 def _fingerprint(blob: str) -> str | None:
     try:
         raw = base64.b64decode(blob, validate=True)

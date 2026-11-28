@@ -33,7 +33,7 @@ from src.posture.service import PostureError, ServiceContext, _recorded_run, ing
 PLAYBOOK = "collect_triage.yml"
 LAYERS = (triage.INTEGRITY, triage.TRIAGE, triage.HARDENING)
 _DENIED = re.compile(r"Permission denied")
-_FILE_SETS = ("keys", "authkeys", "sudo", "cron", "sshd", "sockets")
+_FILE_SETS = ("keys", "authkeys", "sudo", "cron", "sshd", "sockets", "apt_pref")
 # One host's judgement runs in its own process, within these bounds, so no host's files can stall
 # or exhaust the controller, whatever they hold. A real host takes about a tenth of a second.
 JUDGE_CPU_SECONDS = 5.0  # processor time (a busy controller does not fail a real host), for any host,
@@ -52,6 +52,8 @@ FAMILIES: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     # every route to root (scanners/privilege.py): the rules, and the admin groups they name
     "sudo": (("sudo", "sudo_policy", "passwd", "group"), (triage.INTEGRITY, triage.TRIAGE)),
     "cron": (("cron",), (triage.INTEGRITY,)),
+    # packages held or pinned back from their updates (apt): a hardening weakness
+    "updates": (("apt_hold", "dpkg_hold", "apt_pref"), (triage.HARDENING,)),
     "caps": (("caps",), (triage.INTEGRITY,)),
     "sockets": (("sockets",), (triage.TRIAGE,)),
     "sshd": (("sshd",), (triage.HARDENING,)),
@@ -166,6 +168,8 @@ def _judge(
                      + triage.extra_keys(hid, listed["authkeys"], text["passwd"], akf_abs),
              "sudo": privilege.findings(hid, listed["sudo"], text["passwd"], text.get("group", ""), own, text.get("sudo_policy", "")),
              "cron": triage.cron(hid, listed["cron"]), "caps": triage.capabilities(hid, text.get("caps", "")),
+             "updates": triage.update_blocked(hid, text.get("apt_hold", ""), text.get("dpkg_hold", ""),
+                                              "\n".join(ln for _p, _u, _m, lines in listed["apt_pref"] for ln in (lines or []))),
              "sockets": triage.listening(hid, listed["sockets"]), "sshd": triage.sshd(hid, listed["sshd"], partial=sshd_partial, config=sshd)}  # fmt: skip
     families = {}
     for family, items in found.items():

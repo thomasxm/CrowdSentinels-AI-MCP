@@ -61,6 +61,30 @@
       changed_when: false
       failed_when: false
 
+    # packages kept from their updates (security fixes will not install): apt holds, dpkg hold
+    # selections and apt preference pins. On a non-apt host these commands are absent (the updates
+    # family is then incomplete, not wrong).
+    - name: "collect: apt_hold"
+      ansible.builtin.command:
+        argv: [apt-mark, showhold]
+      environment: {PATH: /usr/bin:/bin:/usr/sbin:/sbin, LC_ALL: C}
+      changed_when: false
+      failed_when: false
+
+    - name: "collect: dpkg_hold"
+      ansible.builtin.command:
+        argv: [dpkg, --get-selections]
+      environment: {PATH: /usr/bin:/bin:/usr/sbin:/sbin, LC_ALL: C}
+      changed_when: false
+      failed_when: false
+
+    - name: "collect: apt_pref"
+      ansible.builtin.command:
+        argv: "{{ ['find', '-L', '/etc/apt/preferences', '/etc/apt/preferences.d', '-maxdepth', '1', '-type', 'f'] + posture_framed }}"
+      environment: {PATH: /usr/bin:/bin:/usr/sbin:/sbin, LC_ALL: C}
+      changed_when: false
+      failed_when: false
+
     # keys sshd reads from a non-default AuthorizedKeysFile: its effective value from `sshd -T` (a
     # root-level scan), each token expanded per account (%u, %h), the absolute ones listed. Relative
     # ones live under the homes the keys step already searched. The default locations are skipped here.
@@ -81,7 +105,7 @@
           done | sort -u | while IFS= read -r p; do
             case "$p" in */.ssh/authorized_keys|*/.ssh/authorized_keys2) continue ;; esac
             [ -f "$p" ] || continue
-            find "$p" -maxdepth 0 -type f -printf '==> {{ posture_collect_marker }} %p\t%U\t%m\n' \
+            find -L "$p" -maxdepth 0 -type f -printf '==> {{ posture_collect_marker }} %p\t%U\t%m\n' \
               -exec base64 -w0 -- {} \; -printf '\n' 2>/dev/null
           done
       environment: {PATH: /usr/bin:/bin:/usr/sbin:/sbin, LC_ALL: C}
