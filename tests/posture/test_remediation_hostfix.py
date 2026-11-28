@@ -416,6 +416,45 @@ def test_quarantine_leaves_ld_so_preload_alone_when_it_does_not_reference_the_fi
     assert preload.read_text() == "/usr/lib/unrelated.so\n"  # untouched: it never referenced the file
 
 
+def test_scrub_handles_a_single_line_preload(tmp_path):
+    # the archetypal LD_PRELOAD layout: the preload file is ONE line, the planted library. grep -v
+    # selects nothing (exit 1) here, so the write must not be gated on grep's status.
+    work = tmp_path / "host"
+    work.mkdir()
+    lib = work / "libevil.so.1"
+    lib.write_text("x")
+    lib.chmod(0o755)
+    preload = tmp_path / "ld.so.preload"
+    preload.write_text(f"{lib}\n")  # the only line
+    steps = [_file_step("quarantine", lib, unit="-", running="-", enabled="-", active="-")]
+    fix, undo = scripts("plan-s", "h1", steps, folder_root=str(tmp_path / "q"))
+
+    assert _run(fix, tmp_path, preload=preload).returncode == 0
+    assert not lib.exists() and str(lib) not in preload.read_text()  # line gone (file now empty) — the HIGH case
+    assert _run(undo, tmp_path, preload=preload).returncode == 0
+    assert lib.exists() and preload.read_text().strip() == str(lib)  # the single line restored
+
+
+def test_undo_adds_back_only_its_line_and_keeps_admin_edits(tmp_path):
+    # undo must not blindly overwrite the whole preload file: an admin's later edit survives, and a
+    # line for a still-quarantined library is never resurrected (per-line restore, not snapshot).
+    work = tmp_path / "host"
+    work.mkdir()
+    lib = work / "liba.so.1"
+    lib.write_text("x")
+    lib.chmod(0o755)
+    preload = tmp_path / "ld.so.preload"
+    preload.write_text(f"{lib}\n")
+    steps = [_file_step("quarantine", lib, unit="-", running="-", enabled="-", active="-")]
+    fix, undo = scripts("plan-a", "h1", steps, folder_root=str(tmp_path / "q"))
+
+    _run(fix, tmp_path, preload=preload)
+    preload.write_text("/usr/lib/admin-added.so\n")  # an admin edits the file after the apply
+    _run(undo, tmp_path, preload=preload)
+    body = preload.read_text()
+    assert "/usr/lib/admin-added.so" in body and str(lib) in body  # admin edit kept, our line re-added
+
+
 def _file_step(op: str, path: Path, **extra) -> dict:
     seen = _seen(path)
     return {"op": op, "path": str(path), **{k: seen[k] for k in ("inode", "sha256", "mode", "uid", "gid")},

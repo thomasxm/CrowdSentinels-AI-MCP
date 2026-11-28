@@ -145,8 +145,8 @@ quarantine() {{  # <n> <path> <inode> <sha256> <unit or -> <exe: stop processes 
   mark "$1" "$3"; report "$1" done "$2"
   local preload="${{PRELOAD:-/etc/ld.so.preload}}"  # a quarantined library the loader still preloads would
   if [ -f "$preload" ] && grep -qFx -- "$2" "$preload"; then  # leave ld.so erroring on every command: scrub the line
-    cp -p -- "$preload" "$Q/$1.preload" 2>/dev/null  # keep the original for the undo
-    grep -vFx -- "$2" "$preload" > "$Q/$1.preload.tmp" && cat "$Q/$1.preload.tmp" > "$preload"
+    grep -vFx -- "$2" "$preload" > "$Q/$1.preload.tmp" || true  # grep -v exits 1 when it keeps no line: not an error
+    cat "$Q/$1.preload.tmp" > "$preload" && printf '%s\\n' "$2" > "$Q/$1.preload"  # remember just the line to put back
     rm -f "$Q/$1.preload.tmp"
   fi
   if [ "$5" != - ] && [ "$7" = shadow ]; then  # the packaged unit of that name runs again, as it shipped
@@ -290,7 +290,10 @@ put_back() {{  # <n> <path> <mode> <uid> <gid> <unit or -> <enabled> <active> <f
   if [ -e "$name" ] || [ -L "$name" ]; then cd /; report "$1" skipped "something is at $2 again"; return; fi
   [ -L "$Q/$1" ] || {{ chown "$4:$5" -- "$Q/$1" && chmod "$3" -- "$Q/$1"; }} || {{ cd /; failed=1; report "$1" failed "$2"; return; }}
   if mv -fT -- "$Q/$1" "$name"; then cd /; report "$1" done "$2"; else cd /; failed=1; report "$1" failed "$2"; return; fi
-  [ -f "$Q/$1.preload" ] && cat "$Q/$1.preload" > "${{PRELOAD:-/etc/ld.so.preload}}" 2>/dev/null  # the preload line back
+  if [ -f "$Q/$1.preload" ]; then  # add back only the one line this step scrubbed; never rewrite the whole file
+    local preload="${{PRELOAD:-/etc/ld.so.preload}}" line; line=$(cat "$Q/$1.preload")
+    [ -z "$line" ] || {{ [ -e "$preload" ] && grep -qFx -- "$line" "$preload"; }} || printf '%s\\n' "$line" >> "$preload"
+  fi
   if [ "$6" != - ] && [ "${{10:-stop}}" = shadow ]; then  # the admin's unit over the packaged one, in effect again
     systemctl daemon-reload; systemctl try-restart -- "$6" 2>/dev/null; return 0
   fi
