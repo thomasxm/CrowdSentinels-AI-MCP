@@ -455,8 +455,10 @@ class TestEvasions:
         assert gaps["keys"] and "Input/output error" in gaps["keys"]
 
     def test_held_and_pinned_packages_block_updates(self):
-        pref = ("Package: libxml2\nPin: version 2.9.14-1\nPin-Priority: 1001\n\n"
-                "Package: keep-new\nPin: release a=stable\nPin-Priority: 990\n")  # not a version pin: ignored
+        pref = (
+            "Package: libxml2\nPin: version 2.9.14-1\nPin-Priority: 1001\n\n"
+            "Package: keep-new\nPin: release a=stable\nPin-Priority: 990\n"
+        )  # not a version pin: ignored
         apt_pref = {"rc": 0, "stdout": _files(("/etc/apt/preferences.d/freeze", pref))}
         outputs = _outputs(apt_hold={"rc": 0, "stdout": "linux-image-generic\n"},
                            dpkg_hold={"rc": 0, "stdout": "openssl\tinstall\ncurl\thold\n"}, apt_pref=apt_pref)  # fmt: skip
@@ -471,10 +473,12 @@ class TestEvasions:
         assert gaps["updates"]
 
     def test_an_anonymous_writable_rsync_module_is_a_lead(self):
-        conf = ("uid = nobody\ngid = nogroup\n\n"
-                "[incoming]\n  path = /srv/rsync/incoming\n  read only = no\n\n"
-                "[backups]\n  path = /srv/backups\n  read only = no\n  auth users = bob\n  secrets file = /etc/rs.sec\n\n"
-                "[pub]\n  path = /srv/pub\n")  # read only defaults to yes: not writable
+        conf = (
+            "uid = nobody\ngid = nogroup\n\n"
+            "[incoming]\n  path = /srv/rsync/incoming\n  read only = no\n\n"
+            "[backups]\n  path = /srv/backups\n  read only = no\n  auth users = bob\n  secrets file = /etc/rs.sec\n\n"
+            "[pub]\n  path = /srv/pub\n"
+        )  # read only defaults to yes: not writable
         rsyncd = {"rc": 0, "stdout": _files(("/etc/rsyncd.conf", conf))}
         _row, found, gaps = _judge(_outputs(rsyncd=rsyncd))
         rules = _rules(found)
@@ -484,6 +488,41 @@ class TestEvasions:
     def test_rsync_write_only_with_no_auth_is_also_a_lead(self):
         found = triage.rsync_anonymous("h", "[drop]\n  path = /srv/drop\n  write only = yes\n")
         assert [f["package"]["name"] for f in found] == ["rsync:drop"]
+
+    def test_rsync_param_names_are_canonicalised_like_the_daemon(self):
+        # rsync's config parser strips spaces and underscores: `read only`, `read_only` and `readonly`
+        # are one parameter. A writable module must not slip through as default-safe on spelling alone.
+        for spelling in ("read only = no", "read_only = no", "readonly = no", "readOnly=no"):
+            found = triage.rsync_anonymous("h", f"[m]\n  path = /srv\n  {spelling}\n")
+            assert [f["package"]["name"] for f in found] == ["rsync:m"], spelling
+        # write_only / writeonly likewise
+        assert triage.rsync_anonymous("h", "[d]\n  path=/srv\n  write_only = yes\n")
+
+    def test_rsync_hosts_deny_is_a_denylist_and_stays_high(self):
+        # `hosts deny` blocks the named host and leaves the module open to everyone else: not narrower.
+        deny = triage.rsync_anonymous("h", "[b]\n  path=/srv\n  read only=no\n  hosts deny = 10.0.0.5\n")
+        assert deny[0]["rule"]["severity"] == "high"
+        assert "except 10.0.0.5" in deny[0]["title"]
+        # `hosts allow` is an allowlist: genuinely narrower, so medium.
+        allow = triage.rsync_anonymous("h", "[b]\n  path=/srv\n  read only=no\n  hosts allow = 10.0.0.5\n")
+        assert allow[0]["rule"]["severity"] == "medium"
+        assert "only from 10.0.0.5" in allow[0]["title"]
+        # allow present alongside deny still narrows (allow wins) -> medium
+        both = triage.rsync_anonymous(
+            "h", "[b]\n  path=/srv\n  read only=no\n  hosts allow = 10.0.0.1\n  hosts deny = 10.0.0.5\n"
+        )
+        assert both[0]["rule"]["severity"] == "medium"
+
+    def test_rsync_daemon_with_a_non_collected_config_is_a_services_gap(self):
+        # a daemon reading a config the collector did not read must not be reported as all-clear
+        conf = {"rc": 0, "stdout": _files(("/etc/rsyncd.conf", "[pub]\n  path = /srv/pub\n  read only = yes\n"))}
+        proc = {"rc": 0, "stdout": "/usr/bin/rsync --daemon --config=/opt/custom.conf\n"}
+        _row, _found, gaps = _judge(_outputs(rsyncd=conf, rsyncd_proc=proc))
+        assert gaps["services"] is not None and "/opt/custom.conf" in gaps["services"]
+        # the default daemon (reads the collected /etc/rsyncd.conf) is complete
+        default = {"rc": 0, "stdout": "/usr/bin/rsync --daemon\n"}
+        _row2, _found2, gaps2 = _judge(_outputs(rsyncd=conf, rsyncd_proc=default))
+        assert gaps2["services"] is None
 
     def test_more_risky_capabilities_and_most_severe_kept(self):
         assert triage.capabilities("h", "/tmp/x cap_setfcap=ep\n")
@@ -559,8 +598,11 @@ class TestSecondReview:
 
     def test_a_weak_password_hash_is_a_lead_through_the_layer(self):
         # every login account (root, scan, toor) is covered so the family is complete; scan has a DES hash
-        shadow = {"rc": 0, "stdout": "root:$6$a$" + "h" * 86 + ":1::::::\nscan:ab8R9xZq0pL2.:1::::::\n"
-                  "toor:$6$c$" + "h" * 86 + ":1::::::\n"}
+        shadow = {
+            "rc": 0,
+            "stdout": "root:$6$a$" + "h" * 86 + ":1::::::\nscan:ab8R9xZq0pL2.:1::::::\n"
+            "toor:$6$c$" + "h" * 86 + ":1::::::\n",
+        }
         _row, found, gaps = _judge(_outputs(shadow=shadow))
         rules = _rules(found)
         assert [f["package"]["name"] for f in rules["triage.weak_password_hash"]] == ["scan"]

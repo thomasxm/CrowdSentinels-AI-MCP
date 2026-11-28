@@ -311,7 +311,8 @@ _TRUE = {"yes", "true", "1", "on"}
 
 def _rsyncd_modules(conf: str) -> list[tuple[str, dict[str, str]]]:
     """(module name, its effective settings) for each `[module]` in an rsyncd.conf, globals merged in.
-    Keys are lower-cased and spaces collapsed (rsync reads `read only` and `readonly` alike)."""
+    Keys are lower-cased with all whitespace and underscores stripped, the way rsync's config parser
+    canonicalises them: `read only`, `read_only` and `readonly` are one and the same parameter."""
     glob: dict[str, str] = {}
     modules: list[tuple[str, dict[str, str]]] = []
     current: dict[str, str] | None = None
@@ -325,7 +326,7 @@ def _rsyncd_modules(conf: str) -> list[tuple[str, dict[str, str]]]:
             modules.append((_text(section[1], 100), current))
         elif "=" in line:
             key, _, value = line.partition("=")
-            key = re.sub(r"\s+", " ", key.strip().lower())
+            key = re.sub(r"[\s_]+", "", key.lower())
             (current if current is not None else glob)[key] = value.strip()
     return modules
 
@@ -336,22 +337,49 @@ def rsync_anonymous(host_id: str, conf: str) -> list[dict[str, Any]]:
     a service to test it. Truth-based: judges rsyncd.conf as rsync reads it, names no module in advance."""
     found = []
     for name, cfg in _rsyncd_modules(conf):
-        writable = cfg.get("read only", "yes").lower() in _FALSE or cfg.get("write only", "no").lower() in _TRUE
-        authed = bool(cfg.get("auth users", "").strip())
+        writable = cfg.get("readonly", "yes").lower() in _FALSE or cfg.get("writeonly", "no").lower() in _TRUE
+        authed = bool(cfg.get("authusers", "").strip())
         if not writable or authed:
             continue
-        # a `hosts allow`/`hosts deny` restricts who reaches it: still a weakness, but narrower (medium)
-        restriction = cfg.get("hosts allow", "") or cfg.get("hosts deny", "")
-        where = (
-            f", reachable only from {_text(restriction, 80)}"
-            if restriction
-            else ", from anywhere that reaches the daemon"
-        )
-        severity = "medium" if restriction else "high"
+        # `hosts allow` is an allowlist: it genuinely narrows who reaches the module, so medium.
+        # `hosts deny` is a denylist: it blocks a named few and leaves it open to everyone else, so
+        # it does not narrow the exposure and stays high (an allow present alongside it still wins).
+        allow = cfg.get("hostsallow", "").strip()
+        deny = cfg.get("hostsdeny", "").strip()
+        if allow:
+            where, severity = f", reachable only from {_text(allow, 80)}", "medium"
+        elif deny:
+            where, severity = f", reachable from anywhere except {_text(deny, 80)}", "high"
+        else:
+            where, severity = ", from anywhere that reaches the daemon", "high"
         title = (f"rsync module [{name}] accepts writes with no authentication "
                  f"(path {_text(cfg.get('path', '?'), 120)}){where}")  # fmt: skip
         found.append(_finding(host_id, _rule("triage.anonymous_writable_service", severity, title, INTEGRITY), f"rsync:{name}"))  # fmt: skip
     return found
+
+
+_RSYNC_CONFIG = re.compile(r"--config(?:=|\s+)(\S+)")
+
+
+def rsync_config_gap(proc: str, collected: set[str]) -> str | None:
+    """Why the services family cannot claim it read every rsync config, or None. A running
+    `rsync --daemon --config=<path>` that points outside the files the collector read means an
+    unseen set of modules: report the gap rather than a false all-clear (the config's default path,
+    /etc/rsyncd.conf, is already collected, so only an explicit non-collected --config counts)."""
+    for line in proc.splitlines():
+        try:
+            args = shlex.split(line)
+        except ValueError:
+            args = line.split()
+        if not any("rsync" in a for a in args) or "--daemon" not in args:
+            continue
+        m = _RSYNC_CONFIG.search(line)
+        if not m:
+            continue  # no --config: the daemon reads the default path, which the collector reads
+        path = posixpath.normpath(m.group(1))
+        if path not in collected:
+            return f"services: an rsync daemon reads {_text(path, 120)}, which the scan did not collect"
+    return None
 
 
 def _fingerprint(blob: str) -> str | None:

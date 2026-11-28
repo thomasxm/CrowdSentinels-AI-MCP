@@ -94,6 +94,23 @@
       changed_when: false
       failed_when: false
 
+    # a running rsync daemon reading a config outside the collected paths leaves the services family
+    # incomplete: list each daemon's command line so the judge can see a non-default --config and
+    # report a gap rather than a false all-clear. Read-only: it reads /proc, never the service.
+    - name: "collect: rsyncd_proc"
+      ansible.builtin.shell:
+        executable: /bin/sh
+        cmd: |
+          set -u
+          for d in /proc/[0-9]*; do
+            cmd=$(tr '\0' ' ' < "$d/cmdline" 2>/dev/null) || continue
+            case "$cmd" in *rsync*) ;; *) continue ;; esac
+            case "$cmd" in *--daemon*) printf '%s\n' "$cmd" ;; esac
+          done
+      environment: {PATH: /usr/bin:/bin:/usr/sbin:/sbin, LC_ALL: C}
+      changed_when: false
+      failed_when: false
+
     # keys sshd reads from a non-default AuthorizedKeysFile: its effective value from `sshd -T` (a
     # root-level scan), each token expanded per account (%u, %h), the absolute ones listed. Relative
     # ones live under the homes the keys step already searched. The default locations are skipped here.

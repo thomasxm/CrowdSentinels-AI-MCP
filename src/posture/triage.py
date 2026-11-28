@@ -18,6 +18,7 @@ import json
 import math
 import multiprocessing
 import os
+import posixpath
 import re
 import secrets
 import signal
@@ -153,6 +154,9 @@ def _gap(
     if family == "sshd":
         gaps = triage.sshd_gaps(listed.get("sshd", []), sshd)
         return f"sshd: {gaps[0]}" if gaps else None
+    if family == "services":  # a daemon reading a config the collector did not read is a gap
+        collected = {posixpath.normpath(p) for p, *_ in listed.get("rsyncd", [])}
+        return triage.rsync_config_gap(str((outputs.get("rsyncd_proc") or {}).get("stdout") or ""), collected)
     if family == "sudo":
         text = {name: str((outputs.get(name) or {}).get("stdout") or "") for name in ("sudo_policy", "passwd", "group")}
         why = privilege.partial(listed.get("sudo", []), text["sudo_policy"], text["passwd"], text["group"])
