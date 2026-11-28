@@ -128,6 +128,12 @@ def _keys_gap(outputs: dict[str, Any], listed: dict[str, list], sshd: Any) -> st
     return triage.keys_gap(listed.get("sshd", []), sshd)
 
 
+def _joined_files(listed: list[tuple[str, str, str, list[str] | None]]) -> str:
+    """One text per collected file, each kept as its own block (blank-line separated) so a stanza in
+    one file (an apt preference, an rsync module) cannot merge into the next file's first stanza."""
+    return "\n\n".join("\n".join(lines or []) for _p, _u, _m, lines in listed)
+
+
 def _gap(
     family: str, outputs: dict[str, Any], listed: dict[str, list], marker: str = "", sshd: Any = None
 ) -> str | None:
@@ -139,6 +145,9 @@ def _gap(
             return gap
     if family == "cron" and triage.overlong(listed.get("cron", [])):
         return "cron: a line too long to analyse"
+    if family == "passwords":  # getent shadow can exit 0 yet return nothing useful to a non-root scan
+        return triage.passwords_gap(str((outputs.get("shadow") or {}).get("stdout") or ""),
+                                    str((outputs.get("passwd") or {}).get("stdout") or ""))  # fmt: skip
     if family == "keys":
         return _keys_gap(outputs, listed, sshd)
     if family == "sshd":
@@ -171,8 +180,8 @@ def _judge(
              "sudo": privilege.findings(hid, listed["sudo"], text["passwd"], text.get("group", ""), own, text.get("sudo_policy", "")),
              "cron": triage.cron(hid, listed["cron"]), "caps": triage.capabilities(hid, text.get("caps", "")),
              "updates": triage.update_blocked(hid, text.get("apt_hold", ""), text.get("dpkg_hold", ""),
-                                              "\n".join(ln for _p, _u, _m, lines in listed["apt_pref"] for ln in (lines or []))),
-             "services": triage.rsync_anonymous(hid, "\n".join(ln for _p, _u, _m, lines in listed["rsyncd"] for ln in (lines or []))),
+                                              _joined_files(listed["apt_pref"])),
+             "services": triage.rsync_anonymous(hid, _joined_files(listed["rsyncd"])),
              "sockets": triage.listening(hid, listed["sockets"]), "sshd": triage.sshd(hid, listed["sshd"], partial=sshd_partial, config=sshd)}  # fmt: skip
     families = {}
     for family, items in found.items():

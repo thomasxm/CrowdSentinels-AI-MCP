@@ -437,6 +437,13 @@ class TestEvasions:
         listed = [("/etc/ssh/keys.d/nobody_here", "0", "644", [f"ssh-ed25519 {KEY} x"])]
         assert triage.extra_keys("h", listed, passwd, ["/etc/ssh/keys.d/%u"]) == []
 
+    def test_a_home_with_a_trailing_slash_still_matches_a_percent_h_location(self):
+        # the shell expands %h with the raw home (trailing slash kept); paths are matched normalised
+        passwd = "deploy:x:1000:1000::/home/deploy/:/bin/bash\n"
+        listed = [("/home/deploy//keys/deploy", "1000", "644", [f"ssh-ed25519 {KEY} k"])]
+        found = triage.extra_keys("h", listed, passwd, ["%h/keys/%u"])
+        assert [f["package"]["name"] for f in found] == ["deploy"]
+
     def test_a_home_shared_with_root_is_roots(self):
         passwd = "toolbox:x:1001:1001::/root:/bin/sh\nroot:x:0:0:root:/root:/bin/bash\n"
         found = triage.keys("h", [("/root/.ssh/authorized_keys", "0", "600", [f"ssh-ed25519 {KEY} k"])], passwd)
@@ -551,7 +558,9 @@ class TestSecondReview:
         assert gaps["cron"] and "matches no file" in gaps["cron"]
 
     def test_a_weak_password_hash_is_a_lead_through_the_layer(self):
-        shadow = {"rc": 0, "stdout": "root:$6$a$" + "h" * 86 + ":1::::::\nscan:ab8R9xZq0pL2.:1::::::\n"}
+        # every login account (root, scan, toor) is covered so the family is complete; scan has a DES hash
+        shadow = {"rc": 0, "stdout": "root:$6$a$" + "h" * 86 + ":1::::::\nscan:ab8R9xZq0pL2.:1::::::\n"
+                  "toor:$6$c$" + "h" * 86 + ":1::::::\n"}
         _row, found, gaps = _judge(_outputs(shadow=shadow))
         rules = _rules(found)
         assert [f["package"]["name"] for f in rules["triage.weak_password_hash"]] == ["scan"]

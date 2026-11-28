@@ -162,7 +162,7 @@ def accounts(host_id: str, passwd: str) -> list[dict[str, Any]]:
 # a login an attacker can take): the ones Debian/RHEL set for accounts meant never to log in.
 NOLOGIN_SHELLS = frozenset(
     (
-        "",
+        # an empty shell field is NOT here: passwd(5) makes it default to /bin/sh, a login shell
         "/usr/sbin/nologin",
         "/sbin/nologin",
         "/usr/bin/nologin",
@@ -236,6 +236,20 @@ def passwords(host_id: str, shadow: str, passwd: str) -> list[dict[str, Any]]:
     return found
 
 
+def passwords_gap(shadow: str, passwd: str) -> str | None:
+    """Why the password hashes could not all be judged, or None. A non-root `getent shadow` may still
+    exit 0 yet return only the caller's own line (or none), so the rc alone does not prove coverage:
+    the family is complete only when every login-capable account from passwd has a shadow entry."""
+    covered = {line.split(":", 1)[0] for line in shadow.splitlines() if ":" in line}
+    missing = sorted(set(_login_shells(passwd)) - covered)
+    if missing:
+        return (
+            "passwords: /etc/shadow did not cover every login account "
+            f"(a root-level scan reads password hashes; {_text(missing[0], 64)} was not in it)"
+        )
+    return None
+
+
 _PKG_NAME = re.compile(r"[a-z0-9][a-z0-9+.:-]*\Z")  # a package name, optionally arch-qualified (curl:amd64)
 _PREF_FIELD = re.compile(r"^([A-Za-z-]+):\s*(.*)$")
 
@@ -302,8 +316,8 @@ def _rsyncd_modules(conf: str) -> list[tuple[str, dict[str, str]]]:
     modules: list[tuple[str, dict[str, str]]] = []
     current: dict[str, str] | None = None
     for raw in conf.splitlines():
-        line = raw.split("#", 1)[0].split(";", 1)[0].strip()
-        if not line:
+        line = raw.strip()
+        if not line or line[0] in "#;":  # rsyncd.conf treats # and ; as a comment only at line start
             continue
         section = _MODULE.match(line)
         if section:
@@ -324,12 +338,19 @@ def rsync_anonymous(host_id: str, conf: str) -> list[dict[str, Any]]:
     for name, cfg in _rsyncd_modules(conf):
         writable = cfg.get("read only", "yes").lower() in _FALSE or cfg.get("write only", "no").lower() in _TRUE
         authed = bool(cfg.get("auth users", "").strip())
-        if writable and not authed:
-            title = (
-                f"rsync module [{name}] accepts writes with no authentication "
-                f"(path {_text(cfg.get('path', '?'), 120)}): anyone who reaches the daemon may write there"
-            )
-            found.append(_finding(host_id, _rule("triage.anonymous_writable_service", "high", title, INTEGRITY), f"rsync:{name}"))  # fmt: skip
+        if not writable or authed:
+            continue
+        # a `hosts allow`/`hosts deny` restricts who reaches it: still a weakness, but narrower (medium)
+        restriction = cfg.get("hosts allow", "") or cfg.get("hosts deny", "")
+        where = (
+            f", reachable only from {_text(restriction, 80)}"
+            if restriction
+            else ", from anywhere that reaches the daemon"
+        )
+        severity = "medium" if restriction else "high"
+        title = (f"rsync module [{name}] accepts writes with no authentication "
+                 f"(path {_text(cfg.get('path', '?'), 120)}){where}")  # fmt: skip
+        found.append(_finding(host_id, _rule("triage.anonymous_writable_service", severity, title, INTEGRITY), f"rsync:{name}"))  # fmt: skip
     return found
 
 
@@ -398,28 +419,31 @@ def _key_findings(host_id: str, account: str, root: bool, lines: list[str] | Non
 
 def _expand_keys_path(pattern: str, user: str, home: str) -> str:
     """An AuthorizedKeysFile token with sshd's tokens filled in: %u the account, %h its home, %% a
-    percent. Only these appear in a key path (sshd_config(5) TOKENS for AuthorizedKeysFile)."""
+    percent (left to right, one pass, as sshd does). Only these appear in a key path (sshd_config(5)).
+    The result is normalised (posixpath.normpath), so a trailing slash on a home cannot hide a match."""
     out, i = [], 0
     while i < len(pattern):
         if pattern[i] == "%" and i + 1 < len(pattern):
-            out.append({"u": user, "h": home.rstrip("/"), "%": "%"}.get(pattern[i + 1], pattern[i : i + 2]))
+            out.append({"u": user, "h": home, "%": "%"}.get(pattern[i + 1], pattern[i : i + 2]))
             i += 2
         else:
             out.append(pattern[i])
             i += 1
-    return "".join(out)
+    return posixpath.normpath("".join(out))
 
 
 def extra_keys(host_id: str, listed: list[tuple[str, str, str, list[str] | None]], passwd: str,
                patterns: list[str]) -> list[dict[str, Any]]:  # fmt: skip
     """Keys in the non-default AuthorizedKeysFile locations sshd reads (the absolute `patterns`),
     each file mapped to the account whose %u/%h expansion names it. A key readable as a user id 0
-    account is an IR lead, wherever sshd reads it from."""
+    account is an IR lead, wherever sshd reads it from. Paths are compared normalised, so the shell's
+    raw %h expansion and this one agree even when a home carries a trailing slash."""
     accounts = [(p[0], p[2], p[5]) for p in (line.split(":") for line in passwd.splitlines()) if len(p) >= 7]
     found = []
     for path, _uid, _mode, lines in listed:
+        norm = posixpath.normpath(path)
         match = next(((name, uid) for (name, uid, home) in accounts for pat in patterns
-                      if _expand_keys_path(pat, name, home) == path), None)  # fmt: skip
+                      if _expand_keys_path(pat, name, home) == norm), None)  # fmt: skip
         if match is None:
             continue
         name, uid = match

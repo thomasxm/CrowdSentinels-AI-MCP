@@ -216,10 +216,12 @@ class TestLoadersAndConfig:
         assert _found(_outputs(entries, table)) == {("unowned_autorun", planted)}, (
             "an unowned .pth/sitecustomize is a lead; a package's own is not")
 
-    def test_a_packaged_autoload_file_any_account_may_change_is_hijackable(self):
+    def test_an_unowned_world_writable_autoload_file_is_both_unowned_and_hijackable(self):
+        # the unowned_autorun half needs autoload to be self-judged (the SELF_JUDGED change); the
+        # hijackable half comes from the 0o666 mode. Both must fire for an unowned, writable .pth.
         pth = f"/usr/lib/python3/dist-packages/{_name()}.pth"
-        outputs = _outputs([("autoload", pth, "import sys\n")], {pth: _file("O", 0o666, kind="-")})
-        assert ("hijackable_autorun", pth) in _found(outputs)
+        outputs = _outputs([("autoload", pth, "import sys\n")], {pth: _file("U", 0o666, kind="-")})
+        assert _found(outputs) == {("unowned_autorun", pth), ("hijackable_autorun", pth)}
 
     def test_udev_apt_sysctl_and_modprobe_programs_in_every_spelling(self):
         tool, hook, piped, installer = _name(), f"/opt/{_name()}", f"/opt/{_name()}", f"/opt/{_name()}"

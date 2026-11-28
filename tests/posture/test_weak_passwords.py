@@ -76,6 +76,22 @@ def test_an_account_missing_from_passwd_is_skipped():
     assert found == []
 
 
+def test_an_empty_shell_field_is_a_login_shell():
+    # passwd(5): an empty 7th field defaults to /bin/sh, so the account can log in
+    passwd = "alice:x:1000:1000::/home/alice:\n"
+    found = triage.passwords("h", "alice::20000:0:99999:7:::\n", passwd)
+    assert [f["rule"]["id"] for f in found] == ["triage.account_no_password"]
+
+
+def test_passwords_gap_fires_when_shadow_does_not_cover_login_accounts():
+    # a non-root getent shadow can exit 0 yet return only a service account: coverage, not rc, decides
+    assert triage.passwords_gap("earlyoom:!:1::::::\n", PASSWD) is not None
+    assert "root-level scan" in triage.passwords_gap("", PASSWD)
+    # every login account present -> complete
+    full = "".join(f"{u}:$6$x$h:1::::::\n" for u in ("root", "alice"))
+    assert triage.passwords_gap(full, PASSWD) is None
+
+
 def test_unknown_scheme_is_left_alone():
     assert triage._hash_weakness("$argon2id$v=19$m=65536") is None
     assert triage._hash_weakness("$2y$10$" + "a" * 53) is None
