@@ -158,6 +158,230 @@ def accounts(host_id: str, passwd: str) -> list[dict[str, Any]]:
     return found  # admin groups and every other route to root: scanners/privilege.py
 
 
+# shells an account cannot start an interactive login with (so a weak or empty password on it is not
+# a login an attacker can take): the ones Debian/RHEL set for accounts meant never to log in.
+NOLOGIN_SHELLS = frozenset(
+    (
+        # an empty shell field is NOT here: passwd(5) makes it default to /bin/sh, a login shell
+        "/usr/sbin/nologin",
+        "/sbin/nologin",
+        "/usr/bin/nologin",
+        "/bin/false",
+        "/usr/bin/false",
+        "/bin/true",
+        "/usr/bin/true",
+        "/bin/sync",
+        "/usr/bin/sync",
+        "/dev/null",
+    )
+)
+# crypt(3) prefixes glibc/libxcrypt accept, and whether each is sound today. DES is a bare 13-char
+# field (no `$`), long broken; `$1$` is MD5, also broken. Everything else here resists offline cracking
+# at a sane cost, so posture does not flag it. An unknown prefix is left alone (said nothing of).
+WEAK_HASH_PREFIXES = {"$1$": "MD5"}
+SOUND_HASH_PREFIXES = ("$2a$", "$2b$", "$2y$", "$5$", "$6$", "$7$", "$y$", "$gy$")
+_DES_HASH = re.compile(r"[./0-9A-Za-z]{13}\Z")
+
+
+def _login_shells(passwd: str) -> dict[str, str]:
+    """account name -> its login shell, for accounts whose shell can start an interactive session."""
+    shells = {}
+    for line in passwd.splitlines():
+        parts = line.split(":")
+        if len(parts) >= 7 and parts[7 - 1].rstrip() not in NOLOGIN_SHELLS:
+            shells[parts[0]] = parts[6]
+    return shells
+
+
+def _hash_weakness(field: str) -> tuple[str, str] | None:
+    """(rule_id, how) for a password field that lets a login happen with a weak or no secret, else
+    None. A field of `*`, `!`, `!!` or any value starting with `!` is a locked account (no password
+    authenticates it), so it is never flagged. Read exactly as crypt(3)/pam_unix read the field."""
+    if field == "":
+        return ("triage.account_no_password", "no password")
+    if field in ("*", "!", "!!") or field.startswith("!") or field.startswith("*"):
+        return None  # locked: no password value authenticates it
+    for prefix, name in WEAK_HASH_PREFIXES.items():
+        if field.startswith(prefix):
+            return ("triage.weak_password_hash", name)
+    if field.startswith(SOUND_HASH_PREFIXES):
+        return None
+    if _DES_HASH.fullmatch(field):
+        return ("triage.weak_password_hash", "DES")
+    return None  # an unknown scheme: posture says nothing of it
+
+
+def passwords(host_id: str, shadow: str, passwd: str) -> list[dict[str, Any]]:
+    """Accounts that can log in interactively with no password or a broken hash (DES, MD5), named.
+    Needs /etc/shadow, which only a root-level scan reads; without it this family is incomplete, never
+    wrong. The account's login shell comes from /etc/passwd: a `nologin` account is not flagged, since
+    no password logs it in."""
+    shells = _login_shells(passwd)
+    found = []
+    for line in shadow.splitlines():
+        parts = line.split(":")
+        if len(parts) < 2 or parts[0] not in shells:
+            continue
+        verdict = _hash_weakness(parts[1])
+        if verdict is None:
+            continue
+        rule_id, how = verdict
+        account = _text(parts[0], 64)
+        if rule_id == "triage.account_no_password":
+            title = f"account {account} can log in with no password"
+            found.append(_finding(host_id, _rule(rule_id, "critical", title, INTEGRITY), parts[0]))
+        else:
+            title = f"account {account} has a {how} password hash (broken, crackable offline)"
+            found.append(_finding(host_id, _rule(rule_id, "high", title, INTEGRITY), parts[0], how))
+    return found
+
+
+def passwords_gap(shadow: str, passwd: str) -> str | None:
+    """Why the password hashes could not all be judged, or None. A non-root `getent shadow` may still
+    exit 0 yet return only the caller's own line (or none), so the rc alone does not prove coverage:
+    the family is complete only when every login-capable account from passwd has a shadow entry."""
+    covered = {line.split(":", 1)[0] for line in shadow.splitlines() if ":" in line}
+    missing = sorted(set(_login_shells(passwd)) - covered)
+    if missing:
+        return (
+            "passwords: /etc/shadow did not cover every login account "
+            f"(a root-level scan reads password hashes; {_text(missing[0], 64)} was not in it)"
+        )
+    return None
+
+
+_PKG_NAME = re.compile(r"[a-z0-9][a-z0-9+.:-]*\Z")  # a package name, optionally arch-qualified (curl:amd64)
+_PREF_FIELD = re.compile(r"^([A-Za-z-]+):\s*(.*)$")
+
+
+def _pinned_packages(preferences: str) -> list[tuple[str, str]]:
+    """(package glob, version) for each apt preferences stanza that pins a package to one version at a
+    priority high enough to hold it there (>= 1000 downgrades/freezes; apt_preferences(5)). Stanzas are
+    blank-line separated; a Package line may name several, and only `Pin: version <v>` freezes a version."""
+    pinned: list[tuple[str, str]] = []
+    for stanza in re.split(r"\n\s*\n", preferences):
+        pkgs, version, priority = "", "", 0
+        for line in stanza.splitlines():
+            match = _PREF_FIELD.match(line.strip())
+            if not match:
+                continue
+            key, value = match[1].lower(), match[2].strip()
+            if key == "package":
+                pkgs = value
+            elif key == "pin" and value.lower().startswith("version "):
+                version = value[len("version "):].strip()  # fmt: skip
+            elif key == "pin-priority":
+                priority = int(value) if re.fullmatch(r"-?\d{1,9}", value) else 0
+        if pkgs and version and priority >= 1000:
+            pinned.extend((_text(name, 100), _text(version, 100)) for name in pkgs.split())
+    return pinned
+
+
+def update_blocked(host_id: str, held: str, selections: str, preferences: str) -> list[dict[str, Any]]:
+    """Packages kept from their updates: held (apt-mark hold or a dpkg `hold` selection) or pinned to
+    one version by apt preferences at priority >= 1000. Security fixes for them will not install.
+    Truth-based: reads the host's own hold state and preference files, judges no package by name."""
+    names = {n.strip() for n in held.splitlines() if _PKG_NAME.fullmatch(n.strip())}
+    names |= {p[0].strip() for line in selections.splitlines() if (p := line.split())[-1:] == ["hold"]
+              and _PKG_NAME.fullmatch(p[0].strip())}  # fmt: skip
+    found = [
+        _finding(
+            host_id,
+            _rule(
+                "triage.update_held",
+                "medium",
+                f"package {name} is held: its updates, including security fixes, will not install",
+                HARDENING,
+            ),
+            name,
+        )
+        for name in sorted(names)
+    ]
+    for name, version in _pinned_packages(preferences):
+        title = (f"package {name} is pinned to version {version} (priority >= 1000): newer versions, "
+                 "including security, will not install")  # fmt: skip
+        found.append(_finding(host_id, _rule("triage.update_pinned", "medium", title, HARDENING), name, version))
+    return found
+
+
+_MODULE = re.compile(r"^\[\s*(.+?)\s*\]\s*\Z")
+_FALSE = {"no", "false", "0", "off"}
+_TRUE = {"yes", "true", "1", "on"}
+
+
+def _rsyncd_modules(conf: str) -> list[tuple[str, dict[str, str]]]:
+    """(module name, its effective settings) for each `[module]` in an rsyncd.conf, globals merged in.
+    Keys are lower-cased with all whitespace and underscores stripped, the way rsync's config parser
+    canonicalises them: `read only`, `read_only` and `readonly` are one and the same parameter."""
+    glob: dict[str, str] = {}
+    modules: list[tuple[str, dict[str, str]]] = []
+    current: dict[str, str] | None = None
+    for raw in conf.splitlines():
+        line = raw.strip()
+        if not line or line[0] in "#;":  # rsyncd.conf treats # and ; as a comment only at line start
+            continue
+        section = _MODULE.match(line)
+        if section:
+            current = dict(glob)
+            modules.append((_text(section[1], 100), current))
+        elif "=" in line:
+            key, _, value = line.partition("=")
+            key = re.sub(r"[\s_]+", "", key.lower())
+            (current if current is not None else glob)[key] = value.strip()
+    return modules
+
+
+def rsync_anonymous(host_id: str, conf: str) -> list[dict[str, Any]]:
+    """rsync daemon modules that accept unauthenticated writes: `read only` turned off (or `write
+    only` on) with no `auth users`. Reading the config, never the network — posture does not write to
+    a service to test it. Truth-based: judges rsyncd.conf as rsync reads it, names no module in advance."""
+    found = []
+    for name, cfg in _rsyncd_modules(conf):
+        writable = cfg.get("readonly", "yes").lower() in _FALSE or cfg.get("writeonly", "no").lower() in _TRUE
+        authed = bool(cfg.get("authusers", "").strip())
+        if not writable or authed:
+            continue
+        # `hosts allow` is an allowlist: it genuinely narrows who reaches the module, so medium.
+        # `hosts deny` is a denylist: it blocks a named few and leaves it open to everyone else, so
+        # it does not narrow the exposure and stays high (an allow present alongside it still wins).
+        allow = cfg.get("hostsallow", "").strip()
+        deny = cfg.get("hostsdeny", "").strip()
+        if allow:
+            where, severity = f", reachable only from {_text(allow, 80)}", "medium"
+        elif deny:
+            where, severity = f", reachable from anywhere except {_text(deny, 80)}", "high"
+        else:
+            where, severity = ", from anywhere that reaches the daemon", "high"
+        title = (f"rsync module [{name}] accepts writes with no authentication "
+                 f"(path {_text(cfg.get('path', '?'), 120)}){where}")  # fmt: skip
+        found.append(_finding(host_id, _rule("triage.anonymous_writable_service", severity, title, INTEGRITY), f"rsync:{name}"))  # fmt: skip
+    return found
+
+
+_RSYNC_CONFIG = re.compile(r"--config(?:=|\s+)(\S+)")
+
+
+def rsync_config_gap(proc: str, collected: set[str]) -> str | None:
+    """Why the services family cannot claim it read every rsync config, or None. A running
+    `rsync --daemon --config=<path>` that points outside the files the collector read means an
+    unseen set of modules: report the gap rather than a false all-clear (the config's default path,
+    /etc/rsyncd.conf, is already collected, so only an explicit non-collected --config counts)."""
+    for line in proc.splitlines():
+        try:
+            args = shlex.split(line)
+        except ValueError:
+            args = line.split()
+        if not any("rsync" in a for a in args) or "--daemon" not in args:
+            continue
+        m = _RSYNC_CONFIG.search(line)
+        if not m:
+            continue  # no --config: the daemon reads the default path, which the collector reads
+        path = posixpath.normpath(m.group(1))
+        if path not in collected:
+            return f"services: an rsync daemon reads {_text(path, 120)}, which the scan did not collect"
+    return None
+
+
 def _fingerprint(blob: str) -> str | None:
     try:
         raw = base64.b64decode(blob, validate=True)
@@ -187,22 +411,71 @@ def keys(host_id: str, listed: list[tuple[str, str, str, list[str] | None]], pas
         root = any(uid == "0" for _, uid in owners)
         names = [name for name, uid in owners if uid == "0" or not root]
         account = ",".join(names) if names else (path.split("/")[2] if path.count("/") > 2 else "?")
-        who = _text(account, 64)
-        for line in lines or []:
-            if line.lstrip().startswith("#"):
-                continue  # sshd ignores a line that starts with `#` (after blanks): a comment, never a key
-            tokens = line.split()
-            index = next((i for i, token in enumerate(tokens) if KEY_TYPES.fullmatch(token)), None)
-            fingerprint = _fingerprint(tokens[index + 1]) if index is not None and index + 1 < len(tokens) else None
-            if index is None or fingerprint is None:
-                continue
-            options = " with options" if index else ""
-            if root:
-                base = _rule("triage.root_ssh_key", "high",
-                             f"a {tokens[index]} key{options} may log in as {who} (user id 0): {fingerprint}", INTEGRITY)  # fmt: skip
-            else:
-                base = _rule("triage.ssh_key", "info", f"a {tokens[index]} key{options} may log in as {who}", TRIAGE)
-            found.append(_finding(host_id, base, account, fingerprint))
+        found += _key_findings(host_id, account, root, lines)
+    return found
+
+
+def _key_findings(host_id: str, account: str, root: bool, lines: list[str] | None,
+                  where: str = "") -> list[dict[str, Any]]:  # fmt: skip
+    """One finding per authorized key in a file: a key on a user id 0 account is an IR lead, any
+    other an observation. `where` is set for a non-default AuthorizedKeysFile location: its findings
+    use their own rule ids (the default location's fix does not apply there) and carry the file path."""
+    who, site = _text(account, 64), f" ({_text(where, 120)})" if where else ""
+    root_id, obs_id = ("triage.extra_authorized_key", "triage.extra_authorized_key") if where else (
+        "triage.root_ssh_key", "triage.ssh_key")  # fmt: skip
+    out = []
+    for line in lines or []:
+        if line.lstrip().startswith("#"):
+            continue  # sshd ignores a line that starts with `#` (after blanks): a comment, never a key
+        tokens = line.split()
+        index = next((i for i, token in enumerate(tokens) if KEY_TYPES.fullmatch(token)), None)
+        fingerprint = _fingerprint(tokens[index + 1]) if index is not None and index + 1 < len(tokens) else None
+        if index is None or fingerprint is None:
+            continue
+        options = " with options" if index else ""
+        if root:
+            base = _rule(root_id, "high",
+                         f"a {tokens[index]} key{options} may log in as {who} (user id 0){site}: {fingerprint}", INTEGRITY)  # fmt: skip
+        else:
+            base = _rule(obs_id, "info", f"a {tokens[index]} key{options} may log in as {who}{site}", TRIAGE)
+        finding = _finding(host_id, base, account, fingerprint)
+        if where:
+            finding["package"]["path"] = _text(where, 200)
+        out.append(finding)
+    return out
+
+
+def _expand_keys_path(pattern: str, user: str, home: str) -> str:
+    """An AuthorizedKeysFile token with sshd's tokens filled in: %u the account, %h its home, %% a
+    percent (left to right, one pass, as sshd does). Only these appear in a key path (sshd_config(5)).
+    The result is normalised (posixpath.normpath), so a trailing slash on a home cannot hide a match."""
+    out, i = [], 0
+    while i < len(pattern):
+        if pattern[i] == "%" and i + 1 < len(pattern):
+            out.append({"u": user, "h": home, "%": "%"}.get(pattern[i + 1], pattern[i : i + 2]))
+            i += 2
+        else:
+            out.append(pattern[i])
+            i += 1
+    return posixpath.normpath("".join(out))
+
+
+def extra_keys(host_id: str, listed: list[tuple[str, str, str, list[str] | None]], passwd: str,
+               patterns: list[str]) -> list[dict[str, Any]]:  # fmt: skip
+    """Keys in the non-default AuthorizedKeysFile locations sshd reads (the absolute `patterns`),
+    each file mapped to the account whose %u/%h expansion names it. A key readable as a user id 0
+    account is an IR lead, wherever sshd reads it from. Paths are compared normalised, so the shell's
+    raw %h expansion and this one agree even when a home carries a trailing slash."""
+    accounts = [(p[0], p[2], p[5]) for p in (line.split(":") for line in passwd.splitlines()) if len(p) >= 7]
+    found = []
+    for path, _uid, _mode, lines in listed:
+        norm = posixpath.normpath(path)
+        match = next(((name, uid) for (name, uid, home) in accounts for pat in patterns
+                      if _expand_keys_path(pat, name, home) == norm), None)  # fmt: skip
+        if match is None:
+            continue
+        name, uid = match
+        found += _key_findings(host_id, name, uid == "0", lines, where=path)
     return found
 
 
@@ -741,6 +1014,9 @@ def keys_gap(sshd_listed: list[tuple[str, str, str, list[str] | None]], config: 
             return "sshd runs an AuthorizedKeysCommand: the keys it returns are not listed"
         if key == "authorizedkeysfile":
             files |= set(args)
-    if files - DEFAULT_KEYS_FILE:
-        return "sshd reads keys from another AuthorizedKeysFile: those are not listed"
+    # absolute AuthorizedKeysFile locations are collected (collect: authkeys) and listed by
+    # extra_keys; only a non-default *relative* location (searched under homes by pattern) may be missed
+    relative = {f for f in files if not f.startswith("/") and f not in DEFAULT_KEYS_FILE}
+    if relative:
+        return f"sshd reads keys from another AuthorizedKeysFile posture did not list: {sorted(relative)[0]}"
     return None

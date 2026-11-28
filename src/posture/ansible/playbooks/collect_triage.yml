@@ -31,6 +31,16 @@
       changed_when: false
       failed_when: false
 
+    # password hashes: only a root-level scan reads this (getent shadow returns nothing otherwise);
+    # the passwords family then reports incomplete rather than wrong. No secret leaves the host made
+    # weaker by posture: the hash is read, its scheme judged, and only the account name is reported.
+    - name: "collect: shadow"
+      ansible.builtin.command:
+        argv: [getent, shadow]
+      environment: {PATH: /usr/bin:/bin:/usr/sbin:/sbin}
+      changed_when: false
+      failed_when: false
+
     # /root and /home, and the home of every account with user id 0 wherever it is
     - name: "collect: keys"
       vars:
@@ -47,6 +57,83 @@
     - name: "collect: sudo"
       ansible.builtin.command:
         argv: "{{ ['find', '-L', '/etc/sudoers', '/etc/sudoers.d', '-maxdepth', '1', '-type', 'f'] + posture_framed }}"
+      environment: {PATH: /usr/bin:/bin:/usr/sbin:/sbin, LC_ALL: C}
+      changed_when: false
+      failed_when: false
+
+    # packages kept from their updates (security fixes will not install): apt holds, dpkg hold
+    # selections and apt preference pins. On a non-apt host these commands are absent (the updates
+    # family is then incomplete, not wrong).
+    - name: "collect: apt_hold"
+      ansible.builtin.command:
+        argv: [apt-mark, showhold]
+      environment: {PATH: /usr/bin:/bin:/usr/sbin:/sbin, LC_ALL: C}
+      changed_when: false
+      failed_when: false
+
+    - name: "collect: dpkg_hold"
+      ansible.builtin.command:
+        argv: [dpkg, --get-selections]
+      environment: {PATH: /usr/bin:/bin:/usr/sbin:/sbin, LC_ALL: C}
+      changed_when: false
+      failed_when: false
+
+    - name: "collect: apt_pref"
+      ansible.builtin.command:
+        argv: "{{ ['find', '-L', '/etc/apt/preferences', '/etc/apt/preferences.d', '-maxdepth', '1', '-type', 'f'] + posture_framed }}"
+      environment: {PATH: /usr/bin:/bin:/usr/sbin:/sbin, LC_ALL: C}
+      changed_when: false
+      failed_when: false
+
+    # network daemons whose config grants unauthenticated access, judged by reading the config (never
+    # by probing the service): the rsync daemon's modules. Absent files list nothing.
+    - name: "collect: rsyncd"
+      ansible.builtin.command:
+        argv: "{{ ['find', '-L', '/etc/rsyncd.conf', '/etc/rsyncd.d', '-maxdepth', '1', '-type', 'f'] + posture_framed }}"
+      environment: {PATH: /usr/bin:/bin:/usr/sbin:/sbin, LC_ALL: C}
+      changed_when: false
+      failed_when: false
+
+    # a running rsync daemon reading a config outside the collected paths leaves the services family
+    # incomplete: list each daemon's command line so the judge can see a non-default --config and
+    # report a gap rather than a false all-clear. Read-only: it reads /proc, never the service.
+    - name: "collect: rsyncd_proc"
+      ansible.builtin.shell:
+        executable: /bin/sh
+        cmd: |
+          set -u
+          for d in /proc/[0-9]*; do
+            cmd=$(tr '\0' ' ' < "$d/cmdline" 2>/dev/null) || continue
+            case "$cmd" in *rsync*) ;; *) continue ;; esac
+            case "$cmd" in *--daemon*) printf '%s\n' "$cmd" ;; esac
+          done
+      environment: {PATH: /usr/bin:/bin:/usr/sbin:/sbin, LC_ALL: C}
+      changed_when: false
+      failed_when: false
+
+    # keys sshd reads from a non-default AuthorizedKeysFile: its effective value from `sshd -T` (a
+    # root-level scan), each token expanded per account (%u, %h), the absolute ones listed. Relative
+    # ones live under the homes the keys step already searched. The default locations are skipped here.
+    - name: "collect: authkeys"
+      ansible.builtin.shell:
+        executable: /bin/sh
+        cmd: |
+          set -u
+          conf=$(sshd -T 2>/dev/null) || exit 3  # cannot read the effective config (not root?): a gap, not "none"
+          akf=$(printf '%s\n' "$conf" | sed -n 's/^authorizedkeysfile //p' | head -n1)
+          [ -n "$akf" ] || exit 0
+          for tok in $akf; do
+            case "$tok" in
+              /*) getent passwd | while IFS=: read -r u x1 x2 x3 x4 h x5; do
+                    printf '%s\n' "$tok" | sed -e "s|%h|$h|g" -e "s|%u|$u|g" -e 's|%%|%|g'
+                  done ;;
+            esac
+          done | sort -u | while IFS= read -r p; do
+            case "$p" in */.ssh/authorized_keys|*/.ssh/authorized_keys2) continue ;; esac
+            [ -f "$p" ] || continue
+            find -L "$p" -maxdepth 0 -type f -printf '==> {{ posture_collect_marker }} %p\t%U\t%m\n' \
+              -exec base64 -w0 -- {} \; -printf '\n' 2>/dev/null
+          done
       environment: {PATH: /usr/bin:/bin:/usr/sbin:/sbin, LC_ALL: C}
       changed_when: false
       failed_when: false

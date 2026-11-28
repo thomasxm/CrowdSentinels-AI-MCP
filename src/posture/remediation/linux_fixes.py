@@ -140,7 +140,9 @@ def _moved(finding: dict[str, Any], rule: str, path: str, title: str, picked: bo
 
 def _triage_action(finding: dict[str, Any], rule: str) -> tuple[dict[str, Any] | None, str | None]:
     name, version = _package(finding)
-    if rule == "triage.uid0_account":
+    if rule in ("triage.uid0_account", "triage.account_no_password"):
+        if name == "root":  # never auto-lock root (it would lock the host out); a person decides
+            return None, "set or lock root's password by hand: posture will not lock root automatically"
         return (_base(finding, "lock_account", account=name), None) if ACCOUNT.fullmatch(name) else (None, _ODD)
     if rule == "triage.root_ssh_key":
         accounts = [a for a in name.split(",") if a]

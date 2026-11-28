@@ -210,6 +210,18 @@
               m=trust; each "${h%/}/.rhosts" "${h%/}/.shosts"
             done
             m=preload; each /etc/ld.so.preload
+            # interpreter autoload hooks that run at every start, judged like any autostart file (one no
+            # package installed, or one another account may change, is a lead): Python reads `.pth` files
+            # in its site folders and runs any line beginning with `import`, and imports site/usercustomize;
+            # Ruby's site_ruby and Perl's sitecustomize are the same idea. No list of names: ownership decides.
+            for d in /usr/lib/python3*/dist-packages /usr/local/lib/python3*/dist-packages \
+                     /usr/lib/python3*/site-packages /usr/local/lib/python3*/site-packages \
+                     /usr/lib64/python3*/site-packages /usr/lib/python3/dist-packages \
+                     /usr/local/lib/site_ruby/* /usr/lib/ruby/site_ruby/*; do
+              [ -d "$d" ] && folder autoload "$d" 1 \( -name '*.pth' -o -name 'sitecustomize.py' \
+                -o -name 'usercustomize.py' -o -name 'sitecustomize.rb' \)
+            done
+            m=autoload; each /usr/share/perl5/sitecustomize.pl /etc/perl/sitecustomize.pl
             m=libpath; each /etc/ld.so.conf; folder libpath /etc/ld.so.conf.d 1
             for d in /etc/udev/rules.d /run/udev/rules.d /usr/lib/udev/rules.d $lib/udev/rules.d; do folder udev "$d" 1; done
             m=apt; each /etc/apt/apt.conf; folder apt /etc/apt/apt.conf.d 1

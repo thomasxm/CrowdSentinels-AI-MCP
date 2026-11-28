@@ -48,8 +48,14 @@ def _tcp(*rows: str) -> str:
 def _outputs(**over) -> dict:
     base = {
         "passwd": {"rc": 0, "stdout": PASSWD}, "group": {"rc": 0, "stdout": GROUP},
+        # sound hashes (sha512): the passwords family is complete and flags nothing here
+        "shadow": {"rc": 0, "stdout": "root:$6$a$" + "h" * 86 + ":1::::::\nscan:$6$b$" + "h" * 86
+                   + ":1::::::\ntoor:$6$c$" + "h" * 86 + ":1::::::\n"},
         "keys": {"rc": 0, "stdout": _files(("/root/.ssh/authorized_keys", f"ssh-ed25519 {KEY} attacker\n"),
                                            ("/home/scan/.ssh/authorized_keys", f'from="192.0.2.1" ssh-ed25519 {KEY} scan\n'))},
+        "authkeys": {"rc": 0, "stdout": ""},  # no non-default AuthorizedKeysFile in this host's sshd config
+        "apt_hold": {"rc": 0, "stdout": ""}, "dpkg_hold": {"rc": 0, "stdout": ""}, "apt_pref": {"rc": 0, "stdout": ""},
+        "rsyncd": {"rc": 0, "stdout": ""},
         "sudo": {"rc": 0, "stdout": _files(("/etc/sudoers.d/deploy", "deploy ALL=(ALL) \\\n  NOPASSWD: ALL\n"),
                                            ("/etc/sudoers", "root ALL=(ALL:ALL) ALL\n%sudo ALL=(ALL:ALL) ALL\n"))},
         "sudo_policy": {"rc": 0, "stdout": POLICY},
@@ -406,13 +412,37 @@ class TestEvasions:
         listed = [("/etc/ssh/sshd_config", "0", "644", ["Include /opt/ssh/*.conf"])]
         assert "did not read" in triage.sshd_gaps(listed)[0]
 
-    def test_keys_elsewhere_are_a_gap(self):
+    def test_keys_elsewhere_are_listed_or_a_gap(self):
+        # an absolute non-default location is now collected (collect: authkeys) and listed, not a gap
+        assert triage.keys_gap([("/etc/ssh/sshd_config", "0", "644",
+                                 ["AuthorizedKeysFile /etc/ssh/keys.d/%u"])]) is None  # fmt: skip
+        # a relative non-default location (searched under homes) may still be missed
         assert "AuthorizedKeysFile" in triage.keys_gap([("/etc/ssh/sshd_config", "0", "644",
-                                                         ["AuthorizedKeysFile /etc/ssh/keys/%u"])])  # fmt: skip
+                                                         ["AuthorizedKeysFile my_keys/%u"])])  # fmt: skip
         assert "Command" in triage.keys_gap([("/etc/ssh/sshd_config", "0", "644", ["AuthorizedKeysCommand /bin/x"])])
         assert (
             triage.keys_gap([("/etc/ssh/sshd_config", "0", "644", ["AuthorizedKeysFile .ssh/authorized_keys"])]) is None
         )
+
+    def test_a_root_key_in_a_non_default_authorizedkeysfile_is_listed(self):
+        passwd = "root:x:0:0:root:/root:/bin/bash\n"
+        listed = [("/etc/ssh/keys.d/root", "0", "644", [f"ssh-ed25519 {KEY} planted"])]
+        found = triage.extra_keys("h", listed, passwd, ["/etc/ssh/keys.d/%u"])
+        assert [f["rule"]["id"] for f in found] == ["triage.extra_authorized_key"]
+        assert found[0]["rule"]["severity"] == "high" and found[0]["package"]["path"] == "/etc/ssh/keys.d/root"
+        assert "/etc/ssh/keys.d/root" in found[0]["title"] and found[0]["package"]["name"] == "root"
+
+    def test_a_non_default_key_file_matching_no_account_is_skipped(self):
+        passwd = "root:x:0:0:root:/root:/bin/bash\n"
+        listed = [("/etc/ssh/keys.d/nobody_here", "0", "644", [f"ssh-ed25519 {KEY} x"])]
+        assert triage.extra_keys("h", listed, passwd, ["/etc/ssh/keys.d/%u"]) == []
+
+    def test_a_home_with_a_trailing_slash_still_matches_a_percent_h_location(self):
+        # the shell expands %h with the raw home (trailing slash kept); paths are matched normalised
+        passwd = "deploy:x:1000:1000::/home/deploy/:/bin/bash\n"
+        listed = [("/home/deploy//keys/deploy", "1000", "644", [f"ssh-ed25519 {KEY} k"])]
+        found = triage.extra_keys("h", listed, passwd, ["%h/keys/%u"])
+        assert [f["package"]["name"] for f in found] == ["deploy"]
 
     def test_a_home_shared_with_root_is_roots(self):
         passwd = "toolbox:x:1001:1001::/root:/bin/sh\nroot:x:0:0:root:/root:/bin/bash\n"
@@ -423,6 +453,76 @@ class TestEvasions:
         keys = {"rc": 0, "stdout": "", "stderr": "base64: /home/x/.ssh/authorized_keys: Input/output error"}
         _row, _found, gaps = _judge(_outputs(keys=keys))
         assert gaps["keys"] and "Input/output error" in gaps["keys"]
+
+    def test_held_and_pinned_packages_block_updates(self):
+        pref = (
+            "Package: libxml2\nPin: version 2.9.14-1\nPin-Priority: 1001\n\n"
+            "Package: keep-new\nPin: release a=stable\nPin-Priority: 990\n"
+        )  # not a version pin: ignored
+        apt_pref = {"rc": 0, "stdout": _files(("/etc/apt/preferences.d/freeze", pref))}
+        outputs = _outputs(apt_hold={"rc": 0, "stdout": "linux-image-generic\n"},
+                           dpkg_hold={"rc": 0, "stdout": "openssl\tinstall\ncurl\thold\n"}, apt_pref=apt_pref)  # fmt: skip
+        _row, found, gaps = _judge(outputs)
+        rules = _rules(found)
+        assert set(f["package"]["name"] for f in rules["triage.update_held"]) == {"linux-image-generic", "curl"}
+        assert [f["package"]["name"] for f in rules["triage.update_pinned"]] == ["libxml2"]
+        assert gaps["updates"] is None
+
+    def test_a_non_apt_host_leaves_the_updates_family_incomplete(self):
+        _row, _found, gaps = _judge(_outputs(apt_hold={"rc": 127, "stdout": "", "stderr": "apt-mark: not found"}))
+        assert gaps["updates"]
+
+    def test_an_anonymous_writable_rsync_module_is_a_lead(self):
+        conf = (
+            "uid = nobody\ngid = nogroup\n\n"
+            "[incoming]\n  path = /srv/rsync/incoming\n  read only = no\n\n"
+            "[backups]\n  path = /srv/backups\n  read only = no\n  auth users = bob\n  secrets file = /etc/rs.sec\n\n"
+            "[pub]\n  path = /srv/pub\n"
+        )  # read only defaults to yes: not writable
+        rsyncd = {"rc": 0, "stdout": _files(("/etc/rsyncd.conf", conf))}
+        _row, found, gaps = _judge(_outputs(rsyncd=rsyncd))
+        rules = _rules(found)
+        assert [f["package"]["name"] for f in rules["triage.anonymous_writable_service"]] == ["rsync:incoming"]
+        assert gaps["services"] is None
+
+    def test_rsync_write_only_with_no_auth_is_also_a_lead(self):
+        found = triage.rsync_anonymous("h", "[drop]\n  path = /srv/drop\n  write only = yes\n")
+        assert [f["package"]["name"] for f in found] == ["rsync:drop"]
+
+    def test_rsync_param_names_are_canonicalised_like_the_daemon(self):
+        # rsync's config parser strips spaces and underscores: `read only`, `read_only` and `readonly`
+        # are one parameter. A writable module must not slip through as default-safe on spelling alone.
+        for spelling in ("read only = no", "read_only = no", "readonly = no", "readOnly=no"):
+            found = triage.rsync_anonymous("h", f"[m]\n  path = /srv\n  {spelling}\n")
+            assert [f["package"]["name"] for f in found] == ["rsync:m"], spelling
+        # write_only / writeonly likewise
+        assert triage.rsync_anonymous("h", "[d]\n  path=/srv\n  write_only = yes\n")
+
+    def test_rsync_hosts_deny_is_a_denylist_and_stays_high(self):
+        # `hosts deny` blocks the named host and leaves the module open to everyone else: not narrower.
+        deny = triage.rsync_anonymous("h", "[b]\n  path=/srv\n  read only=no\n  hosts deny = 10.0.0.5\n")
+        assert deny[0]["rule"]["severity"] == "high"
+        assert "except 10.0.0.5" in deny[0]["title"]
+        # `hosts allow` is an allowlist: genuinely narrower, so medium.
+        allow = triage.rsync_anonymous("h", "[b]\n  path=/srv\n  read only=no\n  hosts allow = 10.0.0.5\n")
+        assert allow[0]["rule"]["severity"] == "medium"
+        assert "only from 10.0.0.5" in allow[0]["title"]
+        # allow present alongside deny still narrows (allow wins) -> medium
+        both = triage.rsync_anonymous(
+            "h", "[b]\n  path=/srv\n  read only=no\n  hosts allow = 10.0.0.1\n  hosts deny = 10.0.0.5\n"
+        )
+        assert both[0]["rule"]["severity"] == "medium"
+
+    def test_rsync_daemon_with_a_non_collected_config_is_a_services_gap(self):
+        # a daemon reading a config the collector did not read must not be reported as all-clear
+        conf = {"rc": 0, "stdout": _files(("/etc/rsyncd.conf", "[pub]\n  path = /srv/pub\n  read only = yes\n"))}
+        proc = {"rc": 0, "stdout": "/usr/bin/rsync --daemon --config=/opt/custom.conf\n"}
+        _row, _found, gaps = _judge(_outputs(rsyncd=conf, rsyncd_proc=proc))
+        assert gaps["services"] is not None and "/opt/custom.conf" in gaps["services"]
+        # the default daemon (reads the collected /etc/rsyncd.conf) is complete
+        default = {"rc": 0, "stdout": "/usr/bin/rsync --daemon\n"}
+        _row2, _found2, gaps2 = _judge(_outputs(rsyncd=conf, rsyncd_proc=default))
+        assert gaps2["services"] is None
 
     def test_more_risky_capabilities_and_most_severe_kept(self):
         assert triage.capabilities("h", "/tmp/x cap_setfcap=ep\n")
@@ -440,7 +540,7 @@ class TestEvasions:
         from pathlib import Path
 
         text = (Path(layer.__file__).parent / "ansible" / "playbooks" / "collect_triage.yml").read_text()
-        assert text.count("'-L'") == 4 and "posture_uid0_homes" in text and "base64" in text
+        assert text.count("'-L'") == 6 and "posture_uid0_homes" in text and "base64" in text
 
 
 def test_a_batch_may_not_claim_a_builtin_scanner(configured_home, tmp_path):
@@ -495,6 +595,23 @@ class TestSecondReview:
         cron = {"rc": 0, "stdout": "orphan line from a file name with a break\n" + _files(("/etc/crontab", "x\n"))}
         _row, _found, gaps = _judge(_outputs(cron=cron))
         assert gaps["cron"] and "matches no file" in gaps["cron"]
+
+    def test_a_weak_password_hash_is_a_lead_through_the_layer(self):
+        # every login account (root, scan, toor) is covered so the family is complete; scan has a DES hash
+        shadow = {
+            "rc": 0,
+            "stdout": "root:$6$a$" + "h" * 86 + ":1::::::\nscan:ab8R9xZq0pL2.:1::::::\n"
+            "toor:$6$c$" + "h" * 86 + ":1::::::\n",
+        }
+        _row, found, gaps = _judge(_outputs(shadow=shadow))
+        rules = _rules(found)
+        assert [f["package"]["name"] for f in rules["triage.weak_password_hash"]] == ["scan"]
+        assert gaps["passwords"] is None  # shadow was readable: the family is complete
+
+    def test_unreadable_shadow_leaves_passwords_incomplete_not_wrong(self):
+        _row, found, gaps = _judge(_outputs(shadow={"rc": 2, "stdout": "", "stderr": ""}))
+        assert gaps["passwords"] and "root-level scan" in gaps["passwords"]
+        assert not any(f["rule"]["id"].startswith("triage.account_no_password") for f in found)
 
     def test_backup_key_files_are_not_keys_and_duplicates_count_once(self):
         listed = triage.files(_files(("/root/.ssh/authorized_keys.bak", f"ssh-ed25519 {KEY} old\n"),

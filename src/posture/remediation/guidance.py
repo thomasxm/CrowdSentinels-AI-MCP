@@ -83,15 +83,54 @@ def _route(finding: dict[str, Any], checks: dict | None = None) -> tuple[str, li
         found = guidance_tools.rule(finding, scanner)
         if found is not None:
             return found
-    if rule.startswith("triage.") or rule.startswith("persistence."):
-        return ("Review it: this is inventory (who may log in, what listens), changed only if it is not wanted.",
-                [], None, "inventory, not a weakness by itself")  # fmt: skip
+    triage = _triage_guidance(finding, rule)
+    if triage is not None:
+        return triage
     return (
         "Follow the reporting tool's advice (below, untrusted text).",
         [],
         None,
         "posture has no fix of its own for it",
     )
+
+
+def _triage_guidance(finding: dict[str, Any], rule: str) -> tuple[str, list[str], str | None, str | None] | None:
+    """Guidance-only Linux triage findings posture does not auto-fix (it names the exact command)."""
+    if rule == "triage.extra_authorized_key":
+        where = (finding.get("package") or {}).get("path") or "the non-default AuthorizedKeysFile location"
+        return ("Remove the key from the non-default location sshd reads authorized keys from (confirm "
+                "it is meant to be there first; this is not the account's own ~/.ssh/authorized_keys).",
+                [f"grep -n . {shlex.quote(where)}    # then delete the key line"], None,
+                "sshd reads keys from this extra location as well as the default one")  # fmt: skip
+    if rule == "triage.anonymous_writable_service":
+        module = str((finding.get("package") or {}).get("name") or "").split(":", 1)[-1]
+        return ("Require authentication for the share, or make it read only: in rsyncd.conf set "
+                f"`read only = yes` for [{module}], or add `auth users` and a `secrets file`.",
+                ["grep -n . /etc/rsyncd.conf", "# then set read only = yes, or add auth users + secrets file"],
+                None, "the rsync module takes writes with no authentication")  # fmt: skip
+    if rule == "triage.update_held":
+        pkg = str((finding.get("package") or {}).get("name") or "")
+        return ("Release the hold so updates, including security fixes, install again (review which "
+                "upgrades it lets in first).",
+                [f"apt-mark unhold -- {shlex.quote(pkg)}", "apt-get update"], None,
+                "the package is on hold; unholding lets it upgrade")  # fmt: skip
+    if rule == "triage.update_pinned":
+        pkg = str((finding.get("package") or {}).get("name") or "")
+        return ("Remove the apt preference pinning this package to one version (review why it was "
+                "pinned first), then update.",
+                [f"grep -rl {shlex.quote('Package: ' + pkg)} /etc/apt/preferences /etc/apt/preferences.d 2>/dev/null",
+                 "# edit or delete the pin stanza, then: apt-get update"], None,
+                "an apt preferences pin (priority >= 1000) freezes it below newer versions")  # fmt: skip
+    if rule == "triage.weak_password_hash":
+        account = str((finding.get("package") or {}).get("name") or "")
+        return ("Expire the password so the account must set a new one (a strong hash) at next login: "
+                "posture never chooses a password.",
+                [f"chage -d 0 -- {shlex.quote(account)}"], None,
+                "posture does not set passwords; it expires the weak one so the account resets it")  # fmt: skip
+    if rule.startswith("triage.") or rule.startswith("persistence."):
+        return ("Review it: this is inventory (who may log in, what listens), changed only if it is not wanted.",
+                [], None, "inventory, not a weakness by itself")  # fmt: skip
+    return None
 
 
 def _windows(finding: dict[str, Any], checks: dict | None) -> tuple[str, list[str], str | None, str | None]:

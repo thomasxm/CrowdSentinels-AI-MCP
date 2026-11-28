@@ -18,6 +18,7 @@ import json
 import math
 import multiprocessing
 import os
+import posixpath
 import re
 import secrets
 import signal
@@ -33,7 +34,7 @@ from src.posture.service import PostureError, ServiceContext, _recorded_run, ing
 PLAYBOOK = "collect_triage.yml"
 LAYERS = (triage.INTEGRITY, triage.TRIAGE, triage.HARDENING)
 _DENIED = re.compile(r"Permission denied")
-_FILE_SETS = ("keys", "sudo", "cron", "sshd", "sockets")
+_FILE_SETS = ("keys", "authkeys", "sudo", "cron", "sshd", "sockets", "apt_pref", "rsyncd")
 # One host's judgement runs in its own process, within these bounds, so no host's files can stall
 # or exhaust the controller, whatever they hold. A real host takes about a tenth of a second.
 JUDGE_CPU_SECONDS = 5.0  # processor time (a busy controller does not fail a real host), for any host,
@@ -46,10 +47,16 @@ JUDGE_MEMORY = 512 * 1024 * 1024  # bytes the judgement may add to the process
 # sudoers) leaves the others complete: a removed cron job is fixed even when the keys are unreadable
 FAMILIES: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     "accounts": (("passwd", "group"), (triage.INTEGRITY, triage.TRIAGE)),
-    "keys": (("keys",), (triage.INTEGRITY, triage.TRIAGE)),
+    # weak or empty password hashes, named: needs /etc/shadow (a root-level scan), passwd for the shell
+    "passwords": (("shadow", "passwd"), (triage.INTEGRITY,)),
+    "keys": (("keys", "authkeys", "sshd"), (triage.INTEGRITY, triage.TRIAGE)),
     # every route to root (scanners/privilege.py): the rules, and the admin groups they name
     "sudo": (("sudo", "sudo_policy", "passwd", "group"), (triage.INTEGRITY, triage.TRIAGE)),
     "cron": (("cron",), (triage.INTEGRITY,)),
+    # packages held or pinned back from their updates (apt): a hardening weakness
+    "updates": (("apt_hold", "dpkg_hold", "apt_pref"), (triage.HARDENING,)),
+    # network daemons configured for unauthenticated access, judged from their config files
+    "services": (("rsyncd",), (triage.INTEGRITY,)),
     "caps": (("caps",), (triage.INTEGRITY,)),
     "sockets": (("sockets",), (triage.TRIAGE,)),
     "sshd": (("sshd",), (triage.HARDENING,)),
@@ -94,8 +101,12 @@ def _output_gap(family: str, name: str, result: dict[str, Any], listed: dict[str
     stderr = [line for line in str(result.get("stderr") or "").splitlines() if line.strip()]
     if family == "caps" and result.get("rc") not in (0, 1) and not result.get("stdout"):
         return "caps: getcap is not available on the host"
-    if result.get("rc") not in ((0,) if name in ("passwd", "group") else (0, 1)):
-        return f"{family}: could not be read"
+    if result.get("rc") not in ((0,) if name in ("passwd", "group", "shadow") else (0, 1)):
+        return (
+            f"{family}: could not be read"
+            if name != "shadow"
+            else ("passwords: /etc/shadow is not readable (a root-level scan reads password hashes)")
+        )
     problems = [line for line in stderr if not _ABSENT.match(line)]
     if problems:
         why = "some files are not readable by the scan identity" if _DENIED.search(" ".join(problems)) else (
@@ -118,6 +129,12 @@ def _keys_gap(outputs: dict[str, Any], listed: dict[str, list], sshd: Any) -> st
     return triage.keys_gap(listed.get("sshd", []), sshd)
 
 
+def _joined_files(listed: list[tuple[str, str, str, list[str] | None]]) -> str:
+    """One text per collected file, each kept as its own block (blank-line separated) so a stanza in
+    one file (an apt preference, an rsync module) cannot merge into the next file's first stanza."""
+    return "\n\n".join("\n".join(lines or []) for _p, _u, _m, lines in listed)
+
+
 def _gap(
     family: str, outputs: dict[str, Any], listed: dict[str, list], marker: str = "", sshd: Any = None
 ) -> str | None:
@@ -129,11 +146,17 @@ def _gap(
             return gap
     if family == "cron" and triage.overlong(listed.get("cron", [])):
         return "cron: a line too long to analyse"
+    if family == "passwords":  # getent shadow can exit 0 yet return nothing useful to a non-root scan
+        return triage.passwords_gap(str((outputs.get("shadow") or {}).get("stdout") or ""),
+                                    str((outputs.get("passwd") or {}).get("stdout") or ""))  # fmt: skip
     if family == "keys":
         return _keys_gap(outputs, listed, sshd)
     if family == "sshd":
         gaps = triage.sshd_gaps(listed.get("sshd", []), sshd)
         return f"sshd: {gaps[0]}" if gaps else None
+    if family == "services":  # a daemon reading a config the collector did not read is a gap
+        collected = {posixpath.normpath(p) for p, *_ in listed.get("rsyncd", [])}
+        return triage.rsync_config_gap(str((outputs.get("rsyncd_proc") or {}).get("stdout") or ""), collected)
     if family == "sudo":
         text = {name: str((outputs.get(name) or {}).get("stdout") or "") for name in ("sudo_policy", "passwd", "group")}
         why = privilege.partial(listed.get("sudo", []), text["sudo_policy"], text["passwd"], text["group"])
@@ -152,10 +175,17 @@ def _judge(
     hid = host.host_id
     sshd = triage.read_sshd(listed["sshd"], etc_absent=_reported_absent(outputs, "sshd", "/etc/ssh/sshd_config"))
     sshd_partial = _gap("sshd", outputs, listed, marker, sshd) is not None  # no defaults on a partial read
+    akf_abs = [a for key, args in (sshd.keys if sshd else []) if key == "authorizedkeysfile"
+               for a in args if a.startswith("/")]  # fmt: skip
     found = {"accounts": triage.accounts(hid, text["passwd"]),
-             "keys": triage.keys(hid, listed["keys"], text["passwd"]),
+             "passwords": triage.passwords(hid, text.get("shadow", ""), text["passwd"]),
+             "keys": triage.keys(hid, listed["keys"], text["passwd"])
+                     + triage.extra_keys(hid, listed["authkeys"], text["passwd"], akf_abs),
              "sudo": privilege.findings(hid, listed["sudo"], text["passwd"], text.get("group", ""), own, text.get("sudo_policy", "")),
              "cron": triage.cron(hid, listed["cron"]), "caps": triage.capabilities(hid, text.get("caps", "")),
+             "updates": triage.update_blocked(hid, text.get("apt_hold", ""), text.get("dpkg_hold", ""),
+                                              _joined_files(listed["apt_pref"])),
+             "services": triage.rsync_anonymous(hid, _joined_files(listed["rsyncd"])),
              "sockets": triage.listening(hid, listed["sockets"]), "sshd": triage.sshd(hid, listed["sshd"], partial=sshd_partial, config=sshd)}  # fmt: skip
     families = {}
     for family, items in found.items():
