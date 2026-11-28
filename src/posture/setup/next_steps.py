@@ -11,6 +11,7 @@ setup's own summary lists what is left there.
 
 Run by setup.sh as `python -m src.posture.setup.next_steps --cli <the installed crowdsentinel>`,
 followed by setup's posture options. It always exits 0: a reminder never changes setup's result.
+Project modules are imported inside main's guard, so even an import failure is one line.
 """
 
 from __future__ import annotations
@@ -23,25 +24,30 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from src.posture.doctor import FAIL, OK, WARN, Check, _inventory_sources, _scope
-from src.posture.home import PostureHome
-from src.posture.scope import utc_now
-from src.posture.service import ServiceContext
-from src.posture.setup.answers import load_answers, resolve_settings
+if TYPE_CHECKING:
+    from src.posture.doctor import Check
+    from src.posture.home import PostureHome
 
 CLI = "crowdsentinel"
 INDENT = "     "
+SCOPE_KEY, INVENTORY_KEY = "posture.scope_file", "posture.inventory_sources"
 
 
 @dataclass(frozen=True)
 class Install:
-    """What this setup run installed: the home, the CLI it put in the checkout, its answers file."""
+    """What this setup run installed: the home, the CLI it put in the checkout, its answers file,
+    the --mode it was given, the home a new shell would reach with the same answers (rerun_home),
+    and which answers keys the file already sets."""
 
     home: PostureHome
     user_home: Path
     cli_path: Path
     answers: Path | None = None
+    mode: str | None = None
+    rerun_home: Path | None = None
+    answers_set: frozenset[str] = frozenset()
 
     @property
     def checkout(self) -> Path:
@@ -59,26 +65,47 @@ def _posture(install: Install) -> str:
     return f"CROWDSENTINEL_POSTURE_HOME={shlex.quote(str(root))} {CLI} posture"
 
 
+def _rerun(install: Install) -> str:
+    """`setup.sh` again with the same answers and --mode, reaching this home from a new shell."""
+    parts = [str(install.checkout / "setup.sh"), "--only", "posture", "--answers", str(install.answers)]
+    parts += ["--mode", install.mode] if install.mode else []
+    command = shlex.join(parts)
+    root = install.home.root.absolute()
+    if install.rerun_home is None or install.rerun_home.absolute() != root:  # env chose the home
+        command = f"CROWDSENTINEL_POSTURE_HOME={shlex.quote(str(root))} {command}"
+    return command
+
+
 def _scope_reason(install: Install, scope: Check) -> str:
     # doctor's own detail names a fix (`scope import`), which is not the fix for an answers-file install
     return "No scope imported, so every host is refused" if not install.home.scope_file.exists() else scope.detail
 
 
 def _inventory_reason(inventory: Check) -> str:
+    from src.posture.doctor import WARN
+
     return "No inventory configured" if inventory.status == WARN else f"Inventory: {inventory.detail}"
 
 
 def _from_answers(install: Install, scope: Check | None, inventory: Check | None) -> str:
-    keys = [key for key, check in (("posture.scope_file", scope), ("posture.inventory_sources", inventory)) if check]
     reasons = [_scope_reason(install, scope)] if scope else []
     reasons += [_inventory_reason(inventory)] if inventory else []
-    return (
-        f"{'. '.join(reasons)}.\n{INDENT}Set {' and '.join(keys)} in {install.answers}, then re-run:\n"
-        f"{INDENT}{install.checkout / 'setup.sh'} --only posture --answers {install.answers}"
-    )
+    lines = [f"{'. '.join(reasons)}."]
+    pending = install.home.posture_file.with_name("posture.yaml.new")
+    if inventory and pending.exists():  # setup never overwrites a hand-edited posture.yaml
+        lines.append(f"posture.yaml was edited by hand, so setup wrote its answers to {pending}: merge them in.")
+    unset = [key for key, check in ((SCOPE_KEY, scope), (INVENTORY_KEY, inventory)) if check]
+    unset = [key for key in unset if key not in install.answers_set]
+    if unset:
+        lines.append(f"Set {' and '.join(unset)} in {install.answers}.")
+    lines.append(f"Then re-run:  {_rerun(install)}")
+    return f"\n{INDENT}".join(lines)
 
 
 def _scope_and_inventory_steps(install: Install, now: Callable[[], datetime]) -> tuple[str, ...]:
+    from src.posture.doctor import FAIL, OK, _inventory_sources, _scope
+    from src.posture.service import ServiceContext
+
     ctx = ServiceContext(home=install.home, now=now)
     scope, inventory = _scope(ctx), _inventory_sources(ctx)
     scope_due = scope if scope.status == FAIL else None  # a scope that starts later is only a warning
@@ -122,9 +149,11 @@ def _keys_step(install: Install) -> str | None:
     )
 
 
-def next_steps(install: Install, *, on_path: bool, now: Callable[[], datetime] = utc_now) -> tuple[str, ...]:
+def next_steps(install: Install, *, on_path: bool, now: Callable[[], datetime] | None = None) -> tuple[str, ...]:
+    from src.posture.scope import utc_now
+
     path_step = None if on_path else f"Put the CLI on your PATH:  source {install.cli_path.parent / 'activate'}"
-    steps = (path_step, *_scope_and_inventory_steps(install, now), _keys_step(install))
+    steps = (path_step, *_scope_and_inventory_steps(install, now or utc_now), _keys_step(install))
     return tuple(step for step in steps if step)
 
 
@@ -137,6 +166,8 @@ def render(steps: Sequence[str]) -> str:
 
 def _install(args: argparse.Namespace) -> Install | None:
     """The home setup just worked on, resolved exactly as `posture setup` resolves it."""
+    from src.posture.setup.answers import load_answers, resolve_settings
+
     if args.answers == Path("-"):  # setup read it from stdin, which is gone
         return None
     answers = load_answers(args.answers) if args.answers else None
@@ -144,8 +175,20 @@ def _install(args: argparse.Namespace) -> Install | None:
     settings = resolve_settings(answers, answers_dir=answers_dir, mode_flag=args.mode)
     if settings.mode == "system":
         return None
-    resolved = args.answers.resolve() if args.answers else None
-    return Install(home=settings.home, user_home=settings.user_home, cli_path=args.cli, answers=resolved)
+    if answers is None:
+        return Install(home=settings.home, user_home=settings.user_home, cli_path=args.cli)
+    new_shell = resolve_settings(answers, answers_dir=answers_dir, mode_flag=args.mode,
+                                 env={"HOME": str(settings.user_home)})  # fmt: skip
+    given = ((SCOPE_KEY, answers.posture.scope_file), (INVENTORY_KEY, answers.posture.inventory_sources))
+    return Install(
+        home=settings.home,
+        user_home=settings.user_home,
+        cli_path=args.cli,
+        answers=args.answers.resolve(),
+        mode=args.mode,
+        rerun_home=new_shell.home.root,
+        answers_set=frozenset(key for key, value in given if value),
+    )
 
 
 def _same_file(found: str | None, cli_path: Path) -> bool:

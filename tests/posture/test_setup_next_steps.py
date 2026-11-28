@@ -151,3 +151,49 @@ def test_setup_sh_runs_it_as_a_module(tmp_path):
 
 def test_nothing_left_prints_nothing():
     assert render(()) == ""
+
+
+def _clean_env(monkeypatch, user: Path) -> None:
+    monkeypatch.delenv("CROWDSENTINEL_POSTURE_HOME", raising=False)
+    monkeypatch.delenv("CROWDSENTINEL_POSTURE_TENANT", raising=False)
+    monkeypatch.setenv("HOME", str(user))
+
+
+def test_the_rerun_keeps_an_env_chosen_tenant_and_the_mode_and_quotes_paths(tmp_path, monkeypatch, capsys):
+    user = tmp_path / "user"
+    _clean_env(monkeypatch, user)
+    monkeypatch.setenv("CROWDSENTINEL_POSTURE_TENANT", "blue")  # setup.sh has no --tenant: only the env picks it
+    answers = tmp_path / "my answers" / "a.yaml"
+    answers.parent.mkdir()
+    answers.write_text(yaml.safe_dump({"setup_version": 1}))
+    cli = tmp_path / "check out" / ".venv" / "bin" / "crowdsentinel"
+    main(["--cli", str(cli), "--answers", str(answers), "--mode", "user"])
+    out = capsys.readouterr().out
+    tenant_home = user / ".crowdsentinel" / "posture" / "tenants" / "blue"
+    setup_sh = cli.parent.parent.parent / "setup.sh"
+    assert (
+        f"Then re-run:  CROWDSENTINEL_POSTURE_HOME={tenant_home} '{setup_sh}' --only posture "
+        f"--answers '{answers}' --mode user"
+    ) in out
+
+
+def test_an_answers_home_needs_no_prefix_on_the_rerun(tmp_path, monkeypatch, capsys):
+    _clean_env(monkeypatch, tmp_path / "user")
+    answers = tmp_path / "a.yaml"
+    answers.write_text(yaml.safe_dump({"setup_version": 1, "posture": {"home": str(tmp_path / "ph")}}))
+    main(["--cli", str(_cli(tmp_path)), "--answers", str(answers)])
+    out = capsys.readouterr().out
+    assert f"Then re-run:  {_cli(tmp_path).parent.parent.parent / 'setup.sh'} --only posture --answers {answers}" in out
+
+
+def test_a_pending_posture_yaml_new_is_named_not_the_answers_key_already_set(tmp_path, monkeypatch, capsys, write_yaml):
+    _clean_env(monkeypatch, tmp_path / "user")
+    home = tmp_path / "ph"
+    write_yaml(home / "config" / "posture.yaml", {"config_version": 1})  # hand-edited: no inventory
+    pending = write_yaml(home / "config" / "posture.yaml.new", {"config_version": 1})
+    answers = write_yaml(tmp_path / "a.yaml", {"setup_version": 1,
+                                               "posture": {"home": str(home), "inventory_sources": ["/etc/hosts"]}})  # fmt: skip
+    main(["--cli", str(_cli(tmp_path)), "--answers", str(answers)])
+    out = capsys.readouterr().out
+    assert f"setup wrote its answers to {pending}: merge them in." in out
+    assert f"Set posture.scope_file in {answers}." in out and "posture.inventory_sources in" not in out
