@@ -22,7 +22,10 @@ MODELS = {"name": "DeepSeek", "version": "1.0.0", "schema": "v1",
 CODEX_STUB = """#!/bin/sh
 echo "$*" >> "$CODEX_LOG"
 if [ "$1 $2" = "mcp get" ]; then grep -qx "$3" "$CODEX_STATE" 2>/dev/null; exit $?; fi
-if [ "$1 $2" = "mcp add" ]; then echo "$3" >> "$CODEX_STATE"; fi
+if [ "$1 $2" = "mcp add" ]; then
+  if [ "$3" = "${CODEX_FAIL_ADD:-}" ]; then exit 1; fi
+  grep -vx "$3" "$CODEX_STATE" > "$CODEX_STATE.new" 2>/dev/null; echo "$3" >> "$CODEX_STATE.new"; mv "$CODEX_STATE.new" "$CODEX_STATE"
+fi
 if [ "$1 $2" = "mcp remove" ]; then grep -vx "$3" "$CODEX_STATE" > "$CODEX_STATE.new"; mv "$CODEX_STATE.new" "$CODEX_STATE"; fi
 exit 0
 """
@@ -182,3 +185,80 @@ def test_a_reachable_elasticsearch_gets_no_warning(box):
         result = _run(box, "add", "codex", env={**ES, "ELASTICSEARCH_HOSTS": f"https://127.0.0.1:{port}"})
     assert result.returncode == 0, result.stdout + result.stderr
     assert "not reachable" not in result.stdout
+
+
+def _load_module(box, monkeypatch):
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("mcp_clients_copy", box["checkout"] / "scripts" / "mcp_clients.py")
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, module)  # dataclasses look their module up here
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_a_codex_timeout_names_the_step_but_never_the_secrets(box, monkeypatch, capsys):
+    (box["stubs"] / "codex").write_text("#!/bin/sh\nsleep 5\n")
+    module = _load_module(box, monkeypatch)
+    monkeypatch.setattr(module, "CODEX_TIMEOUT", 1)
+    monkeypatch.setenv("PATH", f"{box['stubs']}:/usr/bin:/bin")
+    monkeypatch.setenv("HOME", str(box["home"]))
+    for key, value in {**ES, "ELASTICSEARCH_PASSWORD": "hunter2"}.items():
+        monkeypatch.setenv(key, value)
+    assert module.main(["add", "codex"]) == 1
+    captured = capsys.readouterr()
+    assert "timed out after 1s" in captured.err
+    assert "s3cret-key" not in captured.out + captured.err and "hunter2" not in captured.out + captured.err
+
+
+def test_credentials_in_the_elasticsearch_url_are_never_printed(box):
+    result = _run(box, "add", "codex", env={**ES, "ELASTICSEARCH_HOSTS": "https://elastic:changeme@127.0.0.1:9"})
+    assert "127.0.0.1:9 is not reachable" in result.stdout
+    assert "changeme" not in result.stdout + result.stderr
+
+
+def test_a_failed_codex_add_keeps_the_previous_entries(box):
+    _run(box, "add", "codex", env=ES)
+    result = _run(box, "add", "codex", env={**ES, "CODEX_FAIL_ADD": "crowdsentinel"})
+    assert result.returncode == 1
+    assert "`codex mcp add crowdsentinel` failed" in result.stderr and "(added crowdsentinel-posture)" in result.stderr
+    assert sorted(box["state"].read_text().split()) == ["crowdsentinel", "crowdsentinel-posture"]
+    assert not any(line.startswith("mcp remove") for line in box["log"].read_text().splitlines())
+
+
+def test_a_symlinked_continue_config_stays_a_symlink(box, tmp_path):
+    real = tmp_path / "dotfiles" / "continue.yaml"
+    real.parent.mkdir()
+    real.write_text(yaml.safe_dump(MODELS, sort_keys=False))
+    real.chmod(0o600)
+    link = _continue_config(box)
+    link.symlink_to(real)
+    result = _run(box, "add", "continue")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert link.is_symlink() and link.resolve() == real
+    assert [s["name"] for s in yaml.safe_load(real.read_text())["mcpServers"]] == ["crowdsentinel-posture"]
+    assert len(list(real.parent.glob("continue.yaml.bak-*"))) == 1
+
+
+def test_invalid_yaml_names_the_line_but_not_its_content(box):
+    config = _continue_config(box)
+    config.write_text('name: x\nmodels:\n  - name: m\n    apiKey: "sk-live-ABC123\n')
+    result = _run(box, "add", "continue")
+    assert result.returncode == 1 and "is not valid YAML (line" in result.stderr
+    assert "sk-live" not in result.stdout + result.stderr
+
+
+def test_remove_with_nothing_of_ours_leaves_the_file_untouched(box):
+    config = _continue_config(box)
+    text = "# my config\nname: x\nmcpServers: []  # none yet\n"
+    config.write_text(text)
+    result = _run(box, "remove", "continue")
+    assert result.returncode == 0 and "nothing to remove" in result.stdout
+    assert config.read_text() == text and not list(config.parent.glob("config.yaml.bak-*"))
+
+
+def test_a_trailing_comment_is_reported_as_not_kept(box):
+    config = _continue_config(box)
+    config.write_text("name: x\nmodels: []  # TODO add one\n")
+    result = _run(box, "add", "continue")
+    assert result.returncode == 0 and "comments and formatting were not kept" in result.stdout
