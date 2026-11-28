@@ -138,6 +138,7 @@ def approval_request(ctx: ServiceContext, plan_id: str, sha256: str, actor: str)
     """Over MCP: fix the approval record for exactly this plan and hash and ask the approver to sign
     it (src/posture/approval_gate.py). Nothing is approved here."""
     from src.posture import approval_gate
+    from src.posture.remediation import approvals
 
     policy = _policy(ctx)
     if policy.approval_backend == "itsm_webhook":
@@ -148,7 +149,15 @@ def approval_request(ctx: ServiceContext, plan_id: str, sha256: str, actor: str)
             "person approves at the controller's terminal with `crowdsentinel posture remediate approve`"
         )
     core = plans.approval_core(ctx.home, plan_id, sha256, actor, ctx.now(), policy)
-    shown = approval_gate.request(ctx.home, "remediate_approve", plan_id, plans.canonical(core), actor, ctx.now())
+    shown = approval_gate.request(
+        ctx.home,
+        "remediate_approve",
+        plan_id,
+        plans.canonical(core),
+        actor,
+        ctx.now(),
+        signers=approvals.authorized(policy.approver_keys),
+    )
     return {**_row(ctx, plan_id), "approval_request": shown}
 
 

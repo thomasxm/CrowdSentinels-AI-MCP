@@ -48,6 +48,22 @@ def _allowed_signers(keys: tuple[Any, ...]) -> str:
     return "".join(f'{k.identity} namespaces="{NAMESPACE}" {k.key}\n' for k in keys)
 
 
+def fingerprint(key: str) -> str:
+    """The SHA256 fingerprint of a public-key line, for display, or '' if ssh-keygen cannot read it.
+    This is public information (it names which key must sign); no private key is read."""
+    done = _keygen(["-lf", "-"], key.encode(), 5)
+    for token in done.stdout.decode(errors="replace").split():
+        if token.startswith("SHA256:"):
+            return token
+    return ""
+
+
+def authorized(keys: tuple[Any, ...]) -> list[dict[str, str]]:
+    """The approver identities allowed to sign, each with its key fingerprint — what the approval
+    request shows so the operator knows which key to sign with (never where the private key lives)."""
+    return [{"identity": k.identity, "fingerprint": fingerprint(k.key)} for k in keys]
+
+
 def signer_of(keys: tuple[Any, ...], signature: bytes, message: bytes) -> str | None:
     """The configured identity whose key made `signature` over `message`, or None."""
     if not keys or len(signature) > _SIGNATURE_MAX:

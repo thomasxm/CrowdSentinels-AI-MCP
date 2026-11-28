@@ -73,13 +73,28 @@ def _path(home: PostureHome, request_id: str, suffix: str = ".json") -> Path:
     return _folder(home) / f"{request_id}{suffix}"
 
 
-def sign_command(message: bytes, request_id: str = "", action: str = "") -> str:
+def _who(signers: list[dict[str, str]] | None) -> str:
+    """How to name the key the operator signs with: the configured approver identity (and its
+    fingerprint) when posture knows it, so the instruction is not a bare placeholder. The private
+    key's location stays the operator's — posture never knows or asks for it."""
+    if not signers:
+        return "your approver key"
+    if len(signers) == 1:
+        one = signers[0]
+        tail = f" ({one['fingerprint']})" if one.get("fingerprint") else ""
+        return f"the approver key for {one['identity']}{tail}"
+    return "an authorized approver key for one of: " + ", ".join(s["identity"] for s in signers)
+
+
+def sign_command(
+    message: bytes, request_id: str = "", action: str = "", signers: list[dict[str, str]] | None = None
+) -> str:
     """The command a person runs anywhere: the first line says which request it signs (the bytes
-    are exactly `message`, which names the request id too)."""
+    are exactly `message`, which names the request id too) and which approver key is expected."""
     encoded = base64.b64encode(message).decode()
     head = f"# {request_id} {action}: signs exactly the request's `message`\n" if request_id else ""
     return (f"{head}printf %s '{encoded}' | base64 -d | ssh-keygen -Y sign -n {approvals.NAMESPACE} "
-            "-f <your approver key>")  # fmt: skip
+            f"-f <{_who(signers)}>")  # fmt: skip
 
 
 def new_request_id() -> str:
@@ -162,11 +177,12 @@ def _write_private(path: Path, content: bytes) -> None:
 
 def request(  # noqa: PLR0913 - callers outside this module (remediation/commands.py) pass these positionally
     home: PostureHome, action: str, subject: str, message: bytes, actor: str, now: datetime,
-    payload: bytes | None = None, request_id: str | None = None,
+    payload: bytes | None = None, request_id: str | None = None, signers: list[dict[str, str]] | None = None,
 ) -> dict[str, Any]:  # fmt: skip
     """A one-use request for the person to sign; returns what the caller shows them. `payload`
     (content the action uses) must already be named by its SHA-256 inside `message`, and
-    `request_id` (from new_request_id) too when given."""
+    `request_id` (from new_request_id) too when given. `signers` (identity + fingerprint) are the
+    approver keys allowed to sign; posture shows them so the operator knows which key to use."""
     if action not in ACTIONS:
         raise GateError(f"no approval request for {action!r}")
     if len(message) > MAX_MESSAGE:
@@ -178,7 +194,7 @@ def request(  # noqa: PLR0913 - callers outside this module (remediation/command
         raise GateError("request_id: apr-<16 hex>")
     record = {"request_id": request_id, "action": action, "subject": subject, "requested_by": actor,
               "issued_at": now.isoformat(), "valid_until": (now + REQUEST_TTL).isoformat(),
-              "message_b64": base64.b64encode(message).decode()}  # fmt: skip
+              "signers": signers or [], "message_b64": base64.b64encode(message).decode()}  # fmt: skip
     with _locked(home):  # the caps hold across processes (several MCP servers, the CLI)
         waiting = _prune(home, now)
         if waiting.get(actor, 0) >= MAX_PENDING_PER_CALLER:
@@ -192,8 +208,9 @@ def request(  # noqa: PLR0913 - callers outside this module (remediation/command
     append_entry(home.ledger_file, actor=actor, action="approval_requested", subject=request_id,
                  detail={"action": action, "subject": subject, "valid_until": record["valid_until"]})  # fmt: skip
     return {**{k: record[k] for k in ("request_id", "action", "subject", "valid_until")},
-            "message": message.decode(), "sign_on_controller": f"crowdsentinel posture approvals sign {request_id} --key <your approver key>",
-            "sign_anywhere": sign_command(message, request_id, action)}  # fmt: skip
+            "message": message.decode(), "authorized_signers": signers or [],
+            "sign_on_controller": f"crowdsentinel posture approvals sign {request_id} --key <{_who(signers)}>",
+            "sign_anywhere": sign_command(message, request_id, action, signers)}  # fmt: skip
 
 
 def _load(home: PostureHome, request_id: str, now: datetime) -> dict[str, Any]:
