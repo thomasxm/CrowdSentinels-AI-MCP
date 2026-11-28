@@ -83,6 +83,12 @@ def _route(finding: dict[str, Any], checks: dict | None = None) -> tuple[str, li
         found = guidance_tools.rule(finding, scanner)
         if found is not None:
             return found
+    if rule == "triage.weak_password_hash":
+        account = str((finding.get("package") or {}).get("name") or "")
+        return ("Expire the password so the account must set a new one (a strong hash) at next login: "
+                "posture never chooses a password.",
+                [f"chage -d 0 -- {shlex.quote(account)}"], None,
+                "posture does not set passwords; it expires the weak one so the account resets it")  # fmt: skip
     if rule.startswith("triage.") or rule.startswith("persistence."):
         return ("Review it: this is inventory (who may log in, what listens), changed only if it is not wanted.",
                 [], None, "inventory, not a weakness by itself")  # fmt: skip

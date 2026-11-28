@@ -46,6 +46,8 @@ JUDGE_MEMORY = 512 * 1024 * 1024  # bytes the judgement may add to the process
 # sudoers) leaves the others complete: a removed cron job is fixed even when the keys are unreadable
 FAMILIES: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     "accounts": (("passwd", "group"), (triage.INTEGRITY, triage.TRIAGE)),
+    # weak or empty password hashes, named: needs /etc/shadow (a root-level scan), passwd for the shell
+    "passwords": (("shadow", "passwd"), (triage.INTEGRITY,)),
     "keys": (("keys",), (triage.INTEGRITY, triage.TRIAGE)),
     # every route to root (scanners/privilege.py): the rules, and the admin groups they name
     "sudo": (("sudo", "sudo_policy", "passwd", "group"), (triage.INTEGRITY, triage.TRIAGE)),
@@ -94,8 +96,12 @@ def _output_gap(family: str, name: str, result: dict[str, Any], listed: dict[str
     stderr = [line for line in str(result.get("stderr") or "").splitlines() if line.strip()]
     if family == "caps" and result.get("rc") not in (0, 1) and not result.get("stdout"):
         return "caps: getcap is not available on the host"
-    if result.get("rc") not in ((0,) if name in ("passwd", "group") else (0, 1)):
-        return f"{family}: could not be read"
+    if result.get("rc") not in ((0,) if name in ("passwd", "group", "shadow") else (0, 1)):
+        return (
+            f"{family}: could not be read"
+            if name != "shadow"
+            else ("passwords: /etc/shadow is not readable (a root-level scan reads password hashes)")
+        )
     problems = [line for line in stderr if not _ABSENT.match(line)]
     if problems:
         why = "some files are not readable by the scan identity" if _DENIED.search(" ".join(problems)) else (
@@ -153,6 +159,7 @@ def _judge(
     sshd = triage.read_sshd(listed["sshd"], etc_absent=_reported_absent(outputs, "sshd", "/etc/ssh/sshd_config"))
     sshd_partial = _gap("sshd", outputs, listed, marker, sshd) is not None  # no defaults on a partial read
     found = {"accounts": triage.accounts(hid, text["passwd"]),
+             "passwords": triage.passwords(hid, text.get("shadow", ""), text["passwd"]),
              "keys": triage.keys(hid, listed["keys"], text["passwd"]),
              "sudo": privilege.findings(hid, listed["sudo"], text["passwd"], text.get("group", ""), own, text.get("sudo_policy", "")),
              "cron": triage.cron(hid, listed["cron"]), "caps": triage.capabilities(hid, text.get("caps", "")),

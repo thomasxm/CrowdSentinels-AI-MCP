@@ -158,6 +158,84 @@ def accounts(host_id: str, passwd: str) -> list[dict[str, Any]]:
     return found  # admin groups and every other route to root: scanners/privilege.py
 
 
+# shells an account cannot start an interactive login with (so a weak or empty password on it is not
+# a login an attacker can take): the ones Debian/RHEL set for accounts meant never to log in.
+NOLOGIN_SHELLS = frozenset(
+    (
+        "",
+        "/usr/sbin/nologin",
+        "/sbin/nologin",
+        "/usr/bin/nologin",
+        "/bin/false",
+        "/usr/bin/false",
+        "/bin/true",
+        "/usr/bin/true",
+        "/bin/sync",
+        "/usr/bin/sync",
+        "/dev/null",
+    )
+)
+# crypt(3) prefixes glibc/libxcrypt accept, and whether each is sound today. DES is a bare 13-char
+# field (no `$`), long broken; `$1$` is MD5, also broken. Everything else here resists offline cracking
+# at a sane cost, so posture does not flag it. An unknown prefix is left alone (said nothing of).
+WEAK_HASH_PREFIXES = {"$1$": "MD5"}
+SOUND_HASH_PREFIXES = ("$2a$", "$2b$", "$2y$", "$5$", "$6$", "$7$", "$y$", "$gy$")
+_DES_HASH = re.compile(r"[./0-9A-Za-z]{13}\Z")
+
+
+def _login_shells(passwd: str) -> dict[str, str]:
+    """account name -> its login shell, for accounts whose shell can start an interactive session."""
+    shells = {}
+    for line in passwd.splitlines():
+        parts = line.split(":")
+        if len(parts) >= 7 and parts[7 - 1].rstrip() not in NOLOGIN_SHELLS:
+            shells[parts[0]] = parts[6]
+    return shells
+
+
+def _hash_weakness(field: str) -> tuple[str, str] | None:
+    """(rule_id, how) for a password field that lets a login happen with a weak or no secret, else
+    None. A field of `*`, `!`, `!!` or any value starting with `!` is a locked account (no password
+    authenticates it), so it is never flagged. Read exactly as crypt(3)/pam_unix read the field."""
+    if field == "":
+        return ("triage.account_no_password", "no password")
+    if field in ("*", "!", "!!") or field.startswith("!") or field.startswith("*"):
+        return None  # locked: no password value authenticates it
+    for prefix, name in WEAK_HASH_PREFIXES.items():
+        if field.startswith(prefix):
+            return ("triage.weak_password_hash", name)
+    if field.startswith(SOUND_HASH_PREFIXES):
+        return None
+    if _DES_HASH.fullmatch(field):
+        return ("triage.weak_password_hash", "DES")
+    return None  # an unknown scheme: posture says nothing of it
+
+
+def passwords(host_id: str, shadow: str, passwd: str) -> list[dict[str, Any]]:
+    """Accounts that can log in interactively with no password or a broken hash (DES, MD5), named.
+    Needs /etc/shadow, which only a root-level scan reads; without it this family is incomplete, never
+    wrong. The account's login shell comes from /etc/passwd: a `nologin` account is not flagged, since
+    no password logs it in."""
+    shells = _login_shells(passwd)
+    found = []
+    for line in shadow.splitlines():
+        parts = line.split(":")
+        if len(parts) < 2 or parts[0] not in shells:
+            continue
+        verdict = _hash_weakness(parts[1])
+        if verdict is None:
+            continue
+        rule_id, how = verdict
+        account = _text(parts[0], 64)
+        if rule_id == "triage.account_no_password":
+            title = f"account {account} can log in with no password"
+            found.append(_finding(host_id, _rule(rule_id, "critical", title, INTEGRITY), parts[0]))
+        else:
+            title = f"account {account} has a {how} password hash (broken, crackable offline)"
+            found.append(_finding(host_id, _rule(rule_id, "high", title, INTEGRITY), parts[0], how))
+    return found
+
+
 def _fingerprint(blob: str) -> str | None:
     try:
         raw = base64.b64decode(blob, validate=True)

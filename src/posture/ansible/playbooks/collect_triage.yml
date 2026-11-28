@@ -31,6 +31,16 @@
       changed_when: false
       failed_when: false
 
+    # password hashes: only a root-level scan reads this (getent shadow returns nothing otherwise);
+    # the passwords family then reports incomplete rather than wrong. No secret leaves the host made
+    # weaker by posture: the hash is read, its scheme judged, and only the account name is reported.
+    - name: "collect: shadow"
+      ansible.builtin.command:
+        argv: [getent, shadow]
+      environment: {PATH: /usr/bin:/bin:/usr/sbin:/sbin}
+      changed_when: false
+      failed_when: false
+
     # /root and /home, and the home of every account with user id 0 wherever it is
     - name: "collect: keys"
       vars:

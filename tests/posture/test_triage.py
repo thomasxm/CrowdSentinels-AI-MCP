@@ -48,6 +48,9 @@ def _tcp(*rows: str) -> str:
 def _outputs(**over) -> dict:
     base = {
         "passwd": {"rc": 0, "stdout": PASSWD}, "group": {"rc": 0, "stdout": GROUP},
+        # sound hashes (sha512): the passwords family is complete and flags nothing here
+        "shadow": {"rc": 0, "stdout": "root:$6$a$" + "h" * 86 + ":1::::::\nscan:$6$b$" + "h" * 86
+                   + ":1::::::\ntoor:$6$c$" + "h" * 86 + ":1::::::\n"},
         "keys": {"rc": 0, "stdout": _files(("/root/.ssh/authorized_keys", f"ssh-ed25519 {KEY} attacker\n"),
                                            ("/home/scan/.ssh/authorized_keys", f'from="192.0.2.1" ssh-ed25519 {KEY} scan\n'))},
         "sudo": {"rc": 0, "stdout": _files(("/etc/sudoers.d/deploy", "deploy ALL=(ALL) \\\n  NOPASSWD: ALL\n"),
@@ -495,6 +498,18 @@ class TestSecondReview:
         cron = {"rc": 0, "stdout": "orphan line from a file name with a break\n" + _files(("/etc/crontab", "x\n"))}
         _row, _found, gaps = _judge(_outputs(cron=cron))
         assert gaps["cron"] and "matches no file" in gaps["cron"]
+
+    def test_a_weak_password_hash_is_a_lead_through_the_layer(self):
+        shadow = {"rc": 0, "stdout": "root:$6$a$" + "h" * 86 + ":1::::::\nscan:ab8R9xZq0pL2.:1::::::\n"}
+        _row, found, gaps = _judge(_outputs(shadow=shadow))
+        rules = _rules(found)
+        assert [f["package"]["name"] for f in rules["triage.weak_password_hash"]] == ["scan"]
+        assert gaps["passwords"] is None  # shadow was readable: the family is complete
+
+    def test_unreadable_shadow_leaves_passwords_incomplete_not_wrong(self):
+        _row, found, gaps = _judge(_outputs(shadow={"rc": 2, "stdout": "", "stderr": ""}))
+        assert gaps["passwords"] and "root-level scan" in gaps["passwords"]
+        assert not any(f["rule"]["id"].startswith("triage.account_no_password") for f in found)
 
     def test_backup_key_files_are_not_keys_and_duplicates_count_once(self):
         listed = triage.files(_files(("/root/.ssh/authorized_keys.bak", f"ssh-ed25519 {KEY} old\n"),
