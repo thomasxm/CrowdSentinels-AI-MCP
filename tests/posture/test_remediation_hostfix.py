@@ -361,8 +361,9 @@ def _stubs(tmp_path: Path) -> Path:
 
 
 def _run(script: str, tmp_path: Path, restore: Path | None = None, *, rooted: bool = False,
-         **override: str) -> subprocess.CompletedProcess:  # fmt: skip
-    """The script in the sandbox; `rooted`: its folders count as root's own (the sandbox is no root)."""
+         preload: Path | None = None, **override: str) -> subprocess.CompletedProcess:  # fmt: skip
+    """The script in the sandbox; `rooted`: its folders count as root's own (the sandbox is no root).
+    `preload`: the file quarantine treats as /etc/ld.so.preload (so a test never touches the host's)."""
     stubs = _stubs(tmp_path)
     if rooted:
         script = script.replace("root_only() {", "root_only() { return 0; }\nroot_only_on_a_host() {", 1)
@@ -370,8 +371,49 @@ def _run(script: str, tmp_path: Path, restore: Path | None = None, *, rooted: bo
         (stubs / tool.replace("_", "-")).write_text(body)
     env = {"PATH": f"{stubs}:/usr/bin:/bin", "LOG": str(tmp_path / "tools.log"), "HOME": str(tmp_path),
            "RESTORE": str(restore or tmp_path / "none")}  # fmt: skip
+    if preload is not None:
+        env["PRELOAD"] = str(preload)
     script = script.replace("export PATH=/usr/sbin:/usr/bin:/sbin:/bin\n", "")
     return subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=env, timeout=60)
+
+
+def test_quarantining_a_preloaded_library_scrubs_ld_so_preload_and_undo_restores_it(tmp_path):
+    # the bug: posture quarantined the malicious library but left /etc/ld.so.preload pointing at it,
+    # so ld.so errored on every command and the next scan came back partial (nothing retired).
+    work = tmp_path / "host"
+    work.mkdir()
+    lib = work / "libsysperf.so.1"
+    lib.write_bytes(b"\x7fELF not-really")
+    lib.chmod(0o755)
+    preload = tmp_path / "ld.so.preload"
+    preload.write_text(f"/usr/lib/keep-this.so\n{lib}\n")  # the loader preloads the planted lib
+    steps = [_file_step("quarantine", lib, unit="-", running="-", enabled="-", active="-")]
+    fix, undo = scripts("plan-x", "h1", steps, folder_root=str(tmp_path / "q"))
+
+    ran = _run(fix, tmp_path, preload=preload)
+    assert ran.returncode == 0, ran.stderr
+    assert not lib.exists()  # the library is quarantined
+    body = preload.read_text()
+    assert str(lib) not in body and "/usr/lib/keep-this.so" in body  # its line gone, other lines kept
+
+    back = _run(undo, tmp_path, preload=preload)
+    assert back.returncode == 0, back.stderr
+    assert lib.exists()  # put back
+    assert str(lib) in preload.read_text()  # and the preload line restored
+
+
+def test_quarantine_leaves_ld_so_preload_alone_when_it_does_not_reference_the_file(tmp_path):
+    work = tmp_path / "host"
+    work.mkdir()
+    odd = work / "payload.bin"
+    odd.write_text("x")
+    odd.chmod(0o755)
+    preload = tmp_path / "ld.so.preload"
+    preload.write_text("/usr/lib/unrelated.so\n")
+    steps = [_file_step("quarantine", odd, unit="-", running="-", enabled="-", active="-")]
+    fix, _undo = scripts("plan-y", "h1", steps, folder_root=str(tmp_path / "q"))
+    _run(fix, tmp_path, preload=preload)
+    assert preload.read_text() == "/usr/lib/unrelated.so\n"  # untouched: it never referenced the file
 
 
 def _file_step(op: str, path: Path, **extra) -> dict:
