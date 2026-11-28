@@ -4,7 +4,10 @@ Formats:
 - `ecs`: one ECS JSON document per line, as the Elasticsearch store receives them.
 - `csv`: one row per finding, for spreadsheets.
 - `ocsf`: one OCSF event per line (src/posture/export_ocsf.py), for security data lakes.
-- `html`: a self-contained report (src/posture/export_html.py).
+- `html`: a self-contained, searchable/sortable report (src/posture/export_html.py).
+- `sarif`: one SARIF 2.1.0 log (src/posture/export_sarif.py), for GitHub/GitLab code-scanning.
+- `xml`: one vendor-neutral XML document (src/posture/export_xml.py).
+- `defectdojo`: one DefectDojo import document.
 
 Every finding carries its risk: KEV, EPSS, SSVC and its due date (risk.sla_policy). The same filters as
 `findings list` select the findings, at most MAX_FINDINGS of them. The export is written to a
@@ -35,12 +38,17 @@ from src.posture.errors import PostureError
 from src.posture.export_dojo import finding as dojo_finding
 from src.posture.export_html import Report as HtmlReport
 from src.posture.export_ocsf import event as ocsf_event
+from src.posture.export_sarif import SarifReport
+from src.posture.export_xml import ROOT_CLOSE
+from src.posture.export_xml import finding_element as xml_finding
+from src.posture.export_xml import root_open as xml_root_open
 from src.posture.findings.store import Filters, FindingsStore
 from src.posture.home import ensure_private_dir
 from src.posture.ledger import append_entry
 
-FORMATS = ("ecs", "csv", "ocsf", "html", "defectdojo")
-EXTENSIONS = {"ecs": "ndjson", "csv": "csv", "ocsf": "ndjson", "html": "html", "defectdojo": "json"}
+FORMATS = ("ecs", "csv", "ocsf", "html", "defectdojo", "sarif", "xml")
+EXTENSIONS = {"ecs": "ndjson", "csv": "csv", "ocsf": "ndjson", "html": "html", "defectdojo": "json",
+              "sarif": "sarif", "xml": "xml"}  # fmt: skip
 MAX_FINDINGS = 100_000
 _FORMULA_START = ("=", "+", "-", "@", "\t", "\r")
 CSV_COLUMNS = ("fingerprint", "state", "severity", "layer", "host_name", "host_id", "issue", "title", "package",
@@ -99,32 +107,51 @@ class _Sink:
         self.hash.update(data)
 
 
+def _line_bytes(fmt: str, document: dict[str, Any], meta: dict[str, Any]) -> bytes | None:
+    """The bytes for one finding in a streaming line/element format, or None for an accumulating one
+    (html, sarif) or the specially-framed defectdojo."""
+    if fmt == "ecs":
+        return _line(document)
+    if fmt == "ocsf":
+        return _line(ocsf_event(document, meta["tenant"], meta["version"]))
+    if fmt == "csv":
+        return _csv_line(_csv_row(document))
+    if fmt == "xml":
+        return xml_finding(document)
+    return None
+
+
 def _write(fmt: str, documents: Iterable[dict[str, Any]], meta: dict[str, Any], sink: _Sink) -> int:
     """Write `documents` in `fmt` as they come; the number written."""
     count = 0
-    report = None
-    if fmt == "html":
-        report = HtmlReport(meta)
-    elif fmt == "csv":
-        sink.write(_csv_line(CSV_COLUMNS))
-    elif fmt == "defectdojo":  # one JSON document, written a finding at a time
-        sink.write(json.dumps({"name": "CrowdSentinel posture", "type": "CrowdSentinel posture",
-                               "version": meta.get("version")})[:-1].encode() + b', "findings": [')  # fmt: skip
+    report: HtmlReport | None = HtmlReport(meta) if fmt == "html" else None
+    sarif: SarifReport | None = SarifReport(meta) if fmt == "sarif" else None
+    preamble = {
+        "csv": lambda: _csv_line(CSV_COLUMNS),
+        "xml": lambda: xml_root_open(meta),  # one XML document, streamed a finding at a time
+        "defectdojo": lambda: json.dumps({"name": "CrowdSentinel posture", "type": "CrowdSentinel posture",
+                                          "version": meta.get("version")})[:-1].encode() + b', "findings": [',
+    }  # fmt: skip
+    if fmt in preamble:
+        sink.write(preamble[fmt]())
     for document in documents:
         count += 1
-        if fmt == "defectdojo":
+        if fmt == "defectdojo":  # one JSON document, written a finding at a time
             sink.write((b",\n" if count > 1 else b"\n") + json.dumps(dojo_finding(document), sort_keys=True).encode())
             continue
-        if fmt == "ecs":
-            sink.write(_line(document))
-        elif fmt == "ocsf":
-            sink.write(_line(ocsf_event(document, meta["tenant"], meta["version"])))
-        elif fmt == "csv":
-            sink.write(_csv_line(_csv_row(document)))
+        line = _line_bytes(fmt, document, meta)
+        if line is not None:
+            sink.write(line)
+        elif sarif is not None:
+            sarif.add(document)
         elif report is not None:  # html
             report.add(document)
     if report is not None:
         sink.write(report.html().encode("utf-8"))
+    if sarif is not None:
+        sink.write(sarif.text().encode("utf-8"))
+    if fmt == "xml":
+        sink.write(ROOT_CLOSE)
     if fmt == "defectdojo":
         sink.write(b"\n]}\n")
     return count

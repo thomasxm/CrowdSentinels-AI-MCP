@@ -64,8 +64,13 @@ class TestUntrustedText:
         assert row["title"].startswith("'=") and row["package"] == "'@SUM(A1)" and row["package_version"] == "'-1"
         page = export_module.render("html", [document], {"tenant": "t", "generated_at": "now", "filters": "<b>",
                                                          "truncated": False, "version": "x"})  # fmt: skip
-        assert "<script" not in page and "&lt;script&gt;" in page and "&lt;b&gt;" in page
-        assert "default-src 'none'" in page
+        # the hostile title is escaped, never reaches a script context; the only <script> is the
+        # report's own static filter/sort code (which contains no finding data)
+        assert "<script>alert(1)" not in page and "&lt;script&gt;alert(1)&lt;/script&gt;" in page
+        assert "&lt;b&gt;" in page and page.count("<script>") == 1
+        script_block = page.split("<script>")[1].split("</script>")[0]
+        assert "alert(1)" not in script_block  # finding data never lands inside the script
+        assert "default-src 'none'" in page and 'id="rows"' in page  # still locked down, now interactive
 
 
 class TestOcsf:
@@ -106,6 +111,56 @@ class TestOcsf:
         found = event(_doc(host={"id": "h"}, rule={"id": "x"}), "t", "v")
         text = json.dumps(found)
         assert "null" not in text and found["device"] == {"type_id": 0, "uid": "h"}
+
+
+_META = {"version": "9.9", "tenant": "t", "generated_at": "now", "filters": "f", "truncated": False}
+
+
+class TestSarif:
+    def test_sarif_is_2_1_0_with_rule_severity_fix_and_fingerprint(self):
+        doc = _doc(vulnerability={"id": "CVE-2024-3094", "severity": "critical"},
+                   package={"name": "xz-utils", "version": "5.6.0"},
+                   posture={"risk": {"kev": {"listed": True}, "epss": {"score": 0.9}},
+                            "fix": {"available": True, "version": "5.6.1"}})  # fmt: skip
+        out = json.loads(export_module.render("sarif", [doc], _META))
+        assert out["version"] == "2.1.0"
+        run = out["runs"][0]
+        assert run["tool"]["driver"]["name"] == "CrowdSentinel posture"
+        rule = run["tool"]["driver"]["rules"][0]
+        assert rule["id"] == "CVE-2024-3094" and rule["properties"]["security-severity"] == "9.5"
+        res = run["results"][0]
+        assert res["ruleId"] == "CVE-2024-3094" and res["level"] == "error"
+        assert res["properties"]["kev"] is True and res["partialFingerprints"]["postureFingerprint"] == "ab" * 32
+        assert "5.6.1" in res["message"]["text"] and res["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]
+
+    def test_sarif_severity_maps_to_level_and_rules_dedupe(self):
+        docs = [_doc(rule={"id": "triage.x", "severity": "medium", "name": "n"}, posture={"layer": "triage"}),
+                _doc(rule={"id": "triage.x", "severity": "medium", "name": "n"}, posture={"layer": "triage"})]  # fmt: skip
+        run = json.loads(export_module.render("sarif", docs, _META))["runs"][0]
+        assert len(run["results"]) == 2 and len(run["tool"]["driver"]["rules"]) == 1  # one rule, two results
+        assert run["results"][0]["level"] == "warning"  # medium -> warning
+
+
+class TestXml:
+    def test_xml_is_well_formed_and_escapes_untrusted_values(self):
+        import xml.dom.minidom as minidom
+
+        doc = _doc(posture={"untrusted": {"title": HOSTILE}}, package={"name": 'q"<x>&', "version": "1"},
+                   vulnerability={"id": "CVE-1", "severity": "high"})  # fmt: skip
+        out = export_module.render("xml", [doc], {**_META, "filters": "<b>"})
+        parsed = minidom.parseString(out)  # raises if not well-formed
+        finding = parsed.getElementsByTagName("finding")[0]
+        assert finding.getAttribute("severity") == "high" and finding.getAttribute("kev") == "no"
+        # the parser returns the original strings, proving they were escaped in the markup, not broken
+        assert parsed.getElementsByTagName("issue")[0].getAttribute("title") == HOSTILE
+        assert parsed.getElementsByTagName("package")[0].getAttribute("name") == 'q"<x>&'
+        assert "<script>alert" not in out and "&lt;" in out
+
+    def test_xml_empty_is_still_well_formed(self):
+        import xml.dom.minidom as minidom
+
+        parsed = minidom.parseString(export_module.render("xml", [], _META))
+        assert parsed.documentElement.tagName == "posture_findings"
 
 
 class TestExport:
