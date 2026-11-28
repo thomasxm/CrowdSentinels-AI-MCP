@@ -1992,7 +1992,8 @@ posture_only() {
 
 # The last thing a first-time user sees: what setup cannot do (CLI on PATH, scope, inventory, keys on
 # the targets), each listed only while still outstanding. Only after a real install that converged
-# (0) or left manual steps (4); a reminder never changes setup's exit code.
+# (0) or left manual steps (4); a reminder never changes setup's exit code. The posture options go
+# along so it reads the same home setup worked on (--answers, --mode).
 posture_next_steps() {
     local status="$1" arg
     if [ "$DRY_RUN" = true ] || [ "$UNINSTALL" = true ]; then
@@ -2003,11 +2004,11 @@ posture_next_steps() {
     fi
     for arg in "${POSTURE_ARGS[@]}"; do
         case "$arg" in
-            --check|--json|--rollback) return 0 ;;
+            --json|--rollback) return 0 ;;
         esac
     done
     "$SCRIPT_DIR/.venv/bin/python" -I -m src.posture.setup.next_steps \
-        --cli "$SCRIPT_DIR/.venv/bin/crowdsentinel" || true
+        --cli "$SCRIPT_DIR/.venv/bin/crowdsentinel" "${POSTURE_ARGS[@]}" || true
 }
 
 posture_after_ir() {

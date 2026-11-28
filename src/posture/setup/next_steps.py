@@ -1,81 +1,130 @@
 """What setup cannot do for the user: the last thing `./setup.sh --with/--only posture` prints.
 
-A first-time user misses these in the step log above it. Each step is listed only while it is still
-outstanding in the posture home. Placing the public keys on the targets is always listed: no
-controller can see another host's authorized_keys.
+A first-time user misses these in the step log above it. The home is found the way setup finds it
+(the answers file, --mode, the environment), and the scope and inventory are judged by doctor's own
+checks, so only the steps still outstanding are listed, as commands that work from a new shell.
+Placing the public keys on the targets is always listed: no controller can see a target's
+authorized_keys.
 
-Run by setup.sh as `python -m src.posture.setup.next_steps --cli <the installed crowdsentinel>`.
-It always exits 0: a reminder never changes setup's result.
+A system-mode install prints nothing: its operators use the crowdsentinel-posture wrappers, and
+setup's own summary lists what is left there.
+
+Run by setup.sh as `python -m src.posture.setup.next_steps --cli <the installed crowdsentinel>`,
+followed by setup's posture options. It always exits 0: a reminder never changes setup's result.
 """
 
 from __future__ import annotations
 
 import argparse
+import shlex
 import shutil
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 
-from src.posture.config.loader import load_posture_config
-from src.posture.errors import ConfigError
-from src.posture.home import PostureHome, resolve_home
+from src.posture.doctor import FAIL, OK, WARN, Check, _inventory_sources, _scope
+from src.posture.home import PostureHome
+from src.posture.scope import utc_now
+from src.posture.service import ServiceContext
+from src.posture.setup.answers import load_answers, resolve_settings
 
 CLI = "crowdsentinel"
 INDENT = "     "
 
 
-def _posture(home: PostureHome) -> str:
-    """The command prefix for this home: a new shell has no CROWDSENTINEL_POSTURE_TENANT set."""
-    return f"{CLI} posture --tenant {home.tenant}" if home.tenant else f"{CLI} posture"
+@dataclass(frozen=True)
+class Install:
+    """What this setup run installed: the home, the CLI it put in the checkout, its answers file."""
+
+    home: PostureHome
+    user_home: Path
+    cli_path: Path
+    answers: Path | None = None
+
+    @property
+    def checkout(self) -> Path:
+        return self.cli_path.parent.parent.parent  # <checkout>/.venv/bin/crowdsentinel
 
 
-def _same_file(found: str | None, cli_path: Path) -> bool:
-    return found is not None and Path(found).resolve() == cli_path.resolve()
+def _posture(install: Install) -> str:
+    """The command prefix that reaches this home from a new shell (no CROWDSENTINEL_POSTURE_* set)."""
+    default = (install.user_home / ".crowdsentinel" / "posture").absolute()
+    root = install.home.root.absolute()
+    if root == default:
+        return f"{CLI} posture"
+    if install.home.tenant and root.parent.parent == default:
+        return f"{CLI} posture --tenant {install.home.tenant}"
+    return f"CROWDSENTINEL_POSTURE_HOME={shlex.quote(str(root))} {CLI} posture"
 
 
-def _inventory_configured(home: PostureHome) -> bool | None:
-    """True/False, or None when posture.yaml cannot be read."""
-    try:
-        return bool(load_posture_config(home).config.inventory.sources)
-    except ConfigError:
-        return None
+def _scope_reason(install: Install, scope: Check) -> str:
+    # doctor's own detail names a fix (`scope import`), which is not the fix for an answers-file install
+    return "No scope imported, so every host is refused" if not install.home.scope_file.exists() else scope.detail
 
 
-def _scope_and_inventory_step(home: PostureHome) -> str | None:
-    scope = home.scope_file.is_file()
-    inventory = _inventory_configured(home)
-    if inventory is None:
-        return f"posture.yaml cannot be read; this shows why:  {_posture(home)} doctor"
-    if scope and inventory:
-        return None
-    if not scope and not inventory:
-        what = "Write the signed scope (what may be scanned) and the inventory (which hosts)"
-    elif not scope:
-        what = "Write the signed scope (what may be scanned)"
-    else:
-        what = "Write the inventory (which hosts to scan)"
-    refused = "; until then every host is refused" if not scope else ""
+def _inventory_reason(inventory: Check) -> str:
+    return "No inventory configured" if inventory.status == WARN else f"Inventory: {inventory.detail}"
+
+
+def _from_answers(install: Install, scope: Check | None, inventory: Check | None) -> str:
+    keys = [key for key, check in (("posture.scope_file", scope), ("posture.inventory_sources", inventory)) if check]
+    reasons = [_scope_reason(install, scope)] if scope else []
+    reasons += [_inventory_reason(inventory)] if inventory else []
     return (
-        f"{what}{refused}:\n{INDENT}{_posture(home)} quickstart\n"
-        f"{INDENT}(it asks the questions, imports the scope and re-runs this setup)"
+        f"{'. '.join(reasons)}.\n{INDENT}Set {' and '.join(keys)} in {install.answers}, then re-run:\n"
+        f"{INDENT}{install.checkout / 'setup.sh'} --only posture --answers {install.answers}"
     )
 
 
-def _keys_step(home: PostureHome) -> str | None:
+def _scope_and_inventory_steps(install: Install, now: Callable[[], datetime]) -> tuple[str, ...]:
+    ctx = ServiceContext(home=install.home, now=now)
+    scope, inventory = _scope(ctx), _inventory_sources(ctx)
+    scope_due = scope if scope.status == FAIL else None  # a scope that starts later is only a warning
+    inventory_due = inventory if inventory.status != OK else None
+    if not scope_due and not inventory_due:
+        return ()
+    if install.answers is not None:  # setup ran from an answers file: change it, not the controller
+        return (_from_answers(install, scope_due, inventory_due),)
+    posture = _posture(install)
+    if inventory_due and not install.home.scope_file.exists():  # nothing set up yet: the wizard asks both
+        return (
+            f"No scope and no inventory yet, so every host is refused. Answer a few questions:\n"
+            f"{INDENT}{posture} quickstart\n"
+            f"{INDENT}(it writes both, imports the scope and runs setup with your answers)",
+        )
+    steps = []
+    if scope_due:
+        steps.append(
+            f"{_scope_reason(install, scope)}.\n{INDENT}Import a current, signed scope:  {posture} scope import FILE"
+        )
+    if inventory_due:
+        steps.append(
+            f"{_inventory_reason(inventory)}.\n{INDENT}List your Ansible inventory under "
+            f"inventory.sources in {install.home.posture_file}, then check:\n"
+            f"{INDENT}{posture} inventory resolve all"
+        )
+    return tuple(steps)
+
+
+def _keys_step(install: Install) -> str | None:
     # the key pairs setup's identities step generates: <home>/ssh/id_ed25519_<name>
-    keys = sorted((home.root / "ssh").glob("id_ed25519_*.pub"))
+    keys = sorted((install.home.root / "ssh").glob("id_ed25519_*.pub"))
     if not keys:
         return None
     listed = "\n".join(f"{INDENT}{key.name.removeprefix('id_ed25519_').removesuffix('.pub'):<12} {key}" for key in keys)
+    guide = install.checkout / "docs" / "POSTURE.md"
     return (
-        "Put each public key on its account on every target (your provisioning's job; posture cannot):\n"
-        f"{listed}\n{INDENT}then check:  {_posture(home)} check-access all"
+        "Put each public key on its account on every target, with your own provisioning or posture's\n"
+        f'{INDENT}onboarding plan ({guide}, "Preparing targets"):\n'
+        f"{listed}\n{INDENT}then check:  {_posture(install)} check-access all"
     )
 
 
-def next_steps(home: PostureHome, *, cli_path: Path, on_path: bool) -> tuple[str, ...]:
-    path_step = None if on_path else f"Put the CLI on your PATH:  source {cli_path.parent / 'activate'}"
-    steps = (path_step, _scope_and_inventory_step(home), _keys_step(home))
+def next_steps(install: Install, *, on_path: bool, now: Callable[[], datetime] = utc_now) -> tuple[str, ...]:
+    path_step = None if on_path else f"Put the CLI on your PATH:  source {install.cli_path.parent / 'activate'}"
+    steps = (path_step, *_scope_and_inventory_steps(install, now), _keys_step(install))
     return tuple(step for step in steps if step)
 
 
@@ -86,17 +135,36 @@ def render(steps: Sequence[str]) -> str:
     return "\n".join(["", "Posture: what is left for you", *numbered, ""]) + "\n"
 
 
+def _install(args: argparse.Namespace) -> Install | None:
+    """The home setup just worked on, resolved exactly as `posture setup` resolves it."""
+    if args.answers == Path("-"):  # setup read it from stdin, which is gone
+        return None
+    answers = load_answers(args.answers) if args.answers else None
+    answers_dir = args.answers.resolve().parent if args.answers else None
+    settings = resolve_settings(answers, answers_dir=answers_dir, mode_flag=args.mode)
+    if settings.mode == "system":
+        return None
+    resolved = args.answers.resolve() if args.answers else None
+    return Install(home=settings.home, user_home=settings.user_home, cli_path=args.cli, answers=resolved)
+
+
+def _same_file(found: str | None, cli_path: Path) -> bool:
+    return found is not None and Path(found).resolve() == cli_path.resolve()
+
+
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="python -m src.posture.setup.next_steps", description=__doc__)
+    parser = argparse.ArgumentParser(prog="python -m src.posture.setup.next_steps", allow_abbrev=False)
     parser.add_argument("--cli", required=True, type=Path, help="the crowdsentinel CLI setup installed")
-    args = parser.parse_args(argv)
+    parser.add_argument("--answers", type=Path, help="setup's answers file, as setup was given it")
+    parser.add_argument("--mode", help="setup's --mode, as setup was given it")
+    args, _ = parser.parse_known_args(argv)  # setup's other options do not move the home
     try:
-        home = resolve_home()
-    except ConfigError as exc:
+        install = _install(args)
+        if install is not None:
+            on_path = _same_file(shutil.which(CLI), args.cli)
+            print(render(next_steps(install, on_path=on_path)), end="")
+    except Exception as exc:  # noqa: BLE001 - a reminder never fails setup or prints a traceback
         print(f"posture next steps unavailable: {exc}", file=sys.stderr)
-        return 0
-    on_path = _same_file(shutil.which(CLI), args.cli)
-    print(render(next_steps(home, cli_path=args.cli, on_path=on_path)), end="")
     return 0
 
 
