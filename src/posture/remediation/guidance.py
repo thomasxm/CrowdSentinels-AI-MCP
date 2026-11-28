@@ -102,6 +102,12 @@ def _triage_guidance(finding: dict[str, Any], rule: str) -> tuple[str, list[str]
                 "it is meant to be there first; this is not the account's own ~/.ssh/authorized_keys).",
                 [f"grep -n . {shlex.quote(where)}    # then delete the key line"], None,
                 "sshd reads keys from this extra location as well as the default one")  # fmt: skip
+    if rule == "triage.anonymous_writable_service":
+        module = str((finding.get("package") or {}).get("name") or "").split(":", 1)[-1]
+        return ("Require authentication for the share, or make it read only: in rsyncd.conf set "
+                f"`read only = yes` for [{module}], or add `auth users` and a `secrets file`.",
+                ["grep -n . /etc/rsyncd.conf", "# then set read only = yes, or add auth users + secrets file"],
+                None, "the rsync module takes writes with no authentication")  # fmt: skip
     if rule == "triage.update_held":
         pkg = str((finding.get("package") or {}).get("name") or "")
         return ("Release the hold so updates, including security fixes, install again (review which "

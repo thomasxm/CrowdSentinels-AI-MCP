@@ -290,6 +290,49 @@ def update_blocked(host_id: str, held: str, selections: str, preferences: str) -
     return found
 
 
+_MODULE = re.compile(r"^\[\s*(.+?)\s*\]\s*\Z")
+_FALSE = {"no", "false", "0", "off"}
+_TRUE = {"yes", "true", "1", "on"}
+
+
+def _rsyncd_modules(conf: str) -> list[tuple[str, dict[str, str]]]:
+    """(module name, its effective settings) for each `[module]` in an rsyncd.conf, globals merged in.
+    Keys are lower-cased and spaces collapsed (rsync reads `read only` and `readonly` alike)."""
+    glob: dict[str, str] = {}
+    modules: list[tuple[str, dict[str, str]]] = []
+    current: dict[str, str] | None = None
+    for raw in conf.splitlines():
+        line = raw.split("#", 1)[0].split(";", 1)[0].strip()
+        if not line:
+            continue
+        section = _MODULE.match(line)
+        if section:
+            current = dict(glob)
+            modules.append((_text(section[1], 100), current))
+        elif "=" in line:
+            key, _, value = line.partition("=")
+            key = re.sub(r"\s+", " ", key.strip().lower())
+            (current if current is not None else glob)[key] = value.strip()
+    return modules
+
+
+def rsync_anonymous(host_id: str, conf: str) -> list[dict[str, Any]]:
+    """rsync daemon modules that accept unauthenticated writes: `read only` turned off (or `write
+    only` on) with no `auth users`. Reading the config, never the network — posture does not write to
+    a service to test it. Truth-based: judges rsyncd.conf as rsync reads it, names no module in advance."""
+    found = []
+    for name, cfg in _rsyncd_modules(conf):
+        writable = cfg.get("read only", "yes").lower() in _FALSE or cfg.get("write only", "no").lower() in _TRUE
+        authed = bool(cfg.get("auth users", "").strip())
+        if writable and not authed:
+            title = (
+                f"rsync module [{name}] accepts writes with no authentication "
+                f"(path {_text(cfg.get('path', '?'), 120)}): anyone who reaches the daemon may write there"
+            )
+            found.append(_finding(host_id, _rule("triage.anonymous_writable_service", "high", title, INTEGRITY), f"rsync:{name}"))  # fmt: skip
+    return found
+
+
 def _fingerprint(blob: str) -> str | None:
     try:
         raw = base64.b64decode(blob, validate=True)

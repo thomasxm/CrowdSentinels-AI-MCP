@@ -85,6 +85,15 @@
       changed_when: false
       failed_when: false
 
+    # network daemons whose config grants unauthenticated access, judged by reading the config (never
+    # by probing the service): the rsync daemon's modules. Absent files list nothing.
+    - name: "collect: rsyncd"
+      ansible.builtin.command:
+        argv: "{{ ['find', '-L', '/etc/rsyncd.conf', '/etc/rsyncd.d', '-maxdepth', '1', '-type', 'f'] + posture_framed }}"
+      environment: {PATH: /usr/bin:/bin:/usr/sbin:/sbin, LC_ALL: C}
+      changed_when: false
+      failed_when: false
+
     # keys sshd reads from a non-default AuthorizedKeysFile: its effective value from `sshd -T` (a
     # root-level scan), each token expanded per account (%u, %h), the absolute ones listed. Relative
     # ones live under the homes the keys step already searched. The default locations are skipped here.

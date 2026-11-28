@@ -55,6 +55,7 @@ def _outputs(**over) -> dict:
                                            ("/home/scan/.ssh/authorized_keys", f'from="192.0.2.1" ssh-ed25519 {KEY} scan\n'))},
         "authkeys": {"rc": 0, "stdout": ""},  # no non-default AuthorizedKeysFile in this host's sshd config
         "apt_hold": {"rc": 0, "stdout": ""}, "dpkg_hold": {"rc": 0, "stdout": ""}, "apt_pref": {"rc": 0, "stdout": ""},
+        "rsyncd": {"rc": 0, "stdout": ""},
         "sudo": {"rc": 0, "stdout": _files(("/etc/sudoers.d/deploy", "deploy ALL=(ALL) \\\n  NOPASSWD: ALL\n"),
                                            ("/etc/sudoers", "root ALL=(ALL:ALL) ALL\n%sudo ALL=(ALL:ALL) ALL\n"))},
         "sudo_policy": {"rc": 0, "stdout": POLICY},
@@ -462,6 +463,21 @@ class TestEvasions:
         _row, _found, gaps = _judge(_outputs(apt_hold={"rc": 127, "stdout": "", "stderr": "apt-mark: not found"}))
         assert gaps["updates"]
 
+    def test_an_anonymous_writable_rsync_module_is_a_lead(self):
+        conf = ("uid = nobody\ngid = nogroup\n\n"
+                "[incoming]\n  path = /srv/rsync/incoming\n  read only = no\n\n"
+                "[backups]\n  path = /srv/backups\n  read only = no\n  auth users = bob\n  secrets file = /etc/rs.sec\n\n"
+                "[pub]\n  path = /srv/pub\n")  # read only defaults to yes: not writable
+        rsyncd = {"rc": 0, "stdout": _files(("/etc/rsyncd.conf", conf))}
+        _row, found, gaps = _judge(_outputs(rsyncd=rsyncd))
+        rules = _rules(found)
+        assert [f["package"]["name"] for f in rules["triage.anonymous_writable_service"]] == ["rsync:incoming"]
+        assert gaps["services"] is None
+
+    def test_rsync_write_only_with_no_auth_is_also_a_lead(self):
+        found = triage.rsync_anonymous("h", "[drop]\n  path = /srv/drop\n  write only = yes\n")
+        assert [f["package"]["name"] for f in found] == ["rsync:drop"]
+
     def test_more_risky_capabilities_and_most_severe_kept(self):
         assert triage.capabilities("h", "/tmp/x cap_setfcap=ep\n")
         many = [{"rule": {"severity": "info"}}] * 600 + [{"rule": {"severity": "high"}}]
@@ -478,7 +494,7 @@ class TestEvasions:
         from pathlib import Path
 
         text = (Path(layer.__file__).parent / "ansible" / "playbooks" / "collect_triage.yml").read_text()
-        assert text.count("'-L'") == 5 and "posture_uid0_homes" in text and "base64" in text
+        assert text.count("'-L'") == 6 and "posture_uid0_homes" in text and "base64" in text
 
 
 def test_a_batch_may_not_claim_a_builtin_scanner(configured_home, tmp_path):
