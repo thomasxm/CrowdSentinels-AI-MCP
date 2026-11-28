@@ -176,3 +176,32 @@ def test_rollback_and_upgrade_reach_the_engine(tmp_path, flag):
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert result.stdout.strip() == f"ARGS posture setup -o summary --non-interactive {flag} --check"
+
+
+@pytest.mark.parametrize(("engine_exit", "reminded"), [(0, True), (4, True), (1, False)])
+def test_the_next_steps_reminder_comes_last_and_keeps_the_exit_code(tmp_path, engine_exit, reminded):
+    root = _bare_checkout(tmp_path, {"crowdsentinel": f"echo ENGINE; exit {engine_exit}", "python": 'echo "NEXT $*"'})
+    stubs = tmp_path / "stubs"
+    stubs.mkdir()
+    (stubs / "uv").write_text("#!/bin/sh\nexit 0\n")  # the venv is a stand-in; nothing to sync
+    (stubs / "uv").chmod(0o755)
+    env = {
+        **os.environ,
+        "HOME": str(tmp_path / "user"),
+        "CROWDSENTINEL_POSTURE_HOME": str(tmp_path / "ph"),
+        "PATH": f"{stubs}:/usr/bin:/bin",
+    }
+    result = subprocess.run(
+        ["bash", str(root / "setup.sh"), "--only", "posture", "--non-interactive"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env=env,
+        stdin=subprocess.DEVNULL,
+    )
+    assert result.returncode == engine_exit, result.stdout + result.stderr
+    reminder = f"NEXT -I -m src.posture.setup.next_steps --cli {root}/.venv/bin/crowdsentinel"
+    if reminded:
+        assert result.stdout.strip().splitlines()[-2:] == ["ENGINE", reminder]
+    else:
+        assert "NEXT" not in result.stdout

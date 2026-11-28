@@ -1986,7 +1986,28 @@ posture_only() {
         posture_prepare_env || exit $?
     fi
     posture_engine || status=$?
+    posture_next_steps "$status"
     exit "$status"
+}
+
+# The last thing a first-time user sees: what setup cannot do (CLI on PATH, scope, inventory, keys on
+# the targets), each listed only while still outstanding. Only after a real install that converged
+# (0) or left manual steps (4); a reminder never changes setup's exit code.
+posture_next_steps() {
+    local status="$1" arg
+    if [ "$DRY_RUN" = true ] || [ "$UNINSTALL" = true ]; then
+        return 0
+    fi
+    if [ "$status" -ne 0 ] && [ "$status" -ne 4 ]; then
+        return 0
+    fi
+    for arg in "${POSTURE_ARGS[@]}"; do
+        case "$arg" in
+            --check|--json|--rollback) return 0 ;;
+        esac
+    done
+    "$SCRIPT_DIR/.venv/bin/python" -I -m src.posture.setup.next_steps \
+        --cli "$SCRIPT_DIR/.venv/bin/crowdsentinel" || true
 }
 
 posture_after_ir() {
@@ -2267,6 +2288,9 @@ EOF
     print_summary
 
     print_success "Setup completed successfully!"
+    if [ "$POSTURE_COMPONENT" = "with" ]; then
+        posture_next_steps "$posture_status"
+    fi
     return "$posture_status"
 }
 
