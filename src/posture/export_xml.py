@@ -7,15 +7,20 @@ package names, titles and paths cannot break the markup. The document is well-fo
 
 from __future__ import annotations
 
+import re
 from typing import Any
 from xml.sax.saxutils import quoteattr
 
 HEADER = '<?xml version="1.0" encoding="UTF-8"?>\n'
+# characters XML 1.0 forbids even inside an escaped value (C0 controls bar tab/newline/return): a NUL
+# or 0x01 from a scanner string would otherwise make the whole document unparseable. Dropped here.
+_FORBIDDEN = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 
 
 def _a(value: Any) -> str:
-    """One `key="value"` is built by the caller; this returns the escaped, quoted value."""
-    return quoteattr("" if value is None else str(value))
+    """One `key="value"` is built by the caller; this returns the escaped, quoted value, with any
+    XML-1.0-invalid control characters stripped first so the document always parses."""
+    return quoteattr(_FORBIDDEN.sub("", "" if value is None else str(value)))
 
 
 def _attrs(pairs: list[tuple[str, Any]]) -> str:

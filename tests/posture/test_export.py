@@ -162,6 +162,25 @@ class TestXml:
         parsed = minidom.parseString(export_module.render("xml", [], _META))
         assert parsed.documentElement.tagName == "posture_findings"
 
+    def test_xml_stays_well_formed_with_control_characters(self):
+        import xml.dom.minidom as minidom
+
+        # a NUL / 0x01 / 0x1f from a scanner string must not make the document unparseable
+        doc = _doc(package={"name": "ev\x00i\x01l\x1f", "version": "1"},
+                   posture={"untrusted": {"title": "t\x0bt"}}, vulnerability={"id": "CVE-1", "severity": "high"})  # fmt: skip
+        out = export_module.render("xml", [doc], _META)
+        parsed = minidom.parseString(out)  # raises if the control chars leaked through
+        assert parsed.getElementsByTagName("package")[0].getAttribute("name") == "evil"  # stripped
+
+
+class TestHtmlRobustness:
+    def test_a_crafted_severity_cannot_break_the_filter_selector(self):
+        # a hostile severity is normalised to a known token, so data-sev is always a safe JS/CSS value
+        doc = _doc(vulnerability={"id": "CVE-1", "severity": '"]},x'})
+        page = export_module.render("html", [doc], _META)
+        assert 'data-sev="unknown"' in page and 'data-sev="&quot;]},x"' not in page
+        assert '"]},x' not in page.split("<tbody")[1]  # the hostile string never reaches the row
+
 
 class TestExport:
     def test_every_format_to_a_private_file_ledgered_with_its_hash(self, configured_home, tmp_path):

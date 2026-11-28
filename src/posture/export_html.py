@@ -102,7 +102,9 @@ def _e(value: Any) -> str:
 
 def _issue(document: dict[str, Any]) -> tuple[str, str]:
     vulnerability, rule = document.get("vulnerability") or {}, document.get("rule") or {}
-    severity = str(vulnerability.get("severity") or rule.get("severity") or "unknown")
+    severity = str(vulnerability.get("severity") or rule.get("severity") or "unknown").lower()
+    if severity not in _RANK:  # an unknown scanner severity must not reach the data-sev/CSS/JS as-is
+        severity = "unknown"
     return str(vulnerability.get("id") or rule.get("id") or document["posture"].get("check_id") or ""), severity
 
 
