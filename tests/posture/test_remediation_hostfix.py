@@ -1221,11 +1221,12 @@ def _failing_chmod(tmp_path: Path) -> str:
 def test_rewritten_password_files_keep_their_selinux_label(tmp_path):
     passwd, shadow = _account_files(tmp_path)
     fix, undo = _uid0_scripts(tmp_path, passwd, shadow, plan="plan-l")
-    selinux = {"selinuxenabled": "#!/bin/sh\nexit 0\n", "chcon": '#!/bin/sh\necho "chcon $*" >> "$LOG"\n'}
+    selinux = {k: SELINUX_ON[k] for k in ("selinuxenabled", "chcon")}
     assert _run(fix, tmp_path, **selinux).returncode == 0
     assert _run(undo, tmp_path, rooted=True, **selinux).returncode == 0
     labels = [line for line in (tmp_path / "tools.log").read_text().splitlines() if line.startswith("chcon")]
     assert [line.split()[1] for line in labels] == [f"--reference={passwd}", f"--reference={shadow}"] * 2
+    assert all(line.split()[-1].startswith(f"{tmp_path}/q/") for line in labels), "labelled before the move"
 
 
 def test_a_name_on_more_than_one_password_line_is_left_to_a_person(tmp_path):
@@ -1262,3 +1263,72 @@ def test_an_undo_that_stops_after_the_first_file_finishes_when_run_again(tmp_pat
     assert "posture: 1 done svcmaint" in again.stdout, again.stdout + again.stderr
     assert sorted(passwd.read_text().splitlines()) == sorted(before[0].splitlines())
     assert sorted(shadow.read_text().splitlines()) == sorted(before[1].splitlines())
+
+
+# chcon refuses unless the new file is still in quarantine: the label must be set before the move
+SELINUX_ON = {"selinuxenabled": "#!/bin/sh\nexit 0\n",
+              "chcon": '#!/bin/sh\necho "chcon $*" >> "$LOG"\neval f=\\${$#}\n[ -e "$f" ] || exit 1\n',
+              "restorecon": '#!/bin/sh\necho "restorecon $*" >> "$LOG"\n'}  # fmt: skip
+
+
+def _label_calls(tmp_path: Path) -> list[str]:
+    log = tmp_path / "tools.log"
+    return (
+        [line for line in log.read_text().splitlines() if line.startswith(("chcon", "restorecon"))]
+        if log.exists()
+        else []
+    )
+
+
+def test_an_edited_file_and_its_undo_keep_the_file_s_selinux_label(tmp_path):
+    crontab = tmp_path / "crontab"
+    crontab.write_text("* * * * * root /tmp/x\n")
+    new = b"# off\n"
+    step = _file_step("edit", crontab, check="none", new_sha256=hashlib.sha256(new).hexdigest(),
+                      new_base64=base64.b64encode(new).decode())  # fmt: skip
+    fix, undo = scripts("plan-s", "h1", [step], folder_root=str(tmp_path / "q"))
+    assert _run(fix, tmp_path, **SELINUX_ON).returncode == 0 and crontab.read_bytes() == new
+    assert _label_calls(tmp_path) == [f"chcon --reference={crontab} -- {tmp_path}/q/plan-s/1.new"]
+    (tmp_path / "tools.log").unlink()
+    assert _run(undo, tmp_path, rooted=True, **SELINUX_ON).returncode == 0
+    assert crontab.read_text() == "* * * * * root /tmp/x\n"
+    assert _label_calls(tmp_path) == [f"chcon --reference={crontab} -- {tmp_path}/q/plan-s/1.back"]
+
+
+def test_a_file_put_where_none_is_gets_the_policy_s_label(tmp_path):
+    from src.posture.remediation.host_fix_script import COMMON
+
+    new, target = tmp_path / "new", tmp_path / "etc-file"
+    new.write_text("x\n")
+    ran = _run(
+        COMMON.format(folder=str(tmp_path / "q")) + f"put {new} {target} && echo placed\n", tmp_path, **SELINUX_ON
+    )
+    assert "placed" in ran.stdout and target.read_text() == "x\n", ran.stdout + ran.stderr
+    assert _label_calls(tmp_path) == [f"restorecon -- {target}"]
+
+
+def test_without_selinux_no_label_tool_runs(tmp_path):
+    crontab = tmp_path / "crontab"
+    crontab.write_text("x\n")
+    new = b"# off\n"
+    step = _file_step("edit", crontab, check="none", new_sha256=hashlib.sha256(new).hexdigest(),
+                      new_base64=base64.b64encode(new).decode())  # fmt: skip
+    fix, _ = scripts("plan-t", "h1", [step], folder_root=str(tmp_path / "q"))
+    off = {**SELINUX_ON, "selinuxenabled": "#!/bin/sh\nexit 1\n"}
+    assert _run(fix, tmp_path, **off).returncode == 0 and crontab.read_bytes() == new
+    assert _label_calls(tmp_path) == []
+
+
+def test_a_label_that_cannot_be_set_leaves_the_file_as_it_was(tmp_path):
+    crontab = tmp_path / "crontab"
+    crontab.write_text("* * * * * root /tmp/x\n")
+    new = b"# off\n"
+    step = _file_step("edit", crontab, check="none", new_sha256=hashlib.sha256(new).hexdigest(),
+                      new_base64=base64.b64encode(new).decode())  # fmt: skip
+    fix, undo = scripts("plan-f", "h1", [step], folder_root=str(tmp_path / "q"))
+    refused = {**SELINUX_ON, "chcon": "#!/bin/sh\nexit 1\n"}
+    ran = _run(fix, tmp_path, **refused)
+    assert ran.returncode != 0 and f"posture: 1 failed {crontab}" in ran.stdout, ran.stdout + ran.stderr
+    assert crontab.read_text() == "* * * * * root /tmp/x\n"
+    assert not (tmp_path / "q" / "plan-f" / "done").exists()
+    assert "the fix did not change" in _run(undo, tmp_path, rooted=True).stdout

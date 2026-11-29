@@ -62,6 +62,15 @@ EOT
   done
 }}
 mark() {{ printf '%s|%s\\n' "$1" "$2" >> "$Q/done"; }}  # <n> <what the target is after the step>
+put() {{  # <new file> <path>: over the path, replacing its name (a link there is replaced, never followed).
+  # With SELinux on, the new file first takes the path's label: one from the quarantine folder would
+  # keep sudo, sshd or PAM from reading their own files; a path with no file gets the policy's label.
+  if command -v selinuxenabled > /dev/null 2>&1 && selinuxenabled; then
+    if [ -e "$2" ]; then chcon --reference="$2" -- "$1" || return 1
+    else mv -fT -- "$1" "$2" && restorecon -- "$2"; return; fi
+  fi
+  mv -fT -- "$1" "$2"
+}}
 """
 
 SCRIPT_HEAD = (
@@ -81,9 +90,6 @@ done
 stage() {{  # <n> <base64 bytes> <sha256> <mode> <uid> <gid>: the new bytes in the quarantine folder, as the path's
   printf '%s' "$2" | base64 -d > "$Q/$1.new" 2>/dev/null && [ "$(sha "$Q/$1.new")" = "$3" ] &&
     chown "$5:$6" -- "$Q/$1.new" && chmod "$4" -- "$Q/$1.new"
-}}
-put() {{  # <staged file> <path>: over the path, replacing its name (a link there is replaced, never followed)
-  mv -fT -- "$1" "$2"
 }}
 chmod_if() {{  # <n> <path> <inode> <sha256> <chmod change>
   if [ -d "$2" ] && [ ! -L "$2" ]; then  # a folder: changed from inside it (only ever narrowed)
@@ -213,10 +219,8 @@ lock_account() {{  # <n> <account> <uid>
   [ "$(id -u -- "$2" 2>/dev/null)" = "$3" ] || {{ report "$1" skipped "$2 is not the account the plan saw"; return; }}
   if usermod -L -- "$2" && usermod -e 1 -- "$2"; then mark "$1" "$3"; report "$1" done "$2"; else failed=1; report "$1" failed "$2"; fi
 }}
-as_file() {{  # <new file> <file>: the new file gets the file's owner, mode and SELinux label (a label
-  # from the quarantine folder would keep confined programs such as unix_chkpwd from reading it)
-  chown --reference="$2" -- "$1" && chmod --reference="$2" -- "$1" || return 1
-  if command -v selinuxenabled > /dev/null 2>&1 && selinuxenabled; then chcon --reference="$2" -- "$1" || return 1; fi
+as_file() {{  # <new file> <file>: the new file gets the file's owner and mode (put gives it the label)
+  chown --reference="$2" -- "$1" && chmod --reference="$2" -- "$1"
 }}
 aside_lines() {{  # <n> <file> <account>: that account's lines kept in $Q, the file without them put in its place
   local kept="$Q/$1.${{2##*/}}"
@@ -330,7 +334,7 @@ content_back() {{  # <n> <path> <mode> <uid> <gid>: the kept bytes back, over th
   [ -n "$was" ] && [ -e "$Q/$1" ] || {{ report "$1" skipped "the fix did not change $2"; return; }}
   [ "$was" != upgraded ] || {{ report "$1" skipped "$2: its package was upgraded to put it back; the old bytes are kept in $Q/$1, never written over the newer package"; return; }}
   [ -f "$2" ] && [ ! -L "$2" ] && [ "$(sha "$2")" = "$was" ] || {{ report "$1" skipped "$2 changed since the fix"; return; }}
-  cp -- "$Q/$1" "$Q/$1.back" && chown "$4:$5" -- "$Q/$1.back" && chmod "$3" -- "$Q/$1.back" && mv -fT -- "$Q/$1.back" "$2" \\
+  cp -- "$Q/$1" "$Q/$1.back" && chown "$4:$5" -- "$Q/$1.back" && chmod "$3" -- "$Q/$1.back" && put "$Q/$1.back" "$2" \\
     && report "$1" done "$2" || {{ failed=1; report "$1" failed "$2"; }}
   case "$2" in /etc/ssh/sshd_config) systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || true ;; esac
 }}
@@ -345,9 +349,7 @@ lines_back() {{  # <n> <file> <account>: the lines the fix kept aside appended b
   local kept="$Q/$1.${{2##*/}}"
   [ -s "$kept" ] && [ -z "$(awk -F: -v u="$3" '$1 == u' "$2")" ] || return 0
   cat -- "$2" "$kept" > "$kept.back" || return 1
-  chown --reference="$2" -- "$kept.back" && chmod --reference="$2" -- "$kept.back" || return 1
-  if command -v selinuxenabled > /dev/null 2>&1 && selinuxenabled; then chcon --reference="$2" -- "$kept.back" || return 1; fi
-  mv -fT -- "$kept.back" "$2" && BACK=yes
+  chown --reference="$2" -- "$kept.back" && chmod --reference="$2" -- "$kept.back" && put "$kept.back" "$2" && BACK=yes
 }}
 uid0_back() {{  # <n> <account>: each password file on its own, so an undo cut short finishes when run again
   [ "$(left "$1")" = removed ] || {{ report "$1" skipped "the fix did not remove $2"; return; }}
