@@ -381,6 +381,7 @@ def _run(script: str, tmp_path: Path, restore: Path | None = None, *, rooted: bo
         script = script.replace("root_only() {", "root_only() { return 0; }\nroot_only_on_a_host() {", 1)
     for tool, body in override.items():
         (stubs / tool.replace("_", "-")).write_text(body)
+        (stubs / tool.replace("_", "-")).chmod(0o755)  # a tool the sandbox did not have yet must run too
     env = {"PATH": f"{stubs}:/usr/bin:/bin", "LOG": str(tmp_path / "tools.log"), "HOME": str(tmp_path),
            "RESTORE": str(restore or tmp_path / "none")}  # fmt: skip
     if preload is not None:
@@ -1206,3 +1207,58 @@ def test_an_account_no_longer_user_id_0_is_left_alone(tmp_path):
     ran = _run(fix, tmp_path)
     assert "posture: 1 skipped svcmaint is not an extra user id 0 account now" in ran.stdout
     assert (passwd.read_text(), shadow.read_text()) == before
+
+
+CHMOD_FAILS_ON_THE_SECOND_FILE = '#!/bin/sh\ncase "$*" in *"/shadow"*) exit 1 ;; esac\nexec chmod.real "$@"\n'
+
+
+def _failing_chmod(tmp_path: Path) -> str:
+    """A chmod that refuses the second password file (as `chattr +i` or a full disk would)."""
+    real = shutil.which("chmod")
+    return CHMOD_FAILS_ON_THE_SECOND_FILE.replace("chmod.real", real)
+
+
+def test_rewritten_password_files_keep_their_selinux_label(tmp_path):
+    passwd, shadow = _account_files(tmp_path)
+    fix, undo = _uid0_scripts(tmp_path, passwd, shadow, plan="plan-l")
+    selinux = {"selinuxenabled": "#!/bin/sh\nexit 0\n", "chcon": '#!/bin/sh\necho "chcon $*" >> "$LOG"\n'}
+    assert _run(fix, tmp_path, **selinux).returncode == 0
+    assert _run(undo, tmp_path, rooted=True, **selinux).returncode == 0
+    labels = [line for line in (tmp_path / "tools.log").read_text().splitlines() if line.startswith("chcon")]
+    assert [line.split()[1] for line in labels] == [f"--reference={passwd}", f"--reference={shadow}"] * 2
+
+
+def test_a_name_on_more_than_one_password_line_is_left_to_a_person(tmp_path):
+    passwd, shadow = _account_files(tmp_path)
+    passwd.write_text(passwd.read_text() + "svcmaint:x:1002:1002::/home/svcmaint:/bin/sh\n")
+    before = passwd.read_text(), shadow.read_text()
+    fix, _ = _uid0_scripts(tmp_path, passwd, shadow, plan="plan-d")
+    ran = _run(fix, tmp_path)
+    assert "posture: 1 skipped svcmaint is on more than one line of" in ran.stdout
+    assert (passwd.read_text(), shadow.read_text()) == before
+
+
+def test_a_fix_that_stops_after_the_first_file_is_still_undone(tmp_path):
+    passwd, shadow = _account_files(tmp_path)
+    before = passwd.read_text(), shadow.read_text()
+    fix, undo = _uid0_scripts(tmp_path, passwd, shadow, plan="plan-h")
+    ran = _run(fix, tmp_path, chmod=_failing_chmod(tmp_path))
+    assert "posture: 1 failed svcmaint" in ran.stdout and "svcmaint" not in passwd.read_text()
+    ran = _run(undo, tmp_path, rooted=True)
+    assert "posture: 1 done svcmaint" in ran.stdout, ran.stdout + ran.stderr
+    assert sorted(passwd.read_text().splitlines()) == sorted(before[0].splitlines())
+    assert sorted(shadow.read_text().splitlines()) == sorted(before[1].splitlines())
+
+
+def test_an_undo_that_stops_after_the_first_file_finishes_when_run_again(tmp_path):
+    passwd, shadow = _account_files(tmp_path)
+    before = passwd.read_text(), shadow.read_text()
+    fix, undo = _uid0_scripts(tmp_path, passwd, shadow, plan="plan-i")
+    assert "posture: 1 done svcmaint" in _run(fix, tmp_path).stdout
+    half = _run(undo, tmp_path, rooted=True, chmod=_failing_chmod(tmp_path))
+    assert "posture: 1 failed svcmaint" in half.stdout and "svcmaint" in passwd.read_text()
+    (tmp_path / "stubs" / "chmod").unlink()  # the cause is gone (the sandbox keeps its tools between runs)
+    again = _run(undo, tmp_path, rooted=True)
+    assert "posture: 1 done svcmaint" in again.stdout, again.stdout + again.stderr
+    assert sorted(passwd.read_text().splitlines()) == sorted(before[0].splitlines())
+    assert sorted(shadow.read_text().splitlines()) == sorted(before[1].splitlines())
