@@ -438,6 +438,7 @@ class TestSecondReviewFixes:
             "collect_pfsense_config.yml",
             "collect_bloodhound.yml",
             "collect_triage.yml",
+            "collect_services.yml",
             "onboard_check.yml",
             "onboard_apply.yml",
         } == BUILTIN_PLAYBOOKS

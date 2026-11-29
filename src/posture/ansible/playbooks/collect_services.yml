@@ -1,0 +1,105 @@
+---
+# Local service checks (the `services` layer, src/posture/local_services.py), as the scan identity:
+# posture's pinned, hash-verified Nuclei and only its no-login network checks (run inputs, never extra
+# vars) are copied into a private temporary directory on the host and run there against the host's
+# own listening TCP sockets; the results are fetched and the directory removed whatever happens.
+# HOME points into that directory, so Nuclei writes nothing else. No traffic leaves the host: every
+# target is one of its own addresses (one bound to every interface is checked on the loopback).
+- name: Posture local service checks (temporary)
+  hosts: all
+  gather_facts: false
+  pre_tasks:
+    - name: Posture scope pin
+      ansible.builtin.import_tasks: scope_pin.yml
+  tasks:
+    - name: "collect: arch"
+      ansible.builtin.command:
+        argv: [uname, -m]
+      changed_when: false
+      failed_when: false
+      register: posture_arch
+
+    - name: Checks in a private temporary directory
+      when: (posture_arch.stdout | default('')) == 'x86_64'
+      block:
+        - name: Temporary directory
+          ansible.builtin.tempfile:
+            state: directory
+            prefix: posture-services.
+          register: posture_tmp
+
+        - name: Copy the verified Nuclei
+          ansible.builtin.copy:
+            src: "{{ posture_run_dir }}/inputs/nuclei"
+            dest: "{{ posture_tmp.path }}/nuclei"
+            mode: "0700"
+
+        - name: Copy the checks
+          ansible.builtin.copy:
+            src: "{{ posture_run_dir }}/inputs/templates.tar.gz"
+            dest: "{{ posture_tmp.path }}/templates.tar.gz"
+            mode: "0600"
+
+        - name: Unpack the checks
+          ansible.builtin.command:
+            argv: [tar, -xzf, templates.tar.gz, --no-same-owner, --no-same-permissions]
+            chdir: "{{ posture_tmp.path }}"
+          environment: {PATH: /usr/bin:/bin}
+          changed_when: false
+
+        # the host's listening TCP sockets as targets: an address bound to every interface is checked
+        # on the loopback, an interface suffix (%lo) dropped
+        - name: "collect: targets"
+          ansible.builtin.shell:
+            executable: /bin/sh
+            cmd: |
+              set -u
+              # only the host's own addresses (an address it may bind but not hold, a VIP, is not its own)
+              own=$(ip -o addr show 2>/dev/null | awk '{sub(/\/.*/, "", $4); print $4}')
+              ss -Hltn 2>/dev/null | awk '{print $4}' | sed -e 's/%[^:]*:/:/' \
+                -e 's/^0\.0\.0\.0:/127.0.0.1:/' -e 's/^\*:/127.0.0.1:/' -e 's/^\[::\]:/[::1]:/' | sort -u |
+              while IFS= read -r target; do
+                addr=${target%:*}; addr=${addr#[}; addr=${addr%]}
+                case "$addr" in 127.*|::1) printf '%s\n' "$target"; continue ;; esac
+                printf '%s\n' "$own" | grep -qxF -- "$addr" && printf '%s\n' "$target"
+              done > targets.txt
+              cat targets.txt
+            chdir: "{{ posture_tmp.path }}"
+          environment: {PATH: /usr/bin:/bin:/usr/sbin:/sbin, LC_ALL: C}
+          changed_when: false
+          failed_when: false
+          register: posture_targets
+
+        - name: "collect: checks"
+          when: (posture_targets.stdout | default('') | trim | length) > 0
+          timeout: "{{ posture_collect_services_timeout | int + 60 }}"
+          ansible.builtin.command:
+            argv: "{{ posture_collect_services_argv | map('replace', posture_collect_services_tmp, posture_tmp.path) | list }}"
+            chdir: "{{ posture_tmp.path }}"
+          environment: {PATH: /usr/bin:/bin, HOME: "{{ posture_tmp.path }}", LC_ALL: C}
+          changed_when: false
+          failed_when: false
+
+        - name: An empty results file when nothing matched (Nuclei writes none)
+          ansible.builtin.file:
+            path: "{{ posture_tmp.path }}/results.jsonl"
+            state: touch
+            mode: "0600"
+            access_time: preserve
+            modification_time: preserve
+
+        # registered as `collect: fetch`: a failed fetch leaves what arrived unused
+        - name: "collect: fetch"
+          timeout: 120
+          ansible.builtin.fetch:
+            src: "{{ posture_tmp.path }}/results.jsonl"
+            dest: "{{ posture_run_dir }}/collected/{{ inventory_hostname }}/results.jsonl"
+            flat: true
+            validate_checksum: true
+          ignore_errors: true  # noqa: ignore-errors (a failed fetch must stay visible) # keeps `failed`
+      always:
+        - name: Remove the temporary directory
+          ansible.builtin.file:
+            path: "{{ posture_tmp.path }}"
+            state: absent
+          when: posture_tmp.path is defined

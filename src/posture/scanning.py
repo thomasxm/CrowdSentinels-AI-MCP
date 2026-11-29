@@ -402,7 +402,9 @@ SCAN_LAYERS = (
     "ad",
     "bloodhound",
     "triage",
-)  # `triage` reports the integrity, triage and hardening layers (fast triage); `integrity`, `kernel`, `systemd`, `binaries` and `lynis` report the hardening findings layer; `ad` the
+    "services",
+)  # `services` runs the pinned Nuclei's no-login checks on each host against its own sockets (opt-in);
+# `triage` reports the integrity, triage and hardening layers (fast triage); `integrity`, `kernel`, `systemd`, `binaries` and `lynis` report the hardening findings layer; `ad` the
 # active_directory layer, from Windows domain hosts; `bloodhound` collects the domain for BloodHound
 # CE (SharpHound, DCOnly) and uploads it: no findings of its own
 
@@ -509,6 +511,12 @@ def _scan_triage() -> Any:
     return scan_triage
 
 
+def _scan_services() -> Any:
+    from src.posture.local_services import scan_services
+
+    return scan_services
+
+
 def _scan_lynis() -> Any:
     from src.posture.lynis import scan_lynis
 
@@ -525,6 +533,7 @@ _SIDE_LAYERS = {
     "binaries": _scan_binaries,
     "lynis": _scan_lynis,
     "triage": _scan_triage,
+    "services": _scan_services,
 }
 
 

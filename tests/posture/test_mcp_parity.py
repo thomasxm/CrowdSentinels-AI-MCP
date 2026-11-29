@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 import subprocess
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -57,7 +58,8 @@ def _request(home, policy, digest, now=NOW):
 
 def _sign_anywhere(shown: dict, key: Path) -> str:
     """What the person runs elsewhere: the request's own ssh-keygen command, with their key."""
-    command = shown["sign_anywhere"].replace("<your approver key>", str(key))
+    # the placeholder names the approver key expected (`<the approver key for alice@corp (SHA256:...)>`)
+    command = re.sub(r"-f <[^>]*>", lambda _m: f"-f {key}", shown["sign_anywhere"])
     return subprocess.run(["sh", "-c", command], capture_output=True, text=True, check=True).stdout
 
 

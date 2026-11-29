@@ -62,6 +62,80 @@ EOT
   done
 }}
 mark() {{ printf '%s|%s\\n' "$1" "$2" >> "$Q/done"; }}  # <n> <what the target is after the step>
+loaded_by() {{  # <path> <device:inode> <unit or ->: running programs that have that very file mapped,
+  # other than ones running it, the unit's own (stopped first) and this run's own session (its sudo, its
+  # sshd: the parents in this run's cgroup): "name[pid] in unit", at most three. Not judged here: a
+  # library ld.so preloads into every program (its line is scrubbed with it) and a PAM module (it moves
+  # only once no PAM line loads it, which is checked)
+  who=""; n=0; own=" "
+  grep -qFx -- "$1" "${{PRELOAD:-/etc/ld.so.preload}}" 2>/dev/null && return 0
+  case "$1" in
+    /lib/security/*|/lib64/security/*|/usr/lib/security/*|/usr/lib64/security/*|\\
+    /lib/*-linux-gnu*/security/*|/usr/lib/*-linux-gnu*/security/*) return 0 ;;
+  esac
+  pam=$(grep -rhv '^[[:space:]]*#' /etc/pam.d 2>/dev/null)
+  grep -qwF -- "${{1##*/}}" <<<"$pam" && return 0
+  p=$$; cg=$(cat "/proc/$$/cgroup" 2>/dev/null)
+  while [ -n "$p" ] && [ "$p" -gt 1 ] 2>/dev/null && [ "$(cat "/proc/$p/cgroup" 2>/dev/null)" = "$cg" ]; do
+    own="$own$p "; p=$(awk '/^PPid:/ {{print $2; exit}}' "/proc/$p/status" 2>/dev/null)
+  done
+  for maps in $(grep -lF -- "$1" /proc/[0-9]*/maps 2>/dev/null); do
+    pid=${{maps#/proc/}}; pid=${{pid%/maps}}
+    case "$own" in *" $pid "*) continue ;; esac
+    awk -v ino="${{2##*:}}" -v p="$1" '$5 == ino && substr($0, length($0) - length(p) + 1) == p {{ f = 1 }} END {{ exit !f }}' "$maps" 2>/dev/null || continue
+    [ "$(stat -L -c %d:%i -- "/proc/$pid/exe" 2>/dev/null)" = "$2" ] && continue
+    unit=$(sed -n 's#^.*/\\([^/]*\\.service\\)$#\\1#p' "/proc/$pid/cgroup" 2>/dev/null | head -n 1)
+    [ "$3" != - ] && [ "$unit" = "$3" ] && continue
+    comm=$(head -n 1 "/proc/$pid/comm" 2>/dev/null | tr -c 'A-Za-z0-9._@:\\n-' '_' | cut -c1-32)
+    who="$who, $comm[$pid]${{unit:+ in $unit}}"
+    n=$((n + 1)); [ "$n" -ge 3 ] && break
+  done
+  printf '%s' "${{who#, }}"
+}}
+named_in() {{  # <path>: config files under /etc that name a shared library a service may load at its next
+  # start: by its path or file name on any line; by its bare name (pg_sysmon for pg_sysmon.so) only on a
+  # line that loads something, in a config whose path shares a folder name with the library's (postgresql
+  # for /usr/lib/postgresql/16/lib), so a planted library cannot borrow a stock config's common word.
+  # Comments aside; PAM and ld.so.preload are judged elsewhere. Here-strings, not pipes into grep -q:
+  # under pipefail a grep that stops early would read as no match
+  base=${{1##*/}}
+  case "$base" in *.so|*.so.[0-9]*) ;; *) return 0 ;; esac
+  stem=${{base%%.so*}}
+  [ -n "$stem" ] || return 0
+  dirs=$(printf '%s\\n' "${{1%/*}}" | tr '/' '\\n' | grep -vxE '|usr|lib|lib32|lib64|libx32|local|share|opt|[a-z0-9_]+-linux-gnu[a-z0-9_]*|[0-9.]+|modules?|plugins?|extensions?|security|s?bin')
+  grep -rIlF --exclude-dir=pam.d -- "$stem" /etc 2>/dev/null | head -n 500 | {{
+    n=0
+    while IFS= read -r f; do
+      [ "$f" = /etc/ld.so.preload ] && continue
+      lines=$(grep -vE '^[[:space:]]*[#;]' -- "$f" 2>/dev/null)
+      if ! grep -qF -- "$1" <<<"$lines" && ! grep -qwF -- "$base" <<<"$lines"; then
+        words=$(printf '%s\\n' "$f" | tr '/.' '\\n\\n'); shared=no
+        for d in $dirs; do grep -qxF -- "$d" <<<"$words" && shared=yes; done
+        [ "$shared" = yes ] || continue
+        loads=$(grep -wF -- "$stem" <<<"$lines")
+        grep -qiE 'load|module|librar|extension|plugin' <<<"$loads" || continue
+      fi
+      printf '%s ' "$f"
+      n=$((n + 1)); [ "$n" -ge 3 ] && break
+    done
+  }}
+}}
+restarted() {{  # <unit>: restarted, and still running a few seconds later as the same process: systemd
+  # calls a simple service active once it has forked, so one that then dies, or that it keeps restarting,
+  # is not running again (SETTLE seconds, default 5)
+  local i=0 state pid restarts settle="${{SETTLE:-5}}"
+  case "$settle" in ''|*[!0-9]*) settle=5 ;; esac
+  systemctl try-restart -- "$1" 2>/dev/null || return 1
+  until state=$(systemctl is-active -- "$1" 2>/dev/null); do
+    case "$state" in activating|reloading) [ "$i" -lt 30 ] || return 1; sleep 1; i=$((i + 1)) ;; *) return 1 ;; esac
+  done
+  pid=$(systemctl show -p MainPID --value -- "$1" 2>/dev/null)
+  restarts=$(systemctl show -p NRestarts --value -- "$1" 2>/dev/null)
+  sleep "$settle"
+  [ "$(systemctl is-active -- "$1" 2>/dev/null)" = active ] || return 1
+  [ "$(systemctl show -p NRestarts --value -- "$1" 2>/dev/null)" = "$restarts" ] || return 1
+  [ "$(systemctl show -p MainPID --value -- "$1" 2>/dev/null)" = "$pid" ]
+}}
 put() {{  # <new file> <path>: over the path, replacing its name (a link there is replaced, never followed).
   # With SELinux on, the new file first takes the path's label: one from the quarantine folder would
   # keep sudo, sshd or PAM from reading their own files; a path with no file gets the policy's label.
@@ -133,11 +207,15 @@ pam_unused() {{  # <name or -> <path>: no PAM line names it now, nor loads that 
   case "$pam_loaded" in *" $want "*|" all ") return 1 ;; esac
   return 0
 }}
-quarantine() {{  # <n> <path> <inode> <sha256> <unit or -> <exe: stop processes running it, or -> <how: stop shadow -> <pam name or -> <folder device:inode>
+quarantine() {{  # <n> <path> <inode> <sha256> <unit or -> <exe: stop processes running it, or -> <how: stop shadow -> <pam name or -> <folder device:inode> <service of a drop-in, or -> <1: that service must then run as another user than root, or ->
   local name="./${{2##*/}}"
   pam_unused "$8" "$2" || {{ report "$1" skipped "$2: a PAM line still loads it"; return; }}
   inside "$(dirname -- "$2")" "$9" || {{ report "$1" skipped "$2: its folder is not the one the plan saw"; return; }}
   same_target "$name" "$3" "$4" || {{ cd /; report "$1" skipped "$2 changed since the plan"; return; }}
+  local users; users=$(loaded_by "$2" "$3" "$5")  # moved now, that service would not start again
+  [ -z "$users" ] || {{ cd /; report "$1" skipped "$2: still loaded by $users: change what loads it first"; return; }}
+  users=$(named_in "$2")  # nor one a service is set to load at its next start
+  [ -z "$users" ] || {{ cd /; report "$1" skipped "$2: named in $users: change that first"; return; }}
   if [ "$5" != - ] && [ "$7" = stop ]; then systemctl stop -- "$5" 2>/dev/null; systemctl disable -- "$5" 2>/dev/null; fi
   case "$2" in */systemd/*) reload=1 ;; esac  # a unit or its drop-in: systemd reads them again
   [ "$6" = exe ] && stop_running "$3"
@@ -146,17 +224,33 @@ quarantine() {{  # <n> <path> <inode> <sha256> <unit or -> <exe: stop processes 
   if [ "$(id_of "$Q/$1")" != "$3" ]; then  # another file took its name meanwhile: it goes back untouched
     mv -fT -- "$Q/$1" "$name"; cd /; failed=1; report "$1" failed "$2: not the file the plan saw; put back"; return
   fi
+  local svc="${{10:--}}" one bad="" root=""  # the services (comma-separated) a drop-in or an /etc copy moved to root
+  if [ "$svc" != - ]; then  # only a restart drops it; a service that will not run without it gets it back
+    systemctl daemon-reload; reload=0
+    for one in ${{svc//,/ }}; do
+      systemctl is-active --quiet -- "$one" && ! restarted "$one" && bad="$bad $one"
+    done
+    if [ -n "$bad" ]; then
+      mv -fT -- "$Q/$1" "$name"; systemctl daemon-reload; cd /
+      for one in ${{svc//,/ }}; do systemctl try-restart -- "$one" 2>/dev/null; done
+      failed=1; report "$1" failed "$2:$bad did not run again without it; put back"; return
+    fi
+  fi
   cd /
   [ -L "$Q/$1" ] || chmod 000 "$Q/$1"
-  mark "$1" "$3"; report "$1" done "$2"
+  mark "$1" "$3"
+  if [ "${{11:--}}" = 1 ]; then for one in ${{svc//,/ }}; do [ "$(main_uid "$one")" = 0 ] && root="$root $one"; done; fi
+  if [ -n "$root" ]; then
+    failed=1; report "$1" failed "$2 moved, but$root still runs as root: something else makes it (the undo puts it back)"
+  else report "$1" done "$2"; fi
+  if [ "$svc" = - ] && [ "$5" != - ] && [ "$7" = shadow ]; then  # the packaged unit of that name runs again, as it shipped
+    systemctl daemon-reload; reload=0; systemctl try-restart -- "$5" 2>/dev/null
+  fi
   local preload="${{PRELOAD:-/etc/ld.so.preload}}"  # a quarantined library the loader still preloads would
   if [ -f "$preload" ] && grep -qFx -- "$2" "$preload"; then  # leave ld.so erroring on every command: scrub the line
     grep -vFx -- "$2" "$preload" > "$Q/$1.preload.tmp" || true  # grep -v exits 1 when it keeps no line: not an error
     cat "$Q/$1.preload.tmp" > "$preload" && printf '%s\\n' "$2" > "$Q/$1.preload"  # remember just the line to put back
     rm -f "$Q/$1.preload.tmp"
-  fi
-  if [ "$5" != - ] && [ "$7" = shadow ]; then  # the packaged unit of that name runs again, as it shipped
-    systemctl daemon-reload; reload=0; systemctl try-restart -- "$5" 2>/dev/null
   fi
   return 0
 }}
@@ -238,6 +332,16 @@ remove_uid0() {{  # <n> <account>: an extra user id 0 account out of the passwor
   if [ ! -e /etc/shadow ] || aside_lines "$1" /etc/shadow "$2"; then report "$1" done "$2"
   else failed=1; report "$1" failed "$2 (/etc/shadow)"; fi
 }}
+main_uid() {{  # <unit>: the user id its main process runs as, or nothing
+  local pid; pid=$(systemctl show -p MainPID --value -- "$1" 2>/dev/null)
+  [ -n "$pid" ] && [ "$pid" != 0 ] && awk '/^Uid:/ {{print $2; exit}}' "/proc/$pid/status" 2>/dev/null
+}}
+restart_unit() {{  # <n> <unit>: a service still running as root from before its user was changed back
+  [ "$(main_uid "$2")" = 0 ] || {{ report "$1" skipped "$2 no longer runs as root"; return; }}
+  if restarted "$2" && [ -n "$(main_uid "$2")" ] && [ "$(main_uid "$2")" != 0 ]; then
+    mark "$1" restarted; report "$1" done "$2"
+  else failed=1; report "$1" failed "$2: still not running as its package's user after the restart"; fi
+}}
 primary_group() {{  # <n> <account> <old gid> <new gid>
   [ "$(id -g -- "$2" 2>/dev/null)" = "$3" ] || {{ report "$1" skipped "$2's primary group changed since the plan"; return; }}
   if usermod -g "$4" -- "$2"; then mark "$1" "$4"; report "$1" done "$2"; else failed=1; report "$1" failed "$2"; fi
@@ -307,7 +411,7 @@ mode_back_rewritten() {{  # <n> <path> <mode>: a file a later step had root writ
   if chmod "$3" "/proc/self/fd/$OPENED"; then report "$1" done "$2"; else failed=1; report "$1" failed "$2"; fi
   closed
 }}
-put_back() {{  # <n> <path> <mode> <uid> <gid> <unit or -> <enabled> <active> <folder device:inode> <how: stop shadow>
+put_back() {{  # <n> <path> <mode> <uid> <gid> <unit or -> <enabled> <active> <folder device:inode> <how: stop shadow> <service of a drop-in, or ->
   local name="./${{2##*/}}"
   [ -n "$(left "$1")" ] && {{ [ -e "$Q/$1" ] || [ -L "$Q/$1" ]; }} || {{ report "$1" skipped "nothing in quarantine for $2"; return; }}
   [ "$(id_of "$Q/$1")" = "$(left "$1")" ] || {{ report "$1" skipped "$2: the kept file is not the one the fix moved"; return; }}
@@ -315,6 +419,10 @@ put_back() {{  # <n> <path> <mode> <uid> <gid> <unit or -> <enabled> <active> <f
   if [ -e "$name" ] || [ -L "$name" ]; then cd /; report "$1" skipped "something is at $2 again"; return; fi
   [ -L "$Q/$1" ] || {{ chown "$4:$5" -- "$Q/$1" && chmod "$3" -- "$Q/$1"; }} || {{ cd /; failed=1; report "$1" failed "$2"; return; }}
   if mv -fT -- "$Q/$1" "$name"; then cd /; report "$1" done "$2"; else cd /; failed=1; report "$1" failed "$2"; return; fi
+  if [ "${{11:--}}" != - ]; then  # the drop-in in effect again
+    systemctl daemon-reload
+    local one; for one in ${{11//,/ }}; do systemctl is-active --quiet -- "$one" && systemctl try-restart -- "$one" 2>/dev/null; done
+  fi
   if [ -f "$Q/$1.preload" ]; then  # add back only the one line this step scrubbed; never rewrite the whole file
     local preload="${{PRELOAD:-/etc/ld.so.preload}}" line; line=$(cat "$Q/$1.preload")
     [ -z "$line" ] || {{ [ -e "$preload" ] && grep -qFx -- "$line" "$preload"; }} || printf '%s\\n' "$line" >> "$preload"
@@ -413,20 +521,27 @@ def _lines(n: int, step: dict[str, Any]) -> tuple[str, str]:
                 f"mode_back {n} {_q(s['path'])} {_q(s['mode'])}")  # fmt: skip
     if op == "quarantine":
         return (f"quarantine {n} {_q(s['path'])} {_q(s['inode'])} {_q(s['sha256'])} {_q(s['unit'])} {s['running']} "
-                f"{s.get('how', 'stop')} {_q(s.get('pam') or '-')} {_q(s.get('folder') or '-')}",
+                f"{s.get('how', 'stop')} {_q(s.get('pam') or '-')} {_q(s.get('folder') or '-')} {_q(s.get('restart') or '-')} {'1' if s.get('not_root') else '-'}",
                 f"put_back {n} {_q(s['path'])} {owner} {_q(s['unit'])} {_q(s['enabled'])} {_q(s['active'])} "
-                f"{_q(s.get('folder') or '-')} {s.get('how', 'stop')}")  # fmt: skip
+                f"{_q(s.get('folder') or '-')} {s.get('how', 'stop')} {_q(s.get('restart') or '-')}")  # fmt: skip
     if op == "restore_pkg":
         return (f"restore_pkg {n} {_q(s['path'])} {_q(s['inode'])} {_q(s['sha256'])} {s['manager']} {_q(s['package'])} "
                 f"{_q(s['mode'])}", f"content_back {n} {_q(s['path'])} {owner}")  # fmt: skip
     if op == "edit":
         return (f"edit_file {n} {_q(s['path'])} {_q(s['inode'])} {_q(s['sha256'])} {_q(s['new_sha256'])} {s['check']} "
                 f"{_q(s['new_base64'])} {owner}", f"content_back {n} {_q(s['path'])} {owner}")  # fmt: skip
+    return _other_lines(n, op, s)
+
+
+def _other_lines(n: int, op: str, s: dict[str, Any]) -> tuple[str, str]:
+    """Accounts, services, capabilities and units."""
     if op == "lock":
         return (f"lock_account {n} {_q(s['account'])} {_q(s['uid'])}",
                 f"unlock_account {n} {_q(s['account'])} {_q(s['uid'])} {s['locked']} {_q(s['expiry'])}")  # fmt: skip
     if op == "remove_uid0":
         return f"remove_uid0 {n} {_q(s['account'])}", f"uid0_back {n} {_q(s['account'])}"
+    if op == "restart":
+        return f"restart_unit {n} {_q(s['unit'])}", f"report {n} skipped {_q(s['unit'] + ': a restart is not undone')}"
     if op == "primary":
         return (f"primary_group {n} {_q(s['account'])} {_q(s['gid'])} {_q(s['new_gid'])}",
                 f"group_back {n} {_q(s['account'])} {_q(s['gid'])}")  # fmt: skip

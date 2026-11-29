@@ -136,7 +136,7 @@ def prompt_answers(
         a.valid_days = int(raw_days)
     else:
         say(f"'{raw_days}' is not a whole number of days; using {a.valid_days}")
-    a.include_cidrs = _split(ask("Included CIDR(s)", "10.0.0.0/16"))
+    a.include_cidrs = _split(ask("Included CIDR(s)", "192.0.2.0/24"))
     a.include_suffixes = _split(ask("Included DNS suffix(es), optional", ""))
     a.include_ad_ous = _split(ask("Included AD OU(s), optional", ""))
     a.exclude_cidrs = _split(ask("Excluded CIDR(s), optional", ""))

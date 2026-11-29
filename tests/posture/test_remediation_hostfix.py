@@ -383,7 +383,7 @@ def _run(script: str, tmp_path: Path, restore: Path | None = None, *, rooted: bo
         (stubs / tool.replace("_", "-")).write_text(body)
         (stubs / tool.replace("_", "-")).chmod(0o755)  # a tool the sandbox did not have yet must run too
     env = {"PATH": f"{stubs}:/usr/bin:/bin", "LOG": str(tmp_path / "tools.log"), "HOME": str(tmp_path),
-           "RESTORE": str(restore or tmp_path / "none")}  # fmt: skip
+           "RESTORE": str(restore or tmp_path / "none"), "SETTLE": "0"}  # fmt: skip
     if preload is not None:
         env["PRELOAD"] = str(preload)
     script = script.replace("export PATH=/usr/sbin:/usr/bin:/sbin:/bin\n", "")
@@ -1332,3 +1332,579 @@ def test_a_label_that_cannot_be_set_leaves_the_file_as_it_was(tmp_path):
     assert crontab.read_text() == "* * * * * root /tmp/x\n"
     assert not (tmp_path / "q" / "plan-f" / "done").exists()
     assert "the fix did not change" in _run(undo, tmp_path, rooted=True).stdout
+
+
+# --- a library a running program still has loaded, and a unit drop-in that only a restart drops ----
+
+
+def _mapping(path: Path) -> subprocess.Popen:
+    """A process that has `path` mapped, as a service that preloads a library has it."""
+    import sys
+
+    code = ("import mmap, sys, time\nf = open(sys.argv[1], 'rb')\nm = mmap.mmap(f.fileno(), 0, prot=mmap.PROT_READ)\n"
+            "print('mapped', flush=True)\ntime.sleep(60)\n")  # fmt: skip
+    proc = subprocess.Popen([sys.executable, "-c", code, str(path)], stdout=subprocess.PIPE, text=True)
+    assert proc.stdout.readline().strip() == "mapped"
+    return proc
+
+
+def test_the_check_names_a_program_that_has_the_file_loaded(tmp_path):
+    lib = tmp_path / "libsysmon.so"
+    lib.write_bytes(b"\x7fELF" + b"\0" * 4096)
+    proc = _mapping(lib)
+    try:
+        ran = subprocess.run(["bash", "-c", _check_script(), "check"], input=f"F\t{lib}\n", capture_output=True,
+                             text=True, timeout=60, env={"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C"})  # fmt: skip
+    finally:
+        proc.kill()
+        proc.wait()
+        proc.stdout.close()
+    found = host_fix._answers(ran.stdout)
+    loaded = [a for a in found[1] if a["kind"] == "L"]
+    assert loaded and f"[{proc.pid}]" in loaded[0]["who"], ran.stdout
+
+
+def test_a_library_still_loaded_is_not_planned_for_quarantine():
+    actions = [{"action": "quarantine", "path": "/usr/lib/postgresql/16/lib/pg_sysmon.so", "finding": "f1",
+                "rule": "persistence.unowned_autorun"}]  # fmt: skip
+    t_line = "T\t1\tf\t755\t0\t0\t2049:12\t" + "a" * 64 + "\tno\t-\t-\t-\t2049:11\tno"
+    stdout = f"{t_line}\nL\t1\tpostgres[812] in postgresql@16-main.service"
+    plan = TestSteps()._plan(actions, stdout)
+    assert plan.steps == []
+    assert any("still loaded by postgres[812] in postgresql@16-main.service" in n for n in plan.notes), plan.notes
+
+
+_DROPIN_T = "T\t1\tf\t644\t0\t0\t2049:12\t" + "a" * 64 + "\tno\t-\t-\t-\t2049:11\tno"
+
+
+def test_a_drop_in_that_moved_a_service_to_root_names_that_service_to_restart():
+    path = "/etc/systemd/system/redis-server.service.d/override.conf"
+    actions = [{"action": "quarantine", "path": path, "finding": "f1", "rule": "triage.service_runs_as_root",
+                "service": "redis-server.service"}]  # fmt: skip
+    plan = TestSteps()._plan(actions, _DROPIN_T + "\nW\t2\tyes")
+    (step,) = plan.steps
+    assert step["op"] == "quarantine" and step["restart"] == "redis-server.service" and step["not_root"] is True
+    assert any("redis-server.service is restarted" in n for n in plan.notes), plan.notes
+
+
+def test_any_other_drop_in_is_moved_with_no_restart():
+    # dbus, logind and the like are never restarted for a drop-in that only runs something at their next start
+    path = "/etc/systemd/system/dbus.service.d/override.conf"
+    actions = [{"action": "quarantine", "path": path, "finding": "f1", "rule": "persistence.unowned_autorun"}]
+    (step,) = TestSteps()._plan(actions, _DROPIN_T).steps
+    assert step["restart"] == "-" and step["not_root"] is False
+
+
+@pytest.mark.parametrize(("path", "planned"), [
+    ("/etc/systemd/system/postgresql@.service.d/root.conf", True),  # a template's drop-in
+    ("/etc/systemd/system/redis.service.d/root.conf", True),  # an alias's (systemd says whether it applies)
+    ("/etc/systemd/system/service.d/root.conf", True),  # every service's
+    ("/run/systemd/system/redis-server.service", True),  # a copy of the unit
+    ("/etc/systemd/system/redis-server.service.d/sub/x.conf", False),  # not where systemd reads drop-ins
+    ("/usr/lib/systemd/system/redis-server.service.d/x.conf", False),  # the package's own
+    ("/etc/systemd/user/redis-server.service.d/x.conf", False),
+])  # fmt: skip
+def test_a_service_moved_to_root_is_fixed_only_through_an_admins_unit_file_or_drop_in(path, planned):
+    from src.posture.remediation import linux_fixes
+
+    action, why = linux_fixes.action(_finding("triage.service_runs_as_root", name=path, version="redis-server.service",
+                                              scanner="posture-triage-services"))  # fmt: skip
+    assert (action is not None) is planned, (action, why)
+
+
+@pytest.mark.parametrize(("answer", "restart"), [("yes", "redis-server.service"), ("no", None)])
+def test_systemd_on_the_host_says_whether_the_file_applies_to_the_flagged_service(answer, restart):
+    # a lying host may name another service's unit (sshd.service): systemd's own view of that unit decides
+    actions = [{"action": "quarantine", "path": "/etc/systemd/system/sshd.service", "finding": "f1",
+                "rule": "triage.service_runs_as_root", "service": "redis-server.service"}]  # fmt: skip
+    assert host_fix._requests(actions[0])[-1] == "W\tredis-server.service\t/etc/systemd/system/sshd.service"
+    plan = TestSteps()._plan(actions, _DROPIN_T + f"\nW\t2\t{answer}")
+    assert [s["restart"] for s in plan.steps] == ([restart] if restart else []), plan.notes
+    if not restart:
+        assert any("systemd does not apply it to redis-server.service" in n for n in plan.notes), plan.notes
+
+
+def test_one_drop_in_for_several_running_services_restarts_each():
+    path = "/etc/systemd/system/postgresql@.service.d/root.conf"
+    actions = [{"action": "quarantine", "path": path, "finding": f, "rule": "triage.service_runs_as_root", "service": s}
+               for f, s in (("f1", "postgresql@15-main.service"), ("f2", "postgresql@16-main.service"))]  # fmt: skip
+    # one F for the shared path (request 1), then each service's W (requests 2 and 3)
+    (step,) = TestSteps()._plan(actions, f"{_DROPIN_T}\nW\t2\tyes\nW\t3\tyes").steps
+    assert step["restart"] == "postgresql@15-main.service,postgresql@16-main.service" and step["findings"] == [
+        "f1",
+        "f2",
+    ]
+
+
+def test_the_check_asks_systemd_which_files_apply_to_a_unit():
+    ran = subprocess.run(["bash", "-c", _check_script(), "check"], input="W\tno-such-posture.service\t/etc/x\nW\tbad name\t/x\n",
+                         capture_output=True, text=True, timeout=60, env={"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C"})  # fmt: skip
+    found = host_fix._answers(ran.stdout)
+    assert found[1] == [{"kind": "W", "applies": False}] and found[2] == [{"kind": "X"}], ran.stdout
+
+
+def test_every_service_of_a_shared_drop_in_must_run_again_or_it_goes_back(tmp_path):
+    dropin, step, tools = _dropin(tmp_path)
+    (tmp_path / "state" / "fails").touch()
+    fix, undo = scripts("plan-two", "h1", [{**step, "restart": "a.service,b.service"}], folder_root=str(tmp_path / "q"))
+    ran = _run(fix, tmp_path, **tools)
+    assert "a.service did not run again without it; put back" in ran.stdout and dropin.exists(), ran.stdout
+    log = (tmp_path / "tools.log").read_text()
+    assert "try-restart -- a.service" in log and "try-restart -- b.service" in log
+
+
+def test_the_fix_skips_a_file_another_program_has_loaded(tmp_path):
+    lib = tmp_path / "libsysmon.so"
+    lib.write_bytes(b"\x7fELF" + b"\0" * 4096)
+    step = _file_step("quarantine", lib, unit="-", running="-", enabled="-", active="-")
+    fix, _ = scripts("plan-ld", "h1", [step], folder_root=str(tmp_path / "q"))
+    proc = _mapping(lib)
+    try:
+        ran = _run(fix, tmp_path)
+    finally:
+        proc.kill()
+        proc.wait()
+        proc.stdout.close()
+    assert "still loaded by" in ran.stdout and f"[{proc.pid}]" in ran.stdout, ran.stdout + ran.stderr
+    assert lib.exists(), "a file a running program has loaded is never moved"
+
+
+SYSTEMCTL = """#!/bin/sh
+echo "systemctl $*" >> "$LOG"
+case "$1" in
+  is-active)
+    if [ -e "$STATE/dying" ]; then  # active once just after the restart, then dead (a simple unit that exits)
+      [ -e "$STATE/seen" ] && { echo failed; exit 3; }
+      touch "$STATE/seen"
+    fi
+    case "$*" in *--quiet*) [ -e "$STATE/active" ] && exit 0; exit 3 ;; esac  # --quiet prints nothing
+    [ -e "$STATE/active" ] && { echo active; exit 0; }; echo inactive; exit 3 ;;
+  try-restart|restart) [ -e "$STATE/fails" ] && rm -f "$STATE/active"; [ -e "$STATE/dies" ] && touch "$STATE/dying"; exit 0 ;;
+  show) case "$*" in
+      *MainPID*) [ -e "$STATE/root" ] && echo 1 || echo 4242 ;;
+      *NRestarts*) n=$(cat "$STATE/restarts" 2>/dev/null || echo 0); echo "$n"
+        [ -e "$STATE/flaps" ] && echo $((n + 1)) > "$STATE/restarts" ;;
+    esac ;;
+esac
+exit 0
+"""
+
+
+def _dropin(tmp_path: Path) -> tuple[Path, dict, dict]:
+    folder = tmp_path / "redis-server.service.d"
+    folder.mkdir()
+    dropin = folder / "override.conf"
+    dropin.write_text("[Service]\nUser=root\n")
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "active").touch()
+    step = _file_step("quarantine", dropin, unit="-", running="-", enabled="-", active="-",
+                      restart="redis-server.service")  # fmt: skip
+    return dropin, step, {"systemctl": SYSTEMCTL.replace("$STATE", str(state))}
+
+
+def test_a_quarantined_drop_in_restarts_its_service_and_the_undo_too(tmp_path):
+    dropin, step, tools = _dropin(tmp_path)
+    fix, undo = scripts("plan-dr", "h1", [step], folder_root=str(tmp_path / "q"))
+    ran = _run(fix, tmp_path, **tools)
+    assert ran.returncode == 0 and f"posture: 1 done {dropin}" in ran.stdout, ran.stdout + ran.stderr
+    assert not dropin.exists()
+    log = (tmp_path / "tools.log").read_text().splitlines()
+    assert "systemctl daemon-reload" in log and "systemctl try-restart -- redis-server.service" in log
+    (tmp_path / "tools.log").unlink()
+    ran = _run(undo, tmp_path, rooted=True, **tools)
+    assert dropin.exists() and "systemctl try-restart -- redis-server.service" in (tmp_path / "tools.log").read_text()
+
+
+def test_a_service_that_will_not_run_without_its_drop_in_gets_it_back(tmp_path):
+    dropin, step, tools = _dropin(tmp_path)
+    (tmp_path / "state" / "fails").touch()  # the service does not come back up without it
+    fix, _ = scripts("plan-df", "h1", [step], folder_root=str(tmp_path / "q"))
+    ran = _run(fix, tmp_path, **tools)
+    assert "posture: 1 failed" in ran.stdout and "did not run again without it; put back" in ran.stdout, ran.stdout
+    assert dropin.read_text() == "[Service]\nUser=root\n"
+
+
+def test_the_shell_reads_a_service_name_from_a_cgroup_line():
+    from src.posture.remediation.host_fix_script import COMMON
+
+    script = COMMON.format(folder="/nonexistent")
+    line = next(li for li in script.splitlines() if "/proc/$pid/cgroup" in li)
+    sed = line.split("sed -n ", 1)[1].split(' "/proc', 1)[0].strip("'")
+    out = subprocess.run(["sed", "-n", sed], input="0::/system.slice/postgresql@16-main.service\n",
+                         capture_output=True, text=True).stdout  # fmt: skip
+    assert out == "postgresql@16-main.service\n"
+
+
+def test_host_based_sshd_settings_are_fixed_like_the_others():
+    from src.posture.remediation import linux_fixes
+
+    for rule, keyword, value in (("triage.sshd_hostbased_auth", "HostbasedAuthentication", "no"),
+                                 ("triage.sshd_rhosts_honoured", "IgnoreRhosts", "yes")):  # fmt: skip
+        action, why = linux_fixes.action(_finding(rule, name="sshd", version="yes", scanner="posture-triage-sshd"))
+        assert why is None and action["action"] == "edit_file" and action["edit"] == "sshd", (rule, why)
+        assert (action["keyword"], action["value"]) == (keyword, value)
+        content = f"{keyword} {'yes' if value == 'no' else 'no'}\n".encode()
+        assert linux_edits.sshd(content, keyword, value, False, PLAN).split(b"\n")[1] == f"{keyword} {value}".encode()
+
+
+def test_a_service_moved_to_root_loses_what_moved_it_and_no_password_goes_to_a_person():
+    from src.posture.remediation import linux_fixes
+
+    dropin = "/etc/systemd/system/redis-server.service.d/override.conf"
+    action, why = linux_fixes.action(_finding("triage.service_runs_as_root", name=dropin, version="redis-server.service",
+                                              scanner="posture-triage-services"))  # fmt: skip
+    assert why is None and (action["action"], action["path"]) == ("quarantine", dropin)
+    packaged = "/usr/lib/systemd/system/redis-server.service"
+    action, why = linux_fixes.action(
+        _finding("triage.service_runs_as_root", name=packaged, scanner="posture-triage-services")
+    )
+    assert action is None and why
+    for name in ("redis:redis-server.service", "postgresql:/etc/postgresql/16/main/pg_hba.conf"):
+        action, why = linux_fixes.action(
+            _finding("triage.service_no_auth", name=name, scanner="posture-triage-services")
+        )
+        assert action is None and ("restart redis" in why or "reload PostgreSQL" in why)
+
+
+def test_a_service_still_running_as_root_from_before_is_restarted():
+    from src.posture.remediation import linux_fixes
+
+    action, why = linux_fixes.action(_finding("triage.service_runs_as_root", name="unit:redis-server.service",
+                                              version="redis-server.service", scanner="posture-triage-services"))  # fmt: skip
+    assert why is None and (action["action"], action["unit"]) == ("restart_service", "redis-server.service")
+    actions = [{"action": "restart_service", "unit": "redis-server.service", "finding": "f1", "rule": "triage.service_runs_as_root"},
+               {"action": "restart_service", "unit": "a.service", "finding": "f2", "rule": "triage.service_runs_as_root"},
+               {"action": "restart_service", "unit": "b.service", "finding": "f3", "rule": "triage.service_runs_as_root"}]  # fmt: skip
+    stdout = "S\t1\tactive\t0\nS\t2\tactive\t112\nS\t3\tinactive\t-"
+    plan = TestSteps()._plan(actions, stdout)
+    assert [(s["op"], s["unit"]) for s in plan.steps] == [("restart", "redis-server.service")]
+    assert any(n.startswith("a.service:") and "no longer runs as root" in n for n in plan.notes)
+    assert any(n.startswith("b.service:") and "not running" in n for n in plan.notes)
+
+
+RESTART_SYSTEMCTL = """#!/bin/sh
+echo "systemctl $*" >> "$LOG"
+case "$1 $2" in
+  "show -p") [ -e "$STATE/restarted" ] && echo $ALIVE || echo 1 ;;
+  "try-restart --") touch "$STATE/restarted" ;;
+  "is-active --") echo active ;;
+esac
+exit 0
+"""
+
+
+def test_the_restart_runs_and_is_checked_and_the_undo_says_it_is_not_undone(tmp_path):
+    state = tmp_path / "state"
+    state.mkdir()
+    # before the restart its main process is pid 1 (root); after, this test's own process (not root)
+    tools = {"systemctl": RESTART_SYSTEMCTL.replace("$STATE", str(state)).replace("$ALIVE", str(os.getpid()))}
+    fix, undo = scripts(
+        "plan-rs", "h1", [{"op": "restart", "unit": "redis-server.service"}], folder_root=str(tmp_path / "q")
+    )
+    ran = _run(fix, tmp_path, **tools)
+    assert "posture: 1 done redis-server.service" in ran.stdout, ran.stdout + ran.stderr
+    assert "systemctl try-restart -- redis-server.service" in (tmp_path / "tools.log").read_text()
+    assert "not started again here" not in _run(undo, tmp_path, rooted=True, **tools).stdout
+    assert "skipped" in _run(undo, tmp_path, rooted=True, **tools).stdout
+
+
+def test_the_check_says_whether_a_unit_runs_and_as_whom():
+    ran = subprocess.run(["bash", "-c", _check_script(), "check"], input="S\tno-such-unit-posture.service\nS\tbad name\n",
+                         capture_output=True, text=True, timeout=60, env={"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C"})  # fmt: skip
+    found = host_fix._answers(ran.stdout)
+    assert found[1][0]["kind"] == "S" and found[1][0]["active"] != "active" and found[1][0]["uid"] == "-"
+    assert found[2] == [{"kind": "X"}]
+
+
+def _named_in(script_common: str, etc: Path, path: str) -> str:
+    """The shared named_in function run against a stand-in /etc."""
+    body = script_common.replace("/etc", str(etc))
+    ran = subprocess.run(["bash", "-c", body + f'\nnamed_in "{path}"'], capture_output=True, text=True, timeout=30,
+                         env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"})  # fmt: skip
+    return ran.stdout
+
+
+def test_a_library_a_config_names_is_found_whatever_runs_now(tmp_path):
+    from src.posture.remediation.host_fix_script import COMMON
+
+    etc = tmp_path / "etc"
+    (etc / "postgresql/16/main/conf.d").mkdir(parents=True)
+    (etc / "postgresql/16/main/conf.d/90-sysmon.conf").write_text("shared_preload_libraries = 'pg_sysmon'\n")
+    (etc / "nginx").mkdir()
+    (etc / "nginx/nginx.conf").write_text("# load_module modules/ngx_old.so;\nworker_processes 1;\n")
+    common = COMMON.format(folder=str(tmp_path / "q"))
+    assert "90-sysmon.conf" in _named_in(common, etc, "/usr/lib/postgresql/16/lib/pg_sysmon.so")
+    assert _named_in(common, etc, "/usr/lib/nginx/modules/ngx_old.so").strip() == "", "a comment names nothing"
+    assert _named_in(common, etc, "/usr/local/bin/pg_sysmon").strip() == "", "only shared libraries are judged"
+
+
+def test_a_library_a_config_names_is_not_planned_for_quarantine():
+    actions = [{"action": "quarantine", "path": "/usr/lib/postgresql/16/lib/pg_sysmon.so", "finding": "f1",
+                "rule": "integrity.unowned_program"}]  # fmt: skip
+    t_line = "T\t1\tf\t755\t0\t0\t2049:12\t" + "a" * 64 + "\tno\t-\t-\t-\t2049:11\tno"
+    plan = TestSteps()._plan(actions, f"{t_line}\nC\t1\t/etc/postgresql/16/main/conf.d/90-sysmon.conf")
+    assert plan.steps == []
+    assert any("named in /etc/postgresql/16/main/conf.d/90-sysmon.conf" in n for n in plan.notes), plan.notes
+
+
+def test_a_service_that_starts_then_dies_without_its_drop_in_gets_it_back(tmp_path):
+    dropin, step, tools = _dropin(tmp_path)
+    (tmp_path / "state" / "dies").touch()  # systemd says active once it forked; a moment later it is dead
+    fix, _ = scripts("plan-dd", "h1", [step], folder_root=str(tmp_path / "q"))
+    ran = _run(fix, tmp_path, **tools)
+    assert "did not run again without it; put back" in ran.stdout, ran.stdout + ran.stderr
+    assert dropin.read_text() == "[Service]\nUser=root\n"
+
+
+def test_a_service_still_root_after_its_drop_in_went_is_a_failure_not_done(tmp_path):
+    dropin, step, tools = _dropin(tmp_path)
+    (tmp_path / "state" / "root").touch()  # its main process is still root (pid 1 here)
+    fix, _ = scripts("plan-dr2", "h1", [{**step, "not_root": True}], folder_root=str(tmp_path / "q"))
+    ran = _run(fix, tmp_path, **tools)
+    assert "still runs as root: something else makes it" in ran.stdout and "posture: 1 done" not in ran.stdout, (
+        ran.stdout
+    )
+    assert not dropin.exists(), "the drop-in stays quarantined: the service runs, and the undo can put it back"
+
+
+def test_an_etc_copy_of_a_unit_is_put_back_when_the_service_will_not_run_without_it(tmp_path):
+    unit = tmp_path / "redis-server.service"
+    unit.write_text("[Service]\nUser=root\n")
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "active").touch()
+    (state / "fails").touch()
+    step = _file_step("quarantine", unit, unit="redis-server.service", running="-", enabled="enabled", active="active",
+                      how="shadow", restart="redis-server.service", not_root=True)  # fmt: skip
+    fix, _ = scripts("plan-sh", "h1", [step], folder_root=str(tmp_path / "q"))
+    ran = _run(fix, tmp_path, systemctl=SYSTEMCTL.replace("$STATE", str(state)))
+    assert "did not run again without it; put back" in ran.stdout and unit.exists(), ran.stdout + ran.stderr
+
+
+def test_any_other_etc_copy_of_a_unit_is_moved_as_before_and_never_put_back(tmp_path):
+    # a unit that refuses a manual restart (RefuseManualStop) must not keep a planted /etc copy over it
+    unit = tmp_path / "auditd.service"
+    unit.write_text("[Service]\nExecStart=/opt/x\n")
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "active").touch()
+    (state / "fails").touch()
+    step = _file_step("quarantine", unit, unit="auditd.service", running="-", enabled="enabled", active="active",
+                      how="shadow")  # fmt: skip
+    fix, _ = scripts("plan-sh2", "h1", [step], folder_root=str(tmp_path / "q"))
+    ran = _run(fix, tmp_path, systemctl=SYSTEMCTL.replace("$STATE", str(state)))
+    assert f"posture: 1 done {unit}" in ran.stdout and not unit.exists(), ran.stdout + ran.stderr
+    assert "systemctl try-restart -- auditd.service" in (tmp_path / "tools.log").read_text()
+
+
+def test_a_service_systemd_keeps_restarting_is_not_running_again(tmp_path):
+    dropin, step, tools = _dropin(tmp_path)
+    (tmp_path / "state" / "flaps").touch()  # Restart=always: active each time asked, but restarted meanwhile
+    fix, _ = scripts("plan-fl", "h1", [step], folder_root=str(tmp_path / "q"))
+    ran = _run(fix, tmp_path, **tools)
+    assert "did not run again without it; put back" in ran.stdout and dropin.exists(), ran.stdout + ran.stderr
+
+
+def _loaded_by(target: Path, **env: str) -> str:
+    from src.posture.remediation.host_fix_script import COMMON
+
+    body = COMMON.format(folder="/nonexistent") + f'\nloaded_by "{target}" "$(stat -c %d:%i -- "{target}")" -'
+    ran = subprocess.run(["bash", "-c", body], capture_output=True, text=True, timeout=30,
+                         env={"PATH": "/usr/bin:/bin", **env})  # fmt: skip
+    return ran.stdout
+
+
+def test_a_pam_module_or_a_preloaded_library_is_not_judged_by_who_has_it_loaded(tmp_path):
+    named = "pam_unix.so"  # a module this host's PAM lines name: its PAM lines are judged instead (pam_unused)
+    pam_text = "".join(p.read_text(errors="replace") for p in Path("/etc/pam.d").glob("*") if p.is_file()) \
+        if Path("/etc/pam.d").is_dir() else ""  # fmt: skip
+    (tmp_path / "pam").mkdir()
+    module = tmp_path / "pam" / named
+    preloaded = tmp_path / "libpre.so"  # every program maps it; its preload line is scrubbed with it
+    vendor = tmp_path / "security" / "libvendor.so"  # a folder named security that is not PAM's: judged
+    vendor.parent.mkdir()
+    for lib in (module, preloaded, vendor):
+        lib.write_bytes(b"\x7fELF" + b"\0" * 4096)
+    preload = tmp_path / "ld.so.preload"
+    preload.write_text(f"{preloaded}\n")
+    cases = [(preloaded, False), (vendor, True)] + ([(module, False)] if named in pam_text else [])
+    for lib, judged in cases:
+        proc = _mapping(lib)
+        try:
+            out = _loaded_by(lib, PRELOAD=str(preload))
+        finally:
+            proc.kill()
+            proc.wait()
+            proc.stdout.close()
+        assert (f"[{proc.pid}]" in out) is judged, (lib, out)
+
+
+def test_the_fix_never_counts_its_own_parents(tmp_path):
+    import sys
+
+    from src.posture.remediation.host_fix_script import COMMON
+
+    lib = tmp_path / "libparent.so"
+    lib.write_bytes(b"\x7fELF" + b"\0" * 4096)
+    body = COMMON.format(folder="/nonexistent") + f'\nloaded_by "{lib}" "$(stat -c %d:%i -- "{lib}")" -'
+    # the program that has it mapped runs the check as its child, as posture's sudo runs the fix
+    code = ("import mmap, subprocess, sys\nf = open(sys.argv[1], 'rb')\nm = mmap.mmap(f.fileno(), 0, prot=mmap.PROT_READ)\n"
+            "r = subprocess.run(['bash', '-c', sys.argv[2]], capture_output=True, text=True, env={'PATH': '/usr/bin:/bin'})\n"
+            "print(repr(r.stdout))\n")  # fmt: skip
+    ran = subprocess.run([sys.executable, "-c", code, str(lib), body], capture_output=True, text=True, timeout=60)
+    assert ran.stdout.strip() == "''", ran.stdout + ran.stderr
+
+
+def test_a_common_word_library_name_is_not_named_by_every_file_that_says_the_word(tmp_path):
+    from src.posture.remediation.host_fix_script import COMMON
+
+    etc = tmp_path / "etc"
+    etc.mkdir()
+    (etc / "rsyslog.conf").write_text("$FileOwner root\n*.emerg :omusrmsg:root\n")
+    (etc / "redis.conf").write_text("loadmodule /opt/mods/root.so\n")
+    (etc / "php.ini").write_text("extension=bash\n")
+    common = COMMON.format(folder=str(tmp_path / "q"))
+    assert _named_in(common, etc, "/usr/lib/x/root.so").split() == [str(etc / "redis.conf")], "by its path"
+    assert _named_in(common, etc, "/usr/lib/php/bash.so").split() == [str(etc / "php.ini")], "a loading line"
+    assert _named_in(common, etc, "/usr/lib/x/omusrmsg.so").strip() == "", "a word on a line that loads nothing"
+    (etc / "rsyslog.conf").write_text('module(load="imuxsock")\nmodule(load="imklog")\n')
+    assert _named_in(common, etc, "/usr/lib/x86_64-linux-gnu/module.so").strip() == "", "a borrowed common word"
+    assert _named_in(common, etc, "/usr/lib/x86_64-linux-gnu/rsyslog/imuxsock.so").split() == [
+        str(etc / "rsyslog.conf")
+    ]
+
+
+def test_a_changed_by_path_from_the_host_cannot_leave_the_unit_folders():
+    from src.posture.remediation import linux_fixes
+
+    action, why = linux_fixes.action(_finding("triage.service_runs_as_root", name="/etc/systemd/system/../../shadow",
+                                              version="redis-server.service", scanner="posture-triage-services"))  # fmt: skip
+    assert action is None and why
+
+
+def _function_lines(text: str, name: str) -> list[str]:
+    start = text.index(f"{name}() {{")
+    lines = []
+    for line in text[start:].splitlines():
+        lines.append(line.strip())
+        if line.strip() == "}":
+            return lines
+    raise AssertionError(name)
+
+
+def test_the_check_and_the_fix_judge_loaded_and_named_libraries_alike():
+    from src.posture.remediation.host_fix_script import COMMON
+
+    check = _check_script()
+    fix = COMMON.format(folder="/x").replace("${PRELOAD:-/etc/ld.so.preload}", "/etc/ld.so.preload")
+    for name in ("loaded_by", "named_in"):
+        assert _function_lines(check, name) == _function_lines(fix, name), name
+
+
+def test_named_in_finds_a_name_in_a_long_config_under_pipefail(tmp_path):
+    from src.posture.remediation.host_fix_script import COMMON
+
+    etc = tmp_path / "etc"
+    (etc / "postgresql").mkdir(parents=True)
+    filler = "".join(f"# setting {i}\nwork_mem_{i} = 4MB\n" for i in range(4000))  # well over 64 KiB
+    (etc / "postgresql" / "postgresql.conf").write_text(filler + "shared_preload_libraries = 'pg_sysmon'\n")
+    common = "set -uo pipefail\n" + COMMON.format(folder=str(tmp_path / "q"))
+    assert "postgresql.conf" in _named_in(common, etc, "/usr/lib/postgresql/16/lib/pg_sysmon.so")
+
+
+def _systemctl_lists(tmp_path: Path, frag: str, drop_ins: list[str]) -> Path:
+    """A systemctl that answers `show -p FragmentPath -p DropInPaths --value` as systemd does (two lines)."""
+    stub = tmp_path / "sysbin"
+    stub.mkdir(parents=True)
+    (stub / "systemctl").write_text(  # only the properties asked for, in order, as systemd prints them
+        "#!/bin/sh\n"
+        f'case "$*" in *"-p FragmentPath"*) printf "%s\\n" {frag!r} ;; esac\n'
+        f'case "$*" in *"-p DropInPaths"*) printf "%s\\n" {" ".join(drop_ins)!r} ;; esac\n'
+    )
+    (stub / "systemctl").chmod(0o755)
+    return stub
+
+
+def test_the_real_check_and_planner_agree_on_whether_systemd_applies_the_file(tmp_path):
+    # end to end as make_host_fix_plan numbers the requests: the W answer comes under its own number
+    folder = tmp_path / "redis-server.service.d"
+    folder.mkdir()
+    dropin = folder / "override.conf"
+    dropin.write_text("[Service]\nUser=root\n")
+    action = {"action": "quarantine", "path": str(dropin), "finding": "f1", "rule": "triage.service_runs_as_root",
+              "service": "redis-server.service"}  # fmt: skip
+    numbers = {request: n for n, request in enumerate(host_fix._requests(action), 1)}
+    for listed, planned in (([str(dropin)], True), ([str(tmp_path / "other.service.d" / "override.conf")], False)):
+        stub = _systemctl_lists(tmp_path / str(planned), "/usr/lib/systemd/system/redis-server.service", listed)
+        ran = subprocess.run(["bash", "-c", _check_script(), "check"], input="".join(f"{r}\n" for r in numbers),
+                             capture_output=True, text=True, timeout=60,
+                             env={"PATH": f"{stub}:/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C"})  # fmt: skip
+        plan = host_fix._Plan(PLAN, _Host())
+        host_fix._steps(plan, {"actions": [action], "manual": []}, ran.stdout, numbers)
+        assert bool(plan.steps) is planned, (ran.stdout, plan.notes)
+        if planned:
+            assert plan.steps[0]["restart"] == "redis-server.service"
+
+
+@pytest.mark.parametrize(("frag", "drop_ins", "asked", "applies"), [
+    ("/usr/lib/systemd/system/redis-server.service", ["/etc/systemd/system/redis.service.d/a.conf"],
+     "/etc/systemd/system/redis.service.d/a.conf", True),  # an alias's drop-in systemd lists
+    ("/etc/systemd/system/redis-server.service", [], "/etc/systemd/system/redis-server.service", True),  # its fragment
+    ("/usr/lib/systemd/system/redis-server.service", ["/etc/systemd/system/redis-server.service.d/override.conf"],
+     "/etc/systemd/system/ssh.service.d/override.conf", False),  # same file name, another unit's
+    ("/usr/lib/systemd/system/redis-server.service", ["/etc/systemd/system/redis-server.service.d/override.conf"],
+     "/etc/systemd/system/redis-server.service.d", False),  # a folder, not a listed file
+])  # fmt: skip
+def test_the_check_answers_w_from_systemds_exact_list(tmp_path, frag, drop_ins, asked, applies):
+    stub = _systemctl_lists(tmp_path, frag, drop_ins)
+    ran = subprocess.run(["bash", "-c", _check_script(), "check"], input=f"W\tredis-server.service\t{asked}\n",
+                         capture_output=True, text=True, timeout=60,
+                         env={"PATH": f"{stub}:/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C"})  # fmt: skip
+    assert host_fix._answers(ran.stdout)[1] == [{"kind": "W", "applies": applies}], ran.stdout
+
+
+PER_SERVICE = """#!/bin/sh
+echo "systemctl $*" >> "$LOG"
+for last; do :; done  # the unit: the last argument
+case "$1" in
+  is-active) case "$*" in *--quiet*) [ -e "$STATE/$last.active" ] && exit 0; exit 3 ;; esac
+    [ -e "$STATE/$last.active" ] && { echo active; exit 0; }; echo inactive; exit 3 ;;
+  try-restart) [ -e "$STATE/$last.fails" ] && rm -f "$STATE/$last.active"; exit 0 ;;
+  show) case "$*" in *MainPID*) [ -e "$STATE/$last.root" ] && echo 1 || echo 4242 ;; *NRestarts*) echo 0 ;; esac ;;
+esac
+exit 0
+"""
+
+
+def _shared(tmp_path: Path, *flags: str):
+    dropin, step, _ = _dropin(tmp_path)
+    for name in ("a.service", "b.service"):
+        (tmp_path / "state" / f"{name}.active").touch()
+    for flag in flags:
+        (tmp_path / "state" / flag).touch()
+    tools = {"systemctl": PER_SERVICE.replace("$STATE", str(tmp_path / "state"))}
+    fix, undo = scripts("plan-ab", "h1", [{**step, "restart": "a.service,b.service", "not_root": True}],
+                        folder_root=str(tmp_path / "q"))  # fmt: skip
+    return dropin, fix, undo, tools
+
+
+def test_a_shared_drop_in_goes_back_when_the_second_service_does_not_run_again(tmp_path):
+    dropin, fix, _, tools = _shared(tmp_path, "b.service.fails")
+    ran = _run(fix, tmp_path, **tools)
+    assert ": b.service did not run again without it; put back" in ran.stdout and dropin.exists(), ran.stdout
+
+
+def test_a_shared_drop_in_says_which_service_still_runs_as_root(tmp_path):
+    dropin, fix, _, tools = _shared(tmp_path, "b.service.root")
+    ran = _run(fix, tmp_path, **tools)
+    assert "but b.service still runs as root" in ran.stdout and "a.service still" not in ran.stdout, ran.stdout
+
+
+def test_the_undo_of_a_shared_drop_in_restarts_each_service(tmp_path):
+    dropin, fix, undo, tools = _shared(tmp_path)
+    assert "posture: 1 done" in _run(fix, tmp_path, **tools).stdout
+    (tmp_path / "tools.log").unlink()
+    _run(undo, tmp_path, rooted=True, **tools)
+    log = (tmp_path / "tools.log").read_text()
+    assert dropin.exists() and "try-restart -- a.service" in log and "try-restart -- b.service" in log, log

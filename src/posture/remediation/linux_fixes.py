@@ -30,6 +30,7 @@ Every action disables, restores from the package, or narrows; nothing is deleted
 
 from __future__ import annotations
 
+import posixpath
 import re
 from typing import Any
 
@@ -45,6 +46,8 @@ SSHD_FIX = {  # the finding's setting, and the value that fixes it (the safe val
     "triage.sshd_root_login": ("PermitRootLogin", "prohibit-password"),
     "triage.sshd_password_auth": ("PasswordAuthentication", "no"),
     "triage.sshd_empty_passwords": ("PermitEmptyPasswords", "no"),
+    "triage.sshd_hostbased_auth": ("HostbasedAuthentication", "no"),
+    "triage.sshd_rhosts_honoured": ("IgnoreRhosts", "yes"),
 }
 MODES = {
     "integrity.unexpected_suid": "drop_setid",
@@ -140,10 +143,47 @@ def _moved(finding: dict[str, Any], rule: str, path: str, title: str, picked: bo
     return None, None
 
 
+_UNIT_DIRS = ("/etc/systemd/system/", "/run/systemd/system/")
+_SERVICE = re.compile(r"[A-Za-z0-9][A-Za-z0-9@._:-]{0,127}\.service")
+
+
+def _in_unit_folder(path: str) -> bool:
+    """A unit file directly in an admin's unit folder, or a .conf drop-in of a *.d folder directly in one.
+    Whether systemd applies it to the flagged service is asked on the host (the check's W answer)."""
+    folder, _, base = path.rpartition("/")
+    if folder + "/" in _UNIT_DIRS:
+        return True
+    parent, _, name = folder.rpartition("/")
+    return name.endswith(".d") and base.endswith(".conf") and parent + "/" in _UNIT_DIRS
+
+
+NO_AUTH_BY_HAND = {  # a password its clients do not know would stop them: a person changes it with them
+    "redis": (
+        "set `requirepass` (and give it to redis's clients), or keep `protected-mode yes` and `bind 127.0.0.1 "
+        "-::1` in its config, then restart redis"
+    ),
+    "postgresql": (
+        "change `trust` to `scram-sha-256` on that pg_hba.conf line (after giving the role a password), then "
+        "reload PostgreSQL (`systemctl reload postgresql`)"
+    ),
+}
 UID0_PICK = (
     "an account with user id 0 may be one an admin made on purpose: name this finding "
     "(`remediate plan --finding FINGERPRINT`) to have posture remove it, or approve an exception to keep it"
 )
+
+
+def _service_action(finding: dict[str, Any], rule: str, name: str) -> tuple[dict[str, Any] | None, str | None]:
+    if rule == "triage.service_runs_as_root":  # what moved it to root goes: the service runs as its package says
+        if name.startswith("unit:"):  # nothing on disk sets root now: it runs as it was started, so a restart
+            unit = name.removeprefix("unit:")
+            return (_base(finding, "restart_service", unit=unit), None) if _SERVICE.fullmatch(unit) else (None, _ODD)
+        service = _package(finding)[1]
+        if not (SAFE_PATH.fullmatch(name) and posixpath.normpath(name) == name and _SERVICE.fullmatch(service)
+                and _in_unit_folder(name)):  # fmt: skip
+            return None, _ODD  # `..`, or a file that is not that unit's: never another service's
+        return _base(finding, "quarantine", path=name, service=service), None
+    return None, NO_AUTH_BY_HAND.get(name.split(":", 1)[0], _ODD)
 
 
 def _triage_action(finding: dict[str, Any], rule: str, picked: bool) -> tuple[dict[str, Any] | None, str | None]:
@@ -165,6 +205,8 @@ def _triage_action(finding: dict[str, Any], rule: str, picked: bool) -> tuple[di
         if not SAFE_PATH.fullmatch(name) or not CRON_DIGEST.fullmatch(version):
             return None, _ODD
         return _base(finding, "edit_file", edit="cron", path=name, line=version), None
+    if rule in ("triage.service_runs_as_root", "triage.service_no_auth"):
+        return _service_action(finding, rule, name)
     if rule == "triage.risky_capability":
         return (_base(finding, "drop_caps", path=name), None) if SAFE_PATH.fullmatch(name) else (None, _ODD)
     return _policy_action(finding, rule, name, version)

@@ -700,7 +700,7 @@ def findings_import(
 # posture's own scanners and report converters (and every `posture-*`): only posture writes them;
 # Trivy and Grype batches from elsewhere may be imported
 RESERVED_SCANNERS = ("pingcastle", "locksmith", "bloodhound", "checksec", "hardeningkitty", "hardeningkitty-admin",
-                     "kernel-hardening-checker", "lynis", "msrc", "nmap", "nmap-discovery", "nuclei", "openscap",
+                     "kernel-hardening-checker", "lynis", "msrc", "nmap", "nmap-discovery", "nuclei", "nuclei-local", "openscap",
                      "systemd-analyze", "vuxml")  # fmt: skip
 
 

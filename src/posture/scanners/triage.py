@@ -27,6 +27,7 @@ from __future__ import annotations
 import base64
 import binascii
 import hashlib
+import ipaddress
 import itertools
 import posixpath
 import re
@@ -355,6 +356,276 @@ def rsync_anonymous(host_id: str, conf: str) -> list[dict[str, Any]]:
         title = (f"rsync module [{name}] accepts writes with no authentication "
                  f"(path {_text(cfg.get('path', '?'), 120)}){where}")  # fmt: skip
         found.append(_finding(host_id, _rule("triage.anonymous_writable_service", severity, title, INTEGRITY), f"rsync:{name}"))  # fmt: skip
+    return found
+
+
+# --- network services that answer with no password, and services moved off the user their package runs them as
+
+_LOOPBACK = {"127.0.0.1", "::1", "localhost"}
+MAX_INCLUDES = 8
+
+
+def _redis_words(line: str) -> list[str]:
+    """A redis.conf line as redis splits it (quotes kept together), or [] for a comment or a line it would reject."""
+    line = line.strip()
+    if not line or line.startswith("#"):
+        return []
+    try:
+        return shlex.split(line, comments=False, posix=True)
+    except ValueError:
+        return []
+
+
+def execstart_argv(value: str) -> list[str]:
+    """The last command line in `systemctl show -p ExecStart --value` ("{ path=... ; argv[]=... ; ... }")."""
+    found = re.findall(r"argv\[\]=(.*?) ;", value)
+    if not found:
+        return []
+    try:
+        return shlex.split(found[-1])
+    except ValueError:
+        return found[-1].split()
+
+
+def _redis_lines(path: str, files: dict[str, list[str]], depth: int = 0) -> tuple[list[list[str]], str | None]:
+    """The directives redis reads from `path`, its includes read in place: (lines, why it is incomplete)."""
+    if path not in files:
+        return [], f"redis reads {_text(path, 120)}, which was not collected"
+    read: list[list[str]] = []
+    for line in files[path]:
+        words = _redis_words(line)
+        if words and words[0].lower() == "include" and len(words) == 2:
+            if depth >= MAX_INCLUDES:
+                return read, "redis includes nest too deep"
+            more, gap = _redis_lines(posixpath.normpath(words[1]), files, depth + 1)
+            read += more
+            if gap:
+                return read, gap
+        elif words:
+            read.append(words)
+    return read, None
+
+
+def redis_reading(argv: list[str], files: dict[str, list[str]]) -> tuple[dict[str, Any] | None, str | None]:
+    """Redis's settings as it reads them: its config file (and includes), then the command line, the last
+    value of each directive winning (`user` lines all kept). (settings, None) or (None, why not read)."""
+    rest = argv[1:]
+    config = rest[0] if rest and not rest[0].startswith("-") else None
+    lines, gap = _redis_lines(posixpath.normpath(config), files) if config else ([], None)
+    if gap:
+        return None, gap
+    settings: dict[str, list[str]] = {}
+    users: list[list[str]] = []
+    key: str | None = None
+    values: list[str] = []
+    for words in lines:
+        name = words[0].lower()
+        if name == "user":
+            users.append(words[1:])
+        else:
+            settings[name] = words[1:]
+    for arg in rest[1 if config else 0 :]:  # --name value ... overrides the file
+        if arg.startswith("--"):
+            if key:
+                (users.append(values) if key == "user" else settings.__setitem__(key, values))
+            key, values = arg[2:].lower(), []
+        elif key:
+            values.append(arg)
+    if key:
+        (users.append(values) if key == "user" else settings.__setitem__(key, values))
+    return {"settings": settings, "users": users}, None
+
+
+def _redis_default_user_needs_password(users: list[list[str]], requirepass: str) -> bool:
+    """Whether a client must log in to act as `default`: `requirepass` sets its password; `user default`
+    rules then apply in order (`nopass` and `resetpass` clear it, `>pw` and `#hash` set one, `off`
+    disables the user, so every client must log in as another)."""
+    needs = bool(requirepass)
+    for rules in users:
+        if not rules or rules[0] != "default":
+            continue
+        for rule in (r.lower() for r in rules[1:]):
+            if rule in ("nopass", "resetpass"):
+                needs = False
+            elif rule.startswith((">", "#")) or rule == "off":
+                needs = True
+    return needs
+
+
+def redis_procs(stdout: str) -> list[dict[str, Any]]:
+    """collect_triage.yml's redis_proc lines: user, unit, the addresses it listens on (or the one in its
+    title), base64(ExecStart). A server no unit started (cron, a shell) has no command line to read."""
+    procs = []
+    for line in stdout.splitlines():
+        parts = line.split("\t")
+        if len(parts) != 4:
+            continue
+        try:
+            start = base64.b64decode(parts[3], validate=True).decode("utf-8", "replace")
+        except (binascii.Error, ValueError):
+            continue
+        addresses = [a.strip("[]") for a in parts[2].split(",") if a and a != "-"][:8]
+        procs.append({"uid": parts[0], "unit": parts[1] if parts[1] != "-" else "", "argv": execstart_argv(start),
+                      "addresses": addresses})  # fmt: skip
+    return procs
+
+
+def _redis_argv(proc: dict[str, Any]) -> tuple[list[str], str | None]:
+    """The command line to judge (its unit's), or ([], why not): one started otherwise (cron, a shell) or
+    through a wrapper script reads a config posture cannot know, so it is a gap, never a guessed finding
+    (the services layer checks it live)."""
+    argv = proc.get("argv") or []
+    if argv and posixpath.basename(argv[0]).startswith("redis-server"):
+        return argv, None
+    return [], "a redis runs from a wrapper or outside systemd: its settings were not read (--layer services checks it)"
+
+
+def service_users(stdout: str) -> list[dict[str, str]]:
+    """collect_triage.yml's unit_users lines: unit, the process's user, the package's user, what changed it."""
+    units = []
+    for line in stdout.splitlines():
+        parts = line.split("\t")
+        if len(parts) == 4:
+            units.append({"unit": parts[0], "uid": parts[1], "vendor_user": parts[2],
+                          "changed_by": parts[3] if parts[3] != "-" else ""})  # fmt: skip
+    return units
+
+
+def redis_no_auth(
+    host_id: str, procs: list[dict[str, Any]], files: dict[str, list[str]]
+) -> tuple[list[dict[str, Any]], str | None]:
+    """Running redis servers that answer with no password: (findings, why the family is incomplete).
+    Judged from what redis reads (its unit's command line, its config and includes) and what the
+    process is (the address in its title, the user it runs as), never by connecting to it."""
+    found, gaps = [], []
+    for proc in procs:
+        argv, unknown = _redis_argv(proc)
+        if unknown:
+            gaps.append(unknown)
+            continue
+        reading, gap = redis_reading(argv, files)
+        if reading is None:
+            gaps.append(gap or "redis's settings could not be read")
+            continue
+        settings, users = reading["settings"], reading["users"]
+        if "aclfile" in settings:
+            gaps.append("redis reads its users from an ACL file, which was not judged")
+            continue
+        requirepass = " ".join(settings.get("requirepass", [])).strip()
+        if _redis_default_user_needs_password(users, requirepass):
+            continue
+        protected = " ".join(settings.get("protected-mode", ["yes"])).lower() not in _FALSE
+        explicit_bind = bool(settings.get("bind"))  # a bind directive is configured
+        binds = [b.lstrip("-") for b in settings.get("bind", [])] or ["*"]
+        addresses = proc.get("addresses") or binds  # what it listens on, when the host said
+        network = any(a not in _LOOPBACK for a in addresses)
+        # protected mode only restricts non-loopback clients when no bind is configured; an explicit
+        # bind to a non-loopback address is reachable regardless of protected mode, so it is not a guard
+        mitigated = protected and not explicit_bind
+        root = proc.get("uid") == "0"
+        where = ", ".join(_text(a, 40) for a in addresses)
+        if network and not mitigated:
+            severity, reach = "high", "from anywhere that reaches it"
+        elif root:
+            severity, reach = "high", "from any account on the host (it runs as root)"
+        else:
+            severity, reach = "medium", "from any account on the host"
+        title = (f"redis on {where} accepts commands with no password {reach}"
+                 f"{'' if protected else '; protected mode is off'}")  # fmt: skip
+        unit = proc.get("unit") or "-"
+        found.append(_finding(host_id, _rule("triage.service_no_auth", severity, title, INTEGRITY), f"redis:{unit}",
+                              where))  # fmt: skip
+    return found, (gaps[0] if gaps else None)
+
+
+_PG_INCLUDES = ("include", "include_if_exists", "include_dir")
+
+
+def _pg_ip(word: str) -> bool:
+    try:
+        ipaddress.ip_address(word)
+    except ValueError:
+        return False
+    return True
+
+
+def _pg_loopback(address: str, mask: str) -> bool:
+    """Whether a pg_hba address (with its netmask, if any) covers loopback only."""
+    if address in {"samehost", "localhost"}:
+        return True
+    try:
+        return ipaddress.ip_network(f"{address}/{mask}" if mask else address, strict=False).is_loopback
+    except ValueError:
+        return False
+
+
+def pg_hba_gap(files: list[tuple[str, str, str, list[str] | None]]) -> str | None:
+    """Why the pg_hba read is incomplete: a file includes another one (PostgreSQL 16), not followed here."""
+    for path, _uid, _mode, lines in files:
+        for line in lines or []:
+            words = line.split("#", 1)[0].split()
+            if words and words[0] in _PG_INCLUDES:
+                return f"{_text(path, 120)} includes other files, which were not read"
+    return None
+
+
+def pg_hba_trust(host_id: str, files: list[tuple[str, str, str, list[str] | None]]) -> list[dict[str, Any]]:
+    """pg_hba.conf lines that let a client in with no password (`trust`): from the network (high) or
+    on the host itself (medium). Every `trust` line counts: PostgreSQL takes the first line that matches
+    a connection, and an earlier line may shadow it, which is not judged here."""
+    found = []
+    for path, _uid, _mode, lines in files:
+        for line in lines or []:
+            words = line.split("#", 1)[0].split()
+            if len(words) < 4 or words[0] not in (
+                "local",
+                "host",
+                "hostssl",
+                "hostnossl",
+                "hostgssenc",
+                "hostnogssenc",
+            ):
+                continue
+            masked = words[0] != "local" and len(words) > 5 and _pg_ip(words[3]) and _pg_ip(words[4])
+            method = words[3] if words[0] == "local" else (words[5] if masked else words[4] if len(words) > 4 else "")
+            if method.lower() != "trust":
+                continue
+            database, user = words[1], words[2]
+            if words[0] == "local":
+                severity, reach = "medium", "any account on the host"
+            else:
+                address = words[3]
+                local = _pg_loopback(address, words[4] if masked else "")
+                address = f"{address} {words[4]}" if masked else address
+                severity, reach = (
+                    ("medium", "any account on the host") if local else ("high", f"anyone from {_text(address, 60)}")
+                )
+            title = (f"PostgreSQL lets {reach} log in to database {_text(database, 40)} as {_text(user, 40)} "
+                     f"with no password ({_text(path, 120)}: trust)")  # fmt: skip
+            found.append(_finding(host_id, _rule("triage.service_no_auth", severity, title, INTEGRITY),
+                                  f"postgresql:{path}", _text(line.strip(), 200)))  # fmt: skip
+    return found
+
+
+def service_users_found(host_id: str, stdout: str) -> list[dict[str, Any]]:
+    return service_user_changed(host_id, service_users(stdout))
+
+
+def service_user_changed(host_id: str, units: list[dict[str, str]]) -> list[dict[str, Any]]:
+    """Running services that run as root although the unit their package installs names another user:
+    a drop-in or an /etc copy changed it (`User=`). The process's own user decides, not the setting."""
+    found = []
+    for unit in units:
+        vendor = unit.get("vendor_user", "")
+        if not vendor or vendor in ("root", "0") or "%" in vendor or unit.get("uid") != "0":
+            continue
+        changed_by = unit.get("changed_by") or ""
+        why = (f"changed by {_text(changed_by, 160)}" if changed_by else
+               "nothing on disk sets that now: it still runs as it was started")  # fmt: skip
+        title = f"{_text(unit['unit'], 80)} runs as root, but its package runs it as {_text(vendor, 40)} ({why})"
+        name = _text(changed_by, 300) if changed_by else f"unit:{_text(unit['unit'], 128)}"
+        found.append(_finding(host_id, _rule("triage.service_runs_as_root", "high", title, INTEGRITY), name,
+                              unit["unit"]))  # fmt: skip
     return found
 
 
@@ -978,8 +1249,18 @@ def sshd(
     values, matched, gaps = {**config.values, **config.every}, config.matched, config.gaps
     checks = (("permitrootlogin", "yes", "triage.sshd_root_login", "medium", "sshd lets root log in with a password"),
               ("passwordauthentication", "yes", "triage.sshd_password_auth", "low", "sshd accepts password logins"),
-              ("permitemptypasswords", "yes", "triage.sshd_empty_passwords", "high", "sshd accepts empty passwords"))  # fmt: skip
-    defaults = {"permitrootlogin": "prohibit-password", "passwordauthentication": "yes", "permitemptypasswords": "no"}
+              ("permitemptypasswords", "yes", "triage.sshd_empty_passwords", "high", "sshd accepts empty passwords"),
+              ("hostbasedauthentication", "yes", "triage.sshd_hostbased_auth", "medium",
+               "sshd lets users of trusted hosts log in with no password or key of their own"),
+              ("ignorerhosts", "no", "triage.sshd_rhosts_honoured", "low",
+               "sshd honours users' .rhosts and .shosts files for host-based logins"))  # fmt: skip
+    defaults = {
+        "permitrootlogin": "prohibit-password",
+        "passwordauthentication": "yes",
+        "permitemptypasswords": "no",
+        "hostbasedauthentication": "no",
+        "ignorerhosts": "yes",
+    }
     found = []
     ca = values.get("trustedusercakeys")
     if ca and ca != "none":  # certificate logins: who may log in is not in authorized_keys
@@ -987,8 +1268,9 @@ def sshd(
                                              f"the CA keys in {_text(ca, 100)}", TRIAGE), "sshd", ca))  # fmt: skip
     for key, bad, rule, severity, title in checks:
         # a read with gaps (the family is partial) may have missed the setting: no default stands in
-        if values.get(key, None if gaps or partial else defaults[key]) == bad:
-            found.append(_finding(host_id, _rule(rule, severity, title, HARDENING), "sshd", bad))
+        seen = values.get(key, None if gaps or partial else defaults[key])
+        if seen == bad or (key == "ignorerhosts" and seen == "shosts-only"):  # shosts-only still reads .shosts
+            found.append(_finding(host_id, _rule(rule, severity, title, HARDENING), "sshd", seen))
         elif bad in matched.get(key, []):
             found.append(_finding(host_id, _rule(rule, severity, f"{title} for some connections (a Match block)",
                                                  HARDENING), "sshd", f"{bad} (Match)"))  # fmt: skip

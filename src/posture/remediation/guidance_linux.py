@@ -54,6 +54,10 @@ def commands(action: dict[str, Any]) -> tuple[str, list[str]]:  # noqa: C901, PL
         return "Lock the account (password and expiry): nobody logs in with it.", [
             f"usermod -L -e 1 -- {_q(action['account'])}"
         ]
+    if kind == "restart_service":
+        unit = _q(action["unit"])
+        return ("Restart it: it still runs as root from before what changed its user was removed.",
+                [f"systemctl restart -- {unit}", f"systemctl show -p MainPID --value -- {unit}    # then check its user"])  # fmt: skip
     if kind == "remove_uid0_account":
         account = _q(action["account"])
         return ("Remove the extra account with user id 0 (only root should have it). userdel refuses while root's "

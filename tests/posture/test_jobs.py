@@ -76,6 +76,12 @@ class TestPrepare:
         token_file = ctx.home.state_dir / "jobs" / "prepared" / f"{prepared['prepare_token']}.json"
         assert token_file.stat().st_mode & 0o777 == 0o600 and "scan_prepared" in _ledger(ctx)
 
+    def test_prepare_says_when_the_scope_will_not_let_the_network_layer_run(self, ctx):
+        prepared = jobs.prepare(ctx, "group:linux", "tester", layers=("os_packages", "network"))
+        assert prepared["layers_not_run"] == [{"layer": "network", "reason": (
+            "the scope does not allow network scanning (scope.yaml network_scanning: allowed: true)")}]  # fmt: skip
+        assert jobs.prepare(ctx, "group:linux", "tester", layers=("os_packages",))["layers_not_run"] == []
+
     def test_all_needs_explicit_confirmation(self, ctx):
         with pytest.raises(jobs.JobError, match="confirm_all"):
             jobs.prepare(ctx, "all", "tester")

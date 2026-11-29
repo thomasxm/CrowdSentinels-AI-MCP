@@ -106,18 +106,22 @@ def _target(finding: dict[str, Any]) -> str:
 # --- what the host check is asked, and what it answered ---------------------------------------
 
 
+_SIMPLE_REQUESTS = {  # one request each, by the action's kind
+    "lock_account": lambda a: f"A\t{a['account']}",
+    "remove_uid0_account": lambda a: f"A\t{a['account']}",
+    "restart_service": lambda a: f"S\t{a['unit']}",
+    "primary_group_users": lambda a: f"G\t{a['account']}\t{a['group']}",
+    "leave_group": lambda a: f"G\t{a['account']}\t{a['group']}",
+    "drop_caps": lambda a: f"P\t{a['path']}",
+    "disable_port_unit": lambda a: f"U\t{a['proto']}\t{a['port']}",
+    "stop_listener": lambda a: f"U\ttcp\t{a['port']}",
+}
+
+
 def _requests(action: dict[str, Any]) -> list[str]:
     kind = action["action"]
-    if kind in ("lock_account", "remove_uid0_account"):
-        return [f"A\t{action['account']}"]
-    if kind in ("primary_group_users", "leave_group"):
-        return [f"G\t{action['account']}\t{action['group']}"]
-    if kind == "drop_caps":
-        return [f"P\t{action['path']}"]
-    if kind == "disable_port_unit":
-        return [f"U\t{action['proto']}\t{action['port']}"]
-    if kind == "stop_listener":
-        return [f"U\ttcp\t{action['port']}"]
+    if kind in _SIMPLE_REQUESTS:
+        return [_SIMPLE_REQUESTS[kind](action)]
     if kind == "edit_file":
         edit = action["edit"]
         if edit == "key":
@@ -131,6 +135,8 @@ def _requests(action: dict[str, Any]) -> list[str]:
         if edit == "repo" and action["path"].endswith(".repo"):
             return [f"R\t{action['path']}", "R\t/etc/dnf/dnf.conf", "R\t/etc/yum.conf"]
         return [f"R\t{action['path']}"]
+    if action.get("service"):  # a service moved to root: does systemd apply that file to it?
+        return [f"F\t{action['path']}", f"W\t{action['service']}\t{action['path']}"]
     return [f"F\t{action['path']}"]
 
 
@@ -172,6 +178,19 @@ def _record(parts: list[str]) -> dict[str, Any] | None:
         return {"kind": "P", "caps": parts[2], "inode": parts[3], "sha256": parts[4]}
     if kind == "U" and len(parts) == 6:
         return {"kind": "U", "unit": parts[2], "enabled": parts[3] or "-", "active": parts[4] or "-", "exe": parts[5]}
+    return _short_record(kind, parts)
+
+
+def _short_record(kind: str, parts: list[str]) -> dict[str, Any] | None:
+    """S (a unit's state), C (configs naming a library), L (programs that loaded it), M and X."""
+    if kind == "S" and len(parts) == 4:
+        return {"kind": "S", "active": parts[2], "uid": parts[3]}
+    if kind == "W" and len(parts) == 3:
+        return {"kind": "W", "applies": parts[2] == "yes"}
+    if kind == "C" and len(parts) == 3:
+        return {"kind": "C", "files": parts[2][:300]}
+    if kind == "L" and len(parts) == 3:
+        return {"kind": "L", "who": parts[2][:300]}
     if kind in ("M", "X") and len(parts) == 2:
         return {"kind": kind}
     return None
@@ -199,7 +218,23 @@ class _Plan:
             self.notes.append(text)
 
 
-def _file_step(plan: _Plan, action: dict[str, Any], seen: dict[str, Any]) -> None:
+_SERVICE = re.compile(r"[A-Za-z0-9][A-Za-z0-9@._:-]{0,127}\.service")
+
+
+def _still_needed(plan: _Plan, path: str, loaded: str, named: str) -> bool:
+    """Whether moving the file now would stop a service starting again: a running program has it loaded,
+    or a configuration names it (a library a service loads at its next start). Noted for a person."""
+    if loaded:
+        plan.note(path, f"still loaded by {loaded}: change what loads it (a preload setting in that service's "
+                  "configuration, for one) and restart the service, then plan again")  # fmt: skip
+    elif named:
+        plan.note(
+            path, f"named in {named} (a service may load it at its next start): change that first, then plan again"
+        )
+    return bool(loaded or named)
+
+
+def _file_step(plan: _Plan, action: dict[str, Any], seen: dict[str, Any], loaded: str = "", named: str = "") -> None:
     kind, path = action["action"], action["path"]
     if seen["kind"] == "M":
         plan.note(path, "no longer there; nothing to do")
@@ -237,14 +272,29 @@ def _file_step(plan: _Plan, action: dict[str, Any], seen: dict[str, Any]) -> Non
     if seen["type"] not in ("f", "l"):
         plan.note(path, "not a file or link now; move it aside by hand")
         return
+    if _still_needed(plan, path, loaded, named):
+        return
+    as_root = action["rule"] == "triage.service_runs_as_root"  # only then is the running service the risk
+    restart = _service_restart(plan, path, action.get("service")) if as_root else "-"
     unit = path.rsplit("/", 1)[-1] if _UNIT.fullmatch(path) and "/systemd/user/" not in path else "-"  # a user
     # unit's name is never stopped or disabled as the system's
     running = "exe" if kind == "quarantine_running" and seen["type"] == "f" else "-"
     how = "shadow" if unit != "-" and seen.get("shadows") == "yes" else "stop"  # a packaged unit of that name runs on
     pam = _pam_name(path)  # every quarantine: a pam_exec program may carry another check's title
     plan.step({"op": "quarantine", "path": path, "unit": unit, "running": running, **_file(seen), "how": how,
-               "folder": seen.get("parent") or "-", "pam": pam, "enabled": seen["enabled"], "active": seen["active"]},
+               "folder": seen.get("parent") or "-", "pam": pam, "enabled": seen["enabled"], "active": seen["active"],
+               "restart": restart, "not_root": as_root},
               action["finding"], rule=action["rule"])  # fmt: skip
+
+
+def _service_restart(plan: _Plan, path: str, service: str | None) -> str:
+    """The service a quarantined drop-in or /etc copy of its unit moved to root, restarted by the fix
+    (its running process is the risk), or "-"."""
+    if not service or not _SERVICE.fullmatch(service):
+        return "-"
+    plan.note(path, f"{service} is restarted (when running) so it runs without it; if it does not run again, "
+              "the file is put back")  # fmt: skip
+    return service
 
 
 def _pam_name(path: str) -> str:
@@ -514,9 +564,32 @@ def _steps(plan: _Plan, wanted: dict[str, Any], stdout: str, numbers: dict[str, 
             _unit_steps(plan, action, found)
         elif kind == "stop_listener":
             _stop_step(plan, action, found)
+        elif kind == "restart_service":
+            _restart_step(plan, action, found[0])
         else:
-            _file_step(plan, action, found[0])
+            loaded = next((a["who"] for a in found if a["kind"] == "L"), "")
+            named = next((a["files"] for a in found if a["kind"] == "C"), "")
+            said = [a for request in _requests(action)[1:] for a in answers.get(numbers[request], [])]  # W's own number
+            if action.get("service") and not any(a["kind"] == "W" and a["applies"] for a in said):
+                plan.note(action["path"], f"systemd does not apply it to {action['service']} (or did not say): "
+                          "fix it by hand")  # fmt: skip
+                continue
+            _file_step(plan, action, found[0], loaded, named)
     _drop_overlaps(plan)
+
+
+def _restart_step(plan: _Plan, action: dict[str, Any], seen: dict[str, Any]) -> None:
+    """A service still running as root from before what changed its user went: restarted, it runs as
+    its package's unit says. Only while it is running, and as root."""
+    unit = action["unit"]
+    if seen["kind"] != "S" or seen["active"] != "active":
+        plan.note(unit, "not running now; nothing to do")
+        return
+    if seen["uid"] != "0":
+        plan.note(unit, "no longer runs as root; nothing to do")
+        return
+    plan.step({"op": "restart", "unit": unit}, action["finding"], rule=action["rule"])
+    plan.note(unit, f"{unit} is restarted so it runs as its package's unit says; a restart is not undone")
 
 
 def _stop_step(plan: _Plan, action: dict[str, Any], answers: list[dict[str, Any]]) -> None:
@@ -531,7 +604,7 @@ _RANK = {"quarantine": 0, "restore_pkg": 0, "edit": 1, "chmod": 2}  # what a pat
 # the order steps run in: edits (a PAM line out before its module moves), modes (before an account
 # change rewrites /etc/passwd), moves and package copies, accounts, then units and processes
 _ORDER = {"edit": 0, "chmod": 1, "caps": 1, "quarantine": 2, "restore_pkg": 2, "lock": 3, "remove_uid0": 3,
-          "primary": 3, "leave": 3,
+          "primary": 3, "leave": 3, "restart": 4,
           "unit": 4, "stop": 4}  # fmt: skip
 
 
@@ -561,7 +634,13 @@ def _drop_overlaps(plan: _Plan) -> None:
             plan.note(path, f"{_said(step)}: left to another step of this plan that settles the file")
             continue
         if id(winner) in merged:  # the same change again: one step, both findings
-            merged[id(winner)]["findings"] = sorted({*merged[id(winner)]["findings"], *step["findings"]})
+            held = merged[id(winner)]
+            held["findings"] = sorted({*held["findings"], *step["findings"]})
+            restarts = {*str(held.get("restart") or "-").split(","), *str(step.get("restart") or "-").split(",")} - {
+                "-"
+            }
+            if restarts:  # one drop-in for several running services (a template, a prefix): each restarts
+                held["restart"], held["not_root"] = ",".join(sorted(restarts)), True
             continue
         merged[id(winner)] = dict(winner)
         kept.append(merged[id(winner)])
@@ -608,7 +687,7 @@ def _said(step: dict[str, Any]) -> str:
     op = step["op"]
     words = {"chmod": f"chmod {step.get('change')}", "quarantine": "move into quarantine",
              "restore_pkg": f"put back from package {step.get('package')}", "edit": "disable lines in",
-             "lock": "lock account", "remove_uid0": "remove the extra user id 0 account",
+             "lock": "lock account", "remove_uid0": "remove the extra user id 0 account", "restart": "restart",
              "primary": "primary group to `users` for", "leave": f"take out of {step.get('group')}",
              "caps": "remove capabilities from", "unit": "stop and disable", "stop": "stop the processes of"}  # fmt: skip
     target = step.get("path") or step.get("account") or step.get("unit") or step.get("exe")

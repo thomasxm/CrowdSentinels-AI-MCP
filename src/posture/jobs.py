@@ -185,11 +185,27 @@ def prepare(  # noqa: PLR0913 - the MCP posture_scan_prepare tool passes its par
         "not_run": rows,
         "refused": _refused(selection.result),
         "layers": list(layers),
+        "layers_not_run": _layers_not_run(ctx, layers),
         "data": _data_ready(ctx, scanners, any(h.is_windows for h in posix), any(h.is_freebsd for h in posix))
         if "os_packages" in layers
         else {"ready": True, "stale": []},
         "note": "Read-only: fetches OS identity files and the package database from each host over SSH.",
     }
+
+
+def _layers_not_run(ctx: ServiceContext, layers: tuple[str, ...]) -> list[dict[str, str]]:
+    """Layers asked for that this scope will not let run, said before the scan rather than found after it."""
+    from src.posture.errors import PostureError
+    from src.posture.service import _installed_scope
+
+    try:
+        scope = _installed_scope(ctx)
+    except (PostureError, OSError):  # an unreadable or changed scope refuses the scan itself when it starts
+        return []
+    if "network" in layers and (scope is None or not scope.network_scanning.allowed):
+        return [{"layer": "network", "reason": "the scope does not allow network scanning "
+                                               "(scope.yaml network_scanning: allowed: true)"}]  # fmt: skip
+    return []
 
 
 def _prune_prepared(ctx: ServiceContext, actor: str) -> None:

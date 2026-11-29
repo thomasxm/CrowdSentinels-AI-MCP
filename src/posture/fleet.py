@@ -34,6 +34,7 @@ CATALOGUE: tuple[tuple[str, str, str, str, str | None], ...] = (
     ("hardening", "kernel-hardening-checker", "linux", "bundled content", "kernel-hardening-checker"),
     ("hardening", "checksec", "linux", "bundled", "checksec"),
     ("hardening", "Lynis", "linux, freebsd", "bundled content", "lynis"),
+    ("hardening", "Nuclei no-login checks, on the host itself (services layer)", "linux (x86_64)", "bundled", "nuclei"),
     ("hardening", "systemd-analyze security", "linux", "host", None),
     ("integrity", "posture (package verification, SUID, world-writable)", "linux, freebsd", "posture", None),
     ("active_directory", "posture AD layer (LDAP read)", "windows (domain)", "posture", None),

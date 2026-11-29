@@ -111,6 +111,85 @@
       changed_when: false
       failed_when: false
 
+    # redis and PostgreSQL settings that decide whether they answer with no password (judged from the
+    # files, never by connecting); absent files list nothing
+    - name: "collect: redis"
+      ansible.builtin.command:
+        argv: "{{ ['find', '-L', '/etc/redis.conf', '/etc/redis', '-maxdepth', '2', '-type', 'f', '-name', '*.conf'] + posture_framed }}"
+      environment: {PATH: /usr/bin:/bin:/usr/sbin:/sbin, LC_ALL: C}
+      changed_when: false
+      failed_when: false
+
+    - name: "collect: pg_hba"
+      ansible.builtin.command:
+        argv: "{{ ['find', '-L', '/etc/postgresql', '/var/lib/pgsql', '-maxdepth', '4', '-type', 'f', '-name', 'pg_hba.conf'] + posture_framed }}"
+      environment: {PATH: /usr/bin:/bin:/usr/sbin:/sbin, LC_ALL: C}
+      changed_when: false
+      failed_when: false
+
+    # each running redis server: its user, its unit, the address its title shows (redis rewrites its own
+    # command line, so the options come from the unit's effective ExecStart, drop-ins included).
+    # Read-only: /proc and systemctl show, never the service.
+    - name: "collect: redis_proc"
+      ansible.builtin.shell:
+        executable: /bin/sh
+        cmd: |
+          set -u
+          inside=no
+          case "$(cat /proc/self/cgroup 2>/dev/null)" in *docker*|*libpod*|*kubepods*|*containerd*|*nerdctl*|*crio*|*lxc*|*machine.slice*) inside=yes ;; esac
+          for d in /proc/[0-9]*; do
+            [ "$(cat "$d/comm" 2>/dev/null)" = redis-server ] || continue
+            # a container's redis is not this host's to judge: told by its cgroup (systemd's sandboxing gives a
+            # host service its own mount namespace, and another account's namespace cannot be read); when
+            # this collector itself runs in such a cgroup (the host is a container), nothing is skipped
+            [ "$inside" = yes ] || case "$(cat "$d/cgroup" 2>/dev/null)" in *docker*|*libpod*|*kubepods*|*containerd*|*nerdctl*|*crio*|*lxc*|*machine.slice*) continue ;; esac
+            uid=$(awk '/^Uid:/ {print $2; exit}' "$d/status" 2>/dev/null)
+            unit=$(sed -n 's#^.*/\([^/]*\.service\)$#\1#p' "$d/cgroup" 2>/dev/null | head -n 1)
+            pid=${d#/proc/}
+            addr=$(ss -Hltnp 2>/dev/null | awk -v p="pid=$pid," 'index($0, p) {print $4}' | sed 's/:[0-9]*$//' | sort -u | head -n 8 | paste -sd, -)
+            [ -n "$addr" ] || { addr=$(tr '\0' ' ' < "$d/cmdline" 2>/dev/null | awk '{print $2}'); addr=${addr%:*}; }
+            start=""
+            [ -n "$unit" ] && start=$(systemctl show -p ExecStart --value -- "$unit" 2>/dev/null | head -c 8192)
+            printf '%s\t%s\t%s\t%s\n' "${uid:--}" "${unit:--}" "${addr:--}" "$(printf '%s' "$start" | base64 -w0)"
+          done
+      environment: {PATH: /usr/bin:/bin:/usr/sbin:/sbin, LC_ALL: C}
+      changed_when: false
+      failed_when: false
+
+    # running services that run as root although the unit their package installs names another user
+    # (User=): the unit, the process's user, the package's user, and what changed it (a drop-in that
+    # sets User=, or an /etc copy of the unit). Read-only: systemctl show and the unit files.
+    - name: "collect: unit_users"
+      ansible.builtin.shell:
+        executable: /bin/sh
+        cmd: |
+          set -u
+          systemctl list-units --type=service --state=running --no-legend --plain 2>/dev/null | awk '{print $1}' | head -n 400 |
+          while read -r u; do
+            case "$u" in *[!A-Za-z0-9@._:-]*|'') continue ;; esac
+            pid=$(systemctl show -p MainPID --value -- "$u" 2>/dev/null)
+            [ -n "$pid" ] && [ "$pid" != 0 ] || continue
+            [ "$(awk '/^Uid:/ {print $2; exit}' "/proc/$pid/status" 2>/dev/null)" = 0 ] || continue
+            frag=$(systemctl show -p FragmentPath --value -- "$u" 2>/dev/null)
+            base=${frag##*/}
+            vendor=""
+            for v in "/usr/lib/systemd/system/$base" "/lib/systemd/system/$base"; do [ -f "$v" ] && vendor=$v && break; done
+            [ -n "$vendor" ] || continue
+            vuser=$(sed -n 's/^[[:space:]]*User[[:space:]]*=[[:space:]]*//p' "$vendor" 2>/dev/null | tail -n 1)
+            [ -n "$vuser" ] || continue
+            # the package's own main command with full privileges (+ or !) runs as root by design
+            grep -qE '^[[:space:]]*ExecStart[[:space:]]*=[[:space:]]*[-@:]*[+!]' "$vendor" 2>/dev/null && continue
+            by=""
+            for f in $(systemctl show -p DropInPaths --value -- "$u" 2>/dev/null); do
+              grep -qE '^[[:space:]]*(User[[:space:]]*=|ExecStart[[:space:]]*=[[:space:]]*[-@:]*[+!])' "$f" 2>/dev/null && by=$f
+            done
+            [ -n "$by" ] || { [ "$(readlink -f -- "$frag")" != "$(readlink -f -- "$vendor")" ] && by=$frag; }
+            printf '%s\t0\t%s\t%s\n' "$u" "$vuser" "${by:--}" | tr -d '\r'
+          done
+      environment: {PATH: /usr/bin:/bin:/usr/sbin:/sbin, LC_ALL: C}
+      changed_when: false
+      failed_when: false
+
     # keys sshd reads from a non-default AuthorizedKeysFile: its effective value from `sshd -T` (a
     # root-level scan), each token expanded per account (%u, %h), the absolute ones listed. Relative
     # ones live under the homes the keys step already searched. The default locations are skipped here.

@@ -31,7 +31,7 @@ def test_prompt_collects_lists_and_flags():
             "Local users allowed to drive posture": "secops, deployer",
             "Authorised by (name/role or change ticket)": "CHG-1, Platform Eng",
             "Validity window in days": "45",
-            "Included CIDR(s)": "10.20.0.0/16 10.30.4.0/24",
+            "Included CIDR(s)": "198.51.100.0/24 203.0.113.0/24",
             "Excluded host(s), optional": "jump01",
             "Source (host_ca/file)": "host_ca",
             "Path to the host CA public key": "/etc/x/host_ca.pub",
@@ -44,7 +44,7 @@ def test_prompt_collects_lists_and_flags():
     a = quickstart.prompt_answers(ask, confirm, say)
     assert a.mode == "system"
     assert a.operators == ("secops", "deployer")  # comma- or space-separated both split
-    assert a.include_cidrs == ("10.20.0.0/16", "10.30.4.0/24")
+    assert a.include_cidrs == ("198.51.100.0/24", "203.0.113.0/24")
     assert a.exclude_hosts == ("jump01",)
     assert a.valid_days == 45
     assert a.network_scanning is True
@@ -55,7 +55,7 @@ def test_rendered_files_are_accepted_by_the_real_parsers(tmp_path):
     a = quickstart.QuickstartAnswers(
         mode="user",
         authorised_by="CHG-2",
-        include_cidrs=("10.0.0.0/16",),
+        include_cidrs=("192.0.2.0/24",),
         inventory_sources=("/etc/posture/inventory/",),
         known_hosts_source="file",
         known_hosts_path="/etc/posture/known_hosts",
@@ -71,7 +71,7 @@ def test_rendered_files_are_accepted_by_the_real_parsers(tmp_path):
 
     # the scope parses through the REAL loader (strict pydantic model), not just yaml.safe_load
     parsed = parse_scope(scope_path.read_bytes(), scope_path)
-    assert [str(c) for c in parsed.include.cidrs] == ["10.0.0.0/16"]
+    assert [str(c) for c in parsed.include.cidrs] == ["192.0.2.0/24"]
 
     # the dates are emitted as STRINGS not YAML datetimes, and the window is ordered
     scope = yaml.safe_load(scope_path.read_text())

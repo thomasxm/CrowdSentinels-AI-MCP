@@ -77,16 +77,20 @@ def _register_run_tools(mcp: FastMCP, ctx: ServiceContext) -> None:
         `bloodhound` (posture's pinned SharpHound CE run with DCOnly as the scan identity from a private
         temporary directory on one Windows host per domain, removed afterwards, and its collection
         uploaded to the organisation's BloodHound; no findings of its own: `posture_bloodhound_assess`
-        files them; lynis, bloodhound and the Linux os_packages inventory are what place files on a host) and/or `triage`
+        files them; lynis, bloodhound, services and the Linux os_packages inventory are what place files on a host)
+        and/or `services` (opt-in: posture's pinned Nuclei, its no-login network checks only, run on each x86_64
+        host against its own listening sockets from a private temporary directory, removed afterwards; no traffic
+        leaves the host; findings in `hardening`, rule `nuclei-local.<template>`) and/or `triage`
         (fast triage, seconds per host: accounts with user id 0, keys that log in as root, sudo
         for everything without a password, cron jobs that download and run code, risky file
         capabilities, as IR leads; every authorized key, admin group member and listening socket,
-        so a new one shows as new; sshd allowing root or password logins) and/or `ad`
+        so a new one shows as new; sshd allowing root, password or host-based logins; redis or PostgreSQL
+        answering with no password; a service moved to root from its package's user) and/or `ad`
         (Active Directory posture of the domain a
         selected Windows host belongs to, read over LDAP as its scan identity, a domain account: Kerberoastable
         and AS-REP-roastable accounts, unconstrained delegation, krbtgt password age, machine account quota,
         LAPS; findings under host `ad:<domain>`). `selector`: `group:<name>`,
-        `host:<name>`, `handoff:<id>` (the hosts an IR handoff names), or `all` (needs `confirm_all=true`). Returns which hosts would be contacted (`will_scan`), which would not
+        `host:<name>`, `handoff:<id>` (the hosts an IR handoff names), or `all` (needs `confirm_all=true`). Returns which hosts would be contacted (`will_scan`), layers the scope will not let run (`layers_not_run`), which would not
         and why (`not_run`, `refused`: scope, IR holds), whether the vulnerability data is fresh,
         `administrator_connects` (hosts where the `config` layer, or `integrity` on Windows, also connects as
         their audit identity, an administrator account), and a one-use `prepare_token` valid for 15 minutes. Show the user the host list before

@@ -13,6 +13,10 @@
 #   G account group G n primary-gid group-gid member(yes no) users-gid(or -)
 #   P path          P n capabilities(or -) device:inode sha256
 #   U proto port    U n unit enabled active program   (one line per unit serving the port: socket first)
+#   L n who          after a T line: running programs that have that file loaded (a library)
+#   S unit          S n active(is-active) uid(of its main process, or -)
+#   W unit path     W n yes|no: systemd applies that file to that unit (its FragmentPath or a DropInPaths entry)
+#   C n files        after a T line: config files under /etc that name that shared library
 #   M n (not there)    X n (cannot be read, or over the byte budget)    Q count
 # A value reaches a command only as "$p" after `--`; file contents and paths go back in base64.
 - name: Posture host fix plan (what each target is now)
@@ -41,6 +45,64 @@
             fi
             printf '%s' "$pkg" | tr -c 'A-Za-z0-9+.:~_-' '_'
           }
+          loaded_by() {  # <path> <device:inode> <unit or ->: running programs that have that very file mapped,
+            # other than ones running it, the unit's own (stopped first) and this run's own session (its sudo, its
+            # sshd: the parents in this run's cgroup): "name[pid] in unit", at most three. Not judged here: a
+            # library ld.so preloads into every program (its line is scrubbed with it) and a PAM module (it moves
+            # only once no PAM line loads it, which is checked)
+            who=""; n=0; own=" "
+            grep -qFx -- "$1" "/etc/ld.so.preload" 2>/dev/null && return 0
+            case "$1" in
+              /lib/security/*|/lib64/security/*|/usr/lib/security/*|/usr/lib64/security/*|\
+              /lib/*-linux-gnu*/security/*|/usr/lib/*-linux-gnu*/security/*) return 0 ;;
+            esac
+            pam=$(grep -rhv '^[[:space:]]*#' /etc/pam.d 2>/dev/null)
+            grep -qwF -- "${1##*/}" <<<"$pam" && return 0
+            p=$$; cg=$(cat "/proc/$$/cgroup" 2>/dev/null)
+            while [ -n "$p" ] && [ "$p" -gt 1 ] 2>/dev/null && [ "$(cat "/proc/$p/cgroup" 2>/dev/null)" = "$cg" ]; do
+              own="$own$p "; p=$(awk '/^PPid:/ {print $2; exit}' "/proc/$p/status" 2>/dev/null)
+            done
+            for maps in $(grep -lF -- "$1" /proc/[0-9]*/maps 2>/dev/null); do
+              pid=${maps#/proc/}; pid=${pid%/maps}
+              case "$own" in *" $pid "*) continue ;; esac
+              awk -v ino="${2##*:}" -v p="$1" '$5 == ino && substr($0, length($0) - length(p) + 1) == p { f = 1 } END { exit !f }' "$maps" 2>/dev/null || continue
+              [ "$(stat -L -c %d:%i -- "/proc/$pid/exe" 2>/dev/null)" = "$2" ] && continue
+              unit=$(sed -n 's#^.*/\([^/]*\.service\)$#\1#p' "/proc/$pid/cgroup" 2>/dev/null | head -n 1)
+              [ "$3" != - ] && [ "$unit" = "$3" ] && continue
+              comm=$(head -n 1 "/proc/$pid/comm" 2>/dev/null | tr -c 'A-Za-z0-9._@:\n-' '_' | cut -c1-32)
+              who="$who, $comm[$pid]${unit:+ in $unit}"
+              n=$((n + 1)); [ "$n" -ge 3 ] && break
+            done
+            printf '%s' "${who#, }"
+          }
+          named_in() {  # <path>: config files under /etc that name a shared library a service may load at its next
+            # start: by its path or file name on any line; by its bare name (pg_sysmon for pg_sysmon.so) only on a
+            # line that loads something, in a config whose path shares a folder name with the library's (postgresql
+            # for /usr/lib/postgresql/16/lib), so a planted library cannot borrow a stock config's common word.
+            # Comments aside; PAM and ld.so.preload are judged elsewhere. Here-strings, not pipes into grep -q:
+            # under pipefail a grep that stops early would read as no match
+            base=${1##*/}
+            case "$base" in *.so|*.so.[0-9]*) ;; *) return 0 ;; esac
+            stem=${base%%.so*}
+            [ -n "$stem" ] || return 0
+            dirs=$(printf '%s\n' "${1%/*}" | tr '/' '\n' | grep -vxE '|usr|lib|lib32|lib64|libx32|local|share|opt|[a-z0-9_]+-linux-gnu[a-z0-9_]*|[0-9.]+|modules?|plugins?|extensions?|security|s?bin')
+            grep -rIlF --exclude-dir=pam.d -- "$stem" /etc 2>/dev/null | head -n 500 | {
+              n=0
+              while IFS= read -r f; do
+                [ "$f" = /etc/ld.so.preload ] && continue
+                lines=$(grep -vE '^[[:space:]]*[#;]' -- "$f" 2>/dev/null)
+                if ! grep -qF -- "$1" <<<"$lines" && ! grep -qwF -- "$base" <<<"$lines"; then
+                  words=$(printf '%s\n' "$f" | tr '/.' '\n\n'); shared=no
+                  for d in $dirs; do grep -qxF -- "$d" <<<"$words" && shared=yes; done
+                  [ "$shared" = yes ] || continue
+                  loads=$(grep -wF -- "$stem" <<<"$lines")
+                  grep -qiE 'load|module|librar|extension|plugin' <<<"$loads" || continue
+                fi
+                printf '%s ' "$f"
+                n=$((n + 1)); [ "$n" -ge 3 ] && break
+              done
+            }
+          }
           file_line() {  # F
             if [ ! -e "$2" ] && [ ! -L "$2" ]; then printf 'M\t%s\n' "$1"; return; fi
             st=$(stat -c '%F|%a|%u|%g|%d:%i|%s' -- "$2" 2>/dev/null) || { printf 'X\t%s\n' "$1"; return; }
@@ -67,6 +129,12 @@
               done ;;
             esac
             printf 'T\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$t" "$mode" "$uid" "$gid" "$inode" "$sha" "$owned" "$en" "$ac" "$pkg" "$parent" "$shadows"
+            if [ "$t" = f ]; then
+              who=$(loaded_by "$2" "$inode" -)
+              [ -z "$who" ] || printf 'L\t%s\t%s\n' "$1" "$who"
+              named=$(named_in "$2")
+              [ -z "$named" ] || printf 'C\t%s\t%s\n' "$1" "${named% }"
+            fi
           }
           read_line() {  # R: a regular file's bytes, within the budget
             if [ ! -e "$2" ] && [ ! -L "$2" ]; then printf 'M\t%s\n' "$1"; return; fi
@@ -153,6 +221,20 @@
                     "$(systemctl is-active -- "$unit" 2>/dev/null | head -n 1 | tr -c 'a-z-\n' '_')" "${exe:--}"
                 done
                 [ "$found" = 1 ] || printf 'M\t%s\n' "$n" ;;
+              W)
+                case "$a" in *[!A-Za-z0-9@._:-]*|'') printf 'X\t%s\n' "$n"; continue ;; esac
+                applies=no
+                for f in $(systemctl show -p FragmentPath -p DropInPaths --value -- "$a" 2>/dev/null); do
+                  [ "$f" = "$b" ] && applies=yes
+                done
+                printf 'W\t%s\t%s\n' "$n" "$applies" ;;
+              S)
+                case "$a" in *[!A-Za-z0-9@._:-]*|'') printf 'X\t%s\n' "$n"; continue ;; esac
+                active=$(systemctl is-active -- "$a" 2>/dev/null | head -n 1 | tr -c 'a-z-\n' '_')
+                pid=$(systemctl show -p MainPID --value -- "$a" 2>/dev/null)
+                uid=-
+                [ -n "$pid" ] && [ "$pid" != 0 ] && uid=$(awk '/^Uid:/ {print $2; exit}' "/proc/$pid/status" 2>/dev/null)
+                printf 'S\t%s\t%s\t%s\n' "$n" "${active:--}" "${uid:--}" ;;
               *) printf 'X\t%s\n' "$n" ;;
             esac
           done

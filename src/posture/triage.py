@@ -34,7 +34,7 @@ from src.posture.service import PostureError, ServiceContext, _recorded_run, ing
 PLAYBOOK = "collect_triage.yml"
 LAYERS = (triage.INTEGRITY, triage.TRIAGE, triage.HARDENING)
 _DENIED = re.compile(r"Permission denied")
-_FILE_SETS = ("keys", "authkeys", "sudo", "cron", "sshd", "sockets", "apt_pref", "rsyncd")
+_FILE_SETS = ("keys", "authkeys", "sudo", "cron", "sshd", "sockets", "apt_pref", "rsyncd", "redis", "pg_hba")
 # One host's judgement runs in its own process, within these bounds, so no host's files can stall
 # or exhaust the controller, whatever they hold. A real host takes about a tenth of a second.
 JUDGE_CPU_SECONDS = 5.0  # processor time (a busy controller does not fail a real host), for any host,
@@ -55,8 +55,9 @@ FAMILIES: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     "cron": (("cron",), (triage.INTEGRITY,)),
     # packages held or pinned back from their updates (apt): a hardening weakness
     "updates": (("apt_hold", "dpkg_hold", "apt_pref"), (triage.HARDENING,)),
-    # network daemons configured for unauthenticated access, judged from their config files
-    "services": (("rsyncd",), (triage.INTEGRITY,)),
+    # network daemons configured for unauthenticated access (rsync, redis, PostgreSQL), judged from their
+    # config files, and services moved off the user their package runs them as
+    "services": (("rsyncd", "redis", "pg_hba"), (triage.INTEGRITY,)),
     "caps": (("caps",), (triage.INTEGRITY,)),
     "sockets": (("sockets",), (triage.TRIAGE,)),
     "sshd": (("sshd",), (triage.HARDENING,)),
@@ -156,7 +157,9 @@ def _gap(
         return f"sshd: {gaps[0]}" if gaps else None
     if family == "services":  # a daemon reading a config the collector did not read is a gap
         collected = {posixpath.normpath(p) for p, *_ in listed.get("rsyncd", [])}
-        return triage.rsync_config_gap(str((outputs.get("rsyncd_proc") or {}).get("stdout") or ""), collected)
+        rsync = triage.rsync_config_gap(str((outputs.get("rsyncd_proc") or {}).get("stdout") or ""), collected)
+        pg = triage.pg_hba_gap(listed.get("pg_hba", []))
+        return rsync or (f"services: {pg}" if pg else None)
     if family == "sudo":
         text = {name: str((outputs.get(name) or {}).get("stdout") or "") for name in ("sudo_policy", "passwd", "group")}
         why = privilege.partial(listed.get("sudo", []), text["sudo_policy"], text["passwd"], text["group"])
@@ -177,6 +180,8 @@ def _judge(
     sshd_partial = _gap("sshd", outputs, listed, marker, sshd) is not None  # no defaults on a partial read
     akf_abs = [a for key, args in (sshd.keys if sshd else []) if key == "authorizedkeysfile"
                for a in args if a.startswith("/")]  # fmt: skip
+    redis_files = {posixpath.normpath(p): lines or [] for p, _uid, _mode, lines in listed["redis"]}
+    redis_found, redis_gap = triage.redis_no_auth(hid, triage.redis_procs(text.get("redis_proc", "")), redis_files)
     found = {"accounts": triage.accounts(hid, text["passwd"]),
              "passwords": triage.passwords(hid, text.get("shadow", ""), text["passwd"]),
              "keys": triage.keys(hid, listed["keys"], text["passwd"])
@@ -185,11 +190,15 @@ def _judge(
              "cron": triage.cron(hid, listed["cron"]), "caps": triage.capabilities(hid, text.get("caps", "")),
              "updates": triage.update_blocked(hid, text.get("apt_hold", ""), text.get("dpkg_hold", ""),
                                               _joined_files(listed["apt_pref"])),
-             "services": triage.rsync_anonymous(hid, _joined_files(listed["rsyncd"])),
+             "services": triage.rsync_anonymous(hid, _joined_files(listed["rsyncd"])) + redis_found
+                         + triage.pg_hba_trust(hid, listed["pg_hba"])
+                         + triage.service_users_found(hid, text.get("unit_users", "")),
              "sockets": triage.listening(hid, listed["sockets"]), "sshd": triage.sshd(hid, listed["sshd"], partial=sshd_partial, config=sshd)}  # fmt: skip
     families = {}
     for family, items in found.items():
-        gap = _gap(family, outputs, listed, marker, sshd)
+        gap = _gap(family, outputs, listed, marker, sshd) or (
+            f"services: {redis_gap}" if family == "services" and redis_gap else None
+        )
         kept = items
         if len(items) > triage.MAX_ITEMS:
             kept, gap = triage.most_severe(items), gap or f"{family}: too many items, the most severe kept"

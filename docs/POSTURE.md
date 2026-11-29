@@ -532,6 +532,15 @@ Every command takes `-o json|table|summary`.
     (the setting, the value seen, the value Lynis prefers).
   - **As any other account:** it runs only the unprivileged tests (`--pentest`). That run is
     partial, so it retires nothing.
+- `services`: posture's pinned Nuclei, run on each host against that host's own listening TCP
+  sockets (from `ss`, only those on the host's own addresses: not an address it may bind but
+  another host holds), from a temporary directory that is removed afterwards. It runs only the
+  release's no-login network checks (tag `unauth`: Redis, PostgreSQL, MongoDB and the like answering
+  with no password), never CVE, enumeration or detection templates, nor anything the network layer
+  excludes. No traffic leaves the host, so the scope's network permission is not needed. Opt-in:
+  it runs only when asked for (`--layer services`). The pinned Nuclei is x86_64: another host is
+  reported not run. Findings: layer `hardening`, rule `nuclei-local.<template>`. Coverage is
+  partial, as for the network layer.
 - `ad`: Active Directory (see below).
 - `bloodhound`: a SharpHound collection uploaded to your BloodHound CE (see below).
 
@@ -649,7 +658,9 @@ crowdsentinel posture scan all --layer os_packages --layer config  # then the fu
 | A cron line that downloads and runs code, or runs from /tmp, /var/tmp, /dev/shm | `triage.cron_fetch_and_run`, `triage.cron_temp_path` | integrity |
 | A file capability with root powers (setuid, sys_admin, dac_override, ...) | `triage.risky_capability` | integrity |
 | Every other authorized key, admin (members of the groups the sudo rules name, and of docker/lxd/disk), listening socket | `triage.ssh_key`, `triage.admin_account`, `triage.listening` | triage |
-| sshd allowing root logins, password logins or empty passwords | `triage.sshd_*` | hardening |
+| A running redis that answers with no password (from its unit's command line, config and includes, and the address and user of the process): high when it is reachable from the network with protected mode off, or runs as root; a PostgreSQL `pg_hba.conf` line with `trust` (high from the network, medium on the host). Judged from the files, never by connecting; the fix is a person's (clients need the new password) | `triage.service_no_auth` | integrity |
+| A running service that runs as root although the unit its package installs names another user (`User=`): what changed it (a drop-in, or an /etc copy of the unit) is quarantined and the service restarted as its package runs it; when nothing on disk sets root any more (the change went but the service was never restarted), the fix restarts it and checks it then runs as another user | `triage.service_runs_as_root` (high) | integrity |
+| sshd allowing root logins, password logins, empty passwords, host-based logins (`HostbasedAuthentication yes`) or users' `.rhosts`/`.shosts` (`IgnoreRhosts no`) | `triage.sshd_*` | hardening |
 
 Because everything that is there now is a finding, anything new shows as `new` on the next scan,
 and a webhook reports it.
@@ -1153,6 +1164,22 @@ reported are planned: an imported batch never chooses what posture changes on a 
 - **Never touched:**
   - a file a package owns is never quarantined: the plan's check reads each target's package, so
     a planted name cannot make it move a system file;
+  - a shared library a running program has loaded (`/proc/*/maps`, posture's own session aside),
+    or that a configuration under `/etc` still names (by its path or file name, or by its bare name
+    on a line that loads something, such as a PostgreSQL `shared_preload_libraries` setting), is
+    never quarantined: moved, that service would not start again. The plan names the program or
+    file, and you change that first. A library `/etc/ld.so.preload` names (its line goes with it)
+    and a PAM module (it moves only once no PAM line loads it) are judged by those rules instead;
+  - when the finding is a service moved to root, the quarantined drop-in or `/etc` copy of its unit
+    restarts that service (only when it is running; for a template drop-in, the instance that runs; a
+    drop-in several flagged services share restarts each). The file must be directly in
+    `/etc/systemd/system` or `/run/systemd/system` (or a drop-in folder there), and systemd on the
+    host must say it applies to that service (its `FragmentPath` or `DropInPaths`); otherwise it is
+    left to a person. It counts as running again only when it is
+    still active a few seconds later as the same process, with no automatic restart meanwhile;
+    otherwise the file is put back. If it then still runs as root, the step says so (something else
+    makes it). Any other drop-in is moved with no restart: it no longer applies at the next start. Any
+    other `/etc` copy of a packaged unit is moved and its unit restarted as before, unchecked;
   - root, posture's own scan and patch accounts and the account it logs in as are never locked or
     moved;
   - an SSH key posture logs in with is never disabled. Posture knows them from the `.pub` file

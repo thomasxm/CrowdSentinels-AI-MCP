@@ -290,6 +290,7 @@ def _register_scan(commands: Any, output_parent: argparse.ArgumentParser) -> Non
             "ad",
             "bloodhound",
             "triage",
+            "services",
         ],
         help="os_packages (CVEs; on Linux also the full software inventory: posture's pinned Syft, run from a"
         " temporary directory it removes, matched here into app_dependencies), integrity (integrity and hardening checks) and/or config (OpenSCAP benchmark"
@@ -301,7 +302,9 @@ def _register_scan(commands: Any, output_parent: argparse.ArgumentParser) -> Non
         " unprivileged from a temporary directory it removes) and/or ad (Active Directory posture read over LDAP"
         " from a domain-joined Windows host as its scan identity: Kerberoastable and AS-REP-roastable accounts,"
         " delegation, krbtgt age, LAPS, ...) and/or bloodhound (posture's pinned SharpHound, DCOnly, on one"
-        " Windows host per domain, its collection uploaded to your BloodHound CE); repeatable; default os_packages",
+        " Windows host per domain, its collection uploaded to your BloodHound CE) and/or services (posture's pinned"
+        " Nuclei, its no-login network checks only, run on each host against its own listening sockets from a"
+        " temporary directory it removes: no traffic leaves the host); repeatable; default os_packages",
     )
     scan.add_argument("--ack-hold", action="append", default=[], metavar="INVESTIGATION_ID", help="as for check-access")
     scan.add_argument("--hold-grant", metavar="GRANT_ID", help="as for check-access")
