@@ -11,6 +11,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from src.posture.remediation import win_config_behaviour
+
 QUARANTINE = r"C:\ProgramData\CrowdSentinel\Quarantine"
 # the broad groups the autostart check counts (scanners/windows_acl.py): Everyone, Authenticated
 # Users, Users, Interactive, Anonymous, Guests, Network
@@ -62,6 +64,9 @@ def route(finding: dict[str, Any], checks: dict | None = None) -> tuple[str, lis
     rule = str((finding.get("rule") or {}).get("id") or "")
     if rule.startswith("hardeningkitty."):
         return _benchmark(finding, checks)
+    if rule in win_config_behaviour.GUIDANCE:  # posture-native config behaviour: the baseline plan fixes it
+        change, command = win_config_behaviour.GUIDANCE[rule]
+        return change, ([command] if command else []), "config", None
     path = _path(finding)
     layer = "integrity" if rule in AUTOMATED else None
     why = None if layer else "inventory: nothing to fix"

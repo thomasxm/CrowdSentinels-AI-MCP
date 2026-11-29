@@ -25,7 +25,9 @@ from typing import Any
 from src.posture.config.loader import load_posture_config
 from src.posture.inventory.models import Host
 from src.posture.scanners import hardeningkitty as hk
+from src.posture.scanners import windows_hardening
 from src.posture.service import PostureError, ServiceContext, _recorded_run, content_store, ingest_batch
+from src.version import __version__
 
 PLAYBOOK = "collect_windows_config.yml"
 SCANNER = "hardeningkitty"
@@ -101,15 +103,48 @@ def _lists(ctx: ServiceContext) -> tuple[_Lists, str]:
     return _Lists(raw, settings.windows_family, settings.windows_levels), pack.version
 
 
-def _ingest(ctx: ServiceContext, run_id: str, version: str, actor: str, findings: list, coverage: list) -> dict:
-    batch = {"batch_version": 1, "run_id": f"{run_id}-{SCANNER}", "scanner": {"name": SCANNER, "version": version},
+def _ingest(ctx: ServiceContext, run_id: str, version: str, actor: str, findings: list, coverage: list,
+            scanner: str = SCANNER) -> dict:  # fmt: skip
+    batch = {"batch_version": 1, "run_id": f"{run_id}-{scanner}", "scanner": {"name": scanner, "version": version},
              "observed_at": ctx.now().isoformat(), "coverage": coverage, "findings": findings}  # fmt: skip
     try:
-        row = ingest_batch(ctx, json.dumps(batch, sort_keys=True).encode(), f"posture scan {run_id} ({SCANNER})",
+        row = ingest_batch(ctx, json.dumps(batch, sort_keys=True).encode(), f"posture scan {run_id} ({scanner})",
                            actor, sync=False)  # fmt: skip
-        return {SCANNER: {"status": row["status"], "counts": row["counts"], "warning": row["warning"]}}
+        return {scanner: {"status": row["status"], "counts": row["counts"], "warning": row["warning"]}}
     except PostureError as exc:
-        return {SCANNER: {"status": "failed", "counts": {}, "warning": str(exc)}}
+        return {scanner: {"status": "failed", "counts": {}, "warning": str(exc)}}
+
+
+def _behaviours(host: Host, outputs: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, Any] | None, str | None]:
+    """(findings, coverage, a note for the host's row) for the posture-native config behaviour
+    checks (src/posture/scanners/windows_hardening.py), judged from the same collected registry
+    reads. On an answer that cannot be read, nothing is contributed (the HardeningKitty row already
+    says why)."""
+    collected = outputs.get("registry") or {}
+    if collected.get("truncated"):
+        return [], None, None
+    try:
+        _identity, reads = hk.parse_collected(str(collected.get("stdout") or ""))
+    except (hk.HardeningKittyError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
+        return [], None, None
+    found, undetermined = windows_hardening.judge(host.host_id, reads)
+    coverage = {"host_id": host.host_id, "host_name": host.fqdn or host.name,
+                "layer": windows_hardening.LAYER, "complete": not undetermined}  # fmt: skip
+    note = f"behaviour checks: {len(found)} finding(s)"
+    if undetermined:
+        note += f"; {len(undetermined)} undetermined (a value could not be read)"
+    return found, coverage, note
+
+
+def _with_behaviour(row: dict[str, Any], note: str | None, count: int) -> dict[str, Any]:
+    """The host's config row with what the behaviour checks found folded in (one config row per
+    host). The behaviour checks are their own scanner with their own coverage, so the row keeps
+    HardeningKitty's status; the note (and any undetermined value) is for the reader."""
+    if not note or row["status"] not in ("scanned", "partial"):
+        return row
+    total = row["findings"].get(hk.LAYER, 0) + count
+    detail = f"{row['detail']}; {note}" if row.get("detail") else note
+    return {**row, "detail": detail[:3000], "findings": {hk.LAYER: total} if total else {}}
 
 
 def scan_windows_config(
@@ -121,6 +156,8 @@ def scan_windows_config(
         reads = hk.queries(lists.every())
     except PostureError as exc:
         return {"status": "not_run"}, str(exc), [_row(h, "not_run", str(exc)) for h in hosts], {}
+    seen = {(q["p"].lower(), q["i"].lower()) for q in reads}  # the behaviour checks' values, read in the same run
+    reads += [q for q in windows_hardening.QUERIES if (q["p"].lower(), q["i"].lower()) not in seen]
     encoded = base64.b64encode(json.dumps({"q": reads}, sort_keys=True).encode()).decode()
     outcome, warning = _recorded_run(ctx, selection, PLAYBOOK, hosts, actor,
                                      {"posture_collect_registry_queries": encoded})  # fmt: skip
@@ -128,13 +165,20 @@ def scan_windows_config(
     if outcome.status == "scope_violation" or outcome.unexpected_hosts:
         return outcome.summary(), "the run touched hosts outside the selection: nothing it collected is used", rows, {}
     findings, coverage, chosen = [], [], []
+    b_findings, b_coverage = [], []
     for host in (h for h in hosts if h.name in {r.host for r in outcome.hosts if r.status == "ok"}):
-        row, found, covered, flist = _judge(lists, host, outcome.outputs.get(host.name, {}))
-        rows.append(row)
+        output = outcome.outputs.get(host.name, {})
+        row, found, covered, flist = _judge(lists, host, output)
+        b_found, b_cov, b_note = _behaviours(host, output)
+        rows.append(_with_behaviour(row, b_note, len(b_found)))
         findings += found
         coverage += [covered] if covered else []
+        b_findings += b_found
+        b_coverage += [b_cov] if b_cov else []
         chosen += [(host, flist)] if flist is not None and host.has_audit_identity else []
     ingested = _ingest(ctx, outcome.run_id, version, actor, findings, coverage) if coverage else {}
+    if b_coverage:
+        ingested |= _ingest(ctx, outcome.run_id, __version__, actor, b_findings, b_coverage, windows_hardening.SCANNER)
     summary = outcome.summary()
     if chosen:  # the administrator half, on hosts that name an audit identity (src/posture/windows_audit.py)
         from src.posture import windows_audit

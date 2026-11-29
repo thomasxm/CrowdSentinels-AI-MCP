@@ -41,7 +41,7 @@
               }
               @($found)
           }
-          $accountFields = 'sAMAccountName', 'userAccountControl', 'adminCount', 'servicePrincipalName', 'pwdLastSet', 'lastLogonTimestamp'
+          $accountFields = 'sAMAccountName', 'userAccountControl', 'adminCount', 'servicePrincipalName', 'pwdLastSet', 'lastLogonTimestamp', 'msDS-SupportedEncryptionTypes'
           # users that any rule looks at: SPNs, the userAccountControl flags checked, or adminCount=1
           $bit = 'userAccountControl:1.2.840.113556.1.4.803:='
           # @(...): PowerShell unrolls a one-element array on output, and ConvertTo-Json would write an object
@@ -64,6 +64,37 @@
           try { $guest = [string]([adsi]"LDAP://<SID=$domainSid-501>").userAccountControl[0] } catch { $guest = $null }
           $laps = @(Find-DirectoryEntry $schemaContext '(|(lDAPDisplayName=ms-Mcs-AdmPwd)(lDAPDisplayName=msLAPS-Password))' @('lDAPDisplayName') |
               ForEach-Object { $_['lDAPDisplayName'] })
+          # Resource-based constrained delegation: any principal that lets another act on its behalf
+          # (msDS-AllowedToActOnBehalfOfOtherIdentity present). The names only: the descriptor is not read.
+          $rbcd = @(Find-DirectoryEntry $base '(msDS-AllowedToActOnBehalfOfOtherIdentity=*)' @('sAMAccountName') |
+              ForEach-Object { $_['sAMAccountName'] } | Where-Object { $_ })
+          # Password policies: the default domain policy and every fine-grained policy (PSO). Only the
+          # three settings posture judges (complexity, minimum length, lockout threshold); no secrets.
+          $pwdProps = [int]([string]$domainEntry.Properties['pwdProperties'][0])
+          $passwordPolicies = @([ordered]@{
+              name = 'Default Domain Policy'
+              complexity = (($pwdProps -band 1) -ne 0)
+              min_length = [int]([string]$domainEntry.Properties['minPwdLength'][0])
+              lockout = [int]([string]$domainEntry.Properties['lockoutThreshold'][0])
+          })
+          $passwordPoliciesPartial = $false
+          try {
+              $psoContainer = "CN=Password Settings Container,CN=System,$base"
+              if ([adsi]::Exists("LDAP://$psoContainer")) {
+                  $psoSearcher = New-Object System.DirectoryServices.DirectorySearcher([adsi]"LDAP://$psoContainer", '(objectClass=msDS-PasswordSettings)')
+                  $psoSearcher.SizeLimit = 201
+                  foreach ($f in 'cn', 'msDS-PasswordComplexityEnabled', 'msDS-MinimumPasswordLength', 'msDS-LockoutThreshold') { [void]$psoSearcher.PropertiesToLoad.Add($f) }
+                  foreach ($entry in $psoSearcher.FindAll()) {
+                      $p = $entry.Properties
+                      $passwordPolicies += [ordered]@{
+                          name = [string]$p['cn'][0]
+                          complexity = [System.Convert]::ToBoolean([string]$p['msds-passwordcomplexityenabled'][0])
+                          min_length = [int]([string]$p['msds-minimumpasswordlength'][0])
+                          lockout = [int]([string]$p['msds-lockoutthreshold'][0])
+                      }
+                  }
+              }
+          } catch { $passwordPoliciesPartial = $true }
           # AD CS, read-only: each CA (Enrollment Services) with the templates it publishes, and every
           # certificate template's flags, EKUs and access rules (its DACL, which any domain user may
           # read). No CA is an empty Enrollment Services container: every forest has it (and the other
@@ -152,6 +183,10 @@
               guest_uac             = $guest
               laps                  = $laps
               domain_sid            = $domainSid
+              rbcd                  = $rbcd
+              rbcd_truncated        = $rbcd.Count -gt $limit
+              password_policies     = $passwordPolicies
+              password_policies_partial = $passwordPoliciesPartial
               adcs                  = $adcs
           } | ConvertTo-Json -Compress -Depth 8
       changed_when: false

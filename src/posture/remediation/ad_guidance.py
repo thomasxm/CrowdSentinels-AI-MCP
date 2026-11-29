@@ -61,6 +61,17 @@ GUIDANCE: dict[str, tuple[str, str | None]] = {
                                                  "Get-ADGroupMember -Identity {who}"),
     "ad.functional_level_old": ("Raise the domain functional level once no older domain controller remains.",
                                 "Get-ADDomainController -Filter * | Select-Object Name, OperatingSystem"),
+    "ad.rbcd_configured": ("Review the principals allowed to act on its behalf "
+                           "(PrincipalsAllowedToDelegateToAccount) and clear it if the delegation is not needed.",
+                           "$n = {who}; Get-ADObject -Filter 'sAMAccountName -eq $n' "
+                           "-Properties PrincipalsAllowedToDelegateToAccount, msDS-AllowedToActOnBehalfOfOtherIdentity"),
+    "ad.weak_kerberos_encryption": ("Set the account's supported encryption types to AES only (remove RC4 and DES), "
+                                    "then have it change its password.",
+                                    "Set-ADUser -Identity {who} -KerberosEncryptionType AES128,AES256"),
+    "ad.weak_password_policy": ("Strengthen the policy: enable complexity, set a minimum length of at least 14, and a "
+                                "lockout threshold. For a fine-grained policy, review the Password Settings object.",
+                                "Get-ADFineGrainedPasswordPolicy -Filter * | Select-Object Name, ComplexityEnabled, "
+                                "MinPasswordLength, LockoutThreshold"),
     # AD CS: the template, its flags and its access rules, to review before changing it (Certificate
     # Templates console, certtmpl.msc); every change applies to certificates issued afterwards
     "adcs.esc1": ("Clear 'Supply in the request' (Subject Name) on the template, or require CA certificate manager "

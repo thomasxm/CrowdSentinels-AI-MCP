@@ -106,6 +106,57 @@ def test_hostile_entries_are_dropped_not_trusted():
     assert ad.parse(json.dumps({"joined": False})) == {"joined": False}
 
 
+def _enc_user(name, enc, spn=True, admin=False):
+    u = _user(name, spn=spn, admin=admin)
+    u["msDS-SupportedEncryptionTypes"] = str(enc)
+    return u
+
+
+def test_resource_based_delegation_is_flagged_per_principal():
+    found = ad.findings(ad.parse(_answer(users=[], computers=[], rbcd=["DC1$", "APP1$"])), NOW)
+    assert sorted(f["package"]["name"] for f in found if f["rule"]["id"] == "ad.rbcd_configured") == ["APP1$", "DC1$"]
+
+
+def test_one_rbcd_principal_serialized_as_a_bare_string_is_still_read_and_not_partial():
+    data = ad.parse(_answer(users=[], computers=[], rbcd="SRV$"))
+    assert data["partial"] is False
+    found = ad.findings(data, NOW)
+    assert [f["package"]["name"] for f in found if f["rule"]["id"] == "ad.rbcd_configured"] == ["SRV$"]
+
+
+def test_no_rbcd_and_no_policies_in_the_answer_is_not_partial_and_raises_neither():
+    data = ad.parse(_answer(users=[], computers=[]))  # neither key present (older collector)
+    assert data["partial"] is False
+    assert [
+        f for f in ad.findings(data, NOW) if f["rule"]["id"] in ("ad.rbcd_configured", "ad.weak_password_policy")
+    ] == []
+
+
+def test_weak_kerberos_encryption_only_for_a_kerberoastable_account_without_aes():
+    users = [_enc_user("svc-rc4", 0x4), _enc_user("svc-aes", 0x4 | 0x18), _enc_user("plain-rc4", 0x4, spn=False)]
+    found = ad.findings(ad.parse(_answer(users=users, computers=[])), NOW)
+    assert [f["package"]["name"] for f in found if f["rule"]["id"] == "ad.weak_kerberos_encryption"] == ["svc-rc4"]
+
+
+def test_a_weak_password_policy_names_each_reason_and_a_strong_or_unread_one_is_silent():
+    policies = [
+        {"name": "Default Domain Policy", "complexity": True, "min_length": 14, "lockout": 5},
+        {"name": "WeakPSO", "complexity": False, "min_length": 0, "lockout": 0},
+        {"name": "Unknown", "complexity": None, "min_length": None, "lockout": None},
+    ]
+    found = [f for f in ad.findings(ad.parse(_answer(users=[], computers=[], password_policies=policies)), NOW)
+             if f["rule"]["id"] == "ad.weak_password_policy"]  # fmt: skip
+    assert [f["package"]["name"] for f in found] == ["WeakPSO"]
+    assert found[0]["package"]["type"] == "ad_policy"
+    for reason in ("complexity is off", "minimum length is 0", "no account lockout"):
+        assert reason in found[0]["title"]
+
+
+@pytest.mark.parametrize("override", [{"rbcd_truncated": True}, {"password_policies_partial": True}, {"rbcd": 7}])
+def test_rbcd_or_pso_read_cut_short_or_wrong_type_makes_the_domain_partial(override):
+    assert ad.parse(_answer(**override))["partial"] is True
+
+
 class TestLayer:
     def _hosts(self, *names, domain="corp.example"):
         from src.posture.inventory.models import Host
@@ -183,6 +234,16 @@ def test_names_are_quoted_so_they_cannot_end_their_string(name, quoted):
     from src.posture.remediation.ad_guidance import quoted as quote
 
     assert quote(name) == quoted
+
+
+def test_rbcd_guidance_command_is_injection_safe():
+    # the account name must sit in a single-quoted $n literal and the filter must be single-quoted,
+    # so a name like x$(cmd) is not expanded by PowerShell inside a double-quoted -Filter string
+    from src.posture.remediation.ad_guidance import GUIDANCE, quoted
+
+    cmd = GUIDANCE["ad.rbcd_configured"][1].format(who=quoted("x$(calc)"), domain=quoted("d"))
+    assert "-Filter '" in cmd and '-Filter "' not in cmd
+    assert "$n = 'x$(calc)'" in cmd
 
 
 def test_guidance_for_ingested_findings_never_touches_a_host(configured_home, monkeypatch):

@@ -19,7 +19,7 @@
           $ErrorActionPreference = 'Stop'
           $dir = Join-Path ([IO.Path]::GetTempPath()) ('posture-fix-' + [guid]::NewGuid().Guid)
           New-Item -ItemType Directory -Path $dir | Out-Null
-          & icacls.exe $dir /inheritance:r /grant:r "$([Security.Principal.WindowsIdentity]::GetCurrent().User.Value):(OI)(CI)F" '*S-1-5-18:(OI)(CI)F' | Out-Null
+          & icacls.exe $dir /inheritance:r /grant:r "*$([Security.Principal.WindowsIdentity]::GetCurrent().User.Value):(OI)(CI)F" '*S-1-5-18:(OI)(CI)F' | Out-Null
           $dir
       register: posture_workdir
 

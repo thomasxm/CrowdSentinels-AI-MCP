@@ -38,6 +38,10 @@
                   if ($null -ne $key) {
                       $s = 'missing'
                       try {
+                          if ($q.redact) {
+                              # a value flagged redact (a cleartext secret): report only that it is set, never its data
+                              if ($key.GetValueNames() -contains [string]$q.i) { $s = 'value'; $k = 'String'; $v = '***' }
+                          } else {
                           $raw = $key.GetValue([string]$q.i)
                           if ($null -ne $raw) {
                               $s = 'value'; $k = [string]$key.GetValueKind([string]$q.i)
@@ -49,6 +53,7 @@
                               } elseif ($raw -is [string]) {
                                   if ($raw.Length -gt $limit) { $s = 'truncated' } else { $v = $raw }
                               } else { $v = $raw }
+                          }
                           }
                       } finally { $key.Close() }
                   }

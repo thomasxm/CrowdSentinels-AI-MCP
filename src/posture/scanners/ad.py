@@ -27,6 +27,13 @@ STALE_ADMIN = timedelta(days=90)
 FUNCTIONAL_2016 = 7  # msDS-Behavior-Version of Windows Server 2016
 UAC = {"disabled": 0x2, "passwd_notreqd": 0x20, "reversible": 0x80, "server_trust": 0x2000,
        "dont_expire": 0x10000, "trusted_for_delegation": 0x80000, "des_only": 0x200000, "no_preauth": 0x400000}  # fmt: skip
+# msDS-SupportedEncryptionTypes bits: the weak ones (DES, RC4) and the strong ones (AES)
+ENC = {"des_crc": 0x1, "des_md5": 0x2, "rc4": 0x4, "aes128": 0x8, "aes256": 0x10}
+ENC_WEAK = ENC["des_crc"] | ENC["des_md5"] | ENC["rc4"]
+ENC_AES = ENC["aes128"] | ENC["aes256"]
+MIN_PASSWORD_LENGTH = 8  # below this a password policy is weak
+MAX_POLICIES = 200  # fine-grained policies read before the list is cut
+MAX_RBCD = 500  # principals configured for resource-based delegation read before the list is cut
 _DOMAIN = re.compile(r"[A-Za-z0-9][A-Za-z0-9.-]{0,252}")
 _ACCOUNT = re.compile(r"[^\x00-\x1f\x7f\"/\\\[\]:;|=,+*?<>]{1,104}")
 _FILETIME_EPOCH = datetime(1601, 1, 1, tzinfo=timezone.utc)
@@ -61,6 +68,12 @@ RULES = {
     "ad.schema_or_enterprise_admins_not_empty": ("low", "{value} has standing members (they should be empty outside "
                                                  "changes)", ("attack:T1078.002",)),
     "ad.functional_level_old": ("low", "The domain functional level is below Windows Server 2016", ()),
+    "ad.rbcd_configured": ("high", "{account} allows another principal to act on its behalf (resource-based "
+                           "constrained delegation): that principal can impersonate any user to it", ("attack:T1558.003",)),
+    "ad.weak_kerberos_encryption": ("medium", "{account} has a service principal name and permits weak Kerberos "
+                                    "encryption (RC4 or DES) without AES: its service ticket is faster to crack",
+                                    ("attack:T1558.003",)),
+    "ad.weak_password_policy": ("high", "Password policy {value} is weak: {detail}", ("attack:T1110",)),
 }  # fmt: skip
 
 
@@ -76,6 +89,7 @@ class Account:
     spn: bool
     pwd_last_set: datetime | None
     last_logon: datetime | None
+    enc_types: int | None = None  # msDS-SupportedEncryptionTypes, or None when the account does not set it
 
 
 def _int(value: Any) -> int | None:
@@ -97,7 +111,8 @@ def _account(entry: Any) -> Account | None:
     if not isinstance(name, str) or not _ACCOUNT.fullmatch(name) or uac is None:
         return None
     return Account(name, uac, _int(entry.get("adminCount")) == 1, entry.get("servicePrincipalName") is not None,
-                   _filetime(entry.get("pwdLastSet")), _filetime(entry.get("lastLogonTimestamp")))  # fmt: skip
+                   _filetime(entry.get("pwdLastSet")), _filetime(entry.get("lastLogonTimestamp")),
+                   _int(entry.get("msDS-SupportedEncryptionTypes")))  # fmt: skip
 
 
 def parse(stdout: str) -> dict[str, Any]:
@@ -133,6 +148,17 @@ def parse(stdout: str) -> dict[str, Any]:
     guest = _int(data.get("guest_uac"))
     laps = data.get("laps")
     sid = data.get("domain_sid")
+    # rbcd: a lone name serializes as a bare string, none as null (an older collector also omits it):
+    # treat both as "read, nothing found", not as a partial read; only a wrong type is unreadable.
+    rb = data.get("rbcd")
+    rb_list = [rb] if isinstance(rb, str) else ([] if rb is None else rb)
+    rbcd = (
+        [n for n in rb_list if isinstance(n, str) and _ACCOUNT.fullmatch(n)][:MAX_RBCD]
+        if isinstance(rb_list, list)
+        else []
+    )
+    policies_raw = _listed(data.get("password_policies"))
+    policies = [p for p in (map(_policy, policies_raw[:MAX_POLICIES]) if isinstance(policies_raw, list) else []) if p]
     certificates = adcs.parse(data.get("adcs"))  # absent (an older collector) or failed: partial
     return {
         "joined": True,
@@ -146,6 +172,8 @@ def parse(stdout: str) -> dict[str, Any]:
         "guest_uac": guest,
         "laps": [n for n in laps if isinstance(n, str)][:4] if isinstance(laps, list) else None,
         "domain_sid": sid if isinstance(sid, str) and len(sid) < 128 else None,
+        "rbcd": rbcd,
+        "password_policies": policies,
         "adcs": certificates,
         "partial": certificates["partial"]
         # published templates, but no domain SID: Domain Users / Domain Computers cannot be judged
@@ -157,7 +185,27 @@ def parse(stdout: str) -> dict[str, Any]:
         or not isinstance(laps, list)
         # a value that could not be read: what it would show must not retire
         or (forest_root and (counts["518"] is None or counts["519"] is None))
-        or guest is None,
+        or guest is None
+        or not isinstance(rb_list, list)
+        or (policies_raw is not None and not isinstance(policies_raw, list))
+        or bool(data.get("rbcd_truncated"))
+        or bool(data.get("password_policies_partial")),
+    }
+
+
+def _policy(entry: Any) -> dict[str, Any] | None:
+    """A password policy the host read: {name, complexity, min_length, lockout}, each validated."""
+    if not isinstance(entry, dict):
+        return None
+    name = entry.get("name")
+    if not isinstance(name, str) or not name or len(name) > 256:
+        return None
+    complexity = entry.get("complexity")
+    return {
+        "name": name,
+        "complexity": complexity if isinstance(complexity, bool) else None,
+        "min_length": _int(entry.get("min_length")),
+        "lockout": _int(entry.get("lockout")),
     }
 
 
@@ -184,6 +232,9 @@ def _account_rules(account: Account, now: datetime) -> list[str]:
         rules.append("ad.asrep_roastable")
     if account.spn and account.name.lower() != "krbtgt":
         rules.append("ad.kerberoastable_privileged" if account.admin else "ad.kerberoastable")
+        # an account that can be kerberoasted and still permits RC4/DES (set, weak bits on, AES off)
+        if account.enc_types and account.enc_types & ENC_WEAK and not account.enc_types & ENC_AES:
+            rules.append("ad.weak_kerberos_encryption")
     for flag, rule in (("reversible", "ad.reversible_password"), ("passwd_notreqd", "ad.password_not_required"),
                        ("des_only", "ad.des_only")):  # fmt: skip
         if account.uac & UAC[flag]:
@@ -197,23 +248,39 @@ def _account_rules(account: Account, now: datetime) -> list[str]:
     return rules
 
 
-def _domain_rules(data: dict[str, Any], now: datetime) -> list[tuple[str, str, str]]:
-    """(rule, value for the title, what the finding is about when the domain has several)."""
+def _domain_rules(data: dict[str, Any], now: datetime) -> list[tuple[str, str, str, str]]:
+    """(rule, value for the title, package subject when the domain has several, title detail)."""
     found = []
     if data["krbtgt"] and now - data["krbtgt"] > KRBTGT_MAX_AGE:
-        found.append(("ad.krbtgt_password_old", "", ""))
+        found.append(("ad.krbtgt_password_old", "", "", ""))
     if data["quota"]:
-        found.append(("ad.machine_account_quota", str(data["quota"]), ""))
+        found.append(("ad.machine_account_quota", str(data["quota"]), "", ""))
     if data["laps"] == []:
-        found.append(("ad.laps_absent", "", ""))
+        found.append(("ad.laps_absent", "", "", ""))
     if data["guest_uac"] is not None and not data["guest_uac"] & UAC["disabled"]:
-        found.append(("ad.guest_enabled", "", ""))
+        found.append(("ad.guest_enabled", "", "", ""))
     for rid, label in (("518", "Schema Admins"), ("519", "Enterprise Admins")):
         if data["groups"].get(rid):
-            found.append(("ad.schema_or_enterprise_admins_not_empty", label, label))
+            found.append(("ad.schema_or_enterprise_admins_not_empty", label, label, ""))
     if data["level"] is not None and data["level"] < FUNCTIONAL_2016:
-        found.append(("ad.functional_level_old", str(data["level"]), ""))
+        found.append(("ad.functional_level_old", str(data["level"]), "", ""))
+    for policy in data.get("password_policies", []):
+        weak = _policy_weakness(policy)
+        if weak:
+            found.append(("ad.weak_password_policy", policy["name"], policy["name"], weak))
     return found
+
+
+def _policy_weakness(policy: dict[str, Any]) -> str:
+    """What makes a password policy weak, or '' when it is not (unread values do not accuse)."""
+    reasons = []
+    if policy["complexity"] is False:
+        reasons.append("complexity is off")
+    if policy["min_length"] is not None and policy["min_length"] < MIN_PASSWORD_LENGTH:
+        reasons.append(f"minimum length is {policy['min_length']}")
+    if policy["lockout"] == 0:
+        reasons.append("no account lockout")
+    return ", ".join(reasons)
 
 
 def host_id(domain: str) -> str:
@@ -239,19 +306,20 @@ def run_label(domain: str) -> str:
     return domain if len(domain) <= 60 else f"{domain[:51]}-{hashlib.sha256(domain.encode()).hexdigest()[:8]}"
 
 
-def _finding(domain: str, rule: str, account: str = "", value: str = "", subject: str = "") -> dict[str, Any]:
+def _finding(domain: str, rule: str, account: str = "", value: str = "", subject: str = "",
+             detail: str = "", pkg_type: str = "ad_group") -> dict[str, Any]:  # fmt: skip
     severity, template, refs = RULES[rule]
     finding: dict[str, Any] = {
         "host_id": host_id(domain), "layer": LAYER, "confidence": "high",
         "rule": {"id": rule, "name": rule.removeprefix("ad.").replace("_", " "), "ruleset": "posture-ad",
                  "severity": severity},
-        "title": template.format(account=account or domain, value=value)[:300],
+        "title": template.format(account=account or domain, value=value, detail=detail)[:300],
         "control_refs": list(refs),
     }  # fmt: skip
     if account:
         finding["package"] = {"name": account, "type": "ad_account"}
     elif subject:  # a value (a quota, a level) is never the identity: it changes while the issue stays
-        finding["package"] = {"name": subject, "type": "ad_group"}
+        finding["package"] = {"name": subject, "type": pkg_type}
     return finding
 
 
@@ -264,5 +332,11 @@ def findings(data: dict[str, Any], now: datetime) -> list[dict[str, Any]]:
     for computer in data["computers"]:
         if computer.uac & UAC["trusted_for_delegation"] and not computer.uac & UAC["server_trust"]:
             found.append(_finding(domain, "ad.unconstrained_delegation", computer.name))
-    found += [_finding(domain, rule, value=value, subject=subject) for rule, value, subject in _domain_rules(data, now)]
+    for name in data.get("rbcd", []):
+        found.append(_finding(domain, "ad.rbcd_configured", name))
+    pkg = {"ad.weak_password_policy": "ad_policy"}
+    found += [
+        _finding(domain, rule, value=value, subject=subject, detail=detail, pkg_type=pkg.get(rule, "ad_group"))
+        for rule, value, subject, detail in _domain_rules(data, now)
+    ]
     return found + adcs.findings(domain, data["adcs"], data["domain_sid"])

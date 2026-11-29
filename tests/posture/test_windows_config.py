@@ -15,6 +15,7 @@ import pytest
 from src.posture.errors import ToolStoreError
 from src.posture.findings.models import Observation
 from src.posture.scanners import hardeningkitty as hk
+from src.posture.scanners import windows_hardening
 
 ROOT = "HardeningKitty-v.0.9.4"
 MEMBER_2022 = "finding_list_msft_security_baseline_windows_server_2022_21h2_member_machine.csv"
@@ -242,8 +243,10 @@ class TestLayer:
                    "h5": {"registry": {"stdout": "{}", "truncated": True}}}  # fmt: skip
         rows, ingested, seen, _ = self._run(monkeypatch, outputs)
         queries = json.loads(base64.b64decode(seen["extravars"]["posture_collect_registry_queries"]))["q"]
-        assert len(queries) == 6, "every value the family's lists name, once, for both server roles"
+        assert len(queries) == 6 + len(windows_hardening.QUERIES), "the lists' values and the behaviour values, once each"
+        assert {"p": r"SYSTEM\CurrentControlSet\Control\Terminal Server", "i": "fDenyTSConnections"} in queries
         assert rows["h1"]["status"] == "scanned" and rows["h1"]["findings"] == {"config": 2}
+        assert "behaviour checks: 0 finding(s)" in rows["h1"]["detail"]  # folded into the config row
         assert "2 failed, 3 passed of 5 registry checks; 1 need an administrator" in rows["h1"]["detail"]
         assert rows["h2"]["status"] == "partial" and "1 values the scan identity could not read" in rows["h2"]["detail"]
         assert rows["h3"]["status"] == "not_run" and "no msft list for this release" in rows["h3"]["detail"]

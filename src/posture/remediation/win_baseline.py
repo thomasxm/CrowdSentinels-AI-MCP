@@ -27,11 +27,11 @@ from src.posture import scanning
 from src.posture.config.loader import load_posture_config
 from src.posture.findings.store import ACTIVE_STATES, Filters
 from src.posture.inventory.models import Host
-from src.posture.remediation import plans, win_fix
+from src.posture.remediation import plans, win_config_behaviour, win_fix
 from src.posture.remediation.planner import Criteria, require_policy
 from src.posture.remediation.win_fix_script import NotAscii, scripts
 from src.posture.scanners import hardeningkitty as hk
-from src.posture.scanners import pscompare
+from src.posture.scanners import pscompare, windows_hardening
 from src.posture.service import ServiceContext, _new_run_id, _sha256, findings_query, read_limited
 
 STRING_ITEMS = {"mitigationoptions_fontbocking", "retention", "allocatedasd", "scremoveoption", "autoadminlogon"}
@@ -76,13 +76,14 @@ def _checks(ctx: ServiceContext) -> dict[tuple[str, str], hk.Check]:
     return {(flist.name, check.rule_id): check for flist in lists.every() for check in flist.checks}
 
 
-def _wanted(ctx: ServiceContext, hosts: tuple[Host, ...], criteria: Criteria) -> dict[str, list[dict[str, Any]]]:
+def _wanted(ctx: ServiceContext, hosts: tuple[Host, ...], criteria: Criteria,
+            scanner: str = "hardeningkitty") -> dict[str, list[dict[str, Any]]]:  # fmt: skip
     by_id = {h.host_id.lower(): h for h in hosts}
     found: dict[str, list[dict[str, Any]]] = {}
     offset = 0
     while by_id:
         page = findings_query(ctx, Filters(hosts=tuple(by_id), layers=("config",), states=ACTIVE_STATES,
-                                           scanner="hardeningkitty", severities=criteria.severities, limit=500,
+                                           scanner=scanner, severities=criteria.severities, limit=500,
                                            offset=offset))  # fmt: skip
         for finding in page["findings"]:
             fingerprint = finding["posture"]["fingerprint"]
@@ -157,8 +158,9 @@ def make_baseline_plan(ctx: ServiceContext, selector: str, actor: str, criteria:
     rows += [{"host": h.name, "status": "not_planned", "detail": "no Windows patch identity"}
              for h in windows if h not in with_identity]  # fmt: skip
     wanted = _wanted(ctx, with_identity, criteria)
-    hosts = tuple(h for h in with_identity if h.host_id.lower() in wanted)
-    rows += [{"host": h.name, "status": "not_planned", "detail": "no failed baseline check"}
+    behaviour = _wanted(ctx, with_identity, criteria, windows_hardening.SCANNER)
+    hosts = tuple(h for h in with_identity if h.host_id.lower() in wanted or h.host_id.lower() in behaviour)
+    rows += [{"host": h.name, "status": "not_planned", "detail": "no failed baseline or behaviour check"}
              for h in with_identity if h not in hosts]  # fmt: skip
     base = {
         "selector": selection.result.selector.raw,
@@ -168,15 +170,18 @@ def make_baseline_plan(ctx: ServiceContext, selector: str, actor: str, criteria:
     if not hosts:
         return {**base, "plan_id": None, "sha256": None, "status": "nothing to plan"}
     checks = _checks(ctx)
-    asked: dict[str, tuple[list, list, list]] = {}
+    asked: dict[str, tuple[list, list, list, list]] = {}
     for host in hosts:
         notes: list[str] = []
-        intents, requests = _intents(wanted[host.host_id.lower()], checks, notes)
-        asked[host.name] = (intents, requests, notes)
-    planned: dict[str, tuple[Any, list]] = {h.name: (_Asking(asked[h.name][1]), []) for h in hosts}
+        hid = host.host_id.lower()
+        intents, requests = _intents(wanted.get(hid, []), checks, notes)
+        b_intents, requests = win_config_behaviour.intents(behaviour.get(hid, []), requests, notes)
+        asked[host.name] = (intents, b_intents, requests, notes)
+    planned: dict[str, tuple[Any, list]] = {h.name: (_Asking(asked[h.name][2]), []) for h in hosts}
     answers = win_fix._facts(ctx, selection, hosts, actor, planned)
     plan_id = f"plan-{_new_run_id(ctx)}"
-    entries = [_entry(plan_id, h, wanted[h.host_id.lower()], asked[h.name], answers.get(h.name)) for h in hosts]
+    entries = [_entry(plan_id, h, wanted.get(h.host_id.lower(), []), behaviour.get(h.host_id.lower(), []),
+                      asked[h.name], answers.get(h.name)) for h in hosts]  # fmt: skip
     now, policy = ctx.now(), config.remediation
     document = {
         "plan_version": 1, "plan_id": plan_id, "kind": "winfix", "mode": "baseline", "created_at": now.isoformat(),
@@ -198,15 +203,35 @@ class _Asking:
         self.requests = requests
 
 
-def _entry(plan_id: str, host: Host, findings: list, asked: tuple, answers: Any) -> dict[str, Any]:
-    intents, _requests, notes = asked
+def _merge(primary: list[dict[str, Any]], extra: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The baseline steps, then the behaviour steps, one step per (key, value): a value a baseline
+    row and a behaviour both fix is written once, and both findings count for it."""
+    seen = {(s["key"], s["value"]): s for s in primary}
+    for step in extra:
+        key = (step["key"], step["value"])
+        if key in seen:
+            seen[key]["findings"] = sorted(set(seen[key]["findings"]) | set(step["findings"]))
+        else:
+            primary.append(step)
+            seen[key] = step
+    return primary[: win_fix.MAX_STEPS]
+
+
+def _rule_line(step: dict[str, Any]) -> str:
+    if step["op"] == "value_remove":
+        return f"remove {step['key']}\\{step['value']}"
+    return f"set {step['key']}\\{step['value']} ({step['kind']})"
+
+
+def _entry(plan_id: str, host: Host, findings: list, b_findings: list, asked: tuple, answers: Any) -> dict[str, Any]:
+    intents, b_intents, _requests, notes = asked
     base = {"name": host.name, "host_id": host.host_id, "connect_target": host.connect_target, "manual": [],
-            "findings": sorted(f["posture"]["fingerprint"] for f in findings)}  # fmt: skip
+            "findings": sorted(f["posture"]["fingerprint"] for f in (*findings, *b_findings))}  # fmt: skip
     if not isinstance(answers, list):
         return {**base, "status": "failed", "reasons": [str(answers or "the facts run failed")], "notes": notes,
                 "rules": []}  # fmt: skip
     try:  # whatever the host sent, a row for it and never an exception that stops the others
-        steps = _steps(intents, answers, notes)
+        steps = _merge(_steps(intents, answers, notes), win_config_behaviour.steps(b_intents, answers, notes))
     except win_fix.MAX_HOST_ERRORS as exc:
         return {**base, "status": "failed", "reasons": [f"the host's answer could not be read ({type(exc).__name__})"],
                 "notes": notes, "rules": []}  # fmt: skip
@@ -217,7 +242,7 @@ def _entry(plan_id: str, host: Host, findings: list, asked: tuple, answers: Any)
     except NotAscii as exc:
         return {**base, "status": "refused", "reasons": [str(exc)], "notes": notes, "rules": []}
     return {**base, "status": "ready", "reasons": [], "notes": notes, "actions": steps,
-            "rules": [f"set {s['key']}\\{s['value']} ({s['kind']})" for s in steps],
+            "rules": [_rule_line(s) for s in steps],
             "findings": sorted({f for s in steps for f in s["findings"]}),
             "script": fix, "script_sha256": hashlib.sha256(fix.encode()).hexdigest(),
             "undo": undo, "undo_sha256": hashlib.sha256(undo.encode()).hexdigest()}  # fmt: skip
