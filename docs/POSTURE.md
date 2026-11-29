@@ -1139,7 +1139,10 @@ reported are planned: an imported batch never chooses what posture changes on a 
     A sudo edit that would take posture's own patch account's `NOPASSWD: ALL` rule is refused.
     Each edit is computed on the controller from the bytes the check read and proved with the
     scanner's own code: if the scanner would still report the finding, the edit is refused.
-  - An account with user id 0 other than root is locked. An account that is an admin only through
+  - An account with user id 0 other than root is removed from `/etc/passwd` and `/etc/shadow` (its
+    lines are kept for the undo; its home and groups stay). It may be one an admin made on purpose,
+    so this is done only when you pick its finding by fingerprint; keep a wanted one with an
+    exception. An account with no password is locked. An account that is an admin only through
     its primary group gets `users` as its primary group; a service account is taken out of the
     admin group. File capabilities are removed.
   - The unit serving a clear-text port is stopped and disabled (not when inetd serves it, with

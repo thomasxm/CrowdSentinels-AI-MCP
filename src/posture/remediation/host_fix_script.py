@@ -213,6 +213,19 @@ lock_account() {{  # <n> <account> <uid>
   [ "$(id -u -- "$2" 2>/dev/null)" = "$3" ] || {{ report "$1" skipped "$2 is not the account the plan saw"; return; }}
   if usermod -L -- "$2" && usermod -e 1 -- "$2"; then mark "$1" "$3"; report "$1" done "$2"; else failed=1; report "$1" failed "$2"; fi
 }}
+aside_lines() {{  # <n> <file> <account>: that account's lines kept in $Q, the file without them put in its place
+  local kept="$Q/$1.${{2##*/}}"
+  awk -F: -v u="$3" '$1 == u' "$2" > "$kept" && awk -F: -v u="$3" '$1 != u' "$2" > "$kept.new" &&
+    chown --reference="$2" -- "$kept.new" && chmod --reference="$2" -- "$kept.new" && put "$kept.new" "$2"
+}}
+remove_uid0() {{  # <n> <account>: an extra user id 0 account out of the password files (userdel refuses:
+  # root's own processes run as its user id); its lines are kept for the undo, its home and groups stay
+  [ "$2" != root ] && [ "$(awk -F: -v u="$2" '$1 == u {{print $3; exit}}' /etc/passwd)" = 0 ] ||
+    {{ report "$1" skipped "$2 is not an extra user id 0 account now"; return; }}
+  if aside_lines "$1" /etc/passwd "$2" && {{ [ ! -e /etc/shadow ] || aside_lines "$1" /etc/shadow "$2"; }}; then
+    mark "$1" removed; report "$1" done "$2"
+  else failed=1; report "$1" failed "$2"; fi
+}}
 primary_group() {{  # <n> <account> <old gid> <new gid>
   [ "$(id -g -- "$2" 2>/dev/null)" = "$3" ] || {{ report "$1" skipped "$2's primary group changed since the plan"; return; }}
   if usermod -g "$4" -- "$2"; then mark "$1" "$4"; report "$1" done "$2"; else failed=1; report "$1" failed "$2"; fi
@@ -319,6 +332,19 @@ unlock_account() {{  # <n> <account> <uid> <was locked: yes no> <expiry date or 
   if [ "$5" = - ]; then usermod -e '' -- "$2" || failed=1; else usermod -e "$5" -- "$2" || failed=1; fi
   report "$1" done "$2"
 }}
+lines_back() {{  # <n> <file>: the lines the fix kept aside appended back, owner and mode kept
+  local kept="$Q/$1.${{2##*/}}"
+  [ -s "$kept" ] || return 0
+  cat -- "$2" "$kept" > "$kept.back" && chown --reference="$2" -- "$kept.back" &&
+    chmod --reference="$2" -- "$kept.back" && mv -fT -- "$kept.back" "$2"
+}}
+uid0_back() {{  # <n> <account>
+  [ "$(left "$1")" = removed ] || {{ report "$1" skipped "the fix did not remove $2"; return; }}
+  if [ -n "$(awk -F: -v u="$2" '$1 == u' /etc/passwd)" ]; then report "$1" skipped "$2 is back already"; return; fi
+  if lines_back "$1" /etc/passwd && {{ [ ! -e /etc/shadow ] || lines_back "$1" /etc/shadow; }}; then
+    report "$1" done "$2"
+  else failed=1; report "$1" failed "$2"; fi
+}}
 group_back() {{  # <n> <account> <gid>
   [ -n "$(left "$1")" ] && [ "$(id -g -- "$2" 2>/dev/null)" = "$(left "$1")" ] || {{ report "$1" skipped "$2: not as the fix left it"; return; }}
   if usermod -g "$3" -- "$2"; then report "$1" done "$2"; else failed=1; report "$1" failed "$2"; fi
@@ -386,6 +412,8 @@ def _lines(n: int, step: dict[str, Any]) -> tuple[str, str]:
     if op == "lock":
         return (f"lock_account {n} {_q(s['account'])} {_q(s['uid'])}",
                 f"unlock_account {n} {_q(s['account'])} {_q(s['uid'])} {s['locked']} {_q(s['expiry'])}")  # fmt: skip
+    if op == "remove_uid0":
+        return f"remove_uid0 {n} {_q(s['account'])}", f"uid0_back {n} {_q(s['account'])}"
     if op == "primary":
         return (f"primary_group {n} {_q(s['account'])} {_q(s['gid'])} {_q(s['new_gid'])}",
                 f"group_back {n} {_q(s['account'])} {_q(s['gid'])}")  # fmt: skip
@@ -409,7 +437,7 @@ def scripts(plan_id: str, host: str, steps: list[dict[str, Any]], folder_root: s
     folder = f"{folder_root}/{plan_id}"
     fix = [SCRIPT_HEAD.format(plan=plan_id, host=host, folder=_q(folder), root=_q(folder_root))]
     undo = [UNDO_HEAD.format(plan=plan_id, host=host, folder=_q(folder))]
-    accounts = any(step["op"] in ("lock", "primary", "leave") for step in steps)  # usermod/gpasswd rewrite these
+    accounts = any(step["op"] in ("lock", "remove_uid0", "primary", "leave") for step in steps)  # these rewrite them
     for n, step in enumerate(steps, 1):
         forward, back = _lines(n, step)
         if accounts and step["op"] == "chmod" and step["path"] in ACCOUNT_FILES:
