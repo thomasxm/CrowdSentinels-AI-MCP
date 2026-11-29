@@ -89,7 +89,7 @@ class TestRouting:
             _finding("persistence.unowned_autorun", "/usr/sbin/cron", "x, which differs from its package"),
             _finding("access.passwordless_login", "/etc/pam.d/rsh", "x: /etc/pam.d/rsh decides, which differs from its package"),
             _finding("hardening.world_writable_dir", "/srv/drop"),
-            _finding("triage.uid0_account", name="toor", scanner="posture-triage-accounts"),
+            _finding("triage.account_no_password", name="toor", scanner="posture-triage-accounts"),
             _finding("triage.cron_temp_path", name="/etc/crontab", version="0123456789abcdef", scanner="posture-triage-cron"),
             _finding("triage.risky_capability", name="/usr/bin/python3.12", version="cap_setuid=ep"),
             _finding("triage.sshd_empty_passwords", name="sshd", version="yes", scanner="posture-triage-sshd"),
@@ -102,6 +102,18 @@ class TestRouting:
             "restore_package_file", "add_sticky", "lock_account", "edit_file", "drop_caps", "edit_file", "edit_file",
             "primary_group_users", "disable_port_unit"]  # fmt: skip
         assert wanted["manual"] == []
+
+    def test_an_extra_user_id_0_account_is_removed_only_when_its_finding_is_picked(self):
+        finding = _finding(
+            "triage.uid0_account", name="svcmaint", severity="critical", scanner="posture-triage-accounts"
+        )
+        unpicked = self._wanted(finding)
+        assert unpicked["actions"] == []
+        (manual,) = unpicked["manual"]
+        assert "--finding" in manual["why"] and "exception" in manual["why"]
+        fingerprint = finding["posture"]["fingerprint"]
+        picked = self._wanted(finding, criteria=Criteria(fingerprints=(fingerprint[:12],)))
+        assert [(a["action"], a["account"]) for a in picked["actions"]] == [("remove_uid0_account", "svcmaint")]
 
     def test_pam_modules_are_unloaded_then_moved_and_diversions_go_to_a_person(self):
         module = f"/usr/lib/x86_64-linux-gnu/security/{_name()}.so"
@@ -369,6 +381,7 @@ def _run(script: str, tmp_path: Path, restore: Path | None = None, *, rooted: bo
         script = script.replace("root_only() {", "root_only() { return 0; }\nroot_only_on_a_host() {", 1)
     for tool, body in override.items():
         (stubs / tool.replace("_", "-")).write_text(body)
+        (stubs / tool.replace("_", "-")).chmod(0o755)  # a tool the sandbox did not have yet must run too
     env = {"PATH": f"{stubs}:/usr/bin:/bin", "LOG": str(tmp_path / "tools.log"), "HOME": str(tmp_path),
            "RESTORE": str(restore or tmp_path / "none")}  # fmt: skip
     if preload is not None:
@@ -681,6 +694,16 @@ class TestSteps:
         assert any("an account posture itself uses" in n for n in plan.notes)
         host.login_keys = None
         assert any("cannot tell which key" in n for n in self._plan(actions[:1], stdout, host).notes)
+
+    def test_removal_is_planned_only_for_an_account_that_still_has_user_id_0(self):
+        actions = [{"action": "remove_uid0_account", "account": "svcmaint", "finding": "f1", "rule": "triage.uid0_account"},
+                   {"action": "remove_uid0_account", "account": "ops", "finding": "f2", "rule": "triage.uid0_account"},
+                   {"action": "remove_uid0_account", "account": "posture-scan", "finding": "f3", "rule": "triage.uid0_account"}]  # fmt: skip
+        stdout = "A\t1\t0\t0\t/bin/bash\tno\t-\tx\nA\t2\t1000\t1000\t/bin/bash\tno\t-\tx\nA\t3\t0\t0\t/bin/sh\tno\t-\tx"
+        plan = self._plan(actions, stdout)
+        assert [(s["op"], s["account"], s["findings"]) for s in plan.steps] == [("remove_uid0", "svcmaint", ["f1"])]
+        assert any(n.startswith("ops:") and "no longer" in n for n in plan.notes)
+        assert any(n.startswith("posture-scan:") and "posture itself uses" in n for n in plan.notes)
 
     def test_one_path_gets_one_change_crediting_every_finding(self, tmp_path):
         target = tmp_path / "pam_unix.so"
@@ -1141,3 +1164,101 @@ class TestRoundEight:
                 b"session optional pam_motd.so motd=/run/motd.dynamic\n")  # fmt: skip
         files = {**TestRoundFive.BASE, "/etc/pam.d/sshd": sshd}
         assert linux_edits.pam(files, "/lib/x86_64-linux-gnu/security/pam_vendor.so", PLAN) is None
+
+
+def _account_files(tmp_path: Path) -> tuple[Path, Path]:
+    passwd, shadow = tmp_path / "passwd", tmp_path / "shadow"
+    passwd.write_text("root:x:0:0:root:/root:/bin/bash\nsvcmaint:x:0:0::/root:/bin/bash\n"
+                      "alice:x:1000:1000::/home/alice:/bin/bash\n")  # fmt: skip
+    shadow.write_text("root:$6$r:19000:0:99999:7:::\nsvcmaint:$6$s:19000:0:99999:7:::\nalice:$6$a:19000:0:99999:7:::\n")
+    passwd.chmod(0o644)
+    shadow.chmod(0o640)
+    return passwd, shadow
+
+
+def _uid0_scripts(tmp_path: Path, passwd: Path, shadow: Path, plan: str = "plan-u") -> tuple[str, str]:
+    fix, undo = scripts(plan, "h1", [{"op": "remove_uid0", "account": "svcmaint"}], folder_root=str(tmp_path / "q"))
+    return tuple(s.replace("/etc/passwd", str(passwd)).replace("/etc/shadow", str(shadow)) for s in (fix, undo))
+
+
+def test_an_extra_user_id_0_account_is_removed_and_the_undo_puts_it_back(tmp_path):
+    passwd, shadow = _account_files(tmp_path)
+    before = passwd.read_text(), shadow.read_text()
+    fix, undo = _uid0_scripts(tmp_path, passwd, shadow)
+    ran = _run(fix, tmp_path)
+    assert ran.returncode == 0 and "posture: 1 done svcmaint" in ran.stdout, ran.stdout + ran.stderr
+    assert "svcmaint" not in passwd.read_text() and "svcmaint" not in shadow.read_text()
+    assert "alice:x:1000" in passwd.read_text() and "root:$6$r" in shadow.read_text()
+    assert oct(passwd.stat().st_mode & 0o777) == "0o644" and oct(shadow.stat().st_mode & 0o777) == "0o640"
+    ran = _run(undo, tmp_path, rooted=True)
+    assert ran.returncode == 0 and "posture: 1 done svcmaint" in ran.stdout, ran.stdout + ran.stderr
+    assert sorted(passwd.read_text().splitlines()) == sorted(before[0].splitlines())
+    assert sorted(shadow.read_text().splitlines()) == sorted(before[1].splitlines())
+    assert oct(shadow.stat().st_mode & 0o777) == "0o640"
+    again = _run(undo, tmp_path, rooted=True)
+    assert "skipped" in again.stdout and passwd.read_text().count("svcmaint:") == 1
+
+
+def test_an_account_no_longer_user_id_0_is_left_alone(tmp_path):
+    passwd, shadow = _account_files(tmp_path)
+    passwd.write_text(passwd.read_text().replace("svcmaint:x:0:0", "svcmaint:x:1001:1001"))
+    before = passwd.read_text(), shadow.read_text()
+    fix, _ = _uid0_scripts(tmp_path, passwd, shadow, plan="plan-w")
+    ran = _run(fix, tmp_path)
+    assert "posture: 1 skipped svcmaint is not an extra user id 0 account now" in ran.stdout
+    assert (passwd.read_text(), shadow.read_text()) == before
+
+
+CHMOD_FAILS_ON_THE_SECOND_FILE = '#!/bin/sh\ncase "$*" in *"/shadow"*) exit 1 ;; esac\nexec chmod.real "$@"\n'
+
+
+def _failing_chmod(tmp_path: Path) -> str:
+    """A chmod that refuses the second password file (as `chattr +i` or a full disk would)."""
+    real = shutil.which("chmod")
+    return CHMOD_FAILS_ON_THE_SECOND_FILE.replace("chmod.real", real)
+
+
+def test_rewritten_password_files_keep_their_selinux_label(tmp_path):
+    passwd, shadow = _account_files(tmp_path)
+    fix, undo = _uid0_scripts(tmp_path, passwd, shadow, plan="plan-l")
+    selinux = {"selinuxenabled": "#!/bin/sh\nexit 0\n", "chcon": '#!/bin/sh\necho "chcon $*" >> "$LOG"\n'}
+    assert _run(fix, tmp_path, **selinux).returncode == 0
+    assert _run(undo, tmp_path, rooted=True, **selinux).returncode == 0
+    labels = [line for line in (tmp_path / "tools.log").read_text().splitlines() if line.startswith("chcon")]
+    assert [line.split()[1] for line in labels] == [f"--reference={passwd}", f"--reference={shadow}"] * 2
+
+
+def test_a_name_on_more_than_one_password_line_is_left_to_a_person(tmp_path):
+    passwd, shadow = _account_files(tmp_path)
+    passwd.write_text(passwd.read_text() + "svcmaint:x:1002:1002::/home/svcmaint:/bin/sh\n")
+    before = passwd.read_text(), shadow.read_text()
+    fix, _ = _uid0_scripts(tmp_path, passwd, shadow, plan="plan-d")
+    ran = _run(fix, tmp_path)
+    assert "posture: 1 skipped svcmaint is on more than one line of" in ran.stdout
+    assert (passwd.read_text(), shadow.read_text()) == before
+
+
+def test_a_fix_that_stops_after_the_first_file_is_still_undone(tmp_path):
+    passwd, shadow = _account_files(tmp_path)
+    before = passwd.read_text(), shadow.read_text()
+    fix, undo = _uid0_scripts(tmp_path, passwd, shadow, plan="plan-h")
+    ran = _run(fix, tmp_path, chmod=_failing_chmod(tmp_path))
+    assert "posture: 1 failed svcmaint" in ran.stdout and "svcmaint" not in passwd.read_text()
+    ran = _run(undo, tmp_path, rooted=True)
+    assert "posture: 1 done svcmaint" in ran.stdout, ran.stdout + ran.stderr
+    assert sorted(passwd.read_text().splitlines()) == sorted(before[0].splitlines())
+    assert sorted(shadow.read_text().splitlines()) == sorted(before[1].splitlines())
+
+
+def test_an_undo_that_stops_after_the_first_file_finishes_when_run_again(tmp_path):
+    passwd, shadow = _account_files(tmp_path)
+    before = passwd.read_text(), shadow.read_text()
+    fix, undo = _uid0_scripts(tmp_path, passwd, shadow, plan="plan-i")
+    assert "posture: 1 done svcmaint" in _run(fix, tmp_path).stdout
+    half = _run(undo, tmp_path, rooted=True, chmod=_failing_chmod(tmp_path))
+    assert "posture: 1 failed svcmaint" in half.stdout and "svcmaint" in passwd.read_text()
+    (tmp_path / "stubs" / "chmod").unlink()  # the cause is gone (the sandbox keeps its tools between runs)
+    again = _run(undo, tmp_path, rooted=True)
+    assert "posture: 1 done svcmaint" in again.stdout, again.stdout + again.stderr
+    assert sorted(passwd.read_text().splitlines()) == sorted(before[0].splitlines())
+    assert sorted(shadow.read_text().splitlines()) == sorted(before[1].splitlines())

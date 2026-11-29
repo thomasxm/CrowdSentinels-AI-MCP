@@ -108,7 +108,7 @@ def _target(finding: dict[str, Any]) -> str:
 
 def _requests(action: dict[str, Any]) -> list[str]:
     kind = action["action"]
-    if kind == "lock_account":
+    if kind in ("lock_account", "remove_uid0_account"):
         return [f"A\t{action['account']}"]
     if kind in ("primary_group_users", "leave_group"):
         return [f"G\t{action['account']}\t{action['group']}"]
@@ -270,6 +270,12 @@ def _account_step(plan: _Plan, action: dict[str, Any], seen: dict[str, Any]) -> 
     account = action["account"]
     if account in _protected(plan.host):
         plan.note(account, "root, or an account posture itself uses: left alone")
+        return
+    if action["action"] == "remove_uid0_account":
+        if seen["kind"] != "A" or seen["uid"] != "0":
+            plan.note(account, "no longer an account with user id 0; nothing to do")
+            return
+        plan.step({"op": "remove_uid0", "account": account}, action["finding"], rule=action["rule"])
         return
     if action["action"] == "lock_account":
         if seen["kind"] != "A":
@@ -500,7 +506,7 @@ def _steps(plan: _Plan, wanted: dict[str, Any], stdout: str, numbers: dict[str, 
         if kind == "edit_file":
             continue
         found = answers.get(numbers[_requests(action)[0]], [{"kind": "X"}])
-        if kind in ("lock_account", "primary_group_users", "leave_group"):
+        if kind in ("lock_account", "remove_uid0_account", "primary_group_users", "leave_group"):
             _account_step(plan, action, found[0])
         elif kind == "drop_caps":
             _caps_step(plan, action, found[0])
@@ -524,7 +530,8 @@ def _stop_step(plan: _Plan, action: dict[str, Any], answers: list[dict[str, Any]
 _RANK = {"quarantine": 0, "restore_pkg": 0, "edit": 1, "chmod": 2}  # what a path gets when several steps name it
 # the order steps run in: edits (a PAM line out before its module moves), modes (before an account
 # change rewrites /etc/passwd), moves and package copies, accounts, then units and processes
-_ORDER = {"edit": 0, "chmod": 1, "caps": 1, "quarantine": 2, "restore_pkg": 2, "lock": 3, "primary": 3, "leave": 3,
+_ORDER = {"edit": 0, "chmod": 1, "caps": 1, "quarantine": 2, "restore_pkg": 2, "lock": 3, "remove_uid0": 3,
+          "primary": 3, "leave": 3,
           "unit": 4, "stop": 4}  # fmt: skip
 
 
@@ -601,7 +608,8 @@ def _said(step: dict[str, Any]) -> str:
     op = step["op"]
     words = {"chmod": f"chmod {step.get('change')}", "quarantine": "move into quarantine",
              "restore_pkg": f"put back from package {step.get('package')}", "edit": "disable lines in",
-             "lock": "lock account", "primary": "primary group to `users` for", "leave": f"take out of {step.get('group')}",
+             "lock": "lock account", "remove_uid0": "remove the extra user id 0 account",
+             "primary": "primary group to `users` for", "leave": f"take out of {step.get('group')}",
              "caps": "remove capabilities from", "unit": "stop and disable", "stop": "stop the processes of"}  # fmt: skip
     target = step.get("path") or step.get("account") or step.get("unit") or step.get("exe")
     return f"{words[op]} {target}"

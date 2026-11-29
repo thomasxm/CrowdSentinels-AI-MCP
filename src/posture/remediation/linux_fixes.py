@@ -19,6 +19,8 @@ Every action disables, restores from the package, or narrows; nothing is deleted
   check read, validated on the host (visudo, sshd -t) and kept for the undo;
 - an account locked (`lock_account`), its primary group changed to `users`
   (`primary_group_users`), or taken out of a group (`leave_group`);
+- an account other than root with user id 0 removed (`remove_uid0_account`): only when its finding
+  is picked, as one an admin made on purpose is kept with an exception instead;
 - file capabilities removed (`drop_caps`); the unit serving a clear-text port stopped and disabled
   (`disable_port_unit`); the processes of a packaged program serving a port for something no
   package installed stopped (`stop_listener`);
@@ -86,7 +88,7 @@ def action(finding: dict[str, Any], picked: bool = False) -> tuple[dict[str, Any
     if rule.startswith(("integrity.", "persistence.", "access.", "hardening.")):
         return _file_action(finding, rule, picked)
     if rule.startswith("triage."):
-        return _triage_action(finding, rule)
+        return _triage_action(finding, rule, picked)
     if match := PORT_RULE.fullmatch(rule):
         return _base(finding, "disable_port_unit", proto="tcp", port=int(match[2])), None
     return None, None
@@ -138,8 +140,18 @@ def _moved(finding: dict[str, Any], rule: str, path: str, title: str, picked: bo
     return None, None
 
 
-def _triage_action(finding: dict[str, Any], rule: str) -> tuple[dict[str, Any] | None, str | None]:
+UID0_PICK = (
+    "an account with user id 0 may be one an admin made on purpose: name this finding "
+    "(`remediate plan --finding FINGERPRINT`) to have posture remove it, or approve an exception to keep it"
+)
+
+
+def _triage_action(finding: dict[str, Any], rule: str, picked: bool) -> tuple[dict[str, Any] | None, str | None]:
     name, version = _package(finding)
+    if rule == "triage.uid0_account" and name != "root":  # locking would leave its user id 0: it goes
+        if not ACCOUNT.fullmatch(name):
+            return None, _ODD
+        return (_base(finding, "remove_uid0_account", account=name), None) if picked else (None, UID0_PICK)
     if rule in ("triage.uid0_account", "triage.account_no_password"):
         if name == "root":  # never auto-lock root (it would lock the host out); a person decides
             return None, "set or lock root's password by hand: posture will not lock root automatically"
