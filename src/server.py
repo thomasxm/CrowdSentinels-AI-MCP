@@ -46,7 +46,7 @@ from src.version import __version__ as VERSION
 def apply_server_version(mcp, version):
     """Report our package version in the MCP handshake.
 
-    FastMCP 2.8.0 takes no version argument, and mcp 1.9.2's lowlevel Server falls
+    FastMCP 2.8.0 takes no version argument, and the mcp SDK's lowlevel Server falls
     back to the mcp package version when none is set, so clients would otherwise
     see the SDK version in serverInfo. The guard keeps a future FastMCP that drops
     the private attribute from breaking startup; the unit test catches the silent

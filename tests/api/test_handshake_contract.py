@@ -56,9 +56,9 @@ class TestHandshakeErrorPaths:
         )
         assert 400 <= resp.status_code < 500
 
-    # NOTE: the unknown-JSON-RPC-method case lives in test_known_bugs.py —
-    # in mcp 1.9.2 it wedges the whole server (strict-xfail DoS tracker there),
-    # so it must never run against the shared server used here.
+    # NOTE: the unknown-JSON-RPC-method case lives in test_session_isolation.py —
+    # on mcp 1.9.2 it wedged the whole server, so it runs on a disposable server,
+    # never on the shared one used here.
 
     def test_server_survives_error_paths(self, mcp_server_proc, raw_session):
         """After all the abuse above, the server must still answer initialize."""

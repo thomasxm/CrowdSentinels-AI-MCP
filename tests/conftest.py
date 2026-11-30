@@ -158,7 +158,7 @@ def mcp_server_proc(es_suite, tmp_path_factory):
 def disposable_mcp_server(es_suite, tmp_path):
     """A throwaway server instance for tests that may wedge the process.
 
-    Known-bug probes (e.g. the mcp 1.9.2 unknown-method DoS) must never run
+    Session-crash probes (tests/api/test_session_isolation.py) must never run
     against the shared session server — a wedged shared server poisons every
     later test in the run.
     """

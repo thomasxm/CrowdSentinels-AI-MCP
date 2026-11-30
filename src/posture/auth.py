@@ -199,6 +199,10 @@ class PostureTokenVerifier(BearerAuthProvider):
             expires_at=int(claims["exp"]),
         )
 
+    async def verify_token(self, token: str) -> AccessToken | None:
+        """The mcp SDK's bearer backend (`TokenVerifier`, mcp >= 1.10) calls this name."""
+        return await self.load_access_token(token)
+
 
 def issue_token(
     home: PostureHome,
@@ -299,7 +303,7 @@ async def _deny(send: Send, status: int, error: str, description: str, client: A
 def auth_middleware(verifier: PostureTokenVerifier, required_scopes: tuple[str, ...]) -> list[Middleware]:
     """Authenticate (verify the bearer token), then require it; in this order, innermost last."""
     return [
-        Middleware(AuthenticationMiddleware, backend=BearerAuthBackend(provider=verifier)),
+        Middleware(AuthenticationMiddleware, backend=BearerAuthBackend(token_verifier=verifier)),
         Middleware(AuthContextMiddleware),
         Middleware(RequireToken, required_scopes=required_scopes),
     ]

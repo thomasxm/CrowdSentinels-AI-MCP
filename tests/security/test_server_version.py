@@ -1,9 +1,11 @@
 """The MCP handshake must report OUR version, not the mcp SDK's.
 
-mcp 1.9.2's lowlevel Server falls back to `pkg_version("mcp")` when no version is
+The mcp SDK's lowlevel Server falls back to `pkg_version("mcp")` when no version is
 set, and FastMCP 2.8.0 has no `version` constructor parameter — so without an
-explicit assignment every client sees the SDK version (1.9.2) instead of ours.
+explicit assignment every client sees the SDK version instead of ours.
 """
+
+from importlib.metadata import version as pkg_version
 
 from fastmcp import FastMCP
 
@@ -25,7 +27,7 @@ class TestApplyServerVersion:
         options = mcp._mcp_server.create_initialization_options()
 
         assert options.server_version == __version__
-        assert options.server_version != "1.9.2"
+        assert options.server_version != pkg_version("mcp")
 
     def test_without_the_fix_the_sdk_version_leaks(self):
         """Guards the regression: proves the fallback we are correcting is real."""
