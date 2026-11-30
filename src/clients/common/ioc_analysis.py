@@ -8,6 +8,7 @@ from src.clients.base import SearchClientBase
 from src.clients.common.attack_mapping import CONTENT_PATTERNS as _CONTENT_PATTERNS
 from src.clients.common.attack_mapping import EVENT_CODE_MAP as _EVENT_CODE_MAP
 from src.clients.common.deobfuscate import deobfuscate
+from src.clients.common.report_frameworks import diamond_model, pyramid_of_pain
 
 # Recover IoCs from DECODED command text (a C2 hidden inside -EncodedCommand is invisible
 # to plaintext extraction until deobfuscate() peels it — see deobfuscate.py).
@@ -34,6 +35,22 @@ _CMD_FIELDS = (
     "process.title",
     "message",
 )
+
+
+def _unreadable_search_results(search_results: Any) -> str | None:
+    """Why `search_results` cannot be analysed, or None when it is a search answer in a known
+    shape (hits as a list or an ES hits object, hunt sample_events, or the events list that
+    eql_search, hunt_for_ioc and search_with_lucene answer with)."""
+    if isinstance(search_results, dict):
+        if "sample_events" in search_results or isinstance(search_results.get("hits"), (list, dict)):
+            return None
+        if isinstance(search_results.get("events"), list):
+            return None
+        if search_results.get("error"):
+            return f"the search failed ({str(search_results['error'])[:200]})"
+        if isinstance(search_results.get("response"), str):
+            return "the search answer was cut to fit the size limit, so its events cannot be read"
+    return "this is not a search answer (expected hits or sample_events)"
 
 
 class IoCAnalysisClient(SearchClientBase):
@@ -83,7 +100,7 @@ class IoCAnalysisClient(SearchClientBase):
             2. Simplified:  {"hits": [...], "total": N}
             3. Smart search: {"hits": [...], "total_hits": N}
         """
-        analysis = {
+        analysis: dict[str, Any] = {
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "context": context,
             "summary": {},
@@ -93,6 +110,27 @@ class IoCAnalysisClient(SearchClientBase):
             "recommended_followup": [],
             "raw_insights": [],
         }
+
+        # Every MCP tool answer goes through limit_response_size, which wraps it as
+        # {"response": <result>, "metadata": {...}}; an AI passes that straight on. Looking only at
+        # the top level found no events and reported a seeded attack as "No suspicious activity".
+        while (
+            isinstance(search_results, dict)
+            and isinstance(search_results.get("response"), dict)
+            and not {"hits", "sample_events", "events"} & set(search_results)
+        ):
+            search_results = search_results["response"]
+
+        # Only an answer in a known shape may be called clean: anything else (an answer the
+        # size limit cut to a string, an error, an unknown dict) used to read as zero events.
+        unreadable = _unreadable_search_results(search_results)
+        if unreadable:
+            analysis["summary"]["status"] = f"Not analysed: {unreadable}"
+            analysis["recommended_followup"].append(
+                "Re-run the search with a smaller size, a _source field filter or an aggregation, "
+                "then analyse that answer"
+            )
+            return analysis  # severity stays "unknown"
 
         # Extract total hits and events - handle multiple input formats:
         #   1. Standard ES:     {"hits": {"hits": [...], "total": {"value": N}}}
@@ -111,6 +149,11 @@ class IoCAnalysisClient(SearchClientBase):
                 analysis["piped_iocs"] = search_results["iocs"]
             if search_results.get("mitre_techniques"):
                 analysis["piped_mitre"] = search_results["mitre_techniques"]
+        elif "hits" not in search_results and isinstance(search_results.get("events"), list):
+            # eql_search / hunt_for_ioc / search_with_lucene: {"total_hits": N, "events": [ES hits]}
+            events = search_results["events"]
+            total = search_results.get("total_hits")
+            total_hits = total if isinstance(total, int) else len(events)
         elif isinstance(hits_data, list):
             # Simplified format: {"hits": [...], "total": N}
             events = hits_data
@@ -933,6 +976,19 @@ class IoCAnalysisClient(SearchClientBase):
             report["recommendations"] = self._synthesize_recommendations(report)
 
         # Structured headline (one-liner, at-a-glance) + prose executive summary.
+        # Both frameworks from the report's own evidence, whether or not the investigating model
+        # called the framework guide tools.
+        # Hard bound: report values come from logs an attacker can write, and the frameworks are
+        # an addition to the report, so a failure there never costs the analyst the report itself.
+        try:
+            report["pyramid_of_pain"] = pyramid_of_pain(report["all_iocs"], report["all_techniques"])
+            report["diamond_model"] = diamond_model(
+                report["all_iocs"], report["all_techniques"], report["affected_hosts"], report["affected_users"]
+            )
+        except Exception as exc:  # noqa: BLE001 - see above
+            unavailable = {"error": f"could not be built from this evidence ({type(exc).__name__})"}
+            report["pyramid_of_pain"] = unavailable
+            report["diamond_model"] = unavailable
         report["headline"] = self._summary_headline(report)
         report["executive_summary"] = self._generate_executive_summary(report)
 

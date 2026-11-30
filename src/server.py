@@ -12,6 +12,7 @@ from src.clients.common.hunting_rule_loader import HuntingRuleLoader
 from src.clients.common.rule_loader import RuleLoader
 from src.logging_config import configure_logging, get_log_file_path
 from src.paths import get_hunting_rules_dir, get_rules_dir, get_toml_rules_dir
+from src.server_instructions import SERVER_INSTRUCTIONS
 from src.tools.alias import AliasTools
 from src.tools.asset_discovery import AssetDiscoveryTools
 from src.tools.chainsaw_hunting import ChainsawHuntingTools
@@ -62,7 +63,7 @@ class SearchMCPServer:
         # Set engine type
         self.engine_type = engine_type
         self.name = "crowdsentinel-mcp-server"
-        self.mcp = FastMCP(self.name)
+        self.mcp = FastMCP(self.name, instructions=SERVER_INSTRUCTIONS)
         apply_server_version(self.mcp, VERSION)
 
         # Configure logging with file output for debugging

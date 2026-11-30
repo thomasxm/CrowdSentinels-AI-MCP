@@ -73,15 +73,42 @@ def _sanitize_client_id(value: str) -> str:
     return value
 
 
+_PLAIN_FIELD_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$")
+_QUOTABLE_FIELD_RE = re.compile(r"^[\w][\w .\-]*$")
+_ALIASED_FIELD_RE = re.compile(r"^(.+?)\s+AS\s+([A-Za-z_][A-Za-z0-9_]*)$", re.IGNORECASE)
+
+
+def _vql_column(name: str, value: str) -> str:
+    if _PLAIN_FIELD_RE.match(name):
+        return name
+    if _QUOTABLE_FIELD_RE.match(name):
+        return f"`{name}`"
+    raise ValueError(f"Invalid fields parameter: {value!r}")
+
+
 def _sanitize_fields(value: str) -> str:
-    """Sanitize a fields parameter (comma-separated field names or '*')."""
+    """Build a VQL column list from comma-separated field names, or '*'.
+
+    Plain identifiers (and dotted member access like ``OS.Hostname``) pass as they are, and so
+    does an ``X AS Alias`` rename (the Linux netstat defaults use it). Real artifact columns
+    such as ``Entry Location`` or ``SHA-1`` are backtick-quoted, so they select that column
+    instead of breaking the query. Backticks, quotes and other punctuation are refused: the
+    value is pasted into ``SELECT ... FROM``.
+    """
     value = value.strip()
     if value == "*":
         return value
-    # Allow field names with dots, underscores, and commas
-    if not re.match(r"^[\w.,\s*]+$", value):
+    names = [name.strip() for name in value.split(",")]
+    if not names or any(not name for name in names):
         raise ValueError(f"Invalid fields parameter: {value!r}")
-    return value
+    columns = []
+    for name in names:
+        aliased = _ALIASED_FIELD_RE.match(name)
+        if aliased:
+            columns.append(f"{_vql_column(aliased.group(1).strip(), value)} AS {aliased.group(2)}")
+        else:
+            columns.append(_vql_column(name, value))
+    return ",".join(columns)
 
 
 def _sanitize_artifact(value: str) -> str:

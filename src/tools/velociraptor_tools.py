@@ -16,6 +16,7 @@ from src.clients.velociraptor_client import (
     _sanitize_date,
     _sanitize_drive,
     _sanitize_regex,
+    _split_params,
 )
 from src.storage.auto_capture import auto_capture_velociraptor_results
 from src.utils.response_handler import slim_velociraptor_event
@@ -67,6 +68,23 @@ def _filter_vr_rows_by_name(rows: list[dict[str, Any]], name_filter: str) -> lis
         if any(row.get(f) and pattern.search(str(row.get(f))) for f in _VR_NAME_FIELDS):
             out.append(row)
     return out
+
+
+def _dropped_parameters(parameters: str, flow: dict[str, Any]) -> list[str]:
+    """Names of the parameters sent that are missing from the request Velociraptor built.
+
+    Velociraptor silently drops a parameter its artifact does not declare, and the collection
+    then runs with defaults: an empty or unrelated result that looks like "nothing found".
+    The flow's specs echo the env it kept, so compare. Unparseable input or a flow without
+    specs gives [] (no claim either way).
+    """
+    try:
+        sent = [part.partition("=")[0].strip() for part in _split_params(parameters) if "=" in part]
+        kept_env = flow["specs"]["parameters"]["env"]
+        kept = {str(item.get("key")) for item in kept_env if isinstance(item, dict)}
+    except (KeyError, TypeError, AttributeError):
+        return []
+    return [name for name in sent if name and name not in kept]
 
 
 VELOCIRAPTOR_GUIDE = """
@@ -783,10 +801,14 @@ class VelociraptorTools:
                 parameters: Comma-separated key=value pairs for the artifact.
                     Quotes are OPTIONAL — pass the literal value. Values may
                     contain commas, braces and backslashes; multi-path
-                    brace-expansion globs work. Examples:
-                      "SearchFilesGlob=/tmp/*"
-                      "SearchFilesGlob=/tmp/{.cache.bin,.sysinfo.cache}"
-                      "SearchFilesGlob=C:\\Users\\*\\*.ps1,Recursive=Y"
+                    brace-expansion globs work. Parameter names are the
+                    artifact's own: Linux.Search.FileFinder takes
+                    SearchFilesGlob, Windows.Search.FileFinder takes Glob.
+                    Examples:
+                      Linux.Search.FileFinder:   "SearchFilesGlob=/tmp/{.cache.bin,.sysinfo.cache}"
+                      Windows.Search.FileFinder: "Glob=C:\\Users\\*\\*.ps1,Calculate_Hash=Y"
+                    Velociraptor drops a parameter the artifact does not declare; the
+                    result then carries a `warning` naming it.
 
             Returns:
                 Flow metadata including flow_id and artifact specs.
@@ -804,7 +826,18 @@ class VelociraptorTools:
                 }
             if not results:
                 return {"error": f"Failed to start collection for {artifact}"}
-            return results[0] if isinstance(results, list) else results
+            flow = results[0] if isinstance(results, list) else results
+            dropped = _dropped_parameters(parameters, flow)
+            if not dropped:
+                return flow
+            return {
+                **flow,
+                "warning": (
+                    f"Velociraptor dropped parameter(s) {', '.join(dropped)}: {artifact} does not declare "
+                    "them, so the collection runs with its defaults. Check the artifact's parameter names "
+                    "(Windows.Search.FileFinder takes Glob, not SearchFilesGlob) and collect again."
+                ),
+            }
 
         @mcp.tool()
         async def velociraptor_get_collection_results(

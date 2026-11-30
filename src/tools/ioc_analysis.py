@@ -131,6 +131,10 @@ class IoCAnalysisTools:
                 - List of affected hosts and users
                 - Overall severity assessment
                 - Consolidated recommendations
+                - pyramid_of_pain: the evidence ranked by how costly it is for the adversary
+                  to change, TTPs first (built from the report's IoCs and techniques)
+                - diamond_model: adversary, capability, infrastructure and target vertices
+                  filled from the evidence, with any empty vertex listed in `gaps`
 
             Use case:
                 At the end of an investigation after running multiple queries:
