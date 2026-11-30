@@ -7,6 +7,7 @@ Two confirmed defects:
      an ES|QL result is columns/results, so it fell through to hard string truncation —
      JSON cut mid-array, unparseable.
 """
+
 import json
 
 from src.logging_config import _extract_result_summary
@@ -32,7 +33,7 @@ def test_trace_unwraps_non_truncated_envelope():
 
 
 def test_trace_flags_hard_truncated_string():
-    wrapped = {"response": "{\"columns\": [ ... cut", "metadata": {"truncated": True}}
+    wrapped = {"response": '{"columns": [ ... cut', "metadata": {"truncated": True}}
     assert "truncated-string" in _extract_result_summary(wrapped)
 
 
@@ -43,7 +44,13 @@ def test_lean_esql_sample_results_trimmed_not_string():
         "hits_count": 500,
         "summary": {"top_process.name": ["powershell.exe (5)"]},
         "sample_results": [
-            {"process.name": "powershell.exe", "cmd": "x" * 80, "a": None, "b": None, **{f"n{j}": None for j in range(200)}}
+            {
+                "process.name": "powershell.exe",
+                "cmd": "x" * 80,
+                "a": None,
+                "b": None,
+                **{f"n{j}": None for j in range(200)},
+            }
             for _ in range(500)
         ],
     }

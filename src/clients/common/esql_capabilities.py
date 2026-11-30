@@ -92,9 +92,7 @@ ESQL_FEATURES: list[ESQLFeature] = [
         key="fulltext_options_map",
         label='full-text function options map, e.g. match(f, "x", {"fuzziness": "AUTO"})',
         pattern=r"(?i)\b(?:match|qstr|kql)\s*\([^)]*\{",
-        canary=(
-            f'FROM {_CANARY_INDEX} | WHERE match(message, "x", {{"fuzziness": "AUTO"}}) | LIMIT 0'
-        ),
+        canary=(f'FROM {_CANARY_INDEX} | WHERE match(message, "x", {{"fuzziness": "AUTO"}}) | LIMIT 0'),
         hint=(
             "Full-text function option maps (the `{...}` argument) are not "
             "available on this Elasticsearch version. Upgrade the cluster, or use "

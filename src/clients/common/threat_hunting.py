@@ -80,7 +80,9 @@ def _slim_process_hit(src: dict) -> dict:
         "host": _dig(src, "host.name", "host.hostname"),
         "user": _dig(src, "user.name", "winlog.event_data.TargetUserName"),
         "process": _dig(src, "process.name", "winlog.event_data.NewProcessName", "process.executable"),
-        "command_line": (_dig(src, "process.command_line", "winlog.event_data.CommandLine", "process.args") or "")[:200],
+        "command_line": (_dig(src, "process.command_line", "winlog.event_data.CommandLine", "process.args") or "")[
+            :200
+        ],
     }
     return {k: v for k, v in row.items() if v}
 
@@ -725,9 +727,9 @@ class ThreatHuntingClient(SearchClientBase):
         try:
             available_fields = self.field_mapper.get_index_fields(index)
             if available_fields:
-                field_substitutions = self.field_mapper.get_substitution_report(
-                    query_text, available_fields
-                ).get("substitutions", {})
+                field_substitutions = self.field_mapper.get_substitution_report(query_text, available_fields).get(
+                    "substitutions", {}
+                )
                 query_text = self.field_mapper.substitute_fields_lucene(query_text, available_fields)
         except Exception as e:  # field-caps lookup is best-effort; never block the hunt
             self.logger.debug(f"field substitution skipped for {index}: {e}")

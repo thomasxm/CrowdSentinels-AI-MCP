@@ -4,7 +4,7 @@
 
 The harness is CrowdSentinel's system test infrastructure. It provides shared utilities, fixtures, and documentation for tests that exercise the **full MCP protocol path** against real Elasticsearch, live Shodan, and real investigation state. These are not mocked.
 
-When a developer adds a new MCP tool, the harness ensures it works end-to-end — not just that the internal function returns the right dict, but that a real MCP client can call it, real data flows through, and any server-side errors are caught even if the return value looks correct.
+When a developer adds a new MCP tool, the harness ensures it works end-to-end - not just that the internal function returns the right dict, but that a real MCP client can call it, real data flows through, and any server-side errors are caught even if the return value looks correct.
 
 ## Prerequisites
 
@@ -23,7 +23,7 @@ export ELASTICSEARCH_PASSWORD="your_password"
 export VERIFY_CERTS="false"
 ```
 
-If `ELASTICSEARCH_HOSTS` is not set, all system tests **skip gracefully** — no failures.
+If `ELASTICSEARCH_HOSTS` is not set, all system tests **skip gracefully** - no failures.
 
 ## Quick Start
 

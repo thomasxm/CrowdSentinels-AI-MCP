@@ -40,6 +40,7 @@ def _population_correct_schema(schema, field_mapper, index: str):
         logger.debug(f"schema population probe failed, keeping {getattr(schema, 'schema_id', '?')}: {exc}")
     return schema
 
+
 logger = logging.getLogger(__name__)
 
 

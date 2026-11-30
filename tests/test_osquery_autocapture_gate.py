@@ -7,6 +7,7 @@ the investigation target (manifest.host matches the execution host) OR the opera
 opts in via CROWDSENTINEL_OSQUERY_AUTOCAPTURE=1. The full results are always returned
 to the caller; only the silent IoC-store capture is gated.
 """
+
 from unittest.mock import MagicMock, patch
 
 from src.storage.auto_capture import auto_capture_osquery_results
@@ -85,8 +86,6 @@ def test_real_manifest_carries_host_so_gate_matches_in_production(monkeypatch):
     client.active_investigation_id = inv.manifest.id
     client.add_findings.return_value = {"iocs_added": 1}
     with patch("src.storage.auto_capture.get_client", return_value=client):
-        out = auto_capture_osquery_results(
-            {"data": [{"username": "kali"}]}, "osquery_users", execution_host="kali"
-        )
+        out = auto_capture_osquery_results({"data": [{"username": "kali"}]}, "osquery_users", execution_host="kali")
     assert out["capture_info"]["captured"] is True
     client.add_findings.assert_called_once()

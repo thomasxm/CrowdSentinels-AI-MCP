@@ -9,6 +9,7 @@ emit *flattened* events (`code`/`name`/`message`, no nested `event` object).
 These tests pin the three supported shapes (nested ECS `_source`, flat-dotted,
 leaf-key + free-text) and guard the original nested-action path.
 """
+
 from __future__ import annotations
 
 import sys
@@ -28,6 +29,7 @@ def _names(stages) -> set[str]:
 
 
 # --- flattened hunt-tool events (the bug) ----------------------------------
+
 
 def test_flattened_powershell_cradle_event_maps():
     """A threat_hunt_search / smart_search event: leaf `code`/`name` + `message`."""
@@ -79,6 +81,7 @@ def test_flat_dotted_event_maps():
 
 # --- linux auditbeat flattened events --------------------------------------
 
+
 def test_linux_curl_ingress_maps_delivery():
     event = {
         "process.name": "curl",
@@ -93,6 +96,7 @@ def test_linux_shadow_read_maps_actions_on_objectives():
 
 
 # --- raw ES _source documents (the pre-fix "worked before" path) -----------
+
 
 def test_raw_source_document_still_maps():
     """Mirrors the tool: event_data = hit.get("_source", hit) before mapping."""
@@ -116,6 +120,7 @@ def test_regression_nested_action_only_still_maps():
 
 
 # --- robustness ------------------------------------------------------------
+
 
 def test_empty_and_non_dict_inputs_do_not_crash():
     assert _C().map_event_to_stage({}) == []

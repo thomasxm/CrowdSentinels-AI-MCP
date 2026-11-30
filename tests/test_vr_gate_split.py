@@ -5,6 +5,7 @@ investigation.timeline, populated by ES/osquery/Chainsaw/Wireshark) and must
 register WITHOUT Velociraptor. The pivot trio (correlate_siem_with_endpoint,
 endpoint_to_siem_pivot, endpoint_hunt_from_ioc) needs VR and stays gated.
 """
+
 from __future__ import annotations
 
 import sys

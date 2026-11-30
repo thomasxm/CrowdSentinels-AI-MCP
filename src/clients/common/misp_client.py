@@ -139,8 +139,7 @@ def build_misp_event(
         # Add per-IoC source attribution (Phase 6) so an analyst can see which tool/leg
         # each indicator came from — incl. both legs of a merged bidirectional-pivot IoC.
         for source_type in {
-            (s.source_type.value if hasattr(s.source_type, "value") else str(s.source_type))
-            for s in ioc.sources
+            (s.source_type.value if hasattr(s.source_type, "value") else str(s.source_type)) for s in ioc.sources
         }:
             attr.add_tag(f"crowdsentinel:source={source_type}")
 

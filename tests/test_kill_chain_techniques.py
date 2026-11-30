@@ -5,6 +5,7 @@ The IoC-type heuristic maps a bare IP to [C2, Reconnaissance], so SSH brute-forc
 technique IDs it already extracted (e.g. T1110 Brute Force), technique evidence
 must outweigh the IP heuristic and the real MITRE tactic must surface.
 """
+
 from __future__ import annotations
 
 import sys
@@ -15,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 
 
 # --- attack_mapping reverse lookup -----------------------------------------
+
 
 def test_tactics_for_technique_exact_and_subtechnique():
     from src.clients.common.attack_mapping import tactics_for_technique
@@ -27,6 +29,7 @@ def test_tactics_for_technique_exact_and_subtechnique():
 
 
 # --- client weighting ------------------------------------------------------
+
 
 def _C():
     from src.clients.common.cyber_kill_chain import CyberKillChainClient
@@ -54,6 +57,7 @@ def test_technique_overrides_ip_c2_heuristic():
 
 
 # --- tool wiring -----------------------------------------------------------
+
 
 def _register_kill_chain_tool():
     from src.tools.ioc_analysis import IoCAnalysisTools

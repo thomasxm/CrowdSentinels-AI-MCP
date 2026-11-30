@@ -37,7 +37,7 @@ _SVC_USO = r"system\currentcontrolset\services\usosvc"
 
 # the registry values these checks need; the config collector reads them with HardeningKitty's
 # (src/posture/windows_config.py merges and de-duplicates), each reported typed or as missing.
-QUERIES: tuple[dict[str, str], ...] = (
+QUERIES: tuple[dict[str, Any], ...] = (
     {"p": r"SYSTEM\CurrentControlSet\Control\Terminal Server", "i": "fDenyTSConnections"},
     {"p": r"SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp", "i": "UserAuthentication"},
     {"p": r"SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp", "i": "SecurityLayer"},

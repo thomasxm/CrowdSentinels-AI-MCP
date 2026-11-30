@@ -17,6 +17,7 @@ Usage:
 
 Output: tests/data/attack_enterprise_catalog.json
 """
+
 from __future__ import annotations
 
 import json
@@ -40,9 +41,9 @@ def fetch(url: str) -> dict:
     if not url.lower().startswith("https://"):
         raise ValueError(f"refusing non-https ATT&CK source URL: {url!r}")
     proc = subprocess.run(
-        ["curl", "--proto", "=https", "--tlsv1.2", "-fsSL", "--max-time", "120",
-         "-A", UA, url],
-        capture_output=True, check=True,
+        ["curl", "--proto", "=https", "--tlsv1.2", "-fsSL", "--max-time", "120", "-A", UA, url],
+        capture_output=True,
+        check=True,
     )
     return json.loads(proc.stdout.decode("utf-8"))
 
@@ -71,8 +72,11 @@ def distill(bundle: dict) -> dict:
             if not tech_id:
                 continue
             phase_names = sorted(
-                {p["phase_name"] for p in obj.get("kill_chain_phases", [])
-                 if p.get("kill_chain_name") == "mitre-attack"}
+                {
+                    p["phase_name"]
+                    for p in obj.get("kill_chain_phases", [])
+                    if p.get("kill_chain_name") == "mitre-attack"
+                }
             )
             techniques[tech_id] = {
                 "name": obj.get("name", ""),
@@ -99,14 +103,19 @@ def main() -> int:
         return 2
     snapshot = distill(bundle)
     if snapshot["technique_count"] < 500:
-        print(f"Refusing to write: only {snapshot['technique_count']} techniques parsed "
-              "(expected 500+). Bundle format may have changed.", file=sys.stderr)
+        print(
+            f"Refusing to write: only {snapshot['technique_count']} techniques parsed "
+            "(expected 500+). Bundle format may have changed.",
+            file=sys.stderr,
+        )
         return 3
     OUT.parent.mkdir(parents=True, exist_ok=True)
     OUT.write_text(json.dumps(snapshot, indent=1, sort_keys=False) + "\n")
-    print(f"Wrote {OUT} — ATT&CK v{snapshot['attack_version']}, "
-          f"{snapshot['technique_count']} techniques, {len(snapshot['tactics'])} tactics",
-          file=sys.stderr)
+    print(
+        f"Wrote {OUT} — ATT&CK v{snapshot['attack_version']}, "
+        f"{snapshot['technique_count']} techniques, {len(snapshot['tactics'])} tactics",
+        file=sys.stderr,
+    )
     return 0
 
 

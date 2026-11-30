@@ -80,9 +80,9 @@ Use the `start-investigation` prompt to begin an investigation with proper workf
 
 ```python
 # Example: Start a new investigation with guided workflow
-response = invoke_prompt("start-investigation", {
-    "description": "Investigating suspicious PowerShell execution on DESKTOP-001"
-})
+response = invoke_prompt(
+    "start-investigation", {"description": "Investigating suspicious PowerShell execution on DESKTOP-001"}
+)
 ```
 
 #### Workflow Guidance Tools
@@ -113,8 +113,8 @@ Every search/hunting tool now includes a `workflow_hint` field in its response:
     "workflow_hint": {
         "next_step": "analyze_search_results",
         "instruction": "MANDATORY: Use analyze_search_results() on these results...",
-        "after_analysis": "Use analyze_kill_chain_stage() to position attack in kill chain"
-    }
+        "after_analysis": "Use analyze_kill_chain_stage() to position attack in kill chain",
+    },
 }
 ```
 
@@ -199,9 +199,7 @@ indices = get_indices_by_type("windows")  # or "linux"
 
 # Step 2: Hunt for threats
 results = hunt_by_timeframe(
-    index=indices[0],
-    attack_types=["brute_force", "suspicious_process", "lateral_movement"],
-    start_time="now-15m"
+    index=indices[0], attack_types=["brute_force", "suspicious_process", "lateral_movement"], start_time="now-15m"
 )
 
 # Step 3: Analyse (ALWAYS!)
@@ -214,13 +212,13 @@ analysis = analyze_search_results(results, context="Initial security sweep")
 ### Follow-Up Investigation
 ```python
 # If high-priority IoC found (pyramid_priority >= 5)
-for ioc in analysis['iocs_found']:
-    if ioc['pyramid_priority'] >= 5:
+for ioc in analysis["iocs_found"]:
+    if ioc["pyramid_priority"] >= 5:
         followup = hunt_for_ioc(
             index=indices[0],
-            ioc=ioc['value'],
-            ioc_type=ioc['type'],
-            timeframe_minutes=1440  # 24 hours
+            ioc=ioc["value"],
+            ioc_type=ioc["type"],
+            timeframe_minutes=1440,  # 24 hours
         )
         analysis2 = analyze_search_results(followup, f"Tracking {ioc['value']}")
 ```
@@ -228,19 +226,14 @@ for ioc in analysis['iocs_found']:
 ### Forensic Timeline
 ```python
 # For host investigation
-timeline = get_host_activity_timeline(
-    index=indices[0],
-    hostname="compromised-host",
-    start_time="now-48h"
-)
+timeline = get_host_activity_timeline(index=indices[0], hostname="compromised-host", start_time="now-48h")
 ```
 
 ### Final Report
 ```python
 # Aggregate all analyses
 report = generate_investigation_report(
-    analysis_results=[analysis1, analysis2, analysis3],
-    investigation_context="Complete investigation summary"
+    analysis_results=[analysis1, analysis2, analysis3], investigation_context="Complete investigation summary"
 )
 ```
 
@@ -397,30 +390,27 @@ indices = get_indices_by_type("windows")  # Returns: ["winlogbeat-*"]
 hunt_results = hunt_by_timeframe(
     index="winlogbeat-*",
     attack_types=["brute_force", "privilege_escalation", "suspicious_process"],
-    start_time="now-15m"
+    start_time="now-15m",
 )
 
 # 4. ANALYSE
-analysis1 = analyze_search_results(
-    search_results=hunt_results,
-    context="15-minute security sweep"
-)
+analysis1 = analyze_search_results(search_results=hunt_results, context="15-minute security sweep")
 
 # 5. PRESENT TO USER
 print(f"""
 Investigation Results:
-SEVERITY: {analysis1['severity_assessment'].upper()}
+SEVERITY: {analysis1["severity_assessment"].upper()}
 
-Found {analysis1['summary']['total_events']} security events
+Found {analysis1["summary"]["total_events"]} security events
 
 CRITICAL IoCs (Pyramid Priority 6):
-{[ioc for ioc in analysis1['iocs_found'] if ioc['pyramid_priority'] == 6]}
+{[ioc for ioc in analysis1["iocs_found"] if ioc["pyramid_priority"] == 6]}
 
 MITRE ATT&CK Techniques:
-{analysis1['mitre_attack_techniques']}
+{analysis1["mitre_attack_techniques"]}
 
 Recommendations:
-{analysis1['recommended_followup'][:3]}
+{analysis1["recommended_followup"][:3]}
 
 Which shall I investigate?
 """)
@@ -428,41 +418,37 @@ Which shall I investigate?
 # 6. USER CHOOSES FOLLOW-UP
 # User: "A - investigate the suspicious user"
 
-suspicious_user = analysis1['iocs_found'][0]['value']  # Assume first is user
+suspicious_user = analysis1["iocs_found"][0]["value"]  # Assume first is user
 
 # 7. FOLLOW-UP HUNT
 user_activity = hunt_for_ioc(
     index="winlogbeat-*",
     ioc=suspicious_user,
     ioc_type="user",
-    timeframe_minutes=1440  # 24 hours
+    timeframe_minutes=1440,  # 24 hours
 )
 
 # 8. ANALYSE FOLLOW-UP
-analysis2 = analyze_search_results(
-    search_results=user_activity,
-    context=f"Tracking user {suspicious_user}"
-)
+analysis2 = analyze_search_results(search_results=user_activity, context=f"Tracking user {suspicious_user}")
 
 # 9. GENERATE FINAL REPORT
 final_report = generate_investigation_report(
-    analysis_results=[analysis1, analysis2],
-    investigation_context="Suspected brute force attack investigation"
+    analysis_results=[analysis1, analysis2], investigation_context="Suspected brute force attack investigation"
 )
 
 # 10. PRESENT FINAL REPORT
 print(f"""
 FINAL INVESTIGATION REPORT
-Report ID: {final_report['report_id']}
+Report ID: {final_report["report_id"]}
 
 Executive Summary:
-{final_report['executive_summary']}
+{final_report["executive_summary"]}
 
-Affected Systems: {final_report['affected_hosts']}
-Affected Users: {final_report['affected_users']}
+Affected Systems: {final_report["affected_hosts"]}
+Affected Users: {final_report["affected_users"]}
 
-All IoCs: {len(final_report['all_iocs'])}
-MITRE Techniques: {len(final_report['all_techniques'])}
+All IoCs: {len(final_report["all_iocs"])}
+MITRE Techniques: {len(final_report["all_techniques"])}
 
 Verdict: [Based on findings]
 Recommendations: [Containment and remediation steps]
@@ -491,8 +477,8 @@ All 18 new threat hunting tools integrate seamlessly with existing MCP tools:
 ```python
 # Use existing + new tools together
 indices = list_indices()  # Existing
-metadata = get_index_metadata(indices[0]['index'])  # New
-results = search_documents(index=indices[0]['index'], body=query)  # Existing
+metadata = get_index_metadata(indices[0]["index"])  # New
+results = search_documents(index=indices[0]["index"], body=query)  # Existing
 analysis = analyze_search_results(results, "Investigation")  # New
 ```
 

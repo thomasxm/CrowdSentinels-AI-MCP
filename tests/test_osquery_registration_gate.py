@@ -5,6 +5,7 @@ The Fleet live-query path is unimplemented, so a Fleet-only configuration
 advertise osquery tools — every call would return "Fleet live query not implemented".
 The server registration gate keys off OsqueryClient.can_execute, exercised here.
 """
+
 import sys
 from pathlib import Path
 
@@ -18,9 +19,7 @@ def _no_binary(monkeypatch):
 
 
 def _has_binary(monkeypatch):
-    monkeypatch.setattr(
-        "src.clients.common.osquery_client.shutil.which", lambda _n: "/usr/bin/osqueryi"
-    )
+    monkeypatch.setattr("src.clients.common.osquery_client.shutil.which", lambda _n: "/usr/bin/osqueryi")
 
 
 def test_fleet_only_is_configured_but_not_executable(monkeypatch):

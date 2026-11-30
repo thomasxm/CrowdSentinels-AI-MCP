@@ -79,8 +79,9 @@ def _request(requests: list[dict[str, str]], path: str, item: str) -> int:
     return requests.index(req)
 
 
-def intents(findings: list[dict[str, Any]], requests: list[dict[str, str]],
-            notes: list[str]) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+def intents(
+    findings: list[dict[str, Any]], requests: list[dict[str, str]], notes: list[str]
+) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
     """(one intent per (finding, registry target), the facts requests extended in place). A rule
     with no automated fix is noted for the guidance."""
     out: list[dict[str, Any]] = []
@@ -111,7 +112,9 @@ def steps(intents_in: list[dict[str, Any]], answers: list[Any], notes: list[str]
     weak value. Keyed by (key, value) so two findings that fix one value make one step."""
     by_key: dict[tuple[str, str], dict[str, Any]] = {}
     for intent in intents_in:
-        fact = answers[intent["ask"]] if intent["ask"] < len(answers) and isinstance(answers[intent["ask"]], dict) else {}
+        fact = (
+            answers[intent["ask"]] if intent["ask"] < len(answers) and isinstance(answers[intent["ask"]], dict) else {}
+        )
         key, item = f"HKEY_LOCAL_MACHINE\\{intent['path']}", intent["item"]
         label = f"{key}\\{item}"
         if not fact.get("ok"):

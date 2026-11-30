@@ -1,7 +1,7 @@
 [project]
 name = "crowdsentinel-mcp-server"
-version = "0.6.0"
-description = "AI-powered threat hunting and incident response MCP server for Elasticsearch/OpenSearch with 139 tools, 6,060 detection rules, and baseline behaviour analysis"
+version = "0.7.0"
+description = "AI-powered threat hunting and incident response MCP server for Elasticsearch/OpenSearch with 144 tools, 6,060 detection rules, posture scanning and remediation, and baseline behaviour analysis"
 readme = "README.md"
 requires-python = ">=3.10"
 license = {text = "GPL-3.0-only"}

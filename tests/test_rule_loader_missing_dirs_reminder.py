@@ -3,6 +3,7 @@
 detection-rules/ is a separate clone of elastic/detection-rules, missing on a fresh
 checkout. Previously the hunting/TOML dirs were silently skipped — no rules, no message.
 """
+
 import logging
 
 from src.clients.common.rule_loader import RuleLoader

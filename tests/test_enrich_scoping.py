@@ -4,6 +4,7 @@ Without scoping, enrich_iocs enriched by global Pyramid-of-Pain priority across 
 IoCs, so the live host's benign outbound IPs got looked up alongside (or instead of)
 the current hunt's attacker IoCs. source_filter / tags scope it to the hunt.
 """
+
 import sys
 from pathlib import Path
 from unittest.mock import patch
@@ -65,8 +66,9 @@ def _record_enrich(seen):
 
 def test_source_filter_scopes_enrichment(client):
     seen: list[str] = []
-    with patch("src.tools.threat_intel.get_investigation_client", return_value=client), patch(
-        "src.tools.threat_intel.enrich_single_ioc", side_effect=_record_enrich(seen)
+    with (
+        patch("src.tools.threat_intel.get_investigation_client", return_value=client),
+        patch("src.tools.threat_intel.enrich_single_ioc", side_effect=_record_enrich(seen)),
     ):
         tools = ThreatIntelTools()
         result = tools._enrich_iocs(None, None, 1, None, 20, source_filter="threat_hunt_search")
@@ -76,8 +78,9 @@ def test_source_filter_scopes_enrichment(client):
 
 def test_tags_scope_enrichment(client):
     seen: list[str] = []
-    with patch("src.tools.threat_intel.get_investigation_client", return_value=client), patch(
-        "src.tools.threat_intel.enrich_single_ioc", side_effect=_record_enrich(seen)
+    with (
+        patch("src.tools.threat_intel.get_investigation_client", return_value=client),
+        patch("src.tools.threat_intel.enrich_single_ioc", side_effect=_record_enrich(seen)),
     ):
         tools = ThreatIntelTools()
         tools._enrich_iocs(None, None, 1, None, 20, tags=["attacker"])
@@ -86,8 +89,9 @@ def test_tags_scope_enrichment(client):
 
 def test_no_scope_enriches_all(client):
     seen: list[str] = []
-    with patch("src.tools.threat_intel.get_investigation_client", return_value=client), patch(
-        "src.tools.threat_intel.enrich_single_ioc", side_effect=_record_enrich(seen)
+    with (
+        patch("src.tools.threat_intel.get_investigation_client", return_value=client),
+        patch("src.tools.threat_intel.enrich_single_ioc", side_effect=_record_enrich(seen)),
     ):
         tools = ThreatIntelTools()
         tools._enrich_iocs(None, None, 1, None, 20)

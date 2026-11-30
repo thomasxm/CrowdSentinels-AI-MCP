@@ -193,11 +193,16 @@ def test_models_new_fields_default_empty():
 
 def test_merge_with_unions_tactics_and_phases():
     src = IoCSource(tool="t1", source_type=SourceType.ELASTICSEARCH)
-    a = IoC(type=IoCType.HASH, value="a" * 40, sources=[src],
-            tactics=["Persistence"], kill_chain_phases=["INSTALLATION"])
-    b = IoC(type=IoCType.HASH, value="a" * 40,
-            sources=[IoCSource(tool="t2", source_type=SourceType.VELOCIRAPTOR)],
-            tactics=["Credential Access"], kill_chain_phases=["ACTIONS_ON_OBJECTIVES"])
+    a = IoC(
+        type=IoCType.HASH, value="a" * 40, sources=[src], tactics=["Persistence"], kill_chain_phases=["INSTALLATION"]
+    )
+    b = IoC(
+        type=IoCType.HASH,
+        value="a" * 40,
+        sources=[IoCSource(tool="t2", source_type=SourceType.VELOCIRAPTOR)],
+        tactics=["Credential Access"],
+        kill_chain_phases=["ACTIONS_ON_OBJECTIVES"],
+    )
     a.merge_with(b)
     assert set(a.tactics) == {"Persistence", "Credential Access"}
     assert set(a.kill_chain_phases) == {"INSTALLATION", "ACTIONS_ON_OBJECTIVES"}
@@ -206,11 +211,17 @@ def test_merge_with_unions_tactics_and_phases():
 def test_es_extraction_event_code_leg():
     extractor = SmartExtractor()
     results = {
-        "hits": {"hits": [{"_source": {
-            "event": {"code": "4698"},
-            "user": {"name": "taskadmin"},
-            "message": "A scheduled task was created.",
-        }}]}
+        "hits": {
+            "hits": [
+                {
+                    "_source": {
+                        "event": {"code": "4698"},
+                        "user": {"name": "taskadmin"},
+                        "message": "A scheduled task was created.",
+                    }
+                }
+            ]
+        }
     }
     iocs = extractor.extract_iocs_from_elasticsearch(results)
     users = [i for i in iocs if i.type == IoCType.USER]
@@ -223,10 +234,16 @@ def test_es_extraction_event_code_leg():
 def test_es_extraction_content_leg():
     extractor = SmartExtractor()
     results = {
-        "hits": {"hits": [{"_source": {
-            "process": {"command_line": "powershell.exe -EncodedCommand JABzAGUAYwA="},
-            "message": "",
-        }}]}
+        "hits": {
+            "hits": [
+                {
+                    "_source": {
+                        "process": {"command_line": "powershell.exe -EncodedCommand JABzAGUAYwA="},
+                        "message": "",
+                    }
+                }
+            ]
+        }
     }
     iocs = extractor.extract_iocs_from_elasticsearch(results)
     cmds = [i for i in iocs if i.type == IoCType.COMMANDLINE]
@@ -261,7 +278,11 @@ def test_vr_extraction_artifact_kwarg():
 def test_event_code_branch_still_wins_for_techniques():
     extractor = SmartExtractor()
     ioc = extractor._create_ioc(
-        "taskadmin", IoCType.USER, SourceType.ELASTICSEARCH, "es", None,
+        "taskadmin",
+        IoCType.USER,
+        SourceType.ELASTICSEARCH,
+        "es",
+        None,
         {"field": "user.name", "event_code": "4625"},
     )
     assert ioc.mitre_techniques == ["T1110"]
@@ -280,25 +301,27 @@ def state_client(tmp_path):
     config = StorageConfig(base_path=tmp_path / "storage")
     config.ensure_directories()
     client = InvestigationStateClient(config=config)
-    client.create_investigation(
-        name="phase0-test", description="kill chain hook test", severity=Severity.MEDIUM
-    )
+    client.create_investigation(name="phase0-test", description="kill chain hook test", severity=Severity.MEDIUM)
     return client
 
 
 ES_4698_RESULTS = {
-    "hits": {"hits": [{"_source": {
-        "event": {"code": "4698"},
-        "user": {"name": "taskadmin"},
-        "message": "A scheduled task was created.",
-    }}]}
+    "hits": {
+        "hits": [
+            {
+                "_source": {
+                    "event": {"code": "4698"},
+                    "user": {"name": "taskadmin"},
+                    "message": "A scheduled task was created.",
+                }
+            }
+        ]
+    }
 }
 
 
 def test_add_findings_infers_kill_chain_stages(state_client):
-    summary = state_client.add_findings(
-        SourceType.ELASTICSEARCH, "test_hunt", ES_4698_RESULTS, "4698 hunt"
-    )
+    summary = state_client.add_findings(SourceType.ELASTICSEARCH, "test_hunt", ES_4698_RESULTS, "4698 hunt")
     assert summary["iocs_added"] > 0
     assert "INSTALLATION" in summary["kill_chain_stages"]
     inv = state_client.active_investigation
@@ -326,9 +349,7 @@ def test_add_findings_hook_failure_preserves_findings(state_client, monkeypatch)
         raise RuntimeError("mapping exploded")
 
     monkeypatch.setattr(CyberKillChainClient, "identify_stage_from_iocs", boom)
-    summary = state_client.add_findings(
-        SourceType.ELASTICSEARCH, "test_hunt", ES_4698_RESULTS
-    )
+    summary = state_client.add_findings(SourceType.ELASTICSEARCH, "test_hunt", ES_4698_RESULTS)
     assert "error" not in summary
     assert summary["iocs_added"] > 0
 
@@ -401,8 +422,13 @@ def test_content_patterns_cover_linux_behaviours():
 
 def test_ioc_analysis_maps_auditd_process_title_and_name():
     from src.clients.common.ioc_analysis import IoCAnalysisClient
+
     an = IoCAnalysisClient.__new__(IoCAnalysisClient)
-    event = {"_source": {"event": {"module": "auditd"},
-                         "process": {"title": "base64 -d /var/tmp/.cache/x", "name": "base64"}}}
+    event = {
+        "_source": {
+            "event": {"module": "auditd"},
+            "process": {"title": "base64 -d /var/tmp/.cache/x", "name": "base64"},
+        }
+    }
     techs = an._map_to_mitre_attack([event])
     assert "T1140" in {t["technique_id"] for t in techs}

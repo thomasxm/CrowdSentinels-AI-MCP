@@ -271,7 +271,7 @@ def test_clean_query():
         # http:// URLs and (...)://-style regex into parser errors.
         query4 = 'FROM logs-* | WHERE url like "*=http://*" or url like "*=https://*"'
         result4 = client._clean_query(query4)
-        assert 'http://' in result4 and 'https://' in result4, result4
+        assert "http://" in result4 and "https://" in result4, result4
         assert result4.count('"') == query4.count('"'), "string literal was truncated"
 
         # A real // comment on a line that ALSO precedes a string is still stripped,

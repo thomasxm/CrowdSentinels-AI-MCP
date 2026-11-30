@@ -48,8 +48,13 @@ def test_summarize_events_response_keeps_vr_content():
 
 def test_large_vr_response_stays_structured_not_string():
     """A large VR result must return structured events (capped), never a truncated string."""
-    big = {"total_hits": 2000, "events": [{"EntryPath": f"C:/path/{i}/binary.exe", "SHA1": str(i) * 8,
-                                           "OriginalFileName": f"binary{i}.exe"} for i in range(2000)]}
+    big = {
+        "total_hits": 2000,
+        "events": [
+            {"EntryPath": f"C:/path/{i}/binary.exe", "SHA1": str(i) * 8, "OriginalFileName": f"binary{i}.exe"}
+            for i in range(2000)
+        ],
+    }
     wrapped = limit_response_size(big, max_chars=MAX_RESPONSE_CHARS)
     inner = wrapped["response"]
     assert isinstance(inner, dict), "response collapsed to a string — rows unparseable"

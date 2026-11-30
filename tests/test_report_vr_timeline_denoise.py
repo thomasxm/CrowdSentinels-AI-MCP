@@ -4,6 +4,7 @@ VR bulk-artefact timeline rows (scheduled tasks / shimcache) are emitted at info
 with a technique tag, so _is_noise_timeline_event keeps them and they flood the report
 timeline (Windows Defender/UPnP tasks tagged T1053.005). Cap them; keep all ES/high-signal.
 """
+
 import shutil
 import sys
 import tempfile
@@ -40,11 +41,17 @@ def test_suppressed_vr_rows_techniques_not_in_report():
         # First 15 kept benign VR rows carry T1053.005; rows 16..25 (suppressed) carry T1547.001.
         for i in range(25):
             tech = "T1053.005" if i < 15 else "T1547.001"
-            inv.add_timeline_event(TimelineEvent(
-                timestamp=base.replace(minute=i), event_type="Windows.System.TaskScheduler",
-                source=SourceType.VELOCIRAPTOR, tool="velociraptor_scheduled_tasks",
-                summary=f"persistence: t{i}", severity=Severity.INFO, mitre_technique=tech,
-            ))
+            inv.add_timeline_event(
+                TimelineEvent(
+                    timestamp=base.replace(minute=i),
+                    event_type="Windows.System.TaskScheduler",
+                    source=SourceType.VELOCIRAPTOR,
+                    tool="velociraptor_scheduled_tasks",
+                    summary=f"persistence: t{i}",
+                    severity=Severity.INFO,
+                    mitre_technique=tech,
+                )
+            )
         sc = create_search_client("elasticsearch", verify_connection=False)
         report = sc.generate_investigation_report([], "technique rollup", investigation_id=inv.manifest.id)
         tids = {t.get("technique_id") for t in report.get("all_techniques", [])}
@@ -66,19 +73,31 @@ def test_report_caps_benign_vr_timeline_keeps_es():
         base = datetime(2026, 7, 4, 10, 0, 0, tzinfo=timezone.utc)
         # 40 benign VR scheduled-task rows (info severity, tagged like persistence)
         for i in range(40):
-            inv.add_timeline_event(TimelineEvent(
-                timestamp=base.replace(minute=i % 60, hour=10 + i // 60),
-                event_type="Windows.System.TaskScheduler", source=SourceType.VELOCIRAPTOR,
-                tool="velociraptor_scheduled_tasks", summary=f"persistence: BenignTask{i}",
-                severity=Severity.INFO, mitre_technique="T1053.005",
-            ))
+            inv.add_timeline_event(
+                TimelineEvent(
+                    timestamp=base.replace(minute=i % 60, hour=10 + i // 60),
+                    event_type="Windows.System.TaskScheduler",
+                    source=SourceType.VELOCIRAPTOR,
+                    tool="velociraptor_scheduled_tasks",
+                    summary=f"persistence: BenignTask{i}",
+                    severity=Severity.INFO,
+                    mitre_technique="T1053.005",
+                )
+            )
         # 3 real ES events must all survive
         for i, code in enumerate(["4688", "1", "4624"]):
-            inv.add_timeline_event(TimelineEvent(
-                timestamp=base.replace(hour=12, minute=i), event_type=code,
-                source=SourceType.ELASTICSEARCH, tool="threat_hunt_search",
-                summary=f"Event {code} attacker", severity=Severity.HIGH, host="WIN-01", user="jdoe",
-            ))
+            inv.add_timeline_event(
+                TimelineEvent(
+                    timestamp=base.replace(hour=12, minute=i),
+                    event_type=code,
+                    source=SourceType.ELASTICSEARCH,
+                    tool="threat_hunt_search",
+                    summary=f"Event {code} attacker",
+                    severity=Severity.HIGH,
+                    host="WIN-01",
+                    user="jdoe",
+                )
+            )
 
         sc = create_search_client("elasticsearch", verify_connection=False)
         report = sc.generate_investigation_report([], "OBS21 test", investigation_id=inv.manifest.id)

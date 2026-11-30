@@ -5,6 +5,7 @@ Regression: build_misp_event returned `MISPEvent.to_dict()`, which leaves nested
 so the export leaked as `"<MISPAttribute(type=..., value=...)>"` reprs instead of
 valid, importable MISP attribute objects.
 """
+
 from __future__ import annotations
 
 import json

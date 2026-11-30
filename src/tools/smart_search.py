@@ -21,8 +21,14 @@ class SmartSearchTools:
             "message",
         ],
         "auditbeat": [
-            "@timestamp", "event.code", "event.action", "host.name", "user.name",
-            "source.ip", "process.name", "message",
+            "@timestamp",
+            "event.code",
+            "event.action",
+            "host.name",
+            "user.name",
+            "source.ip",
+            "process.name",
+            "message",
         ],
         "filebeat": ["@timestamp", "event.code", "event.module", "host.name", "source.ip", "message"],
         "cef": ["@timestamp", "name", "severity", "sourceAddress", "destinationAddress", "deviceAddress", "message"],
@@ -91,7 +97,12 @@ class SmartSearchTools:
         # Quick check if this timeframe has data
         check_query = {
             "size": 0,
-            "query": {"bool": {"must": [{"query_string": {"query": sanitize_ip_field_wildcards(query)}}], "filter": [time_filter]}},
+            "query": {
+                "bool": {
+                    "must": [{"query_string": {"query": sanitize_ip_field_wildcards(query)}}],
+                    "filter": [time_filter],
+                }
+            },
         }
 
         try:
@@ -585,12 +596,8 @@ class SmartSearchTools:
                 "top_users": {"terms": {"field": "user.name", "size": agg_bucket_size, "missing": "N/A"}},
                 "top_hosts": {"terms": {"field": "host.name", "size": agg_bucket_size}},
                 "top_events": {"terms": {"field": "event.code", "size": agg_bucket_size}},
-                "top_processes": {
-                    "terms": {"field": "process.name", "size": agg_bucket_size, "missing": "N/A"}
-                },
-                "top_commands": {
-                    "terms": {"field": "process.command_line", "size": agg_bucket_size, "missing": "N/A"}
-                },
+                "top_processes": {"terms": {"field": "process.name", "size": agg_bucket_size, "missing": "N/A"}},
+                "top_commands": {"terms": {"field": "process.command_line", "size": agg_bucket_size, "missing": "N/A"}},
             },
         }
 

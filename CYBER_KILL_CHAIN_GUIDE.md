@@ -328,7 +328,7 @@ Identify which kill chain stage(s) an attack is in from IoCs.
 iocs = [
     {"type": "file_hash", "value": "abc123def..."},
     {"type": "registry_key", "value": "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\\Malware"},
-    {"type": "service_name", "value": "MaliciousService"}
+    {"type": "service_name", "value": "MaliciousService"},
 ]
 
 # Analyze which kill chain stage
@@ -364,8 +364,8 @@ Get complete overview of all 7 Cyber Kill Chain stages.
 overview = get_kill_chain_overview()
 
 # Review specific stage
-installation_stage = overview['stages']['INSTALLATION']
-print(installation_stage['indicators'])
+installation_stage = overview["stages"]["INSTALLATION"]
+print(installation_stage["indicators"])
 # Shows: Malware installation, persistence mechanisms, registry mods, etc.
 ```
 
@@ -387,14 +387,10 @@ Map Elasticsearch events to kill chain stages.
 **Example:**
 ```python
 # Step 1: Run threat hunting query
-results = hunt_by_timeframe(
-    index="winlogbeat-*",
-    timeframe_minutes=60,
-    attack_patterns=["all"]
-)
+results = hunt_by_timeframe(index="winlogbeat-*", timeframe_minutes=60, attack_patterns=["all"])
 
 # Step 2: Map events to kill chain
-mapping = map_events_to_kill_chain(events=results['events'])
+mapping = map_events_to_kill_chain(events=results["events"])
 
 # Result shows attack progression:
 # Stage 3 (DELIVERY): 5 events
@@ -434,11 +430,7 @@ Hunt for indicators of a specific kill chain stage.
 **Example:**
 ```python
 # Hunt for Installation stage indicators
-hunt_by_kill_chain_stage(
-    index="winlogbeat-*",
-    stage="INSTALLATION",
-    timeframe_minutes=240
-)
+hunt_by_kill_chain_stage(index="winlogbeat-*", stage="INSTALLATION", timeframe_minutes=240)
 
 # Executes 7 hunting queries:
 # - Service creation
@@ -476,11 +468,7 @@ Hunt for IoCs in stages before/after the current attack stage.
 **Example:**
 ```python
 # You detected C2 beaconing
-hunt_adjacent_stages(
-    index="winlogbeat-*",
-    current_stage="COMMAND_AND_CONTROL",
-    timeframe_minutes=240
-)
+hunt_adjacent_stages(index="winlogbeat-*", current_stage="COMMAND_AND_CONTROL", timeframe_minutes=240)
 
 # Hunts backwards for INSTALLATION:
 #   - How did malware persist?
@@ -508,7 +496,7 @@ hunt_adjacent_stages(
 # Step 1: Identify current stage from the alert
 iocs = [
     {"type": "exploit", "value": "PowerShell Invoke-Expression"},
-    {"type": "process", "value": "powershell.exe -encodedcommand"}
+    {"type": "process", "value": "powershell.exe -encodedcommand"},
 ]
 
 stage_analysis = analyze_kill_chain_stage(iocs=iocs)
@@ -520,7 +508,7 @@ adjacent_hunt = hunt_adjacent_stages(
     current_stage="EXPLOITATION",
     timeframe_minutes=360,
     hunt_previous=True,  # Find delivery method
-    hunt_next=True       # Check if they installed persistence
+    hunt_next=True,  # Check if they installed persistence
 )
 
 # Step 3: Analyze results
@@ -533,11 +521,7 @@ if adjacent_hunt["next_stage_hunt"]["total_hits"] > 0:
     # Hunt for C2 next
 
 # Step 4: Map all events to see full attack timeline
-all_events = hunt_by_timeframe(
-    index="winlogbeat-*",
-    attack_types=["all"],
-    start_time="now-6h"
-)
+all_events = hunt_by_timeframe(index="winlogbeat-*", attack_types=["all"], start_time="now-6h")
 
 timeline = map_events_to_kill_chain(events=all_events["events"])
 # Shows complete attack progression
@@ -555,7 +539,7 @@ hunt_by_kill_chain_stage(
     index="packetbeat-*",
     stage="COMMAND_AND_CONTROL",
     timeframe_minutes=1440,  # 24 hours
-    host="compromised-workstation"
+    host="compromised-workstation",
 )
 
 # Step 2: Hunt backwards to find installation
@@ -565,7 +549,7 @@ hunt_backwards = hunt_adjacent_stages(
     timeframe_minutes=2880,  # 48 hours
     hunt_previous=True,
     hunt_next=False,  # Don't care about next yet
-    host="compromised-workstation"
+    host="compromised-workstation",
 )
 
 # Result: Found installation stage
@@ -575,10 +559,7 @@ hunt_backwards = hunt_adjacent_stages(
 
 # Step 3: Now hunt forwards for Actions on Objectives
 hunt_forwards = hunt_by_kill_chain_stage(
-    index="winlogbeat-*",
-    stage="ACTIONS_ON_OBJECTIVES",
-    timeframe_minutes=720,
-    host="compromised-workstation"
+    index="winlogbeat-*", stage="ACTIONS_ON_OBJECTIVES", timeframe_minutes=720, host="compromised-workstation"
 )
 
 # If hits found: Immediate incident response needed!
@@ -593,22 +574,13 @@ hunt_forwards = hunt_by_kill_chain_stage(
 
 ```python
 # Step 1: This is Actions on Objectives stage
-iocs = [
-    {"type": "ransomware", "value": "file.encrypted"},
-    {"type": "file_path", "value": "C:\\Users\\*\\*.encrypted"}
-]
+iocs = [{"type": "ransomware", "value": "file.encrypted"}, {"type": "file_path", "value": "C:\\Users\\*\\*.encrypted"}]
 
 stage = analyze_kill_chain_stage(iocs=iocs)
 # Result: ACTIONS_ON_OBJECTIVES
 
 # Step 2: Hunt backwards through ALL previous stages
-stages_to_hunt = [
-    "COMMAND_AND_CONTROL",
-    "INSTALLATION",
-    "EXPLOITATION",
-    "DELIVERY",
-    "RECONNAISSANCE"
-]
+stages_to_hunt = ["COMMAND_AND_CONTROL", "INSTALLATION", "EXPLOITATION", "DELIVERY", "RECONNAISSANCE"]
 
 timeline = {}
 for stage_name in stages_to_hunt:
@@ -616,7 +588,7 @@ for stage_name in stages_to_hunt:
         index="winlogbeat-*",
         stage=stage_name,
         timeframe_minutes=10080,  # 7 days
-        host="ransomware-victim"
+        host="ransomware-victim",
     )
     timeline[stage_name] = results
 
@@ -645,7 +617,7 @@ all_stages = [
     "EXPLOITATION",
     "INSTALLATION",
     "COMMAND_AND_CONTROL",
-    "ACTIONS_ON_OBJECTIVES"
+    "ACTIONS_ON_OBJECTIVES",
 ]
 
 findings = {}
@@ -656,7 +628,7 @@ for stage in all_stages:
     results = hunt_by_kill_chain_stage(
         index="*beat-*",  # All indices
         stage=stage,
-        timeframe_minutes=1440  # 24 hours
+        timeframe_minutes=1440,  # 24 hours
     )
 
     if results["total_hits"] > 0:
@@ -677,12 +649,7 @@ for stage, result in findings.items():
 
     # Hunt adjacent stages for each affected host
     for host in hosts:
-        adjacent = hunt_adjacent_stages(
-            index="*beat-*",
-            current_stage=stage,
-            timeframe_minutes=2880,
-            host=host
-        )
+        adjacent = hunt_adjacent_stages(index="*beat-*", current_stage=stage, timeframe_minutes=2880, host=host)
 
         # Determine if this is a complete compromise
         if adjacent["attack_progression_analysis"]["progression_complete"]:
@@ -697,12 +664,7 @@ for stage, result in findings.items():
 
 ```python
 # Step 1: Quick triage with investigation prompts
-triage = quick_triage(
-    platform="windows",
-    index="winlogbeat-*",
-    host="suspicious-host",
-    timeframe_minutes=120
-)
+triage = quick_triage(platform="windows", index="winlogbeat-*", host="suspicious-host", timeframe_minutes=120)
 
 # Step 2: Extract IoCs from triage results
 iocs = []
@@ -722,7 +684,7 @@ if kill_chain_analysis["most_likely_stage"]:
         index="winlogbeat-*",
         current_stage=kill_chain_analysis["most_likely_stage"],
         timeframe_minutes=240,
-        host="suspicious-host"
+        host="suspicious-host",
     )
 ```
 
@@ -733,9 +695,7 @@ if kill_chain_analysis["most_likely_stage"]:
 ```python
 # Step 1: Execute detection rules
 rule_results = execute_multiple_rules(
-    rule_ids=["mimikatz_detection", "lateral_movement_psexec"],
-    index="winlogbeat-*",
-    timeframe_minutes=60
+    rule_ids=["mimikatz_detection", "lateral_movement_psexec"], index="winlogbeat-*", timeframe_minutes=60
 )
 
 # Step 2: Map detections to kill chain
@@ -791,7 +751,7 @@ hunt_adjacent_stages(
     index="winlogbeat-*",
     current_stage="INSTALLATION",
     hunt_previous=True,  # How did they get here?
-    hunt_next=True       # What's next?
+    hunt_next=True,  # What's next?
 )
 ```
 

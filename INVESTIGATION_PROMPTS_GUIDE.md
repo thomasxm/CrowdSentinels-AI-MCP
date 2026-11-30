@@ -88,27 +88,13 @@ Execute a specific investigation prompt against your Elasticsearch logs.
 
 ```python
 # Investigate Windows logons for a specific host
-investigate_with_prompt(
-    prompt_id="windows_logon_1",
-    index="winlogbeat-*",
-    timeframe_minutes=120,
-    host="WEB-SERVER-01"
-)
+investigate_with_prompt(prompt_id="windows_logon_1", index="winlogbeat-*", timeframe_minutes=120, host="WEB-SERVER-01")
 
 # Investigate Linux privilege escalation for a user
-investigate_with_prompt(
-    prompt_id="linux_privilege_2",
-    index="auditbeat-*",
-    username="admin",
-    timeframe_minutes=60
-)
+investigate_with_prompt(prompt_id="linux_privilege_2", index="auditbeat-*", username="admin", timeframe_minutes=60)
 
 # Investigate PowerShell execution
-investigate_with_prompt(
-    prompt_id="windows_powershell_3",
-    index="winlogbeat-*",
-    timeframe_minutes=240
-)
+investigate_with_prompt(prompt_id="windows_powershell_3", index="winlogbeat-*", timeframe_minutes=240)
 ```
 
 **Returns:**
@@ -143,20 +129,10 @@ Start a comprehensive guided investigation using all triage prompts for a platfo
 
 ```python
 # Investigate Windows endpoint
-start_guided_investigation(
-    platform="windows",
-    index="winlogbeat-*",
-    timeframe_minutes=120,
-    host="DESKTOP-ABC123"
-)
+start_guided_investigation(platform="windows", index="winlogbeat-*", timeframe_minutes=120, host="DESKTOP-ABC123")
 
 # Investigate Linux server
-start_guided_investigation(
-    platform="linux",
-    index="auditbeat-*",
-    timeframe_minutes=60,
-    host="web-server-01"
-)
+start_guided_investigation(platform="linux", index="auditbeat-*", timeframe_minutes=60, host="web-server-01")
 ```
 
 **Returns:**
@@ -197,20 +173,10 @@ Fast initial assessment using top N priority prompts.
 
 ```python
 # Quick Windows triage
-quick_triage(
-    platform="windows",
-    index="winlogbeat-*",
-    host="DESKTOP-ABC123",
-    timeframe_minutes=120
-)
+quick_triage(platform="windows", index="winlogbeat-*", host="DESKTOP-ABC123", timeframe_minutes=120)
 
 # Quick Linux triage with top 5 prompts
-quick_triage(
-    platform="linux",
-    index="auditbeat-*",
-    host="web-server-01",
-    top_n_prompts=5
-)
+quick_triage(platform="linux", index="auditbeat-*", host="web-server-01", top_n_prompts=5)
 ```
 
 **Returns:**
@@ -404,7 +370,7 @@ get_investigation_query("windows_logon_1")
 ### Windows Prompts
 
 #### 1. `windows_logon_1` - Logon Activity (Priority 1)
-**Question:** Who logged on, from where, and using what logon type—and what changed vs baseline?
+**Question:** Who logged on, from where, and using what logon type-and what changed vs baseline?
 
 **Focus Areas:**
 - Logon type analysis (Interactive, Network, RemoteInteractive)
@@ -499,7 +465,7 @@ get_investigation_query("windows_logon_1")
 ---
 
 #### 5. `windows_privilege_5` - Privilege Escalation (Priority 5)
-**Question:** Any signs of privilege/credential access—and how far did it spread?
+**Question:** Any signs of privilege/credential access-and how far did it spread?
 
 **Focus Areas:**
 - Special privileges assigned
@@ -529,13 +495,7 @@ When you first receive an alert:
 
 ```python
 # Step 1: Quick triage to get initial assessment
-quick_triage(
-    platform="windows",
-    index="winlogbeat-*",
-    host="suspicious-host",
-    timeframe_minutes=120,
-    top_n_prompts=3
-)
+quick_triage(platform="windows", index="winlogbeat-*", host="suspicious-host", timeframe_minutes=120, top_n_prompts=3)
 
 # Review the assessment and top findings
 # If suspicious activity found → proceed to full investigation
@@ -549,27 +509,16 @@ For confirmed or high-severity incidents:
 
 ```python
 # Step 1: Run full guided investigation
-start_guided_investigation(
-    platform="windows",
-    index="winlogbeat-*",
-    timeframe_minutes=240,
-    host="compromised-host"
-)
+start_guided_investigation(platform="windows", index="winlogbeat-*", timeframe_minutes=240, host="compromised-host")
 
 # Step 2: Deep dive into specific areas showing activity
 investigate_with_prompt(
-    prompt_id="windows_powershell_3",
-    index="winlogbeat-*",
-    timeframe_minutes=480,
-    host="compromised-host"
+    prompt_id="windows_powershell_3", index="winlogbeat-*", timeframe_minutes=480, host="compromised-host"
 )
 
 # Step 3: Investigate related hosts/users found in Step 2
 investigate_with_prompt(
-    prompt_id="windows_logon_1",
-    index="winlogbeat-*",
-    username="suspicious_user",
-    timeframe_minutes=720
+    prompt_id="windows_logon_1", index="winlogbeat-*", username="suspicious_user", timeframe_minutes=720
 )
 ```
 
@@ -585,7 +534,7 @@ investigate_with_prompt(
     prompt_id="linux_auth_1",
     index="auditbeat-*",
     username="hacker123",
-    timeframe_minutes=1440  # 24 hours
+    timeframe_minutes=1440,  # 24 hours
 )
 
 # Investigate a specific source IP
@@ -593,7 +542,7 @@ investigate_with_prompt(
     prompt_id="windows_logon_1",
     index="winlogbeat-*",
     source_ip="203.0.113.42",
-    timeframe_minutes=2880  # 48 hours
+    timeframe_minutes=2880,  # 48 hours
 )
 ```
 
@@ -618,7 +567,7 @@ investigate_with_prompt(
     index="winlogbeat-*",
     host="target-host",
     username="compromised_user",
-    timeframe_minutes=240
+    timeframe_minutes=240,
 )
 ```
 
@@ -650,25 +599,13 @@ Investigation prompts work alongside the detection rules system:
 
 ```python
 # Step 1: Execute detection rules to find threats
-execute_detection_rule(
-    rule_id="windows_credential_mimikatz",
-    index="winlogbeat-*",
-    timeframe_minutes=60
-)
+execute_detection_rule(rule_id="windows_credential_mimikatz", index="winlogbeat-*", timeframe_minutes=60)
 
 # Step 2: If detections fire, use investigation prompts for context
-investigate_with_prompt(
-    prompt_id="windows_privilege_5",
-    index="winlogbeat-*",
-    timeframe_minutes=120
-)
+investigate_with_prompt(prompt_id="windows_privilege_5", index="winlogbeat-*", timeframe_minutes=120)
 
 # Step 3: Use guided investigation for full scope
-start_guided_investigation(
-    platform="windows",
-    index="winlogbeat-*",
-    timeframe_minutes=240
-)
+start_guided_investigation(platform="windows", index="winlogbeat-*", timeframe_minutes=240)
 ```
 
 ---
@@ -695,7 +632,7 @@ InvestigationPrompt(
     log_sources=["log_source_1"],
     elasticsearch_fields=["field1", "field2"],
     query_template="event.code:1234",
-    mitre_tactics=["tactic1"]
+    mitre_tactics=["tactic1"],
 )
 ```
 
@@ -718,7 +655,7 @@ investigate_with_prompt(
     prompt_id="windows_logon_1",
     index="*",  # Search all indices
     timeframe_minutes=2880,  # 48 hours
-    host="target-host"
+    host="target-host",
 )
 ```
 
@@ -733,7 +670,7 @@ investigate_with_prompt(
     timeframe_minutes=60,  # Narrow timeframe
     host="specific-host",  # Add host filter
     username="specific-user",  # Add user filter
-    size=50  # Limit results
+    size=50,  # Limit results
 )
 ```
 

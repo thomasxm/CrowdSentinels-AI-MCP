@@ -127,9 +127,23 @@ _VR_COMMAND_FIELDS = ("Command", "ExpandedCommand", "Arguments", "CommandLine", 
 # -NoProfile / -ExecutionPolicy Bypass / bare https URLs (the range's SSM/winlogbeat install
 # tasks use those), so tightening trust here doesn't re-flood the case with benign OS tasks.
 _VR_SUSPICIOUS_CMD_INDICATORS = (
-    "-encodedcommand", "-enc ", "frombase64string", "frombase64", "[convert]::from",
-    "downloadstring", "downloadfile", ".downloaddata", "webclient", "invoke-webrequest",
-    "iex(", "iex ", "invoke-expression", "certutil", "bitsadmin", "mshta ", "regsvr32 /i:http",
+    "-encodedcommand",
+    "-enc ",
+    "frombase64string",
+    "frombase64",
+    "[convert]::from",
+    "downloadstring",
+    "downloadfile",
+    ".downloaddata",
+    "webclient",
+    "invoke-webrequest",
+    "iex(",
+    "iex ",
+    "invoke-expression",
+    "certutil",
+    "bitsadmin",
+    "mshta ",
+    "regsvr32 /i:http",
 )
 # User-writable staging dirs: a task/autorun command that LAUNCHES a payload from one of
 # these is attacker-backed even without an encoded/download marker (e.g.
@@ -144,21 +158,85 @@ _VR_COMMAND_STAGING_DIRS = ("\\users\\public\\", "\\appdata\\", "\\downloads\\",
 # unambiguous init/OS services. Shells/interpreters/network tools (bash, sh, python3, curl,
 # nc, base64, …) are intentionally ABSENT so attacker tooling is still captured.
 _VR_BENIGN_LINUX_PROC_PREFIXES = (
-    "kworker", "ksoftirqd", "migration", "rcu_", "kthreadd", "kdevtmpfs", "kcompactd",
-    "ksmd", "khugepaged", "kintegrityd", "kblockd", "kswapd", "watchdog", "scsi_", "jbd2",
-    "ext4-", "kauditd", "khungtaskd", "oom_reaper", "writeback", "kthrotld", "cpuhp",
-    "idle_inject", "netns", "kstrp", "ipv6_addrconf", "acpi_", "ata_sff", "mld", "devfreq",
-    "kverity", "irq/", "card0-crtc", "kblockd", "blkcg_punt", "kdmflush", "raid5wq",
+    "kworker",
+    "ksoftirqd",
+    "migration",
+    "rcu_",
+    "kthreadd",
+    "kdevtmpfs",
+    "kcompactd",
+    "ksmd",
+    "khugepaged",
+    "kintegrityd",
+    "kblockd",
+    "kswapd",
+    "watchdog",
+    "scsi_",
+    "jbd2",
+    "ext4-",
+    "kauditd",
+    "khungtaskd",
+    "oom_reaper",
+    "writeback",
+    "kthrotld",
+    "cpuhp",
+    "idle_inject",
+    "netns",
+    "kstrp",
+    "ipv6_addrconf",
+    "acpi_",
+    "ata_sff",
+    "mld",
+    "devfreq",
+    "kverity",
+    "irq/",
+    "card0-crtc",
+    "kblockd",
+    "blkcg_punt",
+    "kdmflush",
+    "raid5wq",
 )
 _VR_BENIGN_LINUX_PROCS = frozenset(
     {
-        "systemd", "systemd-journal", "systemd-journald", "systemd-logind", "systemd-udevd",
-        "systemd-resolve", "systemd-resolved", "systemd-network", "systemd-networkd",
-        "systemd-timesyn", "systemd-oomd", "(sd-pam)", "dbus-daemon", "dbus-broker",
-        "cron", "crond", "rsyslogd", "snapd", "polkitd", "polkit", "accounts-daemon",
-        "agetty", "login", "multipathd", "irqbalance", "chronyd", "atd", "udisksd",
-        "networkd-dispat", "unattended-upgr", "packagekitd", "gdm", "gdm3", "modemmanager",
-        "networkmanager", "rngd", "haveged", "thermald", "udevadm",
+        "systemd",
+        "systemd-journal",
+        "systemd-journald",
+        "systemd-logind",
+        "systemd-udevd",
+        "systemd-resolve",
+        "systemd-resolved",
+        "systemd-network",
+        "systemd-networkd",
+        "systemd-timesyn",
+        "systemd-oomd",
+        "(sd-pam)",
+        "dbus-daemon",
+        "dbus-broker",
+        "cron",
+        "crond",
+        "rsyslogd",
+        "snapd",
+        "polkitd",
+        "polkit",
+        "accounts-daemon",
+        "agetty",
+        "login",
+        "multipathd",
+        "irqbalance",
+        "chronyd",
+        "atd",
+        "udisksd",
+        "networkd-dispat",
+        "unattended-upgr",
+        "packagekitd",
+        "gdm",
+        "gdm3",
+        "modemmanager",
+        "networkmanager",
+        "rngd",
+        "haveged",
+        "thermald",
+        "udevadm",
     }
 )
 
@@ -499,8 +577,10 @@ class SmartExtractor:
             # carries a suspicious command payload. A scheduled task / autorun that launches
             # a SIGNED LOLBin (e.g. powershell.exe -EncodedCommand ...) is Authenticode-trusted
             # by binary but malicious by command, so it must not be dropped on signature alone.
-            row_benign = (not live_state) and not self._vr_row_has_suspicious_command(event) and (
-                self._vr_row_is_trusted(event) or self._vr_row_is_system_binary(event)
+            row_benign = (
+                (not live_state)
+                and not self._vr_row_has_suspicious_command(event)
+                and (self._vr_row_is_trusted(event) or self._vr_row_is_system_binary(event))
             )
 
             for fields, ioc_type, context_tag in vr_field_map:
@@ -582,14 +662,18 @@ class SmartExtractor:
             return True
 
         vendor = str(event.get("Company") or event.get("Publisher") or "").strip().lower()
-        path = str(
-            event.get("EntryPath")
-            or event.get("Image Path")
-            or event.get("OSPath")
-            or event.get("Path")
-            or event.get("Exe")
-            or ""
-        ).strip().lower()
+        path = (
+            str(
+                event.get("EntryPath")
+                or event.get("Image Path")
+                or event.get("OSPath")
+                or event.get("Path")
+                or event.get("Exe")
+                or ""
+            )
+            .strip()
+            .lower()
+        )
         if vendor in _VR_TRUSTED_PUBLISHERS and any(path.startswith(d) for d in _VR_SYSTEM_DIRS):
             return True
         return False
@@ -658,14 +742,18 @@ class SmartExtractor:
         """
         if not isinstance(event, dict):
             return False
-        path = str(
-            event.get("EntryPath")
-            or event.get("Image Path")
-            or event.get("OSPath")
-            or event.get("Path")
-            or event.get("Exe")
-            or ""
-        ).strip().lower()
+        path = (
+            str(
+                event.get("EntryPath")
+                or event.get("Image Path")
+                or event.get("OSPath")
+                or event.get("Path")
+                or event.get("Exe")
+                or ""
+            )
+            .strip()
+            .lower()
+        )
         if not path:
             return False
         return any(path.startswith(d) for d in _VR_SYSTEM_BINARY_DIRS)
@@ -738,9 +826,7 @@ class SmartExtractor:
         # Event-level mapping signals: looked up once and folded into every
         # IoC's context so attack_mapping.enrich can tag at create time.
         event_code = (
-            self._get_nested(event, "event.code")
-            or event.get("code")
-            or self._get_nested(event, "winlog.event_id")
+            self._get_nested(event, "event.code") or event.get("code") or self._get_nested(event, "winlog.event_id")
         )
         # process.args (auditbeat/ECS) holds the command as an array — join it in, else a
         # Linux `process.args=["curl","http://10.50.1.99/x"]` yields no embedded URL/IP IoC.
@@ -804,9 +890,7 @@ class SmartExtractor:
             for ip in _IP_IN_TEXT_RE.findall(content):
                 if self._is_valid_ioc(ip, IoCType.IP):
                     iocs.append(
-                        self._create_ioc(
-                            ip, IoCType.IP, source_type, source_tool, investigation_id, _ctx("content:ip")
-                        )
+                        self._create_ioc(ip, IoCType.IP, source_type, source_tool, investigation_id, _ctx("content:ip"))
                     )
 
         # Usernames
@@ -822,9 +906,7 @@ class SmartExtractor:
             user = self._get_nested(event, user_field)
             if user and self._is_valid_ioc(user, IoCType.USER):
                 iocs.append(
-                    self._create_ioc(
-                        user, IoCType.USER, source_type, source_tool, investigation_id, _ctx(user_field)
-                    )
+                    self._create_ioc(user, IoCType.USER, source_type, source_tool, investigation_id, _ctx(user_field))
                 )
 
         # Hostnames
@@ -1158,9 +1240,7 @@ class SmartExtractor:
     _TL_HIGH_CODES = frozenset({"4625", "4672", "4697", "4698"})
     _TL_MEDIUM_CODES = frozenset({"4624", "4688"})
 
-    def _timeline_descriptor(
-        self, event: dict[str, Any]
-    ) -> tuple[str, str, Severity, str, str | None, str | None]:
+    def _timeline_descriptor(self, event: dict[str, Any]) -> tuple[str, str, Severity, str, str | None, str | None]:
         """Derive (event_type, summary, severity, host, user, mitre) from an ES event.
 
         Handles both Windows (numeric event.code + winlog.* fields) and ECS/auditbeat

@@ -4,6 +4,7 @@ Regression (OBS26): every attack pattern's process/indicator clause queried only
 winlog.event_data.* fields, so process-based hunts (suspicious_process, encoded_commands,
 credential_access) returned 0 on auditbeat even during a live Linux intrusion.
 """
+
 import json
 import logging
 
@@ -61,10 +62,19 @@ def test_result_is_summarized_not_raw_dumped():
     # slimmed by limit_response_size -> hard-truncated to an unparseable string (575KB live).
     # Summarize + slim sample instead, keeping the response a compact valid dict.
     hits = [
-        {"_index": "winlogbeat-x", "_id": str(i), "_score": 1.0, "sort": [i],
-         "_source": {"@timestamp": "2026-07-04T10:00:00Z", "process": {"name": "powershell.exe"},
-                     "host": {"name": "WIN-01"}, "user": {"name": "jdoe"},
-                     "winlog": {"event_data": {"CommandLine": "powershell -enc " + "A" * 500}}}}
+        {
+            "_index": "winlogbeat-x",
+            "_id": str(i),
+            "_score": 1.0,
+            "sort": [i],
+            "_source": {
+                "@timestamp": "2026-07-04T10:00:00Z",
+                "process": {"name": "powershell.exe"},
+                "host": {"name": "WIN-01"},
+                "user": {"name": "jdoe"},
+                "winlog": {"event_data": {"CommandLine": "powershell -enc " + "A" * 500}},
+            },
+        }
         for i in range(400)
     ]
     c = ThreatHuntingClient.__new__(ThreatHuntingClient)

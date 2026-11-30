@@ -92,16 +92,12 @@ After EVERY search/hunt query, you MUST use analysis tools:
 
 ```python
 # Step 1: Analyse search results
-analysis = analyze_search_results(
-    search_results=results,
-    context="Description of what you searched for"
-)
+analysis = analyze_search_results(search_results=results, context="Description of what you searched for")
 # Returns: IoCs, MITRE ATT&CK mapping, severity, recommendations
 
 # Step 2: Position in kill chain
 kill_chain = analyze_kill_chain_stage(
-    iocs=[{"type": "ip", "value": "..."}, {"type": "process", "value": "..."}],
-    include_hunting_suggestions=True
+    iocs=[{"type": "ip", "value": "..."}, {"type": "process", "value": "..."}], include_hunting_suggestions=True
 )
 # Returns: Kill chain stage, previous/next stage hunting queries
 ```
@@ -113,9 +109,7 @@ For investigations spanning multiple queries:
 ```python
 # Start tracking
 create_investigation(
-    name="Suspicious PowerShell Activity",
-    description="Investigating encoded commands on DESKTOP-001",
-    severity="high"
+    name="Suspicious PowerShell Activity", description="Investigating encoded commands on DESKTOP-001", severity="high"
 )
 
 # Store discovered IoCs
@@ -129,8 +123,7 @@ shared_iocs = get_shared_iocs(ioc_types=["ip", "domain"])
 
 ```python
 report = generate_investigation_report(
-    analysis_results=[analysis1, analysis2, ...],
-    investigation_context="Summary of investigation"
+    analysis_results=[analysis1, analysis2, ...], investigation_context="Summary of investigation"
 )
 # Returns: Executive summary, all IoCs, affected hosts, recommendations
 ```
@@ -166,11 +159,7 @@ What log source are you hunting in?
 
 ```python
 # List rules by platform and tactic
-rules = list_detection_rules(
-    platform="windows",
-    mitre_tactic="credential_access",
-    limit=20
-)
+rules = list_detection_rules(platform="windows", mitre_tactic="credential_access", limit=20)
 
 # Search by keyword
 rules = list_detection_rules(search_term="mimikatz")
@@ -184,25 +173,14 @@ details = get_rule_details(rule_id="windows_powershell_...")
 ```python
 # Execute single rule
 result = execute_detection_rule(
-    rule_id="windows_builtin_win_security_susp_logon_eql",
-    index="winlogbeat-*",
-    timeframe_minutes=60
+    rule_id="windows_builtin_win_security_susp_logon_eql", index="winlogbeat-*", timeframe_minutes=60
 )
 
 # Execute multiple rules (batch hunt)
-results = execute_multiple_rules(
-    rule_ids=["rule1", "rule2", "rule3"],
-    index="winlogbeat-*",
-    timeframe_minutes=1440
-)
+results = execute_multiple_rules(rule_ids=["rule1", "rule2", "rule3"], index="winlogbeat-*", timeframe_minutes=1440)
 
 # Hunt by category
-results = hunt_with_rule_category(
-    platform="windows",
-    category="powershell",
-    index="winlogbeat-*",
-    timeframe_minutes=60
-)
+results = hunt_with_rule_category(platform="windows", category="powershell", index="winlogbeat-*", timeframe_minutes=60)
 ```
 
 ---
@@ -301,7 +279,7 @@ results = hunt_with_rule_category(
 results = hunt_by_kill_chain_stage(
     index="winlogbeat-*",
     stage="INSTALLATION",  # or RECONNAISSANCE, DELIVERY, EXPLOITATION, etc.
-    timeframe_minutes=1440
+    timeframe_minutes=1440,
 )
 
 # Hunt adjacent stages (before and after)
@@ -309,16 +287,13 @@ results = hunt_adjacent_stages(
     index="winlogbeat-*",
     current_stage="COMMAND_AND_CONTROL",
     hunt_previous=True,  # Find how they persisted
-    hunt_next=True       # Find what actions they took
+    hunt_next=True,  # Find what actions they took
 )
 
 # Analyse IoCs against kill chain
 analysis = analyze_kill_chain_stage(
-    iocs=[
-        {"type": "ip", "value": "203.0.113.42"},
-        {"type": "process", "value": "mimikatz.exe"}
-    ],
-    include_hunting_suggestions=True
+    iocs=[{"type": "ip", "value": "203.0.113.42"}, {"type": "process", "value": "mimikatz.exe"}],
+    include_hunting_suggestions=True,
 )
 ```
 
@@ -419,7 +394,7 @@ Query returns empty but data exists?
 # Let tools auto-detect schema
 results = hunt_suspicious_process_activity(
     process_name="mimikatz.exe",
-    schema_hint="sysmon"  # or "ecs", "windows_security"
+    schema_hint="sysmon",  # or "ecs", "windows_security"
 )
 
 # Manual schema detection
@@ -428,9 +403,7 @@ schema = detect_schema_for_index(index_pattern="winlogbeat-*")
 
 # Get field mapping for your schema
 field = get_field_mapping(
-    semantic_field="command_line",
-    event_type="process_create",
-    schema_id=schema["detected_schema"]
+    semantic_field="command_line", event_type="process_create", schema_id=schema["detected_schema"]
 )
 # Returns: {"field": "winlog.event_data.CommandLine", ...}
 ```
@@ -453,10 +426,7 @@ curl -k -u "$ES_USER:$ES_PASS" "$ES_HOST/winlogbeat-*/_mapping/field/*?pretty"
 
 ```python
 # Find rules for specific tactic
-rules = search_rules_by_mitre_attack(
-    tactic="credential_access",
-    platform="windows"
-)
+rules = search_rules_by_mitre_attack(tactic="credential_access", platform="windows")
 
 # Tactics available:
 # - initial_access, execution, persistence, privilege_escalation
@@ -468,10 +438,7 @@ rules = search_rules_by_mitre_attack(
 
 ```python
 # analyze_search_results automatically maps to MITRE
-analysis = analyze_search_results(
-    search_results=results,
-    context="PowerShell encoded command execution"
-)
+analysis = analyze_search_results(search_results=results, context="PowerShell encoded command execution")
 # Returns includes: mitre_techniques: ["T1059.001", "T1027"]
 
 # Kill chain analysis also maps to ATT&CK

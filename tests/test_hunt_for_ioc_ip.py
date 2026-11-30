@@ -6,6 +6,7 @@ field. ES rejects wildcard queries on `ip`-typed fields, so the whole request
 type [ip]". IP hunts use exact/CIDR `term` matching instead, plus a `message`
 phrase match for IPs embedded in log text.
 """
+
 from __future__ import annotations
 
 import logging

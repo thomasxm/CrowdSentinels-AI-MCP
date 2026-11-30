@@ -189,24 +189,16 @@ indices = get_indices_by_type("windows")  # Returns: "winlogbeat-*"
 results = hunt_by_timeframe(
     index="winlogbeat-*",
     attack_types=["brute_force", "privilege_escalation", "suspicious_process", "lateral_movement"],
-    start_time="now-15m"
+    start_time="now-15m",
 )
 
 # Results structure:
 {
-  "search_timeframe": {"start": "now-15m", "end": "now"},
-  "attack_patterns": {
-    "brute_force": {
-      "description": "Brute force authentication attempts",
-      "total_hits": 47,
-      "events": [...]
+    "search_timeframe": {"start": "now-15m", "end": "now"},
+    "attack_patterns": {
+        "brute_force": {"description": "Brute force authentication attempts", "total_hits": 47, "events": [...]},
+        "suspicious_process": {"description": "Suspicious process execution", "total_hits": 3, "events": [...]},
     },
-    "suspicious_process": {
-      "description": "Suspicious process execution",
-      "total_hits": 3,
-      "events": [...]
-    }
-  }
 }
 ```
 
@@ -227,25 +219,15 @@ results = hunt_by_timeframe(
 **Example**:
 ```python
 # Detect brute force
-analysis = analyze_failed_logins(
-    index="winlogbeat-*",
-    timeframe_minutes=15,
-    threshold=5
-)
+analysis = analyze_failed_logins(index="winlogbeat-*", timeframe_minutes=15, threshold=5)
 
 # Results:
 {
-  "total_failed_logins": 47,
-  "suspicious_users": [
-    {
-      "key": "admin",
-      "doc_count": 25,
-      "by_source_ip": [
-        {"key": "192.168.1.100", "doc_count": 25}
-      ]
-    }
-  ],
-  "suspicious_hosts": [...]
+    "total_failed_logins": 47,
+    "suspicious_users": [
+        {"key": "admin", "doc_count": 25, "by_source_ip": [{"key": "192.168.1.100", "doc_count": 25}]}
+    ],
+    "suspicious_hosts": [...],
 }
 ```
 
@@ -262,26 +244,24 @@ analysis = analyze_failed_logins(
 ```python
 # Find all PowerShell execution
 results = analyze_process_creation(
-    index="winlogbeat-*",
-    timeframe_minutes=60,
-    process_filter=["powershell.exe", "cmd.exe", "mshta.exe"]
+    index="winlogbeat-*", timeframe_minutes=60, process_filter=["powershell.exe", "cmd.exe", "mshta.exe"]
 )
 
 # Returns:
 {
-  "total_processes": 15,
-  "processes": [
-    {
-      "_source": {
-        "@timestamp": "2024-12-20T10:30:00Z",
-        "host.name": "WS001",
-        "user.name": "admin",
-        "winlog.event_data.NewProcessName": "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
-        "winlog.event_data.CommandLine": "powershell.exe -encodedCommand <base64>",
-        "winlog.event_data.ParentProcessName": "C:\\Windows\\System32\\cmd.exe"
-      }
-    }
-  ]
+    "total_processes": 15,
+    "processes": [
+        {
+            "_source": {
+                "@timestamp": "2024-12-20T10:30:00Z",
+                "host.name": "WS001",
+                "user.name": "admin",
+                "winlog.event_data.NewProcessName": "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+                "winlog.event_data.CommandLine": "powershell.exe -encodedCommand <base64>",
+                "winlog.event_data.ParentProcessName": "C:\\Windows\\System32\\cmd.exe",
+            }
+        }
+    ],
 }
 ```
 
@@ -310,16 +290,11 @@ results = hunt_for_ioc(
     index="winlogbeat-*",
     ioc="malicious.exe",
     ioc_type="filename",
-    timeframe_minutes=1440  # Last 24 hours
+    timeframe_minutes=1440,  # Last 24 hours
 )
 
 # Returns all events containing that filename
-{
-  "ioc": "malicious.exe",
-  "ioc_type": "filename",
-  "total_hits": 5,
-  "events": [...]
-}
+{"ioc": "malicious.exe", "ioc_type": "filename", "total_hits": 5, "events": [...]}
 ```
 
 #### 5. `get_host_activity_timeline()`
@@ -339,31 +314,22 @@ results = hunt_for_ioc(
 # User asks: "What processes are running on agent 001?"
 
 # Get complete timeline
-timeline = get_host_activity_timeline(
-    index="winlogbeat-*",
-    hostname="agent-001",
-    start_time="now-1h"
-)
+timeline = get_host_activity_timeline(index="winlogbeat-*", hostname="agent-001", start_time="now-1h")
 
 # Returns chronological timeline of all events
 {
-  "hostname": "agent-001",
-  "timeframe": {"start": "now-1h", "end": "now"},
-  "total_events": 250,
-  "timeline": [
-    {
-      "@timestamp": "2024-12-20T09:00:00Z",
-      "event.code": "4624",
-      "event.action": "logon",
-      "user.name": "john.doe"
-    },
-    {
-      "@timestamp": "2024-12-20T09:05:00Z",
-      "event.code": "4688",
-      "winlog.event_data.NewProcessName": "powershell.exe",
-      "winlog.event_data.CommandLine": "..."
-    }
-  ]
+    "hostname": "agent-001",
+    "timeframe": {"start": "now-1h", "end": "now"},
+    "total_events": 250,
+    "timeline": [
+        {"@timestamp": "2024-12-20T09:00:00Z", "event.code": "4624", "event.action": "logon", "user.name": "john.doe"},
+        {
+            "@timestamp": "2024-12-20T09:05:00Z",
+            "event.code": "4688",
+            "winlog.event_data.NewProcessName": "powershell.exe",
+            "winlog.event_data.CommandLine": "...",
+        },
+    ],
 }
 ```
 
@@ -398,7 +364,7 @@ timeline = get_host_activity_timeline(
 results = search_with_lucene(
     index="winlogbeat-*",
     lucene_query="event.code:4688 AND winlog.event_data.CommandLine:(*-enc* OR *-encodedcommand*)",
-    timeframe_minutes=60
+    timeframe_minutes=60,
 )
 ```
 
@@ -427,30 +393,24 @@ Event Query Language (EQL) is a query language designed specifically for event-b
 
 1. **Simple process query**:
 ```python
-eql_search(
-    index="winlogbeat-*",
-    query='process where process.name == "regsvr32.exe"'
-)
+eql_search(index="winlogbeat-*", query='process where process.name == "regsvr32.exe"')
 ```
 
 2. **Sequence detection** (process followed by network):
 ```python
 eql_search(
     index="logs-*",
-    query='''
+    query="""
     sequence
       [process where process.name == "cmd.exe"]
       [network where destination.port == 443]
-    '''
+    """,
 )
 ```
 
 3. **Registry modifications**:
 ```python
-eql_search(
-    index="sysmon-*",
-    query='registry where registry.path == "*\\\\Run\\\\*"'
-)
+eql_search(index="sysmon-*", query='registry where registry.path == "*\\\\Run\\\\*"')
 ```
 
 ---
@@ -491,91 +451,66 @@ This is the "brain" of the threat hunting system. It analyzes search results and
 ```python
 # Step 1: Hunt for suspicious activity
 hunt_results = hunt_by_timeframe(
-    index="winlogbeat-*",
-    attack_types=["brute_force", "suspicious_process"],
-    start_time="now-15m"
+    index="winlogbeat-*", attack_types=["brute_force", "suspicious_process"], start_time="now-15m"
 )
 
 # Step 2: Analyse the results
-analysis = analyze_search_results(
-    search_results=hunt_results,
-    context="Investigating potential brute force attack"
-)
+analysis = analyze_search_results(search_results=hunt_results, context="Investigating potential brute force attack")
 
 # Analysis result:
 {
-  "timestamp": "2024-12-20T10:00:00Z",
-  "context": "Investigating potential brute force attack",
-  "summary": {
-    "total_events": 47,
-    "events_analyzed": 47,
-    "status": "Suspicious activity detected"
-  },
-  "iocs_found": [
-    {
-      "type": "commandline",
-      "value": "powershell.exe -encodedCommand <base64>",
-      "pyramid_priority": 6,  # Highest priority - TTP
-      "field": "winlog.event_data.CommandLine"
-    },
-    {
-      "type": "user",
-      "value": "admin",
-      "pyramid_priority": 4,
-      "field": "user.name"
-    },
-    {
-      "type": "ip",
-      "value": "192.168.1.100",
-      "pyramid_priority": 2,
-      "field": "source.ip"
-    }
-  ],
-  "mitre_attack_techniques": [
-    {
-      "technique_id": "T1110",
-      "technique_name": "Brute Force",
-      "tactic": "Credential Access",
-      "event_code": "4625",
-      "count": 25
-    },
-    {
-      "technique_id": "T1059",
-      "technique_name": "Command and Scripting Interpreter",
-      "tactic": "Execution",
-      "event_code": "4688",
-      "count": 3
-    }
-  ],
-  "severity_assessment": "high",
-  "raw_insights": [
-    "HIGH VOLUME: Detected 47 security events, indicating significant activity",
-    "SUSPICIOUS COMMAND: Detected 'encoded' in command line execution",
-    "MITRE ATT&CK: Detected techniques from 2 different tactics: Credential Access, Execution",
-    "REPEATED TECHNIQUE: Brute Force (T1110) occurred 25 times"
-  ],
-  "recommended_followup": [
-    {
-      "priority": "high",
-      "reason": "Investigate all activity for user 'admin'",
-      "tool": "get_host_activity_timeline",
-      "parameters": {
-        "search_scope": "all_indices",
-        "ioc": "admin",
-        "ioc_type": "user"
-      },
-      "query_description": "Search for all events involving user admin to understand scope"
-    },
-    {
-      "priority": "high",
-      "reason": "Correlate multiple IoCs to identify attack chain",
-      "tool": "custom_correlation",
-      "parameters": {
-        "iocs": ["admin", "192.168.1.100", "powershell.exe"]
-      },
-      "query_description": "Build timeline showing relationship between identified IoCs"
-    }
-  ]
+    "timestamp": "2024-12-20T10:00:00Z",
+    "context": "Investigating potential brute force attack",
+    "summary": {"total_events": 47, "events_analyzed": 47, "status": "Suspicious activity detected"},
+    "iocs_found": [
+        {
+            "type": "commandline",
+            "value": "powershell.exe -encodedCommand <base64>",
+            "pyramid_priority": 6,  # Highest priority - TTP
+            "field": "winlog.event_data.CommandLine",
+        },
+        {"type": "user", "value": "admin", "pyramid_priority": 4, "field": "user.name"},
+        {"type": "ip", "value": "192.168.1.100", "pyramid_priority": 2, "field": "source.ip"},
+    ],
+    "mitre_attack_techniques": [
+        {
+            "technique_id": "T1110",
+            "technique_name": "Brute Force",
+            "tactic": "Credential Access",
+            "event_code": "4625",
+            "count": 25,
+        },
+        {
+            "technique_id": "T1059",
+            "technique_name": "Command and Scripting Interpreter",
+            "tactic": "Execution",
+            "event_code": "4688",
+            "count": 3,
+        },
+    ],
+    "severity_assessment": "high",
+    "raw_insights": [
+        "HIGH VOLUME: Detected 47 security events, indicating significant activity",
+        "SUSPICIOUS COMMAND: Detected 'encoded' in command line execution",
+        "MITRE ATT&CK: Detected techniques from 2 different tactics: Credential Access, Execution",
+        "REPEATED TECHNIQUE: Brute Force (T1110) occurred 25 times",
+    ],
+    "recommended_followup": [
+        {
+            "priority": "high",
+            "reason": "Investigate all activity for user 'admin'",
+            "tool": "get_host_activity_timeline",
+            "parameters": {"search_scope": "all_indices", "ioc": "admin", "ioc_type": "user"},
+            "query_description": "Search for all events involving user admin to understand scope",
+        },
+        {
+            "priority": "high",
+            "reason": "Correlate multiple IoCs to identify attack chain",
+            "tool": "custom_correlation",
+            "parameters": {"iocs": ["admin", "192.168.1.100", "powershell.exe"]},
+            "query_description": "Build timeline showing relationship between identified IoCs",
+        },
+    ],
 }
 ```
 
@@ -594,22 +529,22 @@ analysis = analyze_search_results(
 # After running multiple queries and analyses...
 final_report = generate_investigation_report(
     analysis_results=[analysis1, analysis2, analysis3],
-    investigation_context="Suspected ransomware on finance workstations"
+    investigation_context="Suspected ransomware on finance workstations",
 )
 
 # Report structure:
 {
-  "report_id": "IR-20241220-100000",
-  "generated_at": "2024-12-20T10:00:00Z",
-  "investigation_context": "Suspected ransomware on finance workstations",
-  "executive_summary": "SEVERITY: CRITICAL | Affected 3 host(s) | Involving 2 user account(s) | Identified: 5 user(s), 3 hostname(s), 8 commandline(s) | MITRE ATT&CK Tactics: Execution, Persistence, Credential Access",
-  "total_queries_executed": 3,
-  "all_iocs": [...],  # Aggregated from all analyses
-  "all_techniques": [...],  # MITRE ATT&CK techniques found
-  "affected_hosts": ["WS001", "WS002", "WS003"],
-  "affected_users": ["john.doe", "admin"],
-  "severity": "critical",
-  "recommendations": [...]  # All recommended follow-ups
+    "report_id": "IR-20241220-100000",
+    "generated_at": "2024-12-20T10:00:00Z",
+    "investigation_context": "Suspected ransomware on finance workstations",
+    "executive_summary": "SEVERITY: CRITICAL | Affected 3 host(s) | Involving 2 user account(s) | Identified: 5 user(s), 3 hostname(s), 8 commandline(s) | MITRE ATT&CK Tactics: Execution, Persistence, Credential Access",
+    "total_queries_executed": 3,
+    "all_iocs": [...],  # Aggregated from all analyses
+    "all_techniques": [...],  # MITRE ATT&CK techniques found
+    "affected_hosts": ["WS001", "WS002", "WS003"],
+    "affected_users": ["john.doe", "admin"],
+    "severity": "critical",
+    "recommendations": [...],  # All recommended follow-ups
 }
 ```
 
@@ -964,21 +899,16 @@ print(f"Found Windows indices: {windows_indices}")
 print("\nPhase 2: Hunting for suspicious activity...")
 hunt_results = hunt_by_timeframe(
     index=windows_indices[0],
-    attack_types=[
-        "suspicious_process",
-        "lateral_movement",
-        "credential_access"
-    ],
+    attack_types=["suspicious_process", "lateral_movement", "credential_access"],
     start_time="now-24h",
-    host="finance-ws-01"
+    host="finance-ws-01",
 )
 
 # Phase 3: Analyse Results
 # ========================
 print("\nPhase 3: Analysing results...")
 analysis1 = analyze_search_results(
-    search_results=hunt_results,
-    context="Initial sweep for data exfiltration indicators"
+    search_results=hunt_results, context="Initial sweep for data exfiltration indicators"
 )
 
 print(f"Severity: {analysis1['severity_assessment']}")
@@ -988,33 +918,26 @@ print(f"MITRE Techniques: {len(analysis1['mitre_attack_techniques'])}")
 # Phase 4: Follow High-Priority IoCs
 # ===================================
 print("\nPhase 4: Investigating high-priority IoCs...")
-high_priority_iocs = [ioc for ioc in analysis1['iocs_found'] if ioc['pyramid_priority'] >= 5]
+high_priority_iocs = [ioc for ioc in analysis1["iocs_found"] if ioc["pyramid_priority"] >= 5]
 
 for ioc in high_priority_iocs[:3]:  # Top 3
     print(f"\nInvestigating: {ioc['type']} = {ioc['value']}")
 
     followup_results = hunt_for_ioc(
         index=windows_indices[0],
-        ioc=ioc['value'],
-        ioc_type=ioc['type'],
-        timeframe_minutes=2880  # 48 hours
+        ioc=ioc["value"],
+        ioc_type=ioc["type"],
+        timeframe_minutes=2880,  # 48 hours
     )
 
-    analysis2 = analyze_search_results(
-        search_results=followup_results,
-        context=f"Tracking IoC: {ioc['value']}"
-    )
+    analysis2 = analyze_search_results(search_results=followup_results, context=f"Tracking IoC: {ioc['value']}")
 
     print(f"  Found {analysis2['summary']['total_events']} related events")
 
 # Phase 5: Forensic Timeline
 # ===========================
 print("\nPhase 5: Building forensic timeline...")
-timeline = get_host_activity_timeline(
-    index=windows_indices[0],
-    hostname="finance-ws-01",
-    start_time="now-48h"
-)
+timeline = get_host_activity_timeline(index=windows_indices[0], hostname="finance-ws-01", start_time="now-48h")
 
 print(f"Timeline contains {timeline['total_events']} events")
 
@@ -1022,22 +945,21 @@ print(f"Timeline contains {timeline['total_events']} events")
 # ===============================
 print("\nPhase 6: Generating investigation report...")
 final_report = generate_investigation_report(
-    analysis_results=[analysis1, analysis2],
-    investigation_context="Suspected data exfiltration on finance workstation"
+    analysis_results=[analysis1, analysis2], investigation_context="Suspected data exfiltration on finance workstation"
 )
 
-print("\n" + "="*60)
+print("\n" + "=" * 60)
 print("INVESTIGATION REPORT")
-print("="*60)
+print("=" * 60)
 print(f"Report ID: {final_report['report_id']}")
 print(f"Severity: {final_report['severity']}")
 print(f"\nExecutive Summary:")
-print(final_report['executive_summary'])
+print(final_report["executive_summary"])
 print(f"\nAffected Hosts: {final_report['affected_hosts']}")
 print(f"Affected Users: {final_report['affected_users']}")
 print(f"\nTotal IoCs Found: {len(final_report['all_iocs'])}")
 print(f"MITRE ATT&CK Techniques: {len(final_report['all_techniques'])}")
-print("\n" + "="*60)
+print("\n" + "=" * 60)
 ```
 
 ---
@@ -1068,7 +990,7 @@ for ioc in analysis['iocs_found']:
 ### 4. Map to MITRE ATT&CK
 ```python
 # Understand attacker tactics
-for technique in analysis['mitre_attack_techniques']:
+for technique in analysis["mitre_attack_techniques"]:
     print(f"Detected: {technique['tactic']} - {technique['technique_name']}")
 ```
 
@@ -1078,7 +1000,7 @@ for technique in analysis['mitre_attack_techniques']:
 timeline = get_host_activity_timeline(
     index="winlogbeat-*",
     hostname="compromised-host",
-    start_time="now-7d"  # Go back far enough
+    start_time="now-7d",  # Go back far enough
 )
 ```
 
@@ -1086,8 +1008,7 @@ timeline = get_host_activity_timeline(
 ```python
 # Document your investigation
 report = generate_investigation_report(
-    analysis_results=[analysis1, analysis2, analysis3],
-    investigation_context="Complete investigation summary"
+    analysis_results=[analysis1, analysis2, analysis3], investigation_context="Complete investigation summary"
 )
 ```
 
@@ -1141,7 +1062,7 @@ results = hunt_by_timeframe(
     index="winlogbeat-*",
     attack_types=["brute_force"],
     start_time="now-1h",  # Shorter window
-    host="specific-host"  # Add host filter
+    host="specific-host",  # Add host filter
 )
 ```
 

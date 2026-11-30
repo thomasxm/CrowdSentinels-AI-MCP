@@ -1,4 +1,5 @@
 """Phase 2 — VR timeline extraction, collect_realtime timeout, new artefact tools."""
+
 from __future__ import annotations
 
 import asyncio
@@ -20,10 +21,8 @@ from src.storage.smart_extractor import SmartExtractor
 
 def test_prefetch_array_yields_one_event_per_timestamp():
     ex = SmartExtractor()
-    events = [{"Name": "EVIL.EXE-1234.pf",
-              "LastRunTimes": ["2026-06-10T10:00:00Z", "2026-06-10T11:00:00Z"]}]
-    out = ex.extract_timeline_events_from_velociraptor(events, "velociraptor_prefetch",
-                                                       "Windows.Forensics.Prefetch")
+    events = [{"Name": "EVIL.EXE-1234.pf", "LastRunTimes": ["2026-06-10T10:00:00Z", "2026-06-10T11:00:00Z"]}]
+    out = ex.extract_timeline_events_from_velociraptor(events, "velociraptor_prefetch", "Windows.Forensics.Prefetch")
     assert len(out) == 2
     assert all(isinstance(e, TimelineEvent) for e in out)
     assert all(e.source == SourceType.VELOCIRAPTOR for e in out)
@@ -34,8 +33,9 @@ def test_prefetch_array_yields_one_event_per_timestamp():
 def test_taskscheduler_persistence_event_with_technique():
     ex = SmartExtractor()
     events = [{"Name": "EvilTask", "Mtime": "2026-06-10T09:30:00Z"}]
-    out = ex.extract_timeline_events_from_velociraptor(events, "velociraptor_scheduled_tasks",
-                                                       "Windows.System.TaskScheduler")
+    out = ex.extract_timeline_events_from_velociraptor(
+        events, "velociraptor_scheduled_tasks", "Windows.System.TaskScheduler"
+    )
     assert len(out) == 1
     assert out[0].mitre_technique == "T1053.005"
     assert out[0].event_type == "Windows.System.TaskScheduler"
@@ -119,9 +119,7 @@ def test_unknown_artefact_returns_empty():
 
 def test_missing_timestamp_skipped_no_crash():
     ex = SmartExtractor()
-    out = ex.extract_timeline_events_from_velociraptor(
-        [{"Name": "x"}], "t", "Windows.System.TaskScheduler"
-    )
+    out = ex.extract_timeline_events_from_velociraptor([{"Name": "x"}], "t", "Windows.System.TaskScheduler")
     assert out == []
 
 
@@ -144,9 +142,7 @@ def test_collect_realtime_timeout_returns_gracefully():
         return [{"should": "not reach"}]
 
     client.run_vql = slow_vql
-    result = asyncio.run(
-        client.collect_realtime("C.123", "Windows.System.Pslist", timeout=0.1)
-    )
+    result = asyncio.run(client.collect_realtime("C.123", "Windows.System.Pslist", timeout=0.1))
     assert result == []
 
 
@@ -182,7 +178,7 @@ def _register_and_capture():
 
     mcp = MagicMock()
     mcp.tool = mock_tool
-    mcp.resource = lambda *a, **k: (lambda f: f)
+    mcp.resource = lambda *a, **k: lambda f: f
     tools.register_tools(mcp)
     return tools, captured
 
@@ -204,8 +200,10 @@ def test_new_artefact_tool_calls_right_artefact(tool_name, expected_artefact):
     mock_client.collect_realtime = AsyncMock(return_value=[{"Name": "x"}])
     with (
         patch.object(tools, "_get_client", return_value=mock_client),
-        patch("src.tools.velociraptor_tools.auto_capture_velociraptor_results",
-              side_effect=lambda results, *a, **k: results),
+        patch(
+            "src.tools.velociraptor_tools.auto_capture_velociraptor_results",
+            side_effect=lambda results, *a, **k: results,
+        ),
     ):
         asyncio.run(captured[tool_name](client_id="C.123"))
 
@@ -220,10 +218,8 @@ def test_new_artefact_tool_calls_right_artefact(tool_name, expected_artefact):
 
 def test_detect_vr_artefact_by_timestamp_column():
     ex = SmartExtractor()
-    assert ex.detect_vr_artefact([{"Mtime": "2026-06-10T09:30:00Z", "Name": "T"}]) == \
-        "Windows.System.TaskScheduler"
-    assert ex.detect_vr_artefact([{"LastRunTimes": ["2026-06-10T10:00:00Z"]}]) == \
-        "Windows.Forensics.Prefetch"
+    assert ex.detect_vr_artefact([{"Mtime": "2026-06-10T09:30:00Z", "Name": "T"}]) == "Windows.System.TaskScheduler"
+    assert ex.detect_vr_artefact([{"LastRunTimes": ["2026-06-10T10:00:00Z"]}]) == "Windows.Forensics.Prefetch"
     assert ex.detect_vr_artefact([{"event": {"code": "4688"}}]) is None
 
 
@@ -236,8 +232,10 @@ def test_add_findings_uses_vr_timeline_for_velociraptor(tmp_path):
     client = InvestigationStateClient(config=cfg)
     client.create_investigation(name="vr", description="vr timeline", severity=Severity.MEDIUM)
 
-    results = {"events": [{"Name": "EvilTask", "Mtime": "2026-06-10T09:30:00Z"}],
-               "tool": "velociraptor_scheduled_tasks"}
+    results = {
+        "events": [{"Name": "EvilTask", "Mtime": "2026-06-10T09:30:00Z"}],
+        "tool": "velociraptor_scheduled_tasks",
+    }
     summary = client.add_findings(SourceType.VELOCIRAPTOR, "velociraptor_scheduled_tasks", results)
     assert summary["timeline_events_added"] >= 1
     inv = client.active_investigation

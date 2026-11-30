@@ -12,7 +12,7 @@
 [![Python](https://img.shields.io/pypi/pyversions/crowdsentinel-mcp-server?cacheSeconds=3600)](https://pypi.org/project/crowdsentinel-mcp-server/)
 [![License](https://img.shields.io/badge/License-GPL%20v3-blue.svg)](LICENSE)
 [![MCP](https://img.shields.io/badge/MCP-Compatible-purple.svg)](https://modelcontextprotocol.io/)
-[![Tools](https://img.shields.io/badge/MCP%20Tools-139-brightgreen.svg)](https://github.com/thomasxm/CrowdSentinels-AI-MCP)
+[![Tools](https://img.shields.io/badge/MCP%20Tools-144-brightgreen.svg)](https://github.com/thomasxm/CrowdSentinels-AI-MCP)
 [![Rules](https://img.shields.io/badge/Detection%20Rules-6%2C060-blue.svg)](https://github.com/thomasxm/CrowdSentinels-AI-MCP)
 
 [![Install from PyPI](https://img.shields.io/badge/Install-pip%20install%20crowdsentinel--mcp--server-3775A9?style=for-the-badge&logo=pypi&logoColor=white)](https://pypi.org/project/crowdsentinel-mcp-server/)
@@ -43,16 +43,16 @@ https://github.com/user-attachments/assets/0d0381f0-5b68-43b2-8630-19ec130885b2
 
 **CrowdSentinel** transforms traditional SIEM querying into intelligent, framework-driven investigations using natural language. It serves as a unified security intelligence layer that connects large language models to enterprise security data sources, enabling:
 
-- **Natural Language Threat Hunting** — Query Elasticsearch using plain English
-- **AI-Guided Investigation Workflows** — Built-in prompts guide agents through proper IR methodology
-- **Persistent Investigation State** — Memory-managed IoC tracking, forensic timelines, and cross-query correlation that survives across sessions (8GB FIFO storage)
-- **Cross-Tool IoC Correlation** — IoCs discovered in one tool are automatically available to all others
-- **Multi-Source Analysis** — Elasticsearch, EVTX logs (Chainsaw), PCAP files (Wireshark), live endpoint forensics (Velociraptor), local host forensics (osquery)
-- **Velociraptor Endpoint Forensics** — 25 MCP tools for live artefact collection (processes, network, persistence, execution evidence, NTFS MFT, SRUM, remote EVTX) with automatic IoC extraction
-- **Encoded-Command Deobfuscation** — Automatically peels base64/UTF-16LE/gzip/hex layers off encoded commands (e.g. PowerShell `-EncodedCommand`) so C2 addresses hidden inside them surface as IoCs
-- **Adaptive Schema Intelligence** — Data-driven schema registry (ECS, Sysmon, Windows Security, auditd, Zeek, Packetbeat, AWS CloudTrail) adapts hunts to each index's field conventions
-- **DFIR Knowledge Resources** — 9 MCP resources exposing investigation playbooks, Pyramid of Pain reference, and cross-correlation guidance directly to connected AI agents
-- **Standalone CLI** — Full threat hunting from the terminal without an MCP client
+- **Natural Language Threat Hunting** - Query Elasticsearch using plain English
+- **AI-Guided Investigation Workflows** - Built-in prompts guide agents through proper IR methodology
+- **Persistent Investigation State** - Memory-managed IoC tracking, forensic timelines, and cross-query correlation that survives across sessions (8GB FIFO storage)
+- **Cross-Tool IoC Correlation** - IoCs discovered in one tool are automatically available to all others
+- **Multi-Source Analysis** - Elasticsearch, EVTX logs (Chainsaw), PCAP files (Wireshark), live endpoint forensics (Velociraptor), local host forensics (osquery)
+- **Velociraptor Endpoint Forensics** - 25 MCP tools for live artefact collection (processes, network, persistence, execution evidence, NTFS MFT, SRUM, remote EVTX) with automatic IoC extraction
+- **Encoded-Command Deobfuscation** - Automatically peels base64/UTF-16LE/gzip/hex layers off encoded commands (e.g. PowerShell `-EncodedCommand`) so C2 addresses hidden inside them surface as IoCs
+- **Adaptive Schema Intelligence** - Data-driven schema registry (ECS, Sysmon, Windows Security, auditd, Zeek, Packetbeat, AWS CloudTrail) adapts hunts to each index's field conventions
+- **DFIR Knowledge Resources** - 9 MCP resources exposing investigation playbooks, Pyramid of Pain reference, and cross-correlation guidance directly to connected AI agents
+- **Standalone CLI** - Full threat hunting from the terminal without an MCP client
 
 ---
 
@@ -82,11 +82,15 @@ crowdsentinel doctor
 pip install 'crowdsentinel-mcp-server[velociraptor]'
 
 # Long-tail deobfuscation coverage via chepy (XOR, exotic encodings).
-# The stdlib decoder core works without this — chepy only extends it.
+# The stdlib decoder core works without this - chepy only extends it.
 pip install 'crowdsentinel-mcp-server[deobf]'
+
+# Posture scanner + remediation (adds `crowdsentinel posture` CLI and the
+# `crowdsentinel-posture-mcp-server` MCP server). See docs/POSTURE.md.
+pip install 'crowdsentinel-mcp-server[posture]'
 ```
 
-Detection rules (6,060 Lucene + EQL + ES|QL) are **bundled with the package** — no download needed. The `setup` command downloads additional tools:
+Detection rules (6,060 Lucene + EQL + ES|QL) are **bundled with the package** - no download needed. The `setup` command downloads additional tools:
 - Chainsaw binary for EVTX analysis
 - 3,000+ Sigma rules for Chainsaw
 
@@ -131,7 +135,7 @@ The setup script will:
 - Configure the MCP server with Claude Code
 - Validate your connection
 
-With `--full`, every optional extra is installed too, so all 139 MCP tools have their dependencies available — the recommended mode for a production-ready server.
+With `--full`, every optional extra is installed too, so all 139 MCP tools have their dependencies available - the recommended mode for a production-ready server.
 
 ### Installed Size
 
@@ -142,16 +146,16 @@ CrowdSentinel bundles 6,060 detection rules and integrates with external analysi
 | Component | Size | Notes |
 |---|---|---|
 | **CrowdSentinel package** | **49 MB** | The server itself |
-| — Bundled Sigma rules (`src/rules/`) | 30 MB | 6,060 pre-converted detection rules |
-| — Elastic TOML rules (`src/detection-rules/`) | 17 MB | Original TOML format rules + hunting queries |
-| — Python code (clients, tools, etc.) | 2 MB | Actual application code |
+| - Bundled Sigma rules (`src/rules/`) | 30 MB | 6,060 pre-converted detection rules |
+| - Elastic TOML rules (`src/detection-rules/`) | 17 MB | Original TOML format rules + hunting queries |
+| - Python code (clients, tools, etc.) | 2 MB | Actual application code |
 | **Dependencies** | **64 MB** | All transitive deps |
-| — `cryptography` | 14 MB | Largest dependency (TLS) |
-| — `elasticsearch` | 8.3 MB | ES Python client |
-| — `pygments` | 5.2 MB | Syntax highlighting |
-| — `pydantic_core` | 5 MB | Validation engine |
-| — `opensearchpy` | 3.6 MB | OpenSearch client |
-| — Others (27 packages) | ~28 MB | mcp, fastmcp, httpx, anthropic, etc. |
+| - `cryptography` | 14 MB | Largest dependency (TLS) |
+| - `elasticsearch` | 8.3 MB | ES Python client |
+| - `pygments` | 5.2 MB | Syntax highlighting |
+| - `pydantic_core` | 5 MB | Validation engine |
+| - `opensearchpy` | 3.6 MB | OpenSearch client |
+| - Others (27 packages) | ~28 MB | mcp, fastmcp, httpx, anthropic, etc. |
 | **Core total** | **113 MB** | `pip install crowdsentinel-mcp-server` |
 
 **Additional tools (via `crowdsentinel setup`):**
@@ -160,14 +164,14 @@ CrowdSentinel bundles 6,060 detection rules and integrates with external analysi
 |---|---|---|---|
 | Chainsaw binary (v2.13.1) | ~3 MB | ~15 MB | EVTX log analysis engine |
 | Sigma rules (SigmaHQ) | ~3 MB | ~30 MB | 3,000+ Sigma rules for Chainsaw |
-| Chainsaw mappings | — | <1 MB | Event log source mappings |
+| Chainsaw mappings | - | <1 MB | Event log source mappings |
 | **Setup total** | **~6 MB** | **~46 MB** | Stored in `~/.crowdsentinel/` |
 
 **System dependency (via package manager):**
 
 | Component | Installed | Install Command | Notes |
 |---|---|---|---|
-| tshark + Wireshark libs | ~132 MB | `sudo apt install tshark` | PCAP network analysis — required for cross-tool IoC correlation |
+| tshark + Wireshark libs | ~132 MB | `sudo apt install tshark` | PCAP network analysis - required for cross-tool IoC correlation |
 
 **Full installation summary:**
 
@@ -336,7 +340,7 @@ In 5ire settings (v0.15.0+), add an MCP server with:
 <details>
 <summary><b>Any MCP Client (Generic)</b></summary>
 
-**stdio transport** (default — works with most clients):
+**stdio transport** (default - works with most clients):
 ```json
 {
   "mcpServers": {
@@ -422,7 +426,7 @@ crowdsentinel --help
 | `auth` | Manage LLM authentication for agent mode | `crowdsentinel auth login` |
 | `pcap` | Analyse PCAP files (overview, beaconing, lateral movement) | `crowdsentinel pcap beaconing capture.pcap` |
 | `chainsaw` | Hunt EVTX logs with Chainsaw and Sigma rules | `crowdsentinel chainsaw hunt /path/to/evtx/` |
-| `doctor` | Validate connector configuration and readiness (offline — no external calls) | `crowdsentinel doctor` |
+| `doctor` | Validate connector configuration and readiness (offline - no external calls) | `crowdsentinel doctor` |
 
 ### Output Formats
 
@@ -441,7 +445,7 @@ The `analyse --mcp` flag replaces deterministic analysis with an AI agent that a
 **Authentication:**
 
 ```bash
-# Option 1: Browser sign-in (ChatGPT subscription — no API billing)
+# Option 1: Browser sign-in (ChatGPT subscription - no API billing)
 crowdsentinel auth login
 
 # Option 2: Anthropic (setup-token or API key)
@@ -450,7 +454,7 @@ crowdsentinel auth login --provider anthropic
 # Option 3: Environment variable
 export ANTHROPIC_API_KEY="sk-ant-..."   # or OPENAI_API_KEY
 
-# Option 4: Local models (Ollama, vLLM — free)
+# Option 4: Local models (Ollama, vLLM - free)
 crowdsentinel analyse --mcp --model-url http://localhost:11434/v1 --model llama3.1
 
 # Check auth status
@@ -489,11 +493,11 @@ crowdsentinel hunt "event.code:4688 OR event.code:4672 OR event.code:1" -i winlo
 **AI agent investigation (requires auth):**
 
 ```bash
-# Credential dumping investigation — agent hunts, analyses kill chain, checks adjacent stages
+# Credential dumping investigation - agent hunts, analyses kill chain, checks adjacent stages
 crowdsentinel hunt "mimikatz OR lsass OR procdump" -i winlogbeat-* -o json | \
   crowdsentinel analyse --mcp -c "Credential dumping tools investigation" --max-steps 15 -o summary
 
-# Encoded PowerShell — full IR workflow with kill chain and adjacent stage hunting
+# Encoded PowerShell - full IR workflow with kill chain and adjacent stage hunting
 crowdsentinel hunt "powershell -enc OR FromBase64String" -i winlogbeat-* -o json | \
   crowdsentinel analyse --mcp -c "Full IR workflow: encoded PowerShell" --max-steps 30 -o table
 
@@ -501,7 +505,7 @@ crowdsentinel hunt "powershell -enc OR FromBase64String" -i winlogbeat-* -o json
 crowdsentinel hunt "event.code:4688" -i winlogbeat-* -o json | \
   crowdsentinel analyse --mcp -c "Execute detection rules against process creation" --max-steps 20 -o summary
 
-# PCAP beaconing — agent generates IoCs and maps to kill chain
+# PCAP beaconing - agent generates IoCs and maps to kill chain
 crowdsentinel pcap beaconing capture.pcap -o json | \
   crowdsentinel analyse --mcp -c "Investigate beaconing for C2 infrastructure" --max-steps 10 -o summary
 
@@ -525,7 +529,7 @@ crowdsentinel hunt "powershell" -i winlogbeat-* -o json | \
 <td width="50%">
 
 ### 139 MCP Tools
-Threat hunting, detection rules, forensics, endpoint collection, network analysis, cross-correlation, command deobfuscation, and IoC enrichment — all accessible via natural language
+Threat hunting, detection rules, forensics, endpoint collection, network analysis, cross-correlation, command deobfuscation, and IoC enrichment - all accessible via natural language
 
 ### 6,060 Detection Rules
 Pre-built Lucene, EQL & ES|QL rules with automatic MITRE ATT&CK mapping
@@ -634,14 +638,14 @@ CrowdSentinel (threat hunting and incident response) and Posture (scan and patch
 | **EQL & ES\|QL Hunting** | 11 | Event-sequence queries, ES\|QL pipes, saved hunt history, capability detection |
 | **Asset Discovery & Schema Intelligence** | 12 | Index discovery, data-driven schema detection (ECS, Sysmon, auditd, Zeek, CloudTrail…), smart search |
 | **IoC Analysis & Deobfuscation** | 6 | IoC extraction, encoded-command decoding, kill-chain mapping, investigation reports |
-| **Detection Rules** | 9 | 6,060 rule library — list, execute, validate, suggest, batch execution |
-| **Investigation Prompts** | 5 | Fast triage spine — 10 critical IR questions |
+| **Detection Rules** | 9 | 6,060 rule library - list, execute, validate, suggest, batch execution |
+| **Investigation Prompts** | 5 | Fast triage spine - 10 critical IR questions |
 | **Chainsaw (EVTX)** | 5 | Sigma rule hunting, iterative IoC discovery |
 | **Wireshark (PCAP)** | 11 | Network forensics, beaconing, lateral movement detection, traffic decoding |
 | **Threat Intelligence** | 5 | IoC enrichment (Shodan, VirusTotal, AbuseIPDB, ThreatFox) + MISP export/search |
 | **Investigation State** | 10 | Persistent IoCs, cross-tool sharing, STIX 2.1 export, reporting |
-| **Velociraptor (Endpoint)** | 25 | Live forensic artefact collection — processes, network, persistence, execution evidence, MFT, SRUM |
-| **osquery (Local Host)** | 4 | SQL-based local host forensics — processes, sockets, users, ad-hoc queries |
+| **Velociraptor (Endpoint)** | 25 | Live forensic artefact collection - processes, network, persistence, execution evidence, MFT, SRUM |
+| **osquery (Local Host)** | 4 | SQL-based local host forensics - processes, sockets, users, ad-hoc queries |
 | **Cross-Source Correlation** | 5 | SIEM ↔ endpoint pivots, IoC-driven endpoint hunts, unified timelines, time correlation |
 | **Workflow Guidance & Status** | 4 | Next-step guidance, progressive disclosure, system status, storage cleanup |
 
@@ -670,22 +674,76 @@ CrowdSentinel (threat hunting and incident response) and Posture (scan and patch
 
 ### Encoded-Command Deobfuscation
 
-Real intrusions hide C2 addresses and URLs inside encodings the SIEM stores verbatim — most commonly PowerShell `-EncodedCommand` (base64 of UTF-16LE), but also `FromBase64String`, base64→gzip, bare base64, and hex blobs. CrowdSentinel decodes these layers automatically during IoC extraction and via the dedicated `decode_command` tool, so the inner indicators surface instead of staying buried:
+Real intrusions hide C2 addresses and URLs inside encodings the SIEM stores verbatim - most commonly PowerShell `-EncodedCommand` (base64 of UTF-16LE), but also `FromBase64String`, base64→gzip, bare base64, and hex blobs. CrowdSentinel decodes these layers automatically during IoC extraction and via the dedicated `decode_command` tool, so the inner indicators surface instead of staying buried:
 
-- **Zero extra dependencies** — the decoder core uses only the Python standard library (`base64`/`zlib`/`codecs`/`binascii`)
-- **Optional long tail** — install the `deobf` extra (`pip install 'crowdsentinel-mcp-server[deobf]'`) to add [chepy](https://github.com/securisec/chepy) for XOR and exotic encodings; its absence degrades gracefully
-- **Provenance** — every decode records its recipe (e.g. `base64->utf-16le`) for the IR report
-- **Safe by design** — decode-only (nothing is executed), with depth and output-size bounds so a decompression bomb cannot hang the server
+- **Zero extra dependencies** - the decoder core uses only the Python standard library (`base64`/`zlib`/`codecs`/`binascii`)
+- **Optional long tail** - install the `deobf` extra (`pip install 'crowdsentinel-mcp-server[deobf]'`) to add [chepy](https://github.com/securisec/chepy) for XOR and exotic encodings; its absence degrades gracefully
+- **Provenance** - every decode records its recipe (e.g. `base64->utf-16le`) for the IR report
+- **Safe by design** - decode-only (nothing is executed), with depth and output-size bounds so a decompression bomb cannot hang the server
 
 ### Posture: Scan and Patch Hosts (optional)
 
-After the hunt, `crowdsentinel posture` finds what is wrong with the hosts involved (missing security updates, weak configuration on Linux, FreeBSD and Windows, Active Directory exposures) and patches them, from the CLI or its own MCP server (`crowdsentinel-posture-mcp-server`). It needs Python 3.11+ and the `posture` extra (`./setup.sh --with posture`, or `pip install 'crowdsentinel-mcp-server[posture]'`):
+After the hunt, `crowdsentinel posture` finds what is wrong with the hosts involved (missing security updates, weak configuration on Linux, FreeBSD and Windows, Active Directory exposures) and patches them, from the CLI or its own MCP server (`crowdsentinel-posture-mcp-server`).
 
-- **Scope first** — nothing is contacted until a person imports the rules of engagement; OT/ICS is always excluded
-- **A person approves what matters** — when an AI asks (over MCP, or through the gate on the CLI), patch plans, scope imports, IR-hold acknowledgements, tokens and setup need an approver's SSH signature (ideally a FIDO key) over exactly what will happen; on the controller's own CLI these stay administrator actions
-- **IR wins** — hosts under investigation are never touched without a person's acknowledgement (with approver keys set, a signed grant that expires)
+**Guard rails:**
 
-First run? `crowdsentinel posture quickstart` is a guided wizard: it asks a few questions, writes your `scope.yaml` and `setup.answers.yaml`, and (on your confirmation) imports the scope and sets the controller up — one box or a whole CIDR fleet.
+- **Scope first** - nothing is contacted until a person imports the rules of engagement; OT/ICS is always excluded
+- **A person approves what matters** - when an AI asks (over MCP, or through the gate on the CLI), patch plans, scope imports, IR-hold acknowledgements, tokens and setup need an approver's SSH signature (ideally a FIDO key) over exactly what will happen; on the controller's own CLI these stay administrator actions
+- **IR wins** - hosts under investigation are never touched without a person's acknowledgement (with approver keys set, a signed grant that expires)
+
+**Install** (needs Python 3.11+):
+
+```bash
+# Add the posture extra on top of the main package
+pip install 'crowdsentinel-mcp-server[posture]'
+
+# Or install from the source tree with the shared setup script
+./setup.sh --with posture
+```
+
+**First run - the guided wizard:**
+
+```bash
+# Writes scope.yaml + setup.answers.yaml, imports the scope on your confirmation,
+# and sets up the controller - one box or a whole CIDR fleet.
+crowdsentinel posture quickstart
+
+# Sanity-check what is installed
+crowdsentinel posture doctor
+```
+
+**CLI usage:**
+
+```bash
+# Scan one host (or the whole scope) and view findings
+crowdsentinel posture scan start --scope scope.yaml
+crowdsentinel posture findings query --severity high
+
+# Plan a fix, then a person signs it, then apply
+crowdsentinel posture remediate plan --finding-id <id>
+crowdsentinel posture remediate approve <plan-id>      # approver's SSH-signed grant
+crowdsentinel posture remediate apply <plan-id>
+
+# Export the findings
+crowdsentinel posture export --format sarif  # also: xml, html, json
+```
+
+**Run the posture MCP server:**
+
+```bash
+# stdio transport (for MCP clients that spawn the server)
+crowdsentinel-posture-mcp-server --transport stdio
+
+# streamable-http transport (for remote clients)
+crowdsentinel-posture-mcp-server --transport streamable-http --host 127.0.0.1 --port 8002
+```
+
+**Add it to an MCP client** (Claude Code, Codex, Continue - one script adds or removes both the IR and posture servers):
+
+```bash
+./scripts/mcp-clients.sh add codex        # or: claude, continue, both
+./scripts/mcp-clients.sh remove both
+```
 
 Read [docs/POSTURE.md](docs/POSTURE.md) before using it, in particular where the approval boundary is in user mode and system mode.
 
@@ -696,12 +754,12 @@ Read [docs/POSTURE.md](docs/POSTURE.md) before using it, in particular where the
 ### Environment Variables
 
 ```bash
-# Connection (required — choose one)
+# Connection (required - choose one)
 ELASTICSEARCH_HOSTS="https://localhost:9200"       # Self-hosted
 # OR
 ELASTICSEARCH_CLOUD_ID="deployment:base64..."      # Elastic Cloud
 
-# Authentication — choose one (in priority order):
+# Authentication - choose one (in priority order):
 ELASTICSEARCH_BEARER_TOKEN="service_token_here"    # Service/bearer token
 ELASTICSEARCH_API_KEY="your_api_key"               # API key (recommended)
 ELASTICSEARCH_USERNAME="elastic"                   # Basic auth
@@ -721,15 +779,15 @@ DISABLE_HIGH_RISK_OPERATIONS="true"                # Block all write operations
 # HTTP/SSE transport security (stdio unaffected)
 # MCP_ALLOWED_ORIGINS="https://app.example.com"    # Extra allowed Origins (comma-separated); loopback always allowed
 
-# Velociraptor endpoint forensics (optional — enables 25 extra tools)
+# Velociraptor endpoint forensics (optional - enables 25 extra tools)
 # VELOCIRAPTOR_API_CONFIG="/path/to/api_client.yaml"
 
-# Threat Intelligence (optional — Shodan InternetDB works without any key)
+# Threat Intelligence (optional - Shodan InternetDB works without any key)
 VIRUSTOTAL_API_KEY="your_vt_key"                   # Free: 500 lookups/day
 ABUSEIPDB_API_KEY="your_abuse_key"                 # Free: 1,000 lookups/day
 THREATFOX_API_KEY="your_tf_key"                    # Free: unlimited
 
-# MISP Integration (optional — offline JSON export works without a server)
+# MISP Integration (optional - offline JSON export works without a server)
 MISP_URL="https://misp.example.org"                # MISP instance URL
 MISP_API_KEY="your_misp_key"                       # MISP API key (40-char hex)
 # MISP_SSL_VERIFY="true"                           # Set "false" for self-signed (dev only)
@@ -795,8 +853,8 @@ VERIFY_CERTS="false"
 
 The HTTP transports are hardened at the transport layer:
 
-- **Origin validation (anti DNS-rebinding)** — browser requests are rejected unless their `Origin` is loopback or listed in `MCP_ALLOWED_ORIGINS` (comma-separated; `*` alone disables the check). Requests without an `Origin` header — every non-browser MCP client — are unaffected.
-- **Audit logging** — every HTTP exchange is logged at the transport boundary (JSON-RPC method, tool name, body size, path), including requests the tool layer never sees, such as unknown tools or protocol errors. Logs are metadata-only, memory-bounded, and sanitised against log forgery.
+- **Origin validation (anti DNS-rebinding)** - browser requests are rejected unless their `Origin` is loopback or listed in `MCP_ALLOWED_ORIGINS` (comma-separated; `*` alone disables the check). Requests without an `Origin` header - every non-browser MCP client - are unaffected.
+- **Audit logging** - every HTTP exchange is logged at the transport boundary (JSON-RPC method, tool name, body size, path), including requests the tool layer never sees, such as unknown tools or protocol errors. Logs are metadata-only, memory-bounded, and sanitised against log forgery.
 
 ### Disabling Write Operations
 
@@ -920,7 +978,7 @@ crowdsentinel-mcp-server/
 │   ├── transport_audit.py        # Transport-level audit logging (every HTTP exchange)
 │   │
 │   ├── cli/                      # Standalone CLI
-│   │   └── main.py               # CLI entry point (argparse) — 15 commands incl. doctor
+│   │   └── main.py               # CLI entry point (argparse) - 15 commands incl. doctor
 │   │
 │   ├── agent/                    # `analyse --mcp` AI agent mode (multi-provider LLM auth)
 │   ├── config/                   # Connector configuration
@@ -943,7 +1001,7 @@ crowdsentinel-mcp-server/
 │   │           ├── ecs.py, sysmon.py, windows_security.py, auditd.py
 │   │           └── defs/         # JSON schema defs (zeek, packetbeat, aws_cloudtrail, …)
 │   │
-│   ├── tools/                    # MCP tool interfaces (25 modules, 139 tools)
+│   ├── tools/                    # MCP tool interfaces (25 modules, 144 tools)
 │   │   ├── register.py           # Dynamic tool registration
 │   │   ├── threat_hunting.py     # Hunting tool definitions
 │   │   ├── rule_management.py    # Rule management tools
@@ -1027,6 +1085,7 @@ class YourTools:
 ```python
 from src.tools.your_tools import YourTools
 
+
 def _register_tools(self):
     # ... existing tools ...
     YourTools(self.client, self.mcp).register_tools()
@@ -1090,7 +1149,7 @@ docker-compose -f docker-compose-opensearch.yml up -d
 | **Threat Intel Enrichment** | **Done** | IoC enrichment via Shodan InternetDB, VirusTotal, AbuseIPDB, ThreatFox + STIX 2.1 export |
 | **MISP Integration** | **Done** | Export investigation IoCs as MISP events, search MISP attributes (offline JSON export without a server) |
 | **Zeek Integration** | Partial | Zeek logs indexed into ES are hunted via the data-driven schema registry; native NSM integration planned |
-| **Wazuh Integration** | Planned | Open-source EDR/XDR — its indexer is OpenSearch-based, so CrowdSentinel's existing OpenSearch client can hunt Wazuh alerts and agent telemetry |
+| **Wazuh Integration** | Planned | Open-source EDR/XDR - its indexer is OpenSearch-based, so CrowdSentinel's existing OpenSearch client can hunt Wazuh alerts and agent telemetry |
 | **Splunk Integration** | Planned | Add Splunk as a data source alongside Elasticsearch |
 | **Sigma Rule Converter** | Planned | Convert Sigma rules to native ES/Splunk queries |
 | **Case Management** | Planned | Export investigations to TheHive, JIRA |
@@ -1205,15 +1264,15 @@ Contributions are welcome! Please see [CONTRIBUTING.md](CONTRIBUTING.md) for gui
 
 ## Licence
 
-GNU General Public Licence v3.0 — See [LICENSE](LICENSE) for details.
+GNU General Public Licence v3.0 - See [LICENSE](LICENSE) for details.
 
 ---
 
 ## Cyber Range
 
-CrowdSentinel ships with a companion **[crowdsentinel-range](https://github.com/thomasxm/crowdsentinel-range)** — a fully ephemeral AWS lab that generates ground-truth-labeled attack telemetry so you can investigate real detections rather than synthetic data.
+CrowdSentinel ships with a companion **[crowdsentinel-range](https://github.com/thomasxm/crowdsentinel-range)** - a fully ephemeral AWS lab that generates ground-truth-labeled attack telemetry so you can investigate real detections rather than synthetic data.
 
-### Current range (v1) — 2-host AWS lab
+### Current range (v1) - 2-host AWS lab
 
 ```
 ┌──────────────────────────── AWS VPC (private subnet) ────────────────────────────────┐
@@ -1223,7 +1282,7 @@ CrowdSentinel ships with a companion **[crowdsentinel-range](https://github.com/
 │  │   Elasticsearch 8.x (TLS)   │◄─────│   Sysmon (olafhartong) + Winlogbeat 9    │  │
 │  │   Auditbeat + Filebeat       │      │   Atomic Red Team + PurpleSharp          │  │
 │  └──────────────────────────────┘      └──────────────────────────────────────────┘  │
-│                         SSM VPC endpoints — no inbound ports open                     │
+│                         SSM VPC endpoints - no inbound ports open                     │
 └───────────────────────────────────────┬────────────────────────────────────────────--┘
                                          │ SSM port-forward :19200
                               ┌──────────▼──────────────────────┐
@@ -1239,11 +1298,11 @@ cd .. && ./range-mcp.sh
 # then in Claude Code: /mcp → "investigate potential intrusions on the windows machine"
 ```
 
-> Demo: [73,328 events triaged in ~40 seconds](https://github.com/thomasxm/crowdsentinel-range/blob/main/docs/demo-windows-triage-investigation.md) — 2 shellcode payloads decoded, C2 IP extracted from raw bytes, full IR report with 19 MITRE techniques.
+> Demo: [73,328 events triaged in ~40 seconds](https://github.com/thomasxm/crowdsentinel-range/blob/main/docs/demo-windows-triage-investigation.md) - 2 shellcode payloads decoded, C2 IP extracted from raw bytes, full IR report with 19 MITRE techniques.
 
 ---
 
-### Future range (v2) — enterprise AD environment
+### Future range (v2) - enterprise AD environment
 
 The next range generation targets **full Active Directory kill-chain coverage**: initial access → lateral movement → domain compromise, with a network security monitor layer, runtime security instrumentation, centralised vulnerability management, and deception infrastructure. Inspired by [DetectionLab](https://github.com/clong/DetectionLab), [Ludus](https://docs.ludus.cloud/), and [SimuLand](https://github.com/Azure/SimuLand).
 
@@ -1266,7 +1325,7 @@ The next range generation targets **full Active Directory kill-chain coverage**:
 │                                  │                                                                   │    │
 │                                  │  ┌─────────────────────┐   ┌───────────────────────────────┐   │    │
 │                                  │  │  Elasticsearch +     │   │  Zeek / Suricata              │   │    │
-│                                  │  │  Kibana (SIEM)       │   │  (NSM — full packet + alerts) │   │    │
+│                                  │  │  Kibana (SIEM)       │   │  (NSM - full packet + alerts) │   │    │
 │                                  │  └─────────────────────┘   └───────────────────────────────┘   │    │
 │                                  │  ┌─────────────────────┐   ┌───────────────────────────────┐   │    │
 │                                  │  │  Velociraptor        │   │  Falco (runtime security)     │   │    │
@@ -1278,11 +1337,11 @@ The next range generation targets **full Active Directory kill-chain coverage**:
 │                                  │  │  Falco·Zeek·scanners │   │  (deception layer)             │   │    │
 │                                  │  └─────────────────────┘   └───────────────────────────────┘   │    │
 │                                  │  ┌─────────────────────────────────────────────────────────┐   │    │
-│                                  │  │  Grafana — centralized dashboards + alerting             │   │    │
+│                                  │  │  Grafana - centralized dashboards + alerting             │   │    │
 │                                  │  │  ES · Falco · Suricata · Velociraptor · DefectDojo       │   │    │
 │                                  │  └─────────────────────────────────────────────────────────┘   │    │
 │                                  └───────────────────────────────────────────────────────────────┘    │
-│                                         VyOS router — inter-subnet ACLs + egress filter               │
+│                                         VyOS router - inter-subnet ACLs + egress filter               │
 └───────────────────────────────────────────────────────────────────────────────────────────────────────┘
                                                   │ SSM / VPN
                                     CrowdSentinel MCP + Claude Code
@@ -1294,14 +1353,14 @@ The next range generation targets **full Active Directory kill-chain coverage**:
 |------------|-------------|--------------|
 | Hosts | 2 (Linux SIEM + Windows) | 7–10 (DC + 2× WS + Linux + NSM + attacker + SIEM) |
 | Network segments | 1 (private subnet) | 4 (attacker / corp / DMZ / management) |
-| Active Directory | — | Full AD DS domain + GPO + Kerberos |
+| Active Directory | - | Full AD DS domain + GPO + Kerberos |
 | Lateral movement coverage | Limited | Pass-the-Hash, Kerberoasting, DCSync |
-| Network detection | — | Zeek (NSM) + Suricata IDS |
-| Runtime security | — | Falco; modern eBPF probe (CO-RE, bundled, default) + kernel module fallback; syscall-level host + container detection |
-| Endpoint forensics | — | Velociraptor live triage |
-| Vuln management | — | DefectDojo; aggregates Falco alerts, Zeek/Suricata findings, scanner results (OpenVAS, Trivy) into unified tracking + remediation workflow |
-| Dashboards | — | Grafana; centralised metrics + alert visualisation across ES, Falco, Suricata, Velociraptor, and DefectDojo |
-| Deception layer | — | Honeypot + canary tokens |
+| Network detection | - | Zeek (NSM) + Suricata IDS |
+| Runtime security | - | Falco; modern eBPF probe (CO-RE, bundled, default) + kernel module fallback; syscall-level host + container detection |
+| Endpoint forensics | - | Velociraptor live triage |
+| Vuln management | - | DefectDojo; aggregates Falco alerts, Zeek/Suricata findings, scanner results (OpenVAS, Trivy) into unified tracking + remediation workflow |
+| Dashboards | - | Grafana; centralised metrics + alert visualisation across ES, Falco, Suricata, Velociraptor, and DefectDojo |
+| Deception layer | - | Honeypot + canary tokens |
 | C2 infrastructure | ART atomics only | Caldera + Metasploit + Covenant |
 | Attack scenarios | Windows atomics + EVTX replay | Full kill-chain: initial access → domain compromise |
 | CrowdSentinel coverage | ES hunt + IR | ES + Zeek/Suricata + Falco + Velociraptor cross-source correlation; DefectDojo/Grafana as upstream context |
@@ -1314,35 +1373,35 @@ CrowdSentinel stands on the shoulders of outstanding open-source projects. Thank
 
 **Protocol & server framework**
 
-- [Model Context Protocol](https://modelcontextprotocol.io/) — the protocol connecting LLMs to tools, by Anthropic
-- [FastMCP](https://github.com/jlowin/fastmcp) — the Python MCP server framework this project is built on
+- [Model Context Protocol](https://modelcontextprotocol.io/) - the protocol connecting LLMs to tools, by Anthropic
+- [FastMCP](https://github.com/jlowin/fastmcp) - the Python MCP server framework this project is built on
 
 **Analysis engines & forensic tools**
 
-- [Chainsaw](https://github.com/WithSecureLabs/chainsaw) — EVTX log analyser by WithSecure Labs
-- [Velociraptor](https://docs.velociraptor.app/) — live endpoint forensics and DFIR platform by Velocidex/Rapid7
-- [osquery](https://osquery.io/) — SQL-powered host instrumentation by the osquery Foundation
-- [Wireshark / TShark](https://www.wireshark.org/) — network protocol analysis by the Wireshark Foundation
-- [Chepy](https://github.com/securisec/chepy) — CyberChef-like decoding library powering optional long-tail deobfuscation
-- [sqlglot](https://github.com/tobymao/sqlglot) — SQL parser used to safely validate osquery queries
+- [Chainsaw](https://github.com/WithSecureLabs/chainsaw) - EVTX log analyser by WithSecure Labs
+- [Velociraptor](https://docs.velociraptor.app/) - live endpoint forensics and DFIR platform by Velocidex/Rapid7
+- [osquery](https://osquery.io/) - SQL-powered host instrumentation by the osquery Foundation
+- [Wireshark / TShark](https://www.wireshark.org/) - network protocol analysis by the Wireshark Foundation
+- [Chepy](https://github.com/securisec/chepy) - CyberChef-like decoding library powering optional long-tail deobfuscation
+- [sqlglot](https://github.com/tobymao/sqlglot) - SQL parser used to safely validate osquery queries
 
 **Detection content**
 
-- [Sigma / SigmaHQ](https://github.com/SigmaHQ/sigma) — the community detection rule standard and rule corpus
-- [Elastic detection-rules](https://github.com/elastic/detection-rules) — Elastic's prebuilt EQL/ES|QL detection rules
+- [Sigma / SigmaHQ](https://github.com/SigmaHQ/sigma) - the community detection rule standard and rule corpus
+- [Elastic detection-rules](https://github.com/elastic/detection-rules) - Elastic's prebuilt EQL/ES|QL detection rules
 - Community-contributed Sigma and custom rules
 
 **Data platforms & threat intelligence**
 
 - [Elasticsearch](https://github.com/elastic/elasticsearch-py) and [OpenSearch](https://github.com/opensearch-project/opensearch-py) Python clients
-- [MISP / PyMISP](https://github.com/MISP/PyMISP) — open-source threat intelligence platform and client
-- [stix2](https://github.com/oasis-open/cti-python-stix2) — OASIS STIX 2.1 library for structured IoC export
-- [Shodan InternetDB](https://internetdb.shodan.io/), [VirusTotal](https://www.virustotal.com/), [AbuseIPDB](https://www.abuseipdb.com/), and [abuse.ch ThreatFox](https://threatfox.abuse.ch/) — IoC enrichment services with free tiers
+- [MISP / PyMISP](https://github.com/MISP/PyMISP) - open-source threat intelligence platform and client
+- [stix2](https://github.com/oasis-open/cti-python-stix2) - OASIS STIX 2.1 library for structured IoC export
+- [Shodan InternetDB](https://internetdb.shodan.io/), [VirusTotal](https://www.virustotal.com/), [AbuseIPDB](https://www.abuseipdb.com/), and [abuse.ch ThreatFox](https://threatfox.abuse.ch/) - IoC enrichment services with free tiers
 
 **Development & testing**
 
-- [testcontainers-python](https://github.com/testcontainers/testcontainers-python) — real Elasticsearch containers for the live test tiers
-- [pytest](https://pytest.org/), [Ruff](https://github.com/astral-sh/ruff), [Bandit](https://github.com/PyCQA/bandit) — test runner, linting, and SAST
+- [testcontainers-python](https://github.com/testcontainers/testcontainers-python) - real Elasticsearch containers for the live test tiers
+- [pytest](https://pytest.org/), [Ruff](https://github.com/astral-sh/ruff), [Bandit](https://github.com/PyCQA/bandit) - test runner, linting, and SAST
 
 **Methodology frameworks**
 

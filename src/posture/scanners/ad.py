@@ -334,7 +334,7 @@ def findings(data: dict[str, Any], now: datetime) -> list[dict[str, Any]]:
             found.append(_finding(domain, "ad.unconstrained_delegation", computer.name))
     for name in data.get("rbcd", []):
         found.append(_finding(domain, "ad.rbcd_configured", name))
-    pkg = {"ad.weak_password_policy": "ad_policy"}
+    pkg = {"ad.weak_password_policy": "ad_policy"}  # pragma: allowlist secret
     found += [
         _finding(domain, rule, value=value, subject=subject, detail=detail, pkg_type=pkg.get(rule, "ad_group"))
         for rule, value, subject, detail in _domain_rules(data, now)

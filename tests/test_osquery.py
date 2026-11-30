@@ -1,5 +1,6 @@
 """Phase 5 — osquery side tool: read-only SQL validator (security boundary),
 IoC extraction, and the connector-doctor status matrix."""
+
 from __future__ import annotations
 
 import os
@@ -56,8 +57,10 @@ REJECTED = [
     ("SELECT * FROM main.secret", "schema-qualified"),
     ("SELECT * FROM processes WHERE pid IN (SELECT pid FROM secret)", "subquery table"),
     # Vectors the red-team review found against the old regex validator (now sqlglot):
-    ("SELECT '/*' AS a FROM processes ; ATTACH DATABASE '/tmp/e' AS e ; SELECT '*/' AS b FROM processes",
-     "string-literal comment smuggling stacked ATTACH"),
+    (
+        "SELECT '/*' AS a FROM processes ; ATTACH DATABASE '/tmp/e' AS e ; SELECT '*/' AS b FROM processes",
+        "string-literal comment smuggling stacked ATTACH",
+    ),
     ("SELECT writefile('/tmp/pwned','x') FROM processes", "writefile function"),
     ("SELECT readfile('/etc/shadow') AS s FROM processes", "readfile function"),
     ("SELECT load_extension('/tmp/evil.so') FROM processes", "load_extension function"),
@@ -229,8 +232,9 @@ def test_osquery_processes_runs_and_captures():
     mock_client.live_query.return_value = {"success": True, "data": [{"name": "evil.exe", "pid": "1"}]}
     with (
         patch.object(tools, "_get_client", return_value=mock_client),
-        patch("src.tools.osquery_tools.auto_capture_osquery_results",
-              side_effect=lambda results, *a, **k: results) as cap,
+        patch(
+            "src.tools.osquery_tools.auto_capture_osquery_results", side_effect=lambda results, *a, **k: results
+        ) as cap,
     ):
         res = caps["osquery_processes"](name_filter="evil")
     assert res["data"] == [{"name": "evil.exe", "pid": "1"}]

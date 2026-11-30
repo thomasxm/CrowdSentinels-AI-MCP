@@ -151,17 +151,10 @@ Hunt for threats in EVTX logs using Sigma detection rules.
 **Example**:
 ```python
 # Hunt in single EVTX file
-hunt_with_sigma_rules(
-    evtx_path="./logs/Security.evtx",
-    from_time="2024-01-01T00:00:00",
-    to_time="2024-01-02T00:00:00"
-)
+hunt_with_sigma_rules(evtx_path="./logs/Security.evtx", from_time="2024-01-01T00:00:00", to_time="2024-01-02T00:00:00")
 
 # Hunt in directory of EVTX files
-hunt_with_sigma_rules(
-    evtx_path="./logs/",
-    sigma_rules_path="./custom_sigma_rules/"
-)
+hunt_with_sigma_rules(evtx_path="./logs/", sigma_rules_path="./custom_sigma_rules/")
 ```
 
 ---
@@ -209,27 +202,13 @@ Search for a specific IoC (Indicator of Compromise) in EVTX logs.
 **Example**:
 ```python
 # Search for suspicious IP
-search_ioc_in_evtx(
-    evtx_path="./logs/Security.evtx",
-    ioc="192.168.1.100",
-    ioc_type="ip"
-)
+search_ioc_in_evtx(evtx_path="./logs/Security.evtx", ioc="192.168.1.100", ioc_type="ip")
 
 # Search for malicious domain
-search_ioc_in_evtx(
-    evtx_path="./logs/",
-    ioc="evil.com",
-    ioc_type="domain",
-    case_insensitive=True
-)
+search_ioc_in_evtx(evtx_path="./logs/", ioc="evil.com", ioc_type="domain", case_insensitive=True)
 
 # Search for specific process
-search_ioc_in_evtx(
-    evtx_path="./logs/System.evtx",
-    ioc="mimikatz.exe",
-    ioc_type="process_name",
-    event_id=4688
-)
+search_ioc_in_evtx(evtx_path="./logs/System.evtx", ioc="mimikatz.exe", ioc_type="process_name", event_id=4688)
 ```
 
 ---
@@ -263,36 +242,25 @@ Perform multi-stage threat hunting starting from an initial IoC.
             "matches": 5,
             "discovered_iocs": [
                 {"type": "ip", "value": "192.168.1.100"},
-                {"type": "process_name", "value": "malware.exe"}
-            ]
+                {"type": "process_name", "value": "malware.exe"},
+            ],
         },
-        {
-            "iteration": 2,
-            "ioc": "192.168.1.100",
-            "ioc_type": "ip",
-            "matches": 12,
-            "discovered_iocs": [...]
-        },
-        ...
+        {"iteration": 2, "ioc": "192.168.1.100", "ioc_type": "ip", "matches": 12, "discovered_iocs": [...]},
+        ...,
     ],
     "total_unique_iocs": 15,
     "pyramid_summary": {
         "high_priority": 3,  # TTPs, Tools
         "medium_priority": 5,  # Artifacts
-        "low_priority": 7  # Hashes, IPs, Domains
-    }
+        "low_priority": 7,  # Hashes, IPs, Domains
+    },
 }
 ```
 
 **Example**:
 ```python
 # Start with suspicious domain, discover related IoCs
-iterative_hunt(
-    evtx_path="./logs/",
-    initial_ioc="evil.com",
-    initial_ioc_type="domain",
-    max_iterations=3
-)
+iterative_hunt(evtx_path="./logs/", initial_ioc="evil.com", initial_ioc_type="domain", max_iterations=3)
 
 # Start with known malicious IP
 iterative_hunt(
@@ -300,7 +268,7 @@ iterative_hunt(
     initial_ioc="192.168.1.100",
     initial_ioc_type="ip",
     max_iterations=5,
-    from_time="2024-01-01T00:00:00"
+    from_time="2024-01-01T00:00:00",
 )
 ```
 
@@ -334,18 +302,18 @@ Get the Pyramid of Pain framework guide for IoC prioritisation.
             "difficulty": "Tough",
             "description": "Hardest for attackers to change",
             "priority": 1,
-            "examples": ["Credential dumping", "Lateral movement", "Persistence"]
+            "examples": ["Credential dumping", "Lateral movement", "Persistence"],
         },
         {
             "level": 5,
             "name": "Tools",
             "difficulty": "Challenging",
             "priority": 2,
-            "examples": ["mimikatz", "psexec", "cobalt strike"]
+            "examples": ["mimikatz", "psexec", "cobalt strike"],
         },
-        ...
+        ...,
     ],
-    "usage": "Focus detection on higher levels (TTPs, Tools) for lasting impact"
+    "usage": "Focus detection on higher levels (TTPs, Tools) for lasting impact",
 }
 ```
 
@@ -382,25 +350,25 @@ Get the Diamond Model of Intrusion Analysis framework guide.
         {
             "vertex": "Adversary",
             "description": "The attacker or threat actor",
-            "elements": ["Threat actor identity", "Attribution", "Motivation", "Intent"]
+            "elements": ["Threat actor identity", "Attribution", "Motivation", "Intent"],
         },
         {
             "vertex": "Capability",
             "description": "Tools and techniques used by adversary",
-            "elements": ["Malware", "Exploits", "Tools", "TTPs", "Skills"]
+            "elements": ["Malware", "Exploits", "Tools", "TTPs", "Skills"],
         },
         {
             "vertex": "Infrastructure",
             "description": "Physical/logical resources used in attack",
-            "elements": ["IP addresses", "Domains", "Email addresses", "C2 servers"]
+            "elements": ["IP addresses", "Domains", "Email addresses", "C2 servers"],
         },
         {
             "vertex": "Victim",
             "description": "Target of the attack",
-            "elements": ["Target systems", "Affected hosts", "Users", "Assets"]
-        }
+            "elements": ["Target systems", "Affected hosts", "Users", "Assets"],
+        },
     ],
-    "usage": "Map each detection to one or more vertices to understand attack components"
+    "usage": "Map each detection to one or more vertices to understand attack components",
 }
 ```
 
@@ -435,17 +403,11 @@ Analyse Chainsaw hunt/search results with Pyramid of Pain and Diamond Model.
         "total_detections": 25,
         "unique_iocs": 18,
         "time_span": "2024-01-01 to 2024-01-05",
-        "most_active_host": "WORKSTATION-01"
+        "most_active_host": "WORKSTATION-01",
     },
     "pyramid_analysis": {
-        "level_6_ttps": [
-            {"ttp": "Credential Dumping", "count": 3},
-            {"ttp": "Lateral Movement", "count": 5}
-        ],
-        "level_5_tools": [
-            {"tool": "mimikatz", "count": 3},
-            {"tool": "psexec", "count": 2}
-        ],
+        "level_6_ttps": [{"ttp": "Credential Dumping", "count": 3}, {"ttp": "Lateral Movement", "count": 5}],
+        "level_5_tools": [{"tool": "mimikatz", "count": 3}, {"tool": "psexec", "count": 2}],
         "level_4_artifacts": [...],
         "level_3_domains": [...],
         "level_2_ips": [...],
@@ -453,35 +415,24 @@ Analyse Chainsaw hunt/search results with Pyramid of Pain and Diamond Model.
         "priority_recommendations": [
             "Focus on detecting Credential Dumping TTPs (3 instances)",
             "Monitor for mimikatz tool usage (3 instances)",
-            ...
-        ]
+            ...,
+        ],
     },
     "diamond_analysis": {
-        "adversary": {
-            "identified": False,
-            "indicators": []
-        },
+        "adversary": {"identified": False, "indicators": []},
         "capability": {
             "identified": True,
             "tools": ["mimikatz.exe", "psexec.exe"],
-            "techniques": ["LSASS memory dumping", "SMB lateral movement"]
+            "techniques": ["LSASS memory dumping", "SMB lateral movement"],
         },
-        "infrastructure": {
-            "identified": True,
-            "ips": ["192.168.1.100"],
-            "domains": ["evil.com"]
-        },
-        "victim": {
-            "identified": True,
-            "hosts": ["WORKSTATION-01", "WORKSTATION-02"],
-            "users": ["admin", "user1"]
-        }
+        "infrastructure": {"identified": True, "ips": ["192.168.1.100"], "domains": ["evil.com"]},
+        "victim": {"identified": True, "hosts": ["WORKSTATION-01", "WORKSTATION-02"], "users": ["admin", "user1"]},
     },
     "recommendations": [
         "High priority: Detected credential dumping (Pyramid Level 6)",
         "Medium priority: Block evil.com domain (Pyramid Level 3)",
-        "Hunt for lateral movement to other systems (Diamond: Victim expansion)"
-    ]
+        "Hunt for lateral movement to other systems (Diamond: Victim expansion)",
+    ],
 }
 ```
 
@@ -491,16 +442,10 @@ Analyse Chainsaw hunt/search results with Pyramid of Pain and Diamond Model.
 hunt_results = hunt_with_sigma_rules(evtx_path="./logs/Security.evtx")
 
 # Analyze results with both frameworks
-analysis = analyze_chainsaw_results(
-    results=hunt_results,
-    analysis_type="both"
-)
+analysis = analyze_chainsaw_results(results=hunt_results, analysis_type="both")
 
 # Use Pyramid of Pain only
-pyramid_only = analyze_chainsaw_results(
-    results=hunt_results,
-    analysis_type="pyramid"
-)
+pyramid_only = analyze_chainsaw_results(results=hunt_results, analysis_type="pyramid")
 ```
 
 ---
@@ -741,11 +686,7 @@ Search for all events containing a suspicious IP address.
 
 ```python
 # Search for malicious IP
-results = search_ioc_in_evtx(
-    evtx_path="./logs/Security.evtx",
-    ioc="192.168.1.100",
-    ioc_type="ip"
-)
+results = search_ioc_in_evtx(evtx_path="./logs/Security.evtx", ioc="192.168.1.100", ioc_type="ip")
 
 # Pyramid of Pain analysis included
 {
@@ -757,9 +698,9 @@ results = search_ioc_in_evtx(
         "name": "IP Addresses",
         "difficulty": "Easy",
         "priority": 5,
-        "note": "Low priority - attacker can easily change IPs"
+        "note": "Low priority - attacker can easily change IPs",
     },
-    "total_matches": 15
+    "total_matches": 15,
 }
 ```
 
@@ -771,12 +712,7 @@ Start with one IoC and automatically discover related indicators.
 
 ```python
 # Start with suspicious domain
-results = iterative_hunt(
-    evtx_path="./logs/",
-    initial_ioc="evil.com",
-    initial_ioc_type="domain",
-    max_iterations=3
-)
+results = iterative_hunt(evtx_path="./logs/", initial_ioc="evil.com", initial_ioc_type="domain", max_iterations=3)
 
 # Workflow:
 # Iteration 1: Search for "evil.com"
@@ -803,9 +739,7 @@ Hunt within a specific time window.
 ```python
 # Hunt for specific time period
 results = hunt_with_sigma_rules(
-    evtx_path="./logs/Security.evtx",
-    from_time="2024-01-15T14:00:00",
-    to_time="2024-01-15T16:00:00"
+    evtx_path="./logs/Security.evtx", from_time="2024-01-15T14:00:00", to_time="2024-01-15T16:00:00"
 )
 
 # Only processes events between 2 PM and 4 PM on Jan 15
@@ -820,9 +754,7 @@ Use your own custom Sigma rules.
 ```python
 # Use custom rules directory
 results = hunt_with_sigma_rules(
-    evtx_path="./logs/",
-    sigma_rules_path="./my_custom_rules/",
-    mapping_path="./my_custom_mapping.yml"
+    evtx_path="./logs/", sigma_rules_path="./my_custom_rules/", mapping_path="./my_custom_mapping.yml"
 )
 ```
 
@@ -838,7 +770,7 @@ results = search_ioc_in_evtx(
     evtx_path="./logs/Security.evtx",
     ioc="powershell.exe",
     ioc_type="process_name",
-    event_id=4688  # Process Creation
+    event_id=4688,  # Process Creation
 )
 ```
 
@@ -863,28 +795,18 @@ results = search_ioc_in_evtx(
    ```python
    hunt_with_sigma_rules(
        evtx_path="./logs/",
-       from_time="2024-01-15T00:00:00"  # Day email received
+       from_time="2024-01-15T00:00:00",  # Day email received
    )
    ```
 
 3. **Search for Attachment Execution**:
    ```python
-   search_ioc_in_evtx(
-       evtx_path="./logs/Security.evtx",
-       ioc="invoice.exe",
-       ioc_type="process_name",
-       event_id=4688
-   )
+   search_ioc_in_evtx(evtx_path="./logs/Security.evtx", ioc="invoice.exe", ioc_type="process_name", event_id=4688)
    ```
 
 4. **Iterative Hunt**:
    ```python
-   iterative_hunt(
-       evtx_path="./logs/",
-       initial_ioc="invoice.exe",
-       initial_ioc_type="process_name",
-       max_iterations=3
-   )
+   iterative_hunt(evtx_path="./logs/", initial_ioc="invoice.exe", initial_ioc_type="process_name", max_iterations=3)
    ```
 
 5. **Analyse Results**:
@@ -906,10 +828,7 @@ results = search_ioc_in_evtx(
 
 1. **Hunt for Lateral Movement Patterns**:
    ```python
-   hunt_with_sigma_rules(
-       evtx_path="./logs/Security.evtx",
-       from_time="now-24h"
-   )
+   hunt_with_sigma_rules(evtx_path="./logs/Security.evtx", from_time="now-24h")
    # Look for:
    # - Event 4624 (Logon Type 10 - RDP)
    # - Event 4648 (Explicit credentials)
@@ -919,11 +838,7 @@ results = search_ioc_in_evtx(
 2. **Identify Source IP**:
    ```python
    # From hunt results, extract source IP: 192.168.1.50
-   search_ioc_in_evtx(
-       evtx_path="./logs/",
-       ioc="192.168.1.50",
-       ioc_type="ip"
-   )
+   search_ioc_in_evtx(evtx_path="./logs/", ioc="192.168.1.50", ioc_type="ip")
    ```
 
 3. **Map with Diamond Model**:
@@ -955,7 +870,7 @@ results = search_ioc_in_evtx(
    ```python
    hunt_with_sigma_rules(
        evtx_path="./logs/System.evtx",
-       from_time="2024-01-15T00:00:00"  # Before encryption
+       from_time="2024-01-15T00:00:00",  # Before encryption
    )
    # Look for:
    # - Mass file modifications
@@ -966,11 +881,7 @@ results = search_ioc_in_evtx(
 2. **Identify Initial Access**:
    ```python
    # Work backwards from encryption time
-   hunt_with_sigma_rules(
-       evtx_path="./logs/Security.evtx",
-       from_time="2024-01-14T00:00:00",
-       to_time="2024-01-15T00:00:00"
-   )
+   hunt_with_sigma_rules(evtx_path="./logs/Security.evtx", from_time="2024-01-14T00:00:00", to_time="2024-01-15T00:00:00")
    # Look for:
    # - Phishing email delivery
    # - Exploit attempts
@@ -980,12 +891,7 @@ results = search_ioc_in_evtx(
 3. **Iterative Hunt from Patient Zero**:
    ```python
    # Found initial process: malware.exe
-   iterative_hunt(
-       evtx_path="./logs/",
-       initial_ioc="malware.exe",
-       initial_ioc_type="process_name",
-       max_iterations=5
-   )
+   iterative_hunt(evtx_path="./logs/", initial_ioc="malware.exe", initial_ioc_type="process_name", max_iterations=5)
    ```
 
 4. **Full Pyramid Analysis**:
@@ -1015,10 +921,7 @@ results = search_ioc_in_evtx(
 1. **Hunt for User Activity**:
    ```python
    search_ioc_in_evtx(
-       evtx_path="./logs/Security.evtx",
-       ioc="suspicious_user",
-       ioc_type="user",
-       from_time="2024-01-01T00:00:00"
+       evtx_path="./logs/Security.evtx", ioc="suspicious_user", ioc_type="user", from_time="2024-01-01T00:00:00"
    )
    ```
 
@@ -1034,10 +937,7 @@ results = search_ioc_in_evtx(
 
 3. **Check for Exfiltration**:
    ```python
-   hunt_with_sigma_rules(
-       evtx_path="./logs/",
-       from_time="user_access_time"
-   )
+   hunt_with_sigma_rules(evtx_path="./logs/", from_time="user_access_time")
    # Look for:
    # - Large uploads
    # - Cloud storage access
@@ -1065,10 +965,7 @@ Run Sigma rule hunts regularly to catch new threats:
 
 ```python
 # Daily hunt for last 24 hours
-hunt_with_sigma_rules(
-    evtx_path="./logs/",
-    from_time="now-24h"
-)
+hunt_with_sigma_rules(evtx_path="./logs/", from_time="now-24h")
 ```
 
 ### 2. Prioritize by Pyramid
@@ -1107,7 +1004,7 @@ Use iterative hunting for APT-style investigations:
 iterative_hunt(
     initial_ioc="apt_c2_domain.com",
     initial_ioc_type="domain",
-    max_iterations=5  # Deep dive
+    max_iterations=5,  # Deep dive
 )
 ```
 
@@ -1118,11 +1015,7 @@ Always use time filtering to reduce noise:
 ```python
 # Incident occurred at 2024-01-15 14:30
 # Search +/- 2 hours
-hunt_with_sigma_rules(
-    evtx_path="./logs/",
-    from_time="2024-01-15T12:30:00",
-    to_time="2024-01-15T16:30:00"
-)
+hunt_with_sigma_rules(evtx_path="./logs/", from_time="2024-01-15T12:30:00", to_time="2024-01-15T16:30:00")
 ```
 
 ### 6. Custom Sigma Rules
@@ -1145,10 +1038,7 @@ level: medium
 ```
 
 ```python
-hunt_with_sigma_rules(
-    evtx_path="./logs/",
-    custom_rules_path="./chainsaw/rules/"
-)
+hunt_with_sigma_rules(evtx_path="./logs/", custom_rules_path="./chainsaw/rules/")
 ```
 
 ### 7. Combine with Elasticsearch
@@ -1164,11 +1054,7 @@ iocs = extract_iocs_from_results(evtx_results)
 
 # 3. Hunt same IoCs in Elasticsearch (Linux, network logs)
 for ioc in iocs:
-    es_results = hunt_for_ioc(
-        index="logs-*",
-        ioc_type=ioc["type"],
-        ioc_value=ioc["value"]
-    )
+    es_results = hunt_for_ioc(index="logs-*", ioc_type=ioc["type"], ioc_value=ioc["value"])
 
 # 4. Complete cross-platform investigation
 ```
@@ -1181,10 +1067,7 @@ Create scripts for common hunting tasks:
 # daily_hunt.py
 def daily_threat_hunt():
     # Hunt in all EVTX files
-    results = hunt_with_sigma_rules(
-        evtx_path="/var/logs/evtx/",
-        from_time="now-24h"
-    )
+    results = hunt_with_sigma_rules(evtx_path="/var/logs/evtx/", from_time="now-24h")
 
     # Analyse with both frameworks
     analysis = analyze_chainsaw_results(results, analysis_type="both")
@@ -1281,9 +1164,7 @@ rm -rf sigma_temp
 **Solution**:
 ```python
 # Test with sample EVTX files
-hunt_with_sigma_rules(
-    evtx_path="./chainsaw/EVTX-ATTACK-SAMPLES/Lateral-Movement/sysmon-psexec.evtx"
-)
+hunt_with_sigma_rules(evtx_path="./chainsaw/EVTX-ATTACK-SAMPLES/Lateral-Movement/sysmon-psexec.evtx")
 # Should detect PsExec lateral movement
 ```
 
@@ -1332,25 +1213,13 @@ for evtx_file in evtx_files:
 hunt_with_sigma_rules(evtx_path="./logs/Security.evtx")
 
 # Search for IP
-search_ioc_in_evtx(
-    evtx_path="./logs/",
-    ioc="192.168.1.100",
-    ioc_type="ip"
-)
+search_ioc_in_evtx(evtx_path="./logs/", ioc="192.168.1.100", ioc_type="ip")
 
 # Iterative hunt
-iterative_hunt(
-    evtx_path="./logs/",
-    initial_ioc="evil.com",
-    initial_ioc_type="domain"
-)
+iterative_hunt(evtx_path="./logs/", initial_ioc="evil.com", initial_ioc_type="domain")
 
 # Time-filtered hunt
-hunt_with_sigma_rules(
-    evtx_path="./logs/",
-    from_time="2024-01-15T14:00:00",
-    to_time="2024-01-15T16:00:00"
-)
+hunt_with_sigma_rules(evtx_path="./logs/", from_time="2024-01-15T14:00:00", to_time="2024-01-15T16:00:00")
 
 # Get frameworks
 get_pyramid_of_pain_guide()

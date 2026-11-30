@@ -10,19 +10,30 @@ The winlogbeat false-negative has two real feed shapes:
     exact path match -> contains, EQL `process where` -> `any where`).
 Live proof (range): the headline query returned 5 hits after the fix, 0 before.
 """
+
 from src.clients.common.field_mapper import FieldMapper
 
 # ECS-populated winlogbeat: ECS fields have data, winlog.event_data.* ~empty (real counts).
 ECS_POP = {
-    "process.name": 6466, "event.category": 18599, "event.type": 18609,
-    "winlog.event_data.Image": 0, "winlog.event_data.NewProcessName": 0,
-    "winlog.event_data.Category": 2, "winlog.event_id": 20494, "process.executable": 6482,
+    "process.name": 6466,
+    "event.category": 18599,
+    "event.type": 18609,
+    "winlog.event_data.Image": 0,
+    "winlog.event_data.NewProcessName": 0,
+    "winlog.event_data.Category": 2,
+    "winlog.event_id": 20494,
+    "process.executable": 6482,
 }
 # Classic Sysmon winlogbeat: winlog.event_data.* populated, ECS ~empty.
 SYSMON = {
-    "process.name": 0, "event.category": 0, "event.type": 0,
-    "winlog.event_data.Image": 50000, "winlog.event_data.NewProcessName": 40000,
-    "winlog.event_data.Category": 45000, "winlog.event_id": 60000, "process.executable": 0,
+    "process.name": 0,
+    "event.category": 0,
+    "event.type": 0,
+    "winlog.event_data.Image": 50000,
+    "winlog.event_data.NewProcessName": 40000,
+    "winlog.event_data.Category": 45000,
+    "winlog.event_id": 60000,
+    "process.executable": 0,
 }
 AVAIL = set(ECS_POP) | set(SYSMON)  # both field families exist in the mapping
 

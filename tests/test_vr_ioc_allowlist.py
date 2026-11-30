@@ -106,11 +106,11 @@ def test_pslist_kernel_threads_and_daemons_suppressed():
         {"Name": "ksoftirqd/0"},
         {"Name": "systemd"},
         {"Name": "systemd-resolve"},
-        {"Name": "/usr/lib/systemd/systemd"},   # path form -> basename daemon match
+        {"Name": "/usr/lib/systemd/systemd"},  # path form -> basename daemon match
         {"Name": "cron"},
-        {"Name": "bash"},                        # KEPT — attacker-usable
-        {"Name": "base64"},                      # KEPT
-        {"Name": "/tmp/.cache/payload"},         # KEPT — suspicious
+        {"Name": "bash"},  # KEPT — attacker-usable
+        {"Name": "base64"},  # KEPT
+        {"Name": "/tmp/.cache/payload"},  # KEPT — suspicious
     ]
     iocs = ex.extract_iocs_from_velociraptor({"events": rows}, artifact="Linux.Sys.Pslist")
     procs = _vals(iocs, IoCType.PROCESS)

@@ -4,6 +4,7 @@ Regression: export dumped every priority>=2 IoC, so a MISP event was flooded wit
 ~95%-benign VR autoruns/shimcache noise. Exclude explicit-benign verdicts and allow
 scoping to the capturing tool.
 """
+
 import shutil
 import sys
 import tempfile
@@ -52,10 +53,18 @@ def test_benign_iocs_excluded_and_source_scoped():
         c = _fresh_client(tmp)
         c.create_investigation(name="X", description="", severity=Severity.HIGH)
         # malicious hunt IoC (keep) vs benign VR autoruns IoC (drop)
-        mal = IoC(type=IoCType.IP, value="203.0.113.9", is_malicious=True,
-                  sources=[IoCSource(source_type=SourceType.ELASTICSEARCH, tool="threat_hunt_search")])
-        benign = IoC(type=IoCType.HASH, value="a" * 64, is_malicious=False,
-                     sources=[IoCSource(source_type=SourceType.VELOCIRAPTOR, tool="velociraptor_autoruns")])
+        mal = IoC(
+            type=IoCType.IP,
+            value="203.0.113.9",
+            is_malicious=True,
+            sources=[IoCSource(source_type=SourceType.ELASTICSEARCH, tool="threat_hunt_search")],
+        )
+        benign = IoC(
+            type=IoCType.HASH,
+            value="a" * 64,
+            is_malicious=False,
+            sources=[IoCSource(source_type=SourceType.VELOCIRAPTOR, tool="velociraptor_autoruns")],
+        )
         c.add_iocs([mal, benign])
 
         export = _export_tool()

@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.7.0] - 2026-11-30
+
+### Features
+
+- **(posture)** quickstart first-run wizard: writes scope.yaml and setup.answers.yaml, imports scope, sets the controller up for one box or a CIDR fleet
+- **(posture)** export adds SARIF + XML plus an interactive self-contained HTML report
+- **(posture)** Windows config and AD behaviour detection with remediation
+- **(posture)** Linux checks: safe library quarantine (`/etc/ld.so.preload` scrub + undo), sshd host-based auth, no-password services, unauthenticated network write services, held packages, non-default AuthorizedKeysFile, interpreter autoload hooks, weak password hashes
+- **(posture)** removes an extra uid 0 account (opt-in); keeps SELinux labels on edits; approval request names the approver key (identity + fingerprint)
+- **(mcp)** every investigation report carries ATT&CK, Pyramid of Pain and Diamond Model sections built from its own evidence
+- **(setup)** `setup.sh` ends with what is left for the user; `mcp-clients` script adds or removes the MCP servers in Codex and Continue
+
+### Fixes
+
+- **(deps)** mcp 1.11.0 so one client's session cannot take the server down
+- **(mcp)** EQL `events` answers are analysed, not reported clean; trimmed and failed answers no longer report clean
+- **(stdio)** MCP servers log to stderr, not stdout or the terminal
+- **(posture)** stable Windows task disable (own folder, not reported gone), approver sees PowerShell for Windows fixes, shared-folder PATH handling
+
 ## [0.6.0] - 2026-07-19
 
 ### ⛰️  Features
@@ -16,7 +35,7 @@
 - **(hunt)** retain event.code in sample_events projection (Phase 1 C) - ([8bb1aa0](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/8bb1aa0e66dc38c88bea009287fae3c348171699)) - @medjedtxm
 - **(investigation)** mandatory report+exec-summary, full-IoC aggregation, behaviour-based hunts - ([c7e633f](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/c7e633fc7109e3700ad04e2d929197b5315c189a)) - @medjedtxm
 - **(ioc)** authoritative ATT&CK + kill-chain mapping layer (Phase 0) - ([0d044ea](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/0d044ea14fea2f367478014f808ba43fe56272af)) - @medjedtxm
-- **(ioc)** extraction normalisation — flat-key analyse + message mining (Phase 1 A/B) - ([a752305](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/a75230565bf9e0bf64fa8f81de44e7a97bb088dc)) - @medjedtxm
+- **(ioc)** extraction normalisation - flat-key analyse + message mining (Phase 1 A/B) - ([a752305](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/a75230565bf9e0bf64fa8f81de44e7a97bb088dc)) - @medjedtxm
 - **(ioc)** decode encoded commands to recover hidden IoCs (DIY core + optional chepy) - ([ede339a](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/ede339a7773ce0930dae1b75f4dd0c279bce59f0)) - @medjedtxm
 - **(mcp)** version-aware ES|QL feature gating + resilient execution - ([1d7795a](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/1d7795a40511df1e1f00138b6c83a409579beef2)) - @medjedtxm
 - **(mcp-http)** audit-log every HTTP exchange at the transport layer - ([87b2e71](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/87b2e7133b9f7249367e550d32561e301b5a715b)) - @medjedtxm
@@ -44,7 +63,7 @@
 - resolve relative EVTX paths and download EVTX samples in setup - ([7a1dd22](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/7a1dd22bd501325fb725771c0ed569682fe1e4c2)) - @Your Name
 - add CHANGELOG auto-generation and 43 CLI integration tests - ([cbff596](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/cbff5967105e429e5d75b6490c5bcfb7ff0bb26a)) - @Your Name
 - threat intelligence enrichment, STIX 2.1 export, and related IoCs - ([e78b9b9](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/e78b9b9b3c8786ea4d784ab37022652b42f3e688)) - @Your Name
-- MISP integration — offline event export and live push - ([4ef6676](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/4ef667662e12782e82b495fe69469fdefbd5b135)) - @Your Name
+- MISP integration - offline event export and live push - ([4ef6676](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/4ef667662e12782e82b495fe69469fdefbd5b135)) - @Your Name
 - system test harness with FastMCP Client, live ES, and Shodan - ([abeca29](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/abeca29c415008fa6ed608c7de361fe9ea9c3dfc)) - @medjedtxm
 - harness module with docs, helpers, and pytest markers - ([a650a82](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/a650a82fc271802150dba1068f275089cd378008)) - @medjedtxm
 - add CodeQL and Nuclei DAST as non-blocking CI jobs - ([3f23ce4](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/3f23ce4e312031292375cc0c8b9cd476252a3abe)) - @medjed
@@ -65,9 +84,9 @@
 - **(cli)** analyse no longer requires a live Elasticsearch on piped stdin - ([9db0158](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/9db01583a74ce7dd6fede11e59315e863a24540b)) - @medjedtxm
 - **(correlate)** resolve adversarial-review findings on the Linux path (Phase 3) - ([8f21f68](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/8f21f680d19b31bc23eeb186f41d8d21cb72a248)) - @medjedtxm
 - **(deobf)** add imghdr backport so chepy works on Python 3.13 - ([0db08ab](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/0db08ab34a1b1d8150e91120541151c1a274046d)) - @medjedtxm
-- **(deobfuscate)** correct chepy integration — chepy has no magic(), use base decoders - ([ed7c08b](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/ed7c08bb9c68430a2140e8290ae40559d72b6914)) - @medjedtxm
+- **(deobfuscate)** correct chepy integration - chepy has no magic(), use base decoders - ([ed7c08b](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/ed7c08bb9c68430a2140e8290ae40559d72b6914)) - @medjedtxm
 - **(deobfuscate)** close 5 Codex-review findings on encoded-IoC recovery - ([68fc5e3](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/68fc5e3e3aedcd66aa0d58319dbb75a4ecf52c56)) - @medjedtxm
-- **(deobfuscate)** drop chepy — implement base32/45/36 in stdlib (kills pgpy landmine) - ([d3eca52](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/d3eca52139ed5c1d7fa99574da6885c75ae63976)) - @medjedtxm
+- **(deobfuscate)** drop chepy - implement base32/45/36 in stdlib (kills pgpy landmine) - ([d3eca52](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/d3eca52139ed5c1d7fa99574da6885c75ae63976)) - @medjedtxm
 - **(doctor)** load dotenv and use non-mutating storage probe - ([326830f](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/326830f0e02d74a91b9e82a3d6b72acde330eadb)) - @medjedtxm
 - **(esql)** repair string-corrupting comment stripper + gate ':' and STATS..WHERE - ([1d3a5e6](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/1d3a5e67a70e62d9728d00367e5d1e8c28ea1285)) - @medjedtxm
 - **(esql/eql)** translate winlogbeat value semantics to stop silent false-negatives - ([0cab2f4](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/0cab2f4bf11fb34f752afdde7812896dfef788af)) - @medjedtxm
@@ -83,16 +102,16 @@
 - **(hunt)** hunt_by_timeframe process/command patterns match Linux, not just Windows - ([ec3ece0](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/ec3ece0bd111c11b1d12514c13f8bfca2c9d2f16)) - @medjedtxm
 - **(hunt)** hunt_by_timeframe summarizes instead of hard-truncating (OBS27) - ([b2b8a5e](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/b2b8a5e1cbc5c13f62bcde7a47ed8d9be83a8f6f)) - @medjedtxm
 - **(hunt)** population-aware schema for hunt_suspicious_process_activity (OBS26) - ([8ad864c](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/8ad864c99b2ee43c8b0cd86439263471dc432473)) - @medjedtxm
-- **(hunting)** ECS keyword fields have no .keyword subfield — root cause of quick_triage false-CLEAR - ([56f8cde](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/56f8cde71bc18e0b0726e5a3bd3e44d02a894a90)) - @medjedtxm
+- **(hunting)** ECS keyword fields have no .keyword subfield - root cause of quick_triage false-CLEAR - ([56f8cde](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/56f8cde71bc18e0b0726e5a3bd3e44d02a894a90)) - @medjedtxm
 - **(ioc)** tolerate condensed hunt schema in report + widen hunt coverage - ([5c79498](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/5c79498e1a71363b7ae9cff094ba3a1bba05b9a3)) - @medjedtxm
-- **(ioc)** address review — clamp agg_bucket_size, timezone-aware datetimes - ([447fcbb](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/447fcbba32d862bbaa479559f41b0c86505ae2a6)) - @medjedtxm
-- **(ioc)** decode the `message` field too — hunt-output path left iocs_found empty - ([2067a41](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/2067a41cf44a60d0b96f74d2fa905490f48fad6e)) - @medjedtxm
+- **(ioc)** address review - clamp agg_bucket_size, timezone-aware datetimes - ([447fcbb](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/447fcbba32d862bbaa479559f41b0c86505ae2a6)) - @medjedtxm
+- **(ioc)** decode the `message` field too - hunt-output path left iocs_found empty - ([2067a41](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/2067a41cf44a60d0b96f74d2fa905490f48fad6e)) - @medjedtxm
 - **(kill-chain)** map_events_to_kill_chain handles flat/leaf events + message content - ([08af9ae](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/08af9aeba9a214119420f0d24cb6da720ca0131f)) - @medjedtxm
 - **(linux)** Linux kill-chain hunt queries + auditd schema + nested-hit parsing - ([79829d1](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/79829d1904e98e0d9e05558ff55f8afe42b6a895)) - @medjedtxm
-- **(mcp)** IR-surfaced gaps — autoruns IoCs, suggest_rules platform, behaviour-based + cross-schema hunting - ([b4ad371](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/b4ad3712cb3f37e01eac33861d0faf1f2f324499)) - @medjedtxm
+- **(mcp)** IR-surfaced gaps - autoruns IoCs, suggest_rules platform, behaviour-based + cross-schema hunting - ([b4ad371](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/b4ad3712cb3f37e01eac33861d0faf1f2f324499)) - @medjedtxm
 - **(mcp)** surface data streams in ES|QL discovery + label osquery execution host - ([7a903b0](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/7a903b0ef0c47f90a93d062a7f0b41b599641cd9)) - @medjedtxm
-- **(mcp)** PR-A quick wins — rule noise + suggest cap + data-stream metadata - ([585ebfd](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/585ebfddf2a33b346e2c4763e7a8e6013f5e0595)) - @medjedtxm
-- **(mcp)** PR-B — stop polluting the IoC store (extractor, osquery gate, report de-noise) - ([d66444e](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/d66444e9e0b48215fce476d7870755cf01e0ae5d)) - @medjedtxm
+- **(mcp)** PR-A quick wins - rule noise + suggest cap + data-stream metadata - ([585ebfd](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/585ebfddf2a33b346e2c4763e7a8e6013f5e0595)) - @medjedtxm
+- **(mcp)** PR-B - stop polluting the IoC store (extractor, osquery gate, report de-noise) - ([d66444e](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/d66444e9e0b48215fce476d7870755cf01e0ae5d)) - @medjedtxm
 - **(mcp)** hunt store-capture + Linux ATT&CK mapping + pslist de-noise - ([9255121](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/9255121b65c53bbffdace370cada02fbbe320f72)) - @medjedtxm
 - **(mcp)** CIDR-sanitize ip-field wildcards + coverage-preserving execute_multiple_rules - ([ef35580](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/ef35580ebb09a2c15341eb36ddfdba3b99ad20e1)) - @medjedtxm
 - **(mcp)** repair 4 Codex-found endpoint/capture defects - ([ca6d64d](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/ca6d64de576fc383ea09130830a1aa8ee68fa9ef)) - @medjedtxm
@@ -102,9 +121,9 @@
 - **(obs)** trace surfaces truncation + ES|QL trims rows instead of string-truncating - ([e20d429](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/e20d429bfc62d3d6d83e560b85ad43890dfcecde)) - @medjedtxm
 - **(obs+rules)** lean ES|QL sample_results trims not string-truncates; remind on missing rule dirs - ([4937cf9](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/4937cf9632e5145f497b650dd39a27222b72ab8a)) - @medjedtxm
 - **(osquery)** close comma-join allowlist bypass in the SQL validator (Phase 5) - ([389621e](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/389621ef8f80d5b81845ce1d8d55aa69e00eb0a7)) - @medjedtxm
-- **(osquery)** [**breaking**] replace regex SQL validator with sqlglot parser — closes CRITICAL bypasses - ([b1aeca8](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/b1aeca8792b5a63be0901453eeccc43a96b74e2e)) - @medjedtxm
+- **(osquery)** [**breaking**] replace regex SQL validator with sqlglot parser - closes CRITICAL bypasses - ([b1aeca8](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/b1aeca8792b5a63be0901453eeccc43a96b74e2e)) - @medjedtxm
 - **(osquery)** don't advertise unimplemented Fleet mode + wire manifest.host gate - ([9d340b1](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/9d340b187a845e2cde22d76bb9f8c1fd0cdce31c)) - @medjedtxm
-- **(pivot)** resolve adversarial-review findings — CRITICAL source-merge bug (Phase 4) - ([aad7a59](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/aad7a59b1e603395a02d0f4ab29df58c624f88bb)) - @medjedtxm
+- **(pivot)** resolve adversarial-review findings - CRITICAL source-merge bug (Phase 4) - ([aad7a59](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/aad7a59b1e603395a02d0f4ab29df58c624f88bb)) - @medjedtxm
 - **(report)** cap benign VR flood in the investigation-report timeline (OBS21) - ([1a0d889](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/1a0d889bc2d00a08d4423e7162c6860992d6f080)) - @medjedtxm
 - **(report)** guard severity access on non-model timeline events (OBS21 follow-up) - ([b202112](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/b20211204a4604c4f54d6ed684e751a23ab59561)) - @medjedtxm
 - **(report)** keep investigation report JSON valid under size cap + de-noise VR timeline - ([d21b7e1](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/d21b7e123b1486e568b05ef27ea6d27d3be00233)) - @medjedtxm
@@ -120,7 +139,7 @@
 - **(schema)** ECS matches events by event.type, not event.action (OBS26 part 2) - ([8266d7c](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/8266d7cfb120900e3cde8559605313b6db6570fe)) - @medjedtxm
 - **(schema)** detect ECS-normalised winlogbeat instead of crying message-only - ([bd7d5ba](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/bd7d5baf854de7fd7c2f8dd2c7a7061c9e7a4b06)) - @medjedtxm
 - **(security)** sanitise percent-decoded request paths in audit logs - ([5c4c2a9](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/5c4c2a92ab263ba33cc3462c38dde2e68b109e77)) - @medjedtxm
-- **(setup)** deterministic on a fresh machine — optional tools/dirs never abort - ([edb6ffc](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/edb6ffc8f3f2f9d98cf617c6fbc74c820e977611)) - @medjedtxm
+- **(setup)** deterministic on a fresh machine - optional tools/dirs never abort - ([edb6ffc](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/edb6ffc8f3f2f9d98cf617c6fbc74c820e977611)) - @medjedtxm
 - **(setup)** fetch detection rules before deps so fresh-clone `uv sync` succeeds - ([bb4479f](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/bb4479fa8948912694ace9b46d7bf6cd039b02e0)) - @medjedtxm
 - **(state)** get_shared_iocs(active_only) scopes to THE active investigation - ([d53c12f](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/d53c12f10c75e6378086f159004e9b7addc9429f)) - @medjedtxm
 - **(storage)** use timezone-aware UTC datetimes, drop deprecated utcnow() - ([740a7ac](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/740a7acae2e12600e6e4a257dc14ab363484f110)) - @medjedtxm
@@ -129,11 +148,11 @@
 - **(timeline)** threat_hunt_search feeds FULL docs to timeline extraction (A4 gap) - ([bb17a6c](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/bb17a6c6bd1b566bf3e3ea3920deab1026ac09b9)) - @medjedtxm
 - **(triage)** compact quick_triage top_events so the report fits the response cap - ([6f9b6c8](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/6f9b6c801924fd425a9776cb1e4fc3dce46e03e0)) - @medjedtxm
 - **(velociraptor)** amcache projects real artifact columns, not nulls - ([f9dedc7](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/f9dedc795e60831904990741357bc09c0e8e6df9)) - @medjedtxm
-- **(velociraptor)** evtx IdRegex was ignored — send the artifact's real IDRegex param - ([24791f5](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/24791f55bc3c9af1e7d41347266487463f1847d3)) - @medjedtxm
+- **(velociraptor)** evtx IdRegex was ignored - send the artifact's real IDRegex param - ([24791f5](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/24791f55bc3c9af1e7d41347266487463f1847d3)) - @medjedtxm
 - **(velociraptor)** accept real-world globs in artifact parameters - ([0ee08e1](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/0ee08e16b1d43ee459639c0022355fc186ee1a81)) - @medjedtxm
 - **(velociraptor)** stop silently truncating Linux netstat/pslist - ([d60d0c9](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/d60d0c9ac85261636e8e359fa41d0c723b1fe3f7)) - @medjedtxm
 - **(velociraptor)** split params on key= boundary so apostrophes don't swallow following params - ([aeb01f8](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/aeb01f8dbd750fca6c1573134ff4bdddd4b010ed)) - @medjedtxm
-- **(wireshark)** repair decode_traffic — build a tshark command list - ([624b8ef](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/624b8ef22217901e9b38193e21a5290e089bb3fe)) - @medjedtxm
+- **(wireshark)** repair decode_traffic - build a tshark command list - ([624b8ef](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/624b8ef22217901e9b38193e21a5290e089bb3fe)) - @medjedtxm
 - use public repo URL for logo so it renders on PyPI - ([41e5139](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/41e5139db4890aaf0f0440c85d7ef0e96e891b1f)) - @Your Name
 - use relative path for logo to render in private repo - ([05164c0](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/05164c0425da23b0f6a971d632daec488be759f1)) - @Your Name
 - logo and badges for PyPI rendering - ([67bb2d5](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/67bb2d5f922416c1936f8e9d1600dc6b8a81c2ca)) - @Your Name
@@ -168,7 +187,7 @@
 - improve Nuclei template accuracy from code review feedback - ([117b131](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/117b13151087ccfc64b8ff0ef4de0018a04fe012)) - @medjed
 - persist active investigation to disk for cross-client IoC sharing - ([31dda7f](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/31dda7fbf9d24f6b7fe639fe3d660e4720d0ce22)) - @medjedtxm
 - unify investigation state singleton and wire SIEM auto-capture - ([0782b63](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/0782b631c9d01bf7a790fe4f793416f320c4742f)) - @medjedtxm
-- address code review findings — VQL injection, API contract, timeline, private API - ([c404dd0](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/c404dd01d5147592f09ca04e23f035aea18d05b4)) - @medjedtxm
+- address code review findings - VQL injection, API contract, timeline, private API - ([c404dd0](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/c404dd01d5147592f09ca04e23f035aea18d05b4)) - @medjedtxm
 - Windows netstat artifact split, missing filter, hostname regex escaping - ([68d8eb5](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/68d8eb5c139322addb42a55dd2566902fbc61654)) - @medjed
 - close 4 false-negatives from the Codex review of PR #12 - ([0075847](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/00758475c6a4a7396b1e579abe4f4fb686a6d523)) - @medjedtxm
 - close 4 P2 false-negatives from the Codex re-review of PR #12 - ([ffa7835](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/ffa7835c99a9d7e5376b27fd2765c068a0278caa)) - @medjedtxm
@@ -201,7 +220,7 @@
 - add crowdsentinel-range companion project plan - ([03619ac](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/03619ac78a2415e5377da10eb3b097ff41c5f992)) - @medjedtxm
 - generalise investigation skill hunt guidance + 2 anti-patterns - ([afd04ee](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/afd04eed2343fc77e1c5d4d9dccf5fe37368f48e)) - @medjedtxm
 - design CLI MCP parity expansion - ([c981d07](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/c981d07db3e72ec28c1be6d847c907a0eb3e1cca)) - @medjedtxm
-- plan — deobfuscate encoded commands to recover hidden IoCs (DIY + optional chepy) - ([d0c3f54](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/d0c3f54129cd01f7b27be283f6b17ca2d73fdce8)) - @medjedtxm
+- plan - deobfuscate encoded commands to recover hidden IoCs (DIY + optional chepy) - ([d0c3f54](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/d0c3f54129cd01f7b27be283f6b17ca2d73fdce8)) - @medjedtxm
 - refresh README/ARCHITECTURE to the current 139-tool surface - ([58f81eb](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/58f81ebc889462f996373d4e2fab4cb5aae56ada)) - @medjedtxm
 - update CHANGELOG.md for v0.6.0 - ([598dafe](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/598dafe7de530df556ad8b5be4ff6905899a71ea)) - @github-actions[bot]
 

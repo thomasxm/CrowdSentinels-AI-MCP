@@ -38,10 +38,7 @@ The Diamond Model provides a framework for intrusion analysis by examining the r
 **CrowdSentinel Analysis**:
 ```python
 # Identify adversary through TTPs
-analysis = analyze_kill_chain_stage(
-    iocs=discovered_iocs,
-    include_hunting_suggestions=True
-)
+analysis = analyze_kill_chain_stage(iocs=discovered_iocs, include_hunting_suggestions=True)
 # TTPs often indicate adversary groups
 ```
 
@@ -65,10 +62,7 @@ hunt_for_ioc(index="winlogbeat-*", ioc="mimikatz", ioc_type="process")
 hunt_for_ioc(index="winlogbeat-*", ioc="cobalt strike", ioc_type="process")
 
 # Identify techniques
-analysis = analyze_search_results(
-    search_results=results,
-    context="Tool and technique identification"
-)
+analysis = analyze_search_results(search_results=results, context="Tool and technique identification")
 # Returns: MITRE techniques (capabilities)
 ```
 
@@ -93,10 +87,7 @@ hunt_for_ioc(index="winlogbeat-*", ioc="203.0.113.42", ioc_type="ip")
 hunt_for_ioc(index="winlogbeat-*", ioc="malicious.com", ioc_type="domain")
 
 # C2 infrastructure detection
-hunt_by_kill_chain_stage(
-    index="winlogbeat-*",
-    stage="COMMAND_AND_CONTROL"
-)
+hunt_by_kill_chain_stage(index="winlogbeat-*", stage="COMMAND_AND_CONTROL")
 ```
 
 **Questions to Answer**:
@@ -116,11 +107,7 @@ hunt_by_kill_chain_stage(
 **CrowdSentinel Analysis**:
 ```python
 # Identify affected hosts
-get_host_activity_timeline(
-    index="winlogbeat-*",
-    hostname="DESKTOP-ABC123",
-    start_time="now-7d"
-)
+get_host_activity_timeline(index="winlogbeat-*", hostname="DESKTOP-ABC123", start_time="now-7d")
 
 # Scope impact
 investigation_summary = get_investigation_summary()
@@ -142,10 +129,7 @@ investigation_summary = get_investigation_summary()
 ```python
 # Timeline analysis
 get_host_activity_timeline(
-    index="winlogbeat-*",
-    hostname="victim-host",
-    start_time="2024-01-01T00:00:00",
-    end_time="2024-01-02T00:00:00"
+    index="winlogbeat-*", hostname="victim-host", start_time="2024-01-01T00:00:00", end_time="2024-01-02T00:00:00"
 )
 ```
 
@@ -225,17 +209,10 @@ CAPABILITY → ADVERSARY
 
 ```python
 # Start with single IoC (e.g., suspicious IP)
-initial_results = hunt_for_ioc(
-    index="winlogbeat-*",
-    ioc="203.0.113.42",
-    ioc_type="ip"
-)
+initial_results = hunt_for_ioc(index="winlogbeat-*", ioc="203.0.113.42", ioc_type="ip")
 
 # Analyse to extract related IoCs
-analysis = analyze_search_results(
-    search_results=initial_results,
-    context="Diamond Model pivot analysis"
-)
+analysis = analyze_search_results(search_results=initial_results, context="Diamond Model pivot analysis")
 
 # Pivot to related indicators
 for ioc in analysis.get("extracted_iocs", []):
@@ -257,7 +234,7 @@ diamond = {
     "adversary": analysis.get("mitre_techniques"),  # TTPs suggest adversary
     "capability": analysis.get("processes", []) + analysis.get("command_lines", []),
     "infrastructure": [i for i in analysis.get("extracted_iocs", []) if i["type"] in ["ip", "domain"]],
-    "victim": list(victims)
+    "victim": list(victims),
 }
 ```
 
@@ -268,8 +245,7 @@ Track related activities across time:
 ```python
 # Create investigation to track activity thread
 create_investigation(
-    name="APT Activity Thread",
-    description="Tracking related activities across Diamond Model features"
+    name="APT Activity Thread", description="Tracking related activities across Diamond Model features"
 )
 
 # Add discovered IoCs
@@ -277,8 +253,7 @@ add_iocs_to_investigation(iocs=all_discovered_iocs)
 
 # Generate comprehensive report
 report = generate_investigation_report(
-    analysis_results=[analysis1, analysis2, analysis3],
-    investigation_context="Diamond Model comprehensive analysis"
+    analysis_results=[analysis1, analysis2, analysis3], investigation_context="Diamond Model comprehensive analysis"
 )
 ```
 

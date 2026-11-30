@@ -4,11 +4,11 @@ index d10520f..db35bf6 100644
 +++ b/hunting/aws/queries/servicequotas_discovery_multi_region_get_service_quota_calls.toml
 @@ -22,7 +22,7 @@ from logs-aws.cloudtrail-*
  | where @timestamp > now() - 7 day
- 
+
  // filter for GetServiceQuota API calls
 -| where event.dataset == "aws.cloudtrail" and event.provider = "servicequotas.amazonaws.com" and event.action == "GetServiceQuota"
 +| where event.dataset == "aws.cloudtrail" and event.provider == "servicequotas.amazonaws.com" and event.action == "GetServiceQuota"
- 
+
  // truncate the timestamp to a 30-second window
  | eval target_time_window = DATE_TRUNC(30 seconds, @timestamp)
 diff --git a/hunting/azure/queries/entra_authentication_attempts_behind_rare_user_agents.toml b/hunting/azure/queries/entra_authentication_attempts_behind_rare_user_agents.toml
@@ -34,7 +34,7 @@ index f74cf14..96f65e4 100644
      user_count = count_distinct(user.target.full_name),
 -    reset_counts = by okta.actor.alternate_id, source.user.full_name, okta.debug_context.debug_data.dt_hash
 +    reset_counts = count(*) by okta.actor.alternate_id, source.user.full_name, okta.debug_context.debug_data.dt_hash
- 
+
  // Filter for more than 10 unique users and more than 15 reset password attempts by the source
  | where user_count > 10 and reset_counts > 15
 diff --git a/hunting/windows/queries/execution_via_windows_scheduled_task_with_low_occurrence_frequency.toml b/hunting/windows/queries/execution_via_windows_scheduled_task_with_low_occurrence_frequency.toml

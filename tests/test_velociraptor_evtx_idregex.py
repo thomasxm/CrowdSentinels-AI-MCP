@@ -7,6 +7,7 @@ default `.` and returned every event (an ~80 MB unfiltered dump).
 
 Verified live: `IDRegex='4624'` filters to exactly EventID 4624; `IdRegex` does not.
 """
+
 from __future__ import annotations
 
 import asyncio

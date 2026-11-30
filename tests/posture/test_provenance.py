@@ -214,7 +214,8 @@ class TestLoadersAndConfig:
         table = {planted: _file("U", 0o644, kind="-"), packaged: _file("O", 0o644, kind="-"),
                  custom: _file("O", 0o644, kind="-")}  # fmt: skip
         assert _found(_outputs(entries, table)) == {("unowned_autorun", planted)}, (
-            "an unowned .pth/sitecustomize is a lead; a package's own is not")
+            "an unowned .pth/sitecustomize is a lead; a package's own is not"
+        )
 
     def test_an_unowned_world_writable_autoload_file_is_both_unowned_and_hijackable(self):
         # the unowned_autorun half needs autoload to be self-judged (the SELF_JUDGED change); the

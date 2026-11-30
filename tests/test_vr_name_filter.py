@@ -4,6 +4,7 @@ Bulk artefacts (shimcache/amcache/scheduled_tasks/autoruns) truncate and cap IoC
 there was no way to target a specific attacker row by name — it sorted past the cap and
 was lost. _filter_vr_rows_by_name keeps only rows matching a case-insensitive regex.
 """
+
 from src.tools.velociraptor_tools import _filter_vr_rows_by_name
 
 ROWS = [

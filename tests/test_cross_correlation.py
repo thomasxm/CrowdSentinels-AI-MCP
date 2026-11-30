@@ -1,4 +1,5 @@
 """Phase 3 — correlate_siem_with_endpoint expansion: hash / scheduled-task / user."""
+
 from __future__ import annotations
 
 import asyncio
@@ -75,8 +76,9 @@ def test_checks_by_type_has_new_keys():
 
 def test_hash_block_uses_amcache():
     tools, correlate = _register_correlate()
-    result, vr = _run_correlate(correlate, tools, [IoC(type=IoCType.HASH, value=HASH)],
-                                [{"SHA1": HASH, "FullPath": "C:/evil.exe"}])
+    result, vr = _run_correlate(
+        correlate, tools, [IoC(type=IoCType.HASH, value=HASH)], [{"SHA1": HASH, "FullPath": "C:/evil.exe"}]
+    )
     artefacts = [c.args[1] for c in vr.collect_realtime.call_args_list]
     assert any("Amcache" in a for a in artefacts), artefacts
     assert result["checks_by_type"]["hashes"] == 1
@@ -149,8 +151,9 @@ def test_no_investigation_error():
 
 def test_linux_process_uses_linux_pslist_collected_once():
     tools, correlate = _register_correlate()
-    result, vr = _run_correlate(correlate, tools, [IoC(type=IoCType.PROCESS, value="evil")],
-                                [{"Name": "evil"}], os_type="linux")
+    result, vr = _run_correlate(
+        correlate, tools, [IoC(type=IoCType.PROCESS, value="evil")], [{"Name": "evil"}], os_type="linux"
+    )
     call = vr.collect_realtime.call_args_list[0]
     assert call.args[1] == "Linux.Sys.Pslist", call.args
     # Collected ONCE with no per-IoC regex param; matching is client-side.
@@ -195,8 +198,7 @@ def test_linux_user_matches_via_wildcard_on_User_column():
     tools, correlate = _register_correlate()
     # Linux.Sys.Users emits the login in 'User' (not 'Name'); '*' fields keep it present
     rows = [{"User": "attacker", "Uid": "1001", "Shell": "/bin/bash"}]
-    result, vr = _run_correlate(correlate, tools, [IoC(type=IoCType.USER, value="attacker")],
-                                rows, os_type="linux")
+    result, vr = _run_correlate(correlate, tools, [IoC(type=IoCType.USER, value="attacker")], rows, os_type="linux")
     call = next(c for c in vr.collect_realtime.call_args_list if c.args[1] == "Linux.Sys.Users")
     assert call.args[3] == "*", "user lookup must request '*' so the login column is present"
     corr = [c for c in result["correlations"] if c["ioc_type"] == "user"]

@@ -9,6 +9,7 @@ Licensing: osquery is Apache-2.0; Fleet *core* is MIT (the paid ``/ee`` features
 commercial). Prefer the local ``osqueryi`` path unless Fleet's server-managed features
 are required.
 """
+
 from __future__ import annotations
 
 import json
@@ -24,23 +25,64 @@ from sqlglot import exp
 # osquery virtual tables the free-form osquery_query tool may read. Allowlist, not
 # denylist — anything not here is rejected. High-signal IR/telemetry tables only.
 OSQUERY_TABLE_ALLOWLIST: set[str] = {
-    "processes", "process_open_sockets", "process_open_files", "process_memory_map",
-    "process_envs", "users", "groups", "logged_in_users", "user_groups",
-    "listening_ports", "etc_hosts", "etc_services", "file", "hash", "shell_history",
-    "crontab", "launchd", "services", "scheduled_tasks", "startup_items", "autoexec",
-    "kernel_modules", "loaded_drivers", "kernel_info", "os_version", "system_info",
-    "interface_addresses", "interface_details", "arp_cache", "routes", "dns_resolvers",
-    "chrome_extensions", "firefox_addons", "browser_plugins", "authorized_keys",
-    "sudoers", "last", "registry", "wmi_cli_event_consumers",
-    "appcompat_shims", "drivers", "certificates", "programs",
+    "processes",
+    "process_open_sockets",
+    "process_open_files",
+    "process_memory_map",
+    "process_envs",
+    "users",
+    "groups",
+    "logged_in_users",
+    "user_groups",
+    "listening_ports",
+    "etc_hosts",
+    "etc_services",
+    "file",
+    "hash",
+    "shell_history",
+    "crontab",
+    "launchd",
+    "services",
+    "scheduled_tasks",
+    "startup_items",
+    "autoexec",
+    "kernel_modules",
+    "loaded_drivers",
+    "kernel_info",
+    "os_version",
+    "system_info",
+    "interface_addresses",
+    "interface_details",
+    "arp_cache",
+    "routes",
+    "dns_resolvers",
+    "chrome_extensions",
+    "firefox_addons",
+    "browser_plugins",
+    "authorized_keys",
+    "sudoers",
+    "last",
+    "registry",
+    "wmi_cli_event_consumers",
+    "appcompat_shims",
+    "drivers",
+    "certificates",
+    "programs",
 }
 
 # Functions that turn a "read-only" SELECT into file write / file read / native-code
 # load. Rejected anywhere in the AST regardless of where they appear. osquery's own
 # authorizer is a second line of defence; we enforce here too (defence in depth).
 DANGEROUS_FUNCTIONS: set[str] = {
-    "writefile", "readfile", "load_extension", "load_module", "edit_distance",
-    "system", "eval", "fileiterator", "carve",
+    "writefile",
+    "readfile",
+    "load_extension",
+    "load_module",
+    "edit_distance",
+    "system",
+    "eval",
+    "fileiterator",
+    "carve",
 }
 
 
@@ -151,10 +193,8 @@ class OsqueryClient:
         if self.binary:
             return self._local_query(sql)
         if self.mode == "fleet":
-            return {"error": "Fleet live query not implemented; set local osqueryi for now.",
-                    "success": False}
-        return {"error": "osquery unavailable (no OSQUERY_FLEET_URL and no osqueryi binary).",
-                "success": False}
+            return {"error": "Fleet live query not implemented; set local osqueryi for now.", "success": False}
+        return {"error": "osquery unavailable (no OSQUERY_FLEET_URL and no osqueryi binary).", "success": False}
 
     def _local_query(self, sql: str) -> dict[str, Any]:
         cmd = [self.binary, "--json", "--disable_events", sql]

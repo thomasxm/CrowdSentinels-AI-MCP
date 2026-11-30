@@ -25,6 +25,8 @@ def _looks_encoded(text: str) -> bool:
     """True if `text` plausibly hides an encoded payload worth handing to the decoder."""
     low = text.lower()
     return "==" in text or any(h in low for h in _B64_HINTS) or bool(_HEX_HINT_RE.search(text))
+
+
 # Fields that may carry an encoded command. `message` matters because threat_hunt_search's
 # condensed sample_events put the whole log line (incl. the -EncodedCommand) THERE, not in a
 # structured command-line field — so omitting it left iocs_found empty on the hunt-output path.
@@ -299,23 +301,27 @@ class IoCAnalysisClient(SearchClientBase):
             for value in _URL_RE.findall(decoded_text):
                 if value not in seen:
                     seen.add(value)
-                    out.append({
-                        "type": "url",
-                        "value": value,
-                        "pyramid_priority": self.PYRAMID_OF_PAIN["domain"]["priority"],
-                        "field": f"decoded:{field}",
-                        "decoded_recipe": result.recipe,
-                    })
+                    out.append(
+                        {
+                            "type": "url",
+                            "value": value,
+                            "pyramid_priority": self.PYRAMID_OF_PAIN["domain"]["priority"],
+                            "field": f"decoded:{field}",
+                            "decoded_recipe": result.recipe,
+                        }
+                    )
             for value in _IPV4_RE.findall(decoded_text):
                 if value not in seen:
                     seen.add(value)
-                    out.append({
-                        "type": "ip",
-                        "value": value,
-                        "pyramid_priority": self.PYRAMID_OF_PAIN["ip"]["priority"],
-                        "field": f"decoded:{field}",
-                        "decoded_recipe": result.recipe,
-                    })
+                    out.append(
+                        {
+                            "type": "ip",
+                            "value": value,
+                            "pyramid_priority": self.PYRAMID_OF_PAIN["ip"]["priority"],
+                            "field": f"decoded:{field}",
+                            "decoded_recipe": result.recipe,
+                        }
+                    )
         return out
 
     def decode_command(self, text: str, extract_iocs: bool = True) -> dict:
@@ -943,9 +949,7 @@ class IoCAnalysisClient(SearchClientBase):
             for u in report["affected_users"]
             if "{" not in str(u) and "}" not in str(u) and str(u).strip().lower() not in ("", "unknown")
         }
-        report["affected_hosts"] = {
-            h for h in report["affected_hosts"] if "{" not in str(h) and "}" not in str(h)
-        }
+        report["affected_hosts"] = {h for h in report["affected_hosts"] if "{" not in str(h) and "}" not in str(h)}
 
         # Convert sets to lists for JSON serialization
         report["affected_hosts"] = list(report["affected_hosts"])
@@ -1059,7 +1063,13 @@ class IoCAnalysisClient(SearchClientBase):
         # MITRE ATT&CK
         if report.get("all_techniques"):
             tactics = sorted({t.get("tactic", "Unknown") for t in report["all_techniques"] if isinstance(t, dict)})
-            tids = sorted({t.get("technique_id", "") for t in report["all_techniques"] if isinstance(t, dict) and t.get("technique_id")})
+            tids = sorted(
+                {
+                    t.get("technique_id", "")
+                    for t in report["all_techniques"]
+                    if isinstance(t, dict) and t.get("technique_id")
+                }
+            )
             line = f"Activity maps to MITRE ATT&CK tactic(s) {', '.join(tactics)}"
             if tids:
                 line += f" (techniques {', '.join(tids[:8])}{'…' if len(tids) > 8 else ''})"

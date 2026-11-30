@@ -1,5 +1,6 @@
 """Phase 4 — bidirectional pivot loop: endpoint_hunt_from_ioc, endpoint_to_siem_pivot
 (auto_search), correlate_by_time, and CrossCorrelationTools(search_client=...)."""
+
 from __future__ import annotations
 
 import asyncio
@@ -60,8 +61,10 @@ def _run_hunt(fn, tools, ioc_value, ioc_type, vr_rows):
     vr.collect_realtime = AsyncMock(return_value=vr_rows)
     with (
         patch.object(tools, "_get_vr_client", return_value=vr),
-        patch("src.tools.cross_correlation.auto_capture_velociraptor_results",
-              return_value={"capture_info": {"captured": True}}) as cap,
+        patch(
+            "src.tools.cross_correlation.auto_capture_velociraptor_results",
+            return_value={"capture_info": {"captured": True}},
+        ) as cap,
     ):
         result = asyncio.run(fn(ioc_value=ioc_value, ioc_type=ioc_type, client_id="C.1"))
     return result, vr, cap
@@ -117,8 +120,10 @@ def _run_pivot(fn, tools, endpoint_rows, auto_search=False, state=None):
     with (
         patch.object(tools, "_get_vr_client", return_value=vr),
         patch("src.tools.cross_correlation.get_client", return_value=state),
-        patch("src.tools.cross_correlation.auto_capture_velociraptor_results",
-              return_value={"capture_info": {"captured": True}}) as cap,
+        patch(
+            "src.tools.cross_correlation.auto_capture_velociraptor_results",
+            return_value={"capture_info": {"captured": True}},
+        ) as cap,
     ):
         result = asyncio.run(fn(client_id="C.1", artifact_type="amcache", auto_search=auto_search))
     return result, cap, state
@@ -148,8 +153,7 @@ def test_pivot_auto_search_false_no_search_client():
 
 def test_pivot_auto_search_runs_hunt_and_adds_findings():
     sc = MagicMock()
-    sc.hunt_for_ioc.return_value = {"ioc": "d" * 40, "ioc_type": "hash",
-                                    "total_hits": 3, "events": [{"_source": {}}]}
+    sc.hunt_for_ioc.return_value = {"ioc": "d" * 40, "ioc_type": "hash", "total_hits": 3, "events": [{"_source": {}}]}
     tools, caps = _register(search_client=sc)
     fn = caps["endpoint_to_siem_pivot"]
     state = MagicMock()
@@ -238,8 +242,9 @@ def test_endpoint_and_siem_hash_merge_into_one_ioc(tmp_path):
     # by tool alone would drop the ELASTICSEARCH leg here (the bug the review caught).
     tool = "endpoint_to_siem_pivot"
     client.add_findings(SourceType.VELOCIRAPTOR, tool, {"events": [{"SHA1": sha}]}, "endpoint")
-    client.add_findings(SourceType.ELASTICSEARCH, tool,
-                        {"hits": {"hits": [{"_source": {"file": {"hash": {"sha1": sha}}}}]}}, "siem")
+    client.add_findings(
+        SourceType.ELASTICSEARCH, tool, {"hits": {"hits": [{"_source": {"file": {"hash": {"sha1": sha}}}}]}}, "siem"
+    )
 
     hash_iocs = [i for i in client.active_investigation.iocs.iocs if i.value == sha]
     assert len(hash_iocs) == 1, "endpoint+SIEM hash must dedup to a single IoC"

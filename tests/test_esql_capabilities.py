@@ -52,7 +52,7 @@ class TestFeaturesUsed:
 
     def test_completion_gate_ignores_column_named_completion(self):
         # 'completion' as an EVAL/column token (not a pipe command) must NOT trip the gate.
-        q = 'FROM logs-* | EVAL completion = 1 | STATS c = COUNT(*) BY completion'
+        q = "FROM logs-* | EVAL completion = 1 | STATS c = COUNT(*) BY completion"
         assert "completion_command" not in {f.key for f in features_used(q)}
 
     def test_mismatched_input_reads_as_unsupported(self):
@@ -117,23 +117,30 @@ class TestStripStringLiterals:
 
 class TestSupportFromError:
     def test_parsing_exception_means_unsupported(self):
-        assert feature_supported_from_error(
-            "BadRequestError(400, 'parsing_exception', 'line 1:36: unsupported metadata field [_score]')"
-        ) is False
+        assert (
+            feature_supported_from_error(
+                "BadRequestError(400, 'parsing_exception', 'line 1:36: unsupported metadata field [_score]')"
+            )
+            is False
+        )
 
     def test_token_recognition_error_means_unsupported(self):
         assert feature_supported_from_error("line 1:63: token recognition error at: '{'") is False
 
     def test_unknown_index_means_supported(self):
         # Got past the parser to index resolution -> feature itself is fine.
-        assert feature_supported_from_error(
-            "verification_exception: Unknown index [_crowdsentinel_esql_canary_does_not_exist]"
-        ) is True
+        assert (
+            feature_supported_from_error(
+                "verification_exception: Unknown index [_crowdsentinel_esql_canary_does_not_exist]"
+            )
+            is True
+        )
 
     def test_unknown_column_means_supported(self):
-        assert feature_supported_from_error(
-            "verification_exception: Found 1 problem line 1:40: Unknown column [message]"
-        ) is True
+        assert (
+            feature_supported_from_error("verification_exception: Found 1 problem line 1:40: Unknown column [message]")
+            is True
+        )
 
     def test_no_error_means_supported(self):
         assert feature_supported_from_error(None) is True

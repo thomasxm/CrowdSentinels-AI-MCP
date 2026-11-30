@@ -298,7 +298,7 @@ class SearchMCPServer:
         # 3. Configure logging
         logging.basicConfig(
             level=logging.INFO,
-            format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
+            format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
         )
 
         # 4. Create search client (factory pattern)
@@ -499,14 +499,7 @@ The client system uses **multiple inheritance** to compose a unified client from
 
 ```python
 # src/clients/common/client.py:10-27
-class SearchClient(
-    IndexClient,
-    DocumentClient,
-    ClusterClient,
-    AliasClient,
-    DataStreamClient,
-    GeneralClient
-):
+class SearchClient(IndexClient, DocumentClient, ClusterClient, AliasClient, DataStreamClient, GeneralClient):
     """Unified search client combining all functionality."""
 
     def __init__(self, config: Dict, engine_type: str):
@@ -552,21 +545,11 @@ class SearchClientBase(ABC):
 
         # Initialize engine-specific client
         if engine_type == "elasticsearch":
-            auth_params = self._get_elasticsearch_auth_params(
-                username, password, api_key
-            )
-            self.client = Elasticsearch(
-                hosts=hosts,
-                verify_certs=verify_certs,
-                request_timeout=timeout,
-                **auth_params
-            )
+            auth_params = self._get_elasticsearch_auth_params(username, password, api_key)
+            self.client = Elasticsearch(hosts=hosts, verify_certs=verify_certs, request_timeout=timeout, **auth_params)
         elif engine_type == "opensearch":
             self.client = OpenSearch(
-                hosts=hosts,
-                http_auth=(username, password),
-                verify_certs=verify_certs,
-                timeout=timeout
+                hosts=hosts, http_auth=(username, password), verify_certs=verify_certs, timeout=timeout
             )
 
         # Create general HTTP client
@@ -588,12 +571,13 @@ def _get_elasticsearch_auth_params(self, username, password, api_key):
 
     # Detect ES version
     from elasticsearch import __version__ as es_version
+
     major_version = es_version[0]
 
     if major_version >= 8:
         return {"basic_auth": (username, password)}  # ES 8+
     else:
-        return {"http_auth": (username, password)}   # ES 7-
+        return {"http_auth": (username, password)}  # ES 7-
 ```
 
 **Why This Matters**: Elasticsearch changed the auth parameter name from `http_auth` to `basic_auth` in version 8.0.
@@ -626,7 +610,7 @@ class GeneralRestClient:
                 params=params,
                 json=body,
                 auth=self.auth if not self.api_key else None,
-                headers=headers
+                headers=headers,
             )
             resp.raise_for_status()
 
@@ -663,7 +647,7 @@ def create_search_client(engine_type: str) -> SearchClient:
         "password": password,
         "api_key": api_key,
         "verify_certs": verify_certs,
-        "timeout": timeout
+        "timeout": timeout,
     }
 
     return SearchClient(config, engine_type)
@@ -791,13 +775,11 @@ def _register_with_risk_filter(self, tool_instance):
             operation_name = func.__name__
 
             # Check if operation is allowed
-            if not risk_manager.is_operation_allowed(
-                tool_instance.tool_class_name,
-                operation_name
-            ):
+            if not risk_manager.is_operation_allowed(tool_instance.tool_class_name, operation_name):
                 # Don't register - return no-op
                 def no_op(*args, **kwargs):
                     pass
+
                 return no_op
 
             # If allowed, use original decorator
@@ -884,9 +866,9 @@ VERIFY_CERTS=true  # Recommended for production
 
 The stdio transport inherits the client's process boundary, but the HTTP transports (`streamable-http`, `sse`) expose a network listener, so two dedicated middleware layers harden them:
 
-1. **Origin validation** (`transport_security.py`) — implements the MCP Streamable HTTP requirement to validate the `Origin` header, defeating DNS rebinding (a hostile page whose domain re-resolves to 127.0.0.1 looks same-origin to the browser). Loopback origins are always allowed; additional origins come from `MCP_ALLOWED_ORIGINS` (comma-separated; `*` alone disables the check). Requests without an `Origin` header — every non-browser MCP client — pass through untouched.
+1. **Origin validation** (`transport_security.py`) - implements the MCP Streamable HTTP requirement to validate the `Origin` header, defeating DNS rebinding (a hostile page whose domain re-resolves to 127.0.0.1 looks same-origin to the browser). Loopback origins are always allowed; additional origins come from `MCP_ALLOWED_ORIGINS` (comma-separated; `*` alone disables the check). Requests without an `Origin` header - every non-browser MCP client - pass through untouched.
 
-2. **Transport-level audit logging** (`transport_audit.py`) — logs every HTTP exchange at the transport boundary, including requests the tool layer never sees (unknown tools, unknown methods, protocol errors). Design constraints, because it runs pre-authentication on every request: bounded memory (request bodies tee into a 64 KB-capped buffer), metadata only (JSON-RPC method, tool name, body size, path — never payloads, which may embed queries or credentials), and forgery-safe (logged fields are control-character-stripped and length-capped).
+2. **Transport-level audit logging** (`transport_audit.py`) - logs every HTTP exchange at the transport boundary, including requests the tool layer never sees (unknown tools, unknown methods, protocol errors). Design constraints, because it runs pre-authentication on every request: bounded memory (request bodies tee into a 64 KB-capped buffer), metadata only (JSON-RPC method, tool name, body size, path - never payloads, which may embed queries or credentials), and forgery-safe (logged fields are control-character-stripped and length-capped).
 
 ---
 
@@ -984,6 +966,7 @@ Add the client method to an appropriate client class (or create a new one):
 from typing import Dict
 from src.clients.base import SearchClientBase
 
+
 class MyNewClient(SearchClientBase):
     def my_new_operation(self, param1: str, param2: int) -> Dict:
         """Perform my new operation."""
@@ -998,6 +981,7 @@ Update `src/clients/common/client.py` to include your new client:
 ```python
 from src.clients.common.my_new_client import MyNewClient
 
+
 class SearchClient(
     IndexClient,
     DocumentClient,
@@ -1005,9 +989,10 @@ class SearchClient(
     AliasClient,
     DataStreamClient,
     GeneralClient,
-    MyNewClient  # Add here
+    MyNewClient,  # Add here
 ):
     """Unified search client."""
+
     pass
 ```
 
@@ -1019,6 +1004,7 @@ Create a new tool class:
 # src/tools/my_new_tool.py
 from typing import Dict
 from fastmcp import FastMCP
+
 
 class MyNewTools:
     def __init__(self, search_client):
@@ -1034,10 +1020,7 @@ class MyNewTools:
                 param1: Description of param1
                 param2: Description of param2
             """
-            return self.search_client.my_new_operation(
-                param1=param1,
-                param2=param2
-            )
+            return self.search_client.my_new_operation(param1=param1, param2=param2)
 ```
 
 #### Step 4: Register Tool Class
@@ -1098,6 +1081,7 @@ def get_index_resource(uri: str) -> str:
 
     # Return as string (JSON or text)
     import json
+
     return json.dumps(data, indent=2)
 ```
 
@@ -1110,9 +1094,9 @@ def list_resources() -> list[Resource]:
     return [
         Resource(
             uri=f"search://indices/{idx['index']}",
-            name=idx['index'],
+            name=idx["index"],
             description=f"Index: {idx['index']}",
-            mimeType="application/json"
+            mimeType="application/json",
         )
         for idx in indices
     ]
@@ -1346,11 +1330,7 @@ Create or update a document.
 
 **Example**:
 ```python
-index_document(
-    index="my-index",
-    document={"title": "Hello World", "timestamp": "2024-01-01"},
-    id="doc-1"
-)
+index_document(index="my-index", document={"title": "Hello World", "timestamp": "2024-01-01"}, id="doc-1")
 ```
 
 **⚠️ High-Risk Operation**
@@ -1522,11 +1502,7 @@ Execute an arbitrary API request.
 
 **Example**:
 ```python
-general_api_request(
-    method="GET",
-    path="/_cat/nodes",
-    params={"format": "json"}
-)
+general_api_request(method="GET", path="/_cat/nodes", params={"format": "json"})
 ```
 
 **⚠️ High-Risk Operation** - Allows arbitrary API access
@@ -1809,10 +1785,7 @@ def bulk_index_documents(index: str, documents: List[Dict]) -> Dict:
     """Bulk index multiple documents."""
     from elasticsearch.helpers import bulk
 
-    actions = [
-        {"_index": index, "_source": doc}
-        for doc in documents
-    ]
+    actions = [{"_index": index, "_source": doc} for doc in documents]
 
     success, failed = bulk(self.search_client.client, actions)
     return {"success": success, "failed": failed}

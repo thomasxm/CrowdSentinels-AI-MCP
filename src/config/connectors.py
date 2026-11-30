@@ -359,23 +359,32 @@ def _check_osquery() -> ConnectorStatus:
 
     if fleet_url and fleet_token:
         return ConnectorStatus(
-            id="osquery", name="osquery telemetry", category="endpoint",
-            status=STATUS_CONFIGURED, configured=True,
+            id="osquery",
+            name="osquery telemetry",
+            category="endpoint",
+            status=STATUS_CONFIGURED,
+            configured=True,
             summary="osquery Fleet endpoint configured; live connectivity checked when tools run.",
             capabilities=caps,
             details={"mode": "fleet", "configured_env_vars": ["OSQUERY_FLEET_URL", "OSQUERY_FLEET_TOKEN"]},
         )
     if binary:
         return ConnectorStatus(
-            id="osquery", name="osquery telemetry", category="endpoint",
-            status=STATUS_AVAILABLE, configured=True,
+            id="osquery",
+            name="osquery telemetry",
+            category="endpoint",
+            status=STATUS_AVAILABLE,
+            configured=True,
             summary="Local osqueryi binary found; read-only SQL telemetry available.",
             capabilities=caps,
             details={"mode": "local", "binary": binary, "configured_env_vars": []},
         )
     return ConnectorStatus(
-        id="osquery", name="osquery telemetry", category="endpoint",
-        status=STATUS_DISABLED, configured=False,
+        id="osquery",
+        name="osquery telemetry",
+        category="endpoint",
+        status=STATUS_DISABLED,
+        configured=False,
         summary="osquery disabled: no OSQUERY_FLEET_URL/OSQUERY_FLEET_TOKEN and no osqueryi binary.",
         capabilities=caps,
         details={"mode": "unavailable", "configured_env_vars": []},

@@ -5,6 +5,7 @@
 leaked a Python repr instead of a pattern. Loaded, they match garbage (the
 obfuscation-stdin rule fired ~387 false positives). Reject them at load time.
 """
+
 from src.clients.common.rule_loader import RuleLoader
 
 

@@ -6,6 +6,7 @@ but `TSharkExecutor.execute(cmd, timeout)` takes a command *list* and returns
 `(returncode, stdout, stderr)` — so every call raised
 `TSharkExecutor.execute() got an unexpected keyword argument 'pcap_path'`.
 """
+
 from __future__ import annotations
 
 import sys

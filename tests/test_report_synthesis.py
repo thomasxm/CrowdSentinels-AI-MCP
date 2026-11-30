@@ -4,6 +4,7 @@ Before: string/untagged techniques became tactic "Unknown", the timeline stayed
 empty, and recommendations were only echoed (never synthesized). The field report
 showed "MITRE ATT&CK Tactics: Unknown" + empty timeline despite techniques passed.
 """
+
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -72,9 +73,7 @@ def test_investigation_id_merges_timeline_and_synthesizes_recs():
 
 def test_no_args_still_errors_gracefully_is_callable_without_investigation():
     # Backward-compat: analysis-only path unchanged.
-    report = _client().generate_investigation_report(
-        [{"severity_assessment": "low"}], "ctx"
-    )
+    report = _client().generate_investigation_report([{"severity_assessment": "low"}], "ctx")
     assert report["timeline"] == []
 
 

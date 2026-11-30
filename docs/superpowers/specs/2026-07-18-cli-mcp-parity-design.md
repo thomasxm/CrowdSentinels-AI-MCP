@@ -394,4 +394,3 @@ Generated or snapshot-tested help output should be used where practical so docs 
 | Optional tools break help or startup | Keep parser/catalog construction dependency-free and initialize connectors lazily. |
 | Refactoring the monolithic CLI breaks old scripts | Keep legacy parser forms and add subprocess regression tests before moving handlers. |
 | Local deletion removes MCP-created state | Do not expose cleanup until creator provenance is designed and migrated. |
-

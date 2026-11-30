@@ -73,28 +73,20 @@ print(f"Cluster status: {health.get('status')}")
 ```python
 # Step 1: Initial detection
 results = execute_detection_rule(
-    rule_id="windows_process_creation_susp_powershell_eql",
-    index="winlogbeat-*",
-    timeframe_minutes=1440
+    rule_id="windows_process_creation_susp_powershell_eql", index="winlogbeat-*", timeframe_minutes=1440
 )
 
 # Step 2: Analyse findings
-analysis = analyze_search_results(
-    search_results=results,
-    context="Suspicious PowerShell detection"
-)
+analysis = analyze_search_results(search_results=results, context="Suspicious PowerShell detection")
 
 # Step 3: Determine kill chain stage
-kill_chain = analyze_kill_chain_stage(
-    iocs=analysis.get("extracted_iocs", []),
-    include_hunting_suggestions=True
-)
+kill_chain = analyze_kill_chain_stage(iocs=analysis.get("extracted_iocs", []), include_hunting_suggestions=True)
 
 # Step 4: Create investigation
 create_investigation(
     name="PowerShell Alert Investigation",
     description=f"Investigating {analysis.get('total_hits')} suspicious events",
-    severity=analysis.get("severity", "medium")
+    severity=analysis.get("severity", "medium"),
 )
 ```
 
@@ -131,7 +123,7 @@ for ioc in investigation_iocs:
         index="winlogbeat-*",
         ioc=ioc["value"],
         ioc_type=ioc["type"],
-        timeframe_minutes=10080  # 7 days
+        timeframe_minutes=10080,  # 7 days
     )
     for hit in results.get("hits", []):
         affected_hosts.add(hit.get("host", {}).get("name"))
@@ -157,14 +149,11 @@ print(f"Affected hosts: {len(affected_hosts)}")
 ```python
 # Generate final report
 report = generate_investigation_report(
-    analysis_results=[analysis1, analysis2, ...],
-    investigation_context="Complete incident summary"
+    analysis_results=[analysis1, analysis2, ...], investigation_context="Complete incident summary"
 )
 
 # Close investigation
-close_investigation(
-    resolution="Contained ransomware to 3 hosts. Full remediation complete."
-)
+close_investigation(resolution="Contained ransomware to 3 hosts. Full remediation complete.")
 ```
 
 ### Lessons Learned Questions

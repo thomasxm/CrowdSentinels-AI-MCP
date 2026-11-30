@@ -11,8 +11,8 @@ from src.posture.remediation import win_config_behaviour as wcb
 
 RDP = "HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Terminal Server\\WinStations\\RDP-Tcp"
 WINLOGON = "HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon"
-WUAU = "HKEY_LOCAL_MACHINE\\SOFTWARE\\Policies\\Microsoft\\Windows\\WindowsUpdate\\AU"
-WUAUSERV = "HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\wuauserv"
+WUAU = "HKEY_LOCAL_MACHINE\\SOFTWARE\\Policies\\Microsoft\\Windows\\WindowsUpdate\\AU"  # pragma: allowlist secret
+WUAUSERV = "HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\wuauserv"  # pragma: allowlist secret
 
 
 def _finding(rule_id: str, fp: str = "fp0") -> dict:
@@ -52,8 +52,9 @@ def test_rdp_skips_values_already_secure() -> None:
 
 
 def test_autologon_turns_off_and_never_touches_password() -> None:
-    steps, _ = _plan([_finding("windows.autologon_password_stored")],
-                     {(WINLOGON, "AutoAdminLogon"): _fact("String", "1")})
+    steps, _ = _plan(
+        [_finding("windows.autologon_password_stored")], {(WINLOGON, "AutoAdminLogon"): _fact("String", "1")}
+    )
     assert len(steps) == 1
     s = steps[0]
     assert s["value"] == "AutoAdminLogon" and base64.b64decode(s["new"]).decode() == "0"
@@ -84,8 +85,9 @@ def test_two_findings_one_value_make_one_step() -> None:
 
 def test_requests_are_deduplicated() -> None:
     notes: list[str] = []
-    _intents, requests = wcb.intents([_finding("windows.rdp_weak_authentication", "a"),
-                                      _finding("windows.rdp_weak_authentication", "b")], [], notes)
+    _intents, requests = wcb.intents(
+        [_finding("windows.rdp_weak_authentication", "a"), _finding("windows.rdp_weak_authentication", "b")], [], notes
+    )
     keys = [(r["k"], r["n"]) for r in requests]
     assert len(keys) == len(set(keys))  # each value asked once
 
@@ -98,6 +100,5 @@ def test_every_rule_has_a_fix_and_guidance() -> None:
 
 
 def test_value_kind_posture_cannot_write_is_noted() -> None:
-    steps, notes = _plan([_finding("windows.update_mechanism_disabled")],
-                         {(WUAU, "NoAutoUpdate"): _fact("None", "")})
+    steps, notes = _plan([_finding("windows.update_mechanism_disabled")], {(WUAU, "NoAutoUpdate"): _fact("None", "")})
     assert steps == [] and any("cannot write back" in n for n in notes)

@@ -26,7 +26,7 @@ def test_repair_doubles_only_the_bad_backslash():
     out = repair_escapes(src)
     assert has_invalid_escape(out) is False
     assert r"\Perflogs\\*" in out  # the lone \* became \\*
-    assert r"*\\Temp\\*" in out    # valid \\Temp kept, trailing \* fixed
+    assert r"*\\Temp\\*" in out  # valid \\Temp kept, trailing \* fixed
 
 
 def test_repair_escapes_is_idempotent():

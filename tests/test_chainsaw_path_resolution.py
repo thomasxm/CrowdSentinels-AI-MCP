@@ -4,6 +4,7 @@ Regression: hunt() passed sigma_path/mapping_path straight to the chainsaw subpr
 which has no cwd override — so a relative "chainsaw/sigma/rules/..." resolved against the
 MCP server's cwd and failed. Now they go through _resolve_path like evtx_path.
 """
+
 from src.clients.common.chainsaw_client import ChainsawClient
 
 

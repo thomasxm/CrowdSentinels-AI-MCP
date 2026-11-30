@@ -5,6 +5,7 @@ Regression: a C2 address written inside a PowerShell download cradle
 only in the command text, not in a structured source.ip/url field — so the
 extractor captured the command line but never the actual network IoC.
 """
+
 from src.storage.models import IoCType
 from src.storage.smart_extractor import SmartExtractor
 

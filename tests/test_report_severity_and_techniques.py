@@ -21,27 +21,29 @@ def _mock_inv(monkeypatch, *, timeline=None, iocs=None, severity="high"):
         iocs=SimpleNamespace(iocs=iocs or []),
         manifest=SimpleNamespace(severity=SimpleNamespace(value=severity)),
     )
-    monkeypatch.setattr(
-        auto_capture, "get_client", lambda: SimpleNamespace(_get_investigation=lambda _id: inv)
-    )
+    monkeypatch.setattr(auto_capture, "get_client", lambda: SimpleNamespace(_get_investigation=lambda _id: inv))
     return inv
 
 
 def _ioc(ioc_type, value, tags=None, context=None):
-    return SimpleNamespace(
-        type=SimpleNamespace(value=ioc_type), value=value, tags=tags or [], context=context or {}
-    )
+    return SimpleNamespace(type=SimpleNamespace(value=ioc_type), value=value, tags=tags or [], context=context or {})
 
 
 def _tl(event_type, summary, host, technique=None, user=None):
     return SimpleNamespace(
         timestamp=datetime(2026, 6, 14, 18, 0, 0, tzinfo=timezone.utc),
-        source="elasticsearch", tool="threat_hunt_search",
-        event_type=event_type, summary=summary, host=host, user=user, mitre_technique=technique,
+        source="elasticsearch",
+        tool="threat_hunt_search",
+        event_type=event_type,
+        summary=summary,
+        host=host,
+        user=user,
+        mitre_technique=technique,
     )
 
 
 # ---- Red #2: severity floor -------------------------------------------------
+
 
 def test_severity_never_below_investigation_floor(monkeypatch):
     _mock_inv(monkeypatch, severity="high")
@@ -65,6 +67,7 @@ def test_credential_access_technique_escalates_even_with_low_floor(monkeypatch):
 
 
 # ---- Red #4: techniques recovered from state --------------------------------
+
 
 def test_techniques_recovered_from_ioc_tags(monkeypatch):
     iocs = [
@@ -90,6 +93,7 @@ def test_techniques_recovered_from_timeline(monkeypatch):
 
 
 # ---- Red #4: timeline noise filter ------------------------------------------
+
 
 def test_noise_timeline_rows_are_filtered(monkeypatch):
     noise = _tl("unknown", "Event unknown on unknown", "unknown")

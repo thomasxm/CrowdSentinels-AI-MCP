@@ -1,5 +1,6 @@
 """Phase 6 — export provenance: STIX Indicators carry mitre_techniques + kill-chain
 phases; MISP attributes carry per-IoC source tags (existing mitre tags preserved)."""
+
 from __future__ import annotations
 
 import sys
@@ -92,9 +93,7 @@ def test_stix_phases_only_no_external_refs_key(tmp_path):
 def test_misp_attribute_carries_source_tags():
     from src.clients.common.misp_client import build_misp_event
 
-    event = build_misp_event(
-        investigation_name="x", investigation_id="INV-1", iocs=[_hash_ioc()]
-    )
+    event = build_misp_event(investigation_name="x", investigation_id="INV-1", iocs=[_hash_ioc()])
     attrs = event.get("Attribute", [])
     assert attrs, "no MISP attribute produced"
     tags = {t["name"] for a in attrs for t in a.get("Tag", [])}

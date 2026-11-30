@@ -117,7 +117,7 @@ class TestListClients:
 
         mcp = MagicMock()
         mcp.tool = mock_tool
-        mcp.resource = lambda *a, **k: (lambda f: f)
+        mcp.resource = lambda *a, **k: lambda f: f
         tools.register_tools(mcp)
         return captured
 

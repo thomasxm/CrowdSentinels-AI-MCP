@@ -105,8 +105,12 @@ def test_hunt_output_message_field_recovers_c2():
     # _source, no structured command-line field) — the shape that regressed on the MCP path.
     hunt_shaped = {
         "sample_events": [
-            {"@timestamp": "2026-07-19T10:43:19Z", "code": "4103", "name": "host1",
-             "message": f"Engine state changed. Details: {ENCODED_CMD}"}
+            {
+                "@timestamp": "2026-07-19T10:43:19Z",
+                "code": "4103",
+                "name": "host1",
+                "message": f"Engine state changed. Details: {ENCODED_CMD}",
+            }
         ],
         "summary": {"total_hits": 1},
     }

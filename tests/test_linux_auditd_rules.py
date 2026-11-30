@@ -63,8 +63,14 @@ def test_rule_queries_target_ecs_not_raw_auditd():
 def test_command_and_control_category_now_maps_to_tactic():
     # Regression: 'command_and_control' matched none of {c2,beacon,callback,tunnel} before the fix.
     rule = DetectionRule(
-        rule_id="x", name="lnx_auditd_t1071_001_susp_user_agent", rule_type="lucene", query="q",
-        platform="linux", log_source="auditbeat", category="command_and_control", file_path="x",
+        rule_id="x",
+        name="lnx_auditd_t1071_001_susp_user_agent",
+        rule_type="lucene",
+        query="q",
+        platform="linux",
+        log_source="auditbeat",
+        category="command_and_control",
+        file_path="x",
     )
     RuleLoader(rules_directory=str(get_rules_dir()))._map_mitre_tactics(rule)
     assert "command_and_control" in rule.mitre_tactics

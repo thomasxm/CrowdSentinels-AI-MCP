@@ -253,7 +253,9 @@ class RuleManagementTools:
                 if vals:
                     distinct[f] = vals
         else:  # eql — no aggregations available; dedup the returned sequence events
-            rr = self._execute_single_rule(rule_id=rule.rule_id, index=index, timeframe_minutes=tf or 0, size=sample_pool)
+            rr = self._execute_single_rule(
+                rule_id=rule.rule_id, index=index, timeframe_minutes=tf or 0, size=sample_pool
+            )
             if "error" in rr:
                 return {**base, "hits": 0, "error": _clip_error(rr["error"])}
             payload = rr.get("response") if isinstance(rr.get("response"), dict) else rr
@@ -979,8 +981,14 @@ class RuleManagementTools:
                 # overflowed the response-size cap (e.g. 100 winlogbeat docs ~ 390KB > 32KB),
                 # returning 0 usable events so EVERY field profiled as "unknown".
                 profile_fields = [
-                    "host.os.type", "host.os.family", "host.os.platform",
-                    "agent.type", "winlog.channel", "event.code", "event.provider", "event.module",
+                    "host.os.type",
+                    "host.os.family",
+                    "host.os.platform",
+                    "agent.type",
+                    "winlog.channel",
+                    "event.code",
+                    "event.provider",
+                    "event.module",
                 ]
                 sample_body = {"size": sample_size, "query": {"match_all": {}}, "_source": profile_fields}
                 sample_result = self.search_client.search_documents(index=index, body=sample_body, raw=True)
@@ -1027,10 +1035,7 @@ class RuleManagementTools:
                         platforms.add(plat)
 
                 # Determine primary platform (values are lowercased; sorted() for determinism)
-                platform = (
-                    "windows" if "windows" in platforms
-                    else (sorted(platforms)[0] if platforms else "unknown")
-                )
+                platform = "windows" if "windows" in platforms else (sorted(platforms)[0] if platforms else "unknown")
 
                 # Map the sampled profile (Windows channels/providers AND Linux
                 # module/agent.type) to rule log_sources via the pure helper.

@@ -5,6 +5,7 @@ it returned 0 on auditbeat even during a live intrusion, and it dumped raw ES _s
 docs (envelope + all hits) instead of an aggregated summary. Auto-capture also read 0
 IoCs because the events were under a "processes" key, not "events".
 """
+
 import logging
 
 from src.clients.common.threat_hunting import (

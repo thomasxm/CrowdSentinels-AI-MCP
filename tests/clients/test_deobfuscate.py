@@ -105,7 +105,7 @@ def test_malformed_base64_never_raises():
 
 def test_output_is_bounded_no_bomb(monkeypatch):
     # a huge decoded payload must be capped, not returned whole / hang
-    big = ("A" * 5_000_000)
+    big = "A" * 5_000_000
     b = base64.b64encode(big.encode("utf-16le")).decode()
     r = deobfuscate(f"powershell -EncodedCommand {b}", max_output=10_000)
     assert len(r.combined_text) <= 10_000 + len(f"powershell -EncodedCommand {b}") + 100

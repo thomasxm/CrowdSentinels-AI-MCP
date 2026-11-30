@@ -1,4 +1,4 @@
-# Velociraptor Integration — Future Improvements
+# Velociraptor Integration - Future Improvements
 
 This document captures improvements identified during end-to-end system testing
 of the Velociraptor integration (branch `feat/velociraptor-integration`).
@@ -26,7 +26,7 @@ Add `extract_timeline_events_from_velociraptor()` to `SmartExtractor` that maps
 Velociraptor-specific timestamp fields:
 
 - `CreatedTime` (from Pslist)
-- `LastRunTimes` (from Prefetch — array of timestamps)
+- `LastRunTimes` (from Prefetch - array of timestamps)
 - `ModificationTime` (from ShimCache)
 - `LastExecution` (from UserAssist)
 - `LastWriteTime` (from RecentDocs)
@@ -56,7 +56,7 @@ The IoC extractor in `SmartExtractor._extract_from_event()` expects ECS-standard
 field names (`source.ip`, `user.name`, `process.name`, etc.). However:
 
 - `smart_search` returns compact summaries with fields like `code`, `name`, `message`
-  — these don't match the extractor's expected field paths
+  - these don't match the extractor's expected field paths
 - Older Winlogbeat indices may use flat field names rather than nested ECS structures
 - `threat_hunt_search` extracts IoCs from aggregations, not individual events,
   so the per-event extractor misses most indicators
@@ -132,13 +132,13 @@ Velociraptor real-time collections (`collect_realtime`) take ~47 seconds for
 
 For the async path (`collect_artifact` + `get_collection_results`), the default
 timeout of 5 minutes (10 retries × 30 seconds) is appropriate but the retry
-delay is coarse — a flow that completes in 48 seconds wastes 12 seconds waiting
+delay is coarse - a flow that completes in 48 seconds wastes 12 seconds waiting
 for the next poll.
 
 ### Proposed Fix
 
 1. Implement exponential backoff for `get_collection_results`: start with 5s
-   retry, increase to 10s, 20s, 30s — this catches fast completions sooner
+   retry, increase to 10s, 20s, 30s - this catches fast completions sooner
 2. Add progress logging during polling so the user sees
    `[polling] Flow F.xxx: IN_PROGRESS (attempt 3/10)` rather than silence
 3. For the real-time path, consider adding a configurable timeout parameter to
@@ -161,12 +161,12 @@ for the next poll.
 The current Velociraptor integration covers the most common forensic artefacts
 but is missing several that are valuable for Windows IR:
 
-- `Windows.EventLogs.Evtx` — direct event log collection
-- `Windows.Forensics.SRUM` — System Resource Usage Monitor
-- `Windows.Forensics.Lnk` — LNK file analysis (program execution)
-- `Windows.Registry.Run` — Registry Run keys (persistence)
-- `Windows.System.DLLs` — loaded DLLs (injection detection)
-- `Windows.Detection.BinaryRename` — renamed system binaries
+- `Windows.EventLogs.Evtx` - direct event log collection
+- `Windows.Forensics.SRUM` - System Resource Usage Monitor
+- `Windows.Forensics.Lnk` - LNK file analysis (program execution)
+- `Windows.Registry.Run` - Registry Run keys (persistence)
+- `Windows.System.DLLs` - loaded DLLs (injection detection)
+- `Windows.Detection.BinaryRename` - renamed system binaries
 
 ### Proposed Fix
 

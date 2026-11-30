@@ -34,16 +34,18 @@ def test_data_streams_surfaced_by_clean_name():
         {"index": ".ds-filebeat-8.15.3-2026.06.14-000001", "docs.count": "8600", "store.size": "1.9mb"},
         {"index": "cef-ssh", "docs.count": "114153", "store.size": "36mb"},
         {"index": "evtx-attack-samples", "docs.count": "37364", "store.size": "16mb"},
-        {"index": ".security-7", "docs.count": "50", "store.size": "1mb"},   # system -> drop
-        {"index": "empty-index", "docs.count": "0", "store.size": "0b"},     # empty  -> drop
+        {"index": ".security-7", "docs.count": "50", "store.size": "1mb"},  # system -> drop
+        {"index": "empty-index", "docs.count": "0", "store.size": "0b"},  # empty  -> drop
     ]
     data_streams = [
         {"name": "winlogbeat-8.15.3", "indices": [{"index_name": ".ds-winlogbeat-8.15.3-2026.06.14-000001"}]},
         {"name": "auditbeat-8.15.3", "indices": [{"index_name": ".ds-auditbeat-8.15.3-2026.06.14-000001"}]},
         {"name": "filebeat-8.15.3", "indices": [{"index_name": ".ds-filebeat-8.15.3-2026.06.14-000001"}]},
         # system data stream must be dropped
-        {"name": ".logs-deprecation.elasticsearch-default",
-         "indices": [{"index_name": ".ds-.logs-deprecation.elasticsearch-default-2026.06.14-000001"}]},
+        {
+            "name": ".logs-deprecation.elasticsearch-default",
+            "indices": [{"index_name": ".ds-.logs-deprecation.elasticsearch-default-2026.06.14-000001"}],
+        },
     ]
     c = _client_with(cat_rows, data_streams)
     out = c.list_queryable_indices()
@@ -80,10 +82,15 @@ def test_multi_backing_doc_counts_sum():
         {"index": ".ds-winlogbeat-8.15.3-2026.06.13-000001", "docs.count": "100", "store.size": "1mb"},
         {"index": ".ds-winlogbeat-8.15.3-2026.06.14-000002", "docs.count": "50", "store.size": "1mb"},
     ]
-    data_streams = [{"name": "winlogbeat-8.15.3", "indices": [
-        {"index_name": ".ds-winlogbeat-8.15.3-2026.06.13-000001"},
-        {"index_name": ".ds-winlogbeat-8.15.3-2026.06.14-000002"},
-    ]}]
+    data_streams = [
+        {
+            "name": "winlogbeat-8.15.3",
+            "indices": [
+                {"index_name": ".ds-winlogbeat-8.15.3-2026.06.13-000001"},
+                {"index_name": ".ds-winlogbeat-8.15.3-2026.06.14-000002"},
+            ],
+        }
+    ]
     out = _client_with(cat_rows, data_streams).list_queryable_indices()
     assert out[0]["index"] == "winlogbeat-8.15.3"
     assert out[0]["doc_count"] == 150
@@ -96,7 +103,7 @@ def test_fallback_when_data_stream_api_unavailable():
         {"index": ".ds-winlogbeat-8.15.3-2026.06.14-000001", "docs.count": "17003", "store.size": "19mb"},
         {"index": ".ds-auditbeat-8.15.3-2026.06.14-000001", "docs.count": "3751", "store.size": "1.8mb"},
         {"index": "evtx-attack-samples", "docs.count": "37364", "store.size": "16mb"},
-        {"index": ".security-7", "docs.count": "50", "store.size": "1mb"},   # genuine system -> still drop
+        {"index": ".security-7", "docs.count": "50", "store.size": "1mb"},  # genuine system -> still drop
     ]
     with patch("src.clients.base.SearchClientBase.__init__", return_value=None):
         c = ESQLClient({"hosts": ["http://localhost:9200"]}, engine_type="elasticsearch")

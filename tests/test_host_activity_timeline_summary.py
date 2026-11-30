@@ -5,6 +5,7 @@ envelope under a "timeline" key, hard-truncating a 425KB response to 32KB and bu
 the security-relevant rows. Auto-capture (extract_timeline=True) also captured 0 IoCs
 and 0 timeline events because it reads results["events"], not "timeline".
 """
+
 import logging
 
 from src.clients.common.threat_hunting import ThreatHuntingClient, _summarize_host_timeline

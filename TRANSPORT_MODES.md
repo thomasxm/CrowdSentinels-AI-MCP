@@ -464,17 +464,11 @@ eventSource.onmessage = function(event) {
 import requests
 
 response = requests.post(
-    'http://localhost:8001/mcp',
+    "http://localhost:8001/mcp",
     json={
-        'method': 'tools/call',
-        'params': {
-            'name': 'hunt_by_timeframe',
-            'arguments': {
-                'index': 'winlogbeat-*',
-                'timeframe': '1h'
-            }
-        }
-    }
+        "method": "tools/call",
+        "params": {"name": "hunt_by_timeframe", "arguments": {"index": "winlogbeat-*", "timeframe": "1h"}},
+    },
 )
 
 results = response.json()

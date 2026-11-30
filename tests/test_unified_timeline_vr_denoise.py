@@ -4,6 +4,7 @@ Regression (OBS17): bulk VR artefacts (AppCompatCache/TaskScheduler) emit hundre
 info-severity timeline rows; serializing them all buried the handful of real ES events
 (seen live: 212 VR vs 14 ES). Keep every non-benign event and cap the benign VR rows.
 """
+
 import shutil
 import sys
 import tempfile
@@ -56,18 +57,29 @@ def test_benign_vr_flood_capped_signal_kept():
         base = datetime(2026, 7, 4, 10, 0, 0, tzinfo=timezone.utc)
         # 100 benign VR info-severity forensic rows
         for i in range(100):
-            inv.add_timeline_event(TimelineEvent(
-                timestamp=base.replace(second=i % 60, minute=i // 60),
-                event_type="Windows.Registry.AppCompatCache", source=SourceType.VELOCIRAPTOR,
-                tool="velociraptor_shimcache", summary=f"execution: prog{i}.exe", severity=Severity.INFO,
-            ))
+            inv.add_timeline_event(
+                TimelineEvent(
+                    timestamp=base.replace(second=i % 60, minute=i // 60),
+                    event_type="Windows.Registry.AppCompatCache",
+                    source=SourceType.VELOCIRAPTOR,
+                    tool="velociraptor_shimcache",
+                    summary=f"execution: prog{i}.exe",
+                    severity=Severity.INFO,
+                )
+            )
         # 3 real ES events (higher severity) that must survive
         for i, code in enumerate(["4688", "4625", "1"]):
-            inv.add_timeline_event(TimelineEvent(
-                timestamp=base.replace(minute=30 + i),
-                event_type=code, source=SourceType.ELASTICSEARCH, tool="threat_hunt_search",
-                summary=f"Event {code} attacker activity", severity=Severity.HIGH, host="WIN-01",
-            ))
+            inv.add_timeline_event(
+                TimelineEvent(
+                    timestamp=base.replace(minute=30 + i),
+                    event_type=code,
+                    source=SourceType.ELASTICSEARCH,
+                    tool="threat_hunt_search",
+                    summary=f"Event {code} attacker activity",
+                    severity=Severity.HIGH,
+                    host="WIN-01",
+                )
+            )
 
         out = _build_timeline_tool()(investigation_id=inv.manifest.id)
         assert out["total_events"] == 103

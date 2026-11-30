@@ -19,6 +19,7 @@ This does NOT claim CrowdSentinel maps all ~650 ATT&CK techniques — it
 deliberately curates a high-signal subset. It guarantees that everything it
 DOES map is authoritative and correct, and reports current coverage.
 """
+
 from __future__ import annotations
 
 import json
@@ -45,8 +46,7 @@ KNOWN_TACTIC_DEVIATIONS: dict[tuple[str, str], str] = {
 def _load_catalog() -> dict:
     if not CATALOG_PATH.exists():
         pytest.skip(
-            f"ATT&CK catalog snapshot missing at {CATALOG_PATH}. "
-            "Run: uv run python scripts/refresh_attack_catalog.py"
+            f"ATT&CK catalog snapshot missing at {CATALOG_PATH}. Run: uv run python scripts/refresh_attack_catalog.py"
         )
     return json.loads(CATALOG_PATH.read_text())
 
@@ -88,8 +88,7 @@ def test_technique_id_is_well_formed(source: str, ref: TechniqueRef):
 @pytest.mark.parametrize("source,ref", ALL_REFS, ids=[s for s, _ in ALL_REFS])
 def test_technique_exists_in_attack(source: str, ref: TechniqueRef):
     assert ref.technique in TECHNIQUES, (
-        f"{source}: {ref.technique!r} is not a real ATT&CK technique "
-        f"(catalog v{CATALOG['attack_version']})"
+        f"{source}: {ref.technique!r} is not a real ATT&CK technique (catalog v{CATALOG['attack_version']})"
     )
 
 
@@ -104,8 +103,7 @@ def test_subtechnique_parent_exists(source: str, ref: TechniqueRef):
 def test_tactic_is_real_attack_tactic(source: str, ref: TechniqueRef):
     short = _our_tactic_shortname(ref)
     assert short in TACTIC_SHORTNAMES, (
-        f"{source}: tactic {ref.tactic!r} -> {short!r} is not an ATT&CK tactic "
-        f"(valid: {sorted(TACTIC_SHORTNAMES)})"
+        f"{source}: tactic {ref.tactic!r} -> {short!r} is not an ATT&CK tactic (valid: {sorted(TACTIC_SHORTNAMES)})"
     )
 
 

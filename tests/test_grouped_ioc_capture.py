@@ -5,6 +5,7 @@ simplified sample_events used for the timeline don't carry the structured fields
 extractor needs, so the store stayed empty (iocs_added:0 despite a non-empty response).
 capture_grouped_iocs persists the pre-computed grouped IoCs.
 """
+
 from unittest.mock import MagicMock, patch
 
 from src.storage.auto_capture import capture_grouped_iocs

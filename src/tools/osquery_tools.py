@@ -5,6 +5,7 @@ each tool runs a read-only osquery query and auto-captures IoCs (SourceType.OSQU
 active investigation. The named tools use fixed SQL (no interpolation) + client-side filtering;
 the free-form osquery_query enforces the allowlist validator (single SELECT, allowlisted tables).
 """
+
 from __future__ import annotations
 
 import logging
@@ -32,9 +33,14 @@ class OsqueryTools:
         return self._client
 
     def _run_and_capture(
-        self, sql: str, tool_name: str, description: str,
-        filter_value: str = "", filter_cols: tuple[str, ...] = (),
-        limit: int = 0, offset: int = 0,
+        self,
+        sql: str,
+        tool_name: str,
+        description: str,
+        filter_value: str = "",
+        filter_cols: tuple[str, ...] = (),
+        limit: int = 0,
+        offset: int = 0,
     ) -> dict[str, Any]:
         client = self._get_client()
         res = client.live_query(sql)
@@ -52,9 +58,7 @@ class OsqueryTools:
         wrapped = {"data": rows, "total_hits": total, "source": "osquery", "tool": tool_name}
         # osquery runs locally; pass the execution host so auto-capture can refuse to
         # pollute a remote-host investigation with analyst-box accounts/processes.
-        captured = auto_capture_osquery_results(
-            wrapped, tool_name, description, execution_host=res.get("executed_on")
-        )
+        captured = auto_capture_osquery_results(wrapped, tool_name, description, execution_host=res.get("executed_on"))
 
         # Carry the execution target through so callers can never mistake a local-host
         # osquery result for endpoint validation of an investigated (remote) victim.
@@ -64,7 +68,7 @@ class OsqueryTools:
 
         if limit and limit > 0:
             start = max(0, offset)
-            page = rows[start:start + limit]
+            page = rows[start : start + limit]
             end = start + len(page)
             captured["data"] = page
             captured["pagination"] = {
@@ -100,9 +104,12 @@ class OsqueryTools:
             """
             return tools._run_and_capture(
                 "SELECT pid, name, path, cmdline, uid FROM processes",
-                "osquery_processes", "process list",
-                name_filter, ("name", "path", "cmdline"),
-                limit=limit, offset=offset,
+                "osquery_processes",
+                "process list",
+                name_filter,
+                ("name", "path", "cmdline"),
+                limit=limit,
+                offset=offset,
             )
 
         @mcp.tool()
@@ -122,9 +129,12 @@ class OsqueryTools:
             return tools._run_and_capture(
                 "SELECT pid, family, protocol, local_address, local_port, remote_address, remote_port "
                 "FROM process_open_sockets",
-                "osquery_sockets", "open sockets",
-                ip_filter, ("remote_address", "local_address"),
-                limit=limit, offset=offset,
+                "osquery_sockets",
+                "open sockets",
+                ip_filter,
+                ("remote_address", "local_address"),
+                limit=limit,
+                offset=offset,
             )
 
         @mcp.tool()
@@ -137,7 +147,8 @@ class OsqueryTools:
             """
             return tools._run_and_capture(
                 "SELECT uid, gid, username, description, directory, shell FROM users",
-                "osquery_users", "user accounts",
+                "osquery_users",
+                "user accounts",
             )
 
         @mcp.tool()

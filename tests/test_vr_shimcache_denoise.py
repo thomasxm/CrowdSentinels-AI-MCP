@@ -6,6 +6,7 @@ IoCs from one velociraptor_shimcache call). Fix: suppress file/registry/etc. IoC
 genuine system-BINARY directory (benign-by-location), keep attacker staging dirs, and backstop
 any residual flood with a per-artifact cap.
 """
+
 from src.storage.models import IoCType
 from src.storage.smart_extractor import _VR_MAX_IOCS_PER_ARTIFACT, SmartExtractor
 

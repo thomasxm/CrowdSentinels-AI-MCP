@@ -575,7 +575,9 @@ class FieldMapper:
         # the head's implicit event.category cannot be satisfied. On an ECS feed nothing is
         # substituted, the head is left intact, and the native `process where` matches.
         if lang == "eql" and on_winlog_feed:
-            head = re.match(r"\s*(process|network|file|registry|authentication|library|dns|iam|threat)\s+where\b", result)
+            head = re.match(
+                r"\s*(process|network|file|registry|authentication|library|dns|iam|threat)\s+where\b", result
+            )
             if head:
                 result = re.sub(
                     r"^(\s*)(?:process|network|file|registry|authentication|library|dns|iam|threat)(\s+where\b)",

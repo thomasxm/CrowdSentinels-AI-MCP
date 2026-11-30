@@ -5,6 +5,7 @@ FIELDS the rule filters on are populated. So a rule filtering an empty structure
 field (e.g. winlog.event_data.CommandLine on a feed that keeps the command line in
 `message`) was reported "likely_compatible: true" and then matched 0 events.
 """
+
 from __future__ import annotations
 
 import sys
@@ -49,8 +50,12 @@ def _register_validate(populated_fields: set[str]):
 
 def _rule(query: str):
     return SimpleNamespace(
-        query=query, rule_id="r1", display_name="R", platform="windows",
-        log_source="powershell", rule_type="lucene",
+        query=query,
+        rule_id="r1",
+        display_name="R",
+        platform="windows",
+        log_source="powershell",
+        rule_type="lucene",
     )
 
 

@@ -72,7 +72,11 @@ def _continue_config(box: dict[str, Path], data: dict | None = None) -> Path:
     return path
 
 
-ES = {"ELASTICSEARCH_HOSTS": "https://127.0.0.1:9", "ELASTICSEARCH_API_KEY": "s3cret-key", "VERIFY_CERTS": "true"}
+ES = {
+    "ELASTICSEARCH_HOSTS": "https://127.0.0.1:9",
+    "ELASTICSEARCH_API_KEY": "s3cret-key",
+    "VERIFY_CERTS": "true",
+}  # pragma: allowlist secret
 
 
 def test_add_to_codex_registers_both_servers_with_their_env(box):
@@ -203,7 +207,7 @@ def test_a_codex_timeout_names_the_step_but_never_the_secrets(box, monkeypatch, 
     monkeypatch.setattr(module, "CODEX_TIMEOUT", 1)
     monkeypatch.setenv("PATH", f"{box['stubs']}:/usr/bin:/bin")
     monkeypatch.setenv("HOME", str(box["home"]))
-    for key, value in {**ES, "ELASTICSEARCH_PASSWORD": "hunter2"}.items():
+    for key, value in {**ES, "ELASTICSEARCH_PASSWORD": "hunter2"}.items():  # pragma: allowlist secret
         monkeypatch.setenv(key, value)
     assert module.main(["add", "codex"]) == 1
     captured = capsys.readouterr()

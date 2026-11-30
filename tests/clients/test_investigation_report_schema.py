@@ -85,7 +85,8 @@ def test_investigation_id_merges_full_stored_ioc_set(monkeypatch):
     ]
     fake_inv = SimpleNamespace(timeline=[], iocs=SimpleNamespace(iocs=stored))
     monkeypatch.setattr(
-        auto_capture, "get_client",
+        auto_capture,
+        "get_client",
         lambda: SimpleNamespace(_get_investigation=lambda _id: fake_inv),
     )
 

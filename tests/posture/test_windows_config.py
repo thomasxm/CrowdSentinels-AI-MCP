@@ -243,7 +243,9 @@ class TestLayer:
                    "h5": {"registry": {"stdout": "{}", "truncated": True}}}  # fmt: skip
         rows, ingested, seen, _ = self._run(monkeypatch, outputs)
         queries = json.loads(base64.b64decode(seen["extravars"]["posture_collect_registry_queries"]))["q"]
-        assert len(queries) == 6 + len(windows_hardening.QUERIES), "the lists' values and the behaviour values, once each"
+        assert len(queries) == 6 + len(windows_hardening.QUERIES), (
+            "the lists' values and the behaviour values, once each"
+        )
         assert {"p": r"SYSTEM\CurrentControlSet\Control\Terminal Server", "i": "fDenyTSConnections"} in queries
         assert rows["h1"]["status"] == "scanned" and rows["h1"]["findings"] == {"config": 2}
         assert "behaviour checks: 0 finding(s)" in rows["h1"]["detail"]  # folded into the config row

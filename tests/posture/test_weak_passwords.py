@@ -54,9 +54,9 @@ def test_sound_hashes_and_locked_accounts_are_not_flagged():
     shadow = (
         f"alice:{SHA512}:1::::::\n"
         f"root:{YESCRYPT}:1::::::\n"
-        f"backup:{DES}:1::::::\n"          # DES but a nologin shell: no interactive login
-        "svc::1::::::\n"                   # empty but nologin shell
-        f"daemonx:{LOCKED}:1::::::\n"      # locked (leading !)
+        f"backup:{DES}:1::::::\n"  # DES but a nologin shell: no interactive login
+        "svc::1::::::\n"  # empty but nologin shell
+        f"daemonx:{LOCKED}:1::::::\n"  # locked (leading !)
     )
     # a bcrypt account too
     shadow += "bob:$2b$10$" + "a" * 53 + ":1::::::\n"

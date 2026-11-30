@@ -71,8 +71,13 @@ class _StubDiscover(AssetDiscoveryClient):
 
 def _row(name, docs):
     return {
-        "index": name, "health": "yellow", "status": "open",
-        "docs.count": docs, "store.size": "1mb", "pri": "1", "rep": "1",
+        "index": name,
+        "health": "yellow",
+        "status": "open",
+        "docs.count": docs,
+        "store.size": "1mb",
+        "pri": "1",
+        "rep": "1",
     }
 
 
@@ -81,8 +86,8 @@ def test_discover_indices_keeps_ds_backing_indices_drops_true_system():
     client.cat.indices.return_value = [
         _row(".ds-auditbeat-8.15.3-2026.06.17-000001", "2977"),
         _row("cef-ssh", "114153"),
-        _row(".security-7", "1"),          # genuine ES internal index -> must stay skipped
-        _row(".kibana_1", "1"),            # genuine ES internal index -> must stay skipped
+        _row(".security-7", "1"),  # genuine ES internal index -> must stay skipped
+        _row(".kibana_1", "1"),  # genuine ES internal index -> must stay skipped
     ]
     client.indices.get.return_value = {
         ".ds-auditbeat-8.15.3-2026.06.17-000001": {"mappings": {}, "settings": {}},
@@ -93,5 +98,5 @@ def test_discover_indices_keeps_ds_backing_indices_drops_true_system():
     names = [i["name"] for i in _StubDiscover(client)._discover_indices()]
     assert ".ds-auditbeat-8.15.3-2026.06.17-000001" in names  # data stream kept
     assert "cef-ssh" in names
-    assert ".security-7" not in names                          # system index skipped
+    assert ".security-7" not in names  # system index skipped
     assert ".kibana_1" not in names

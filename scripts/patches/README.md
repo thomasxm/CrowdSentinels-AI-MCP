@@ -6,7 +6,7 @@ built package** at build time (see `[tool.hatch.build.targets.wheel.force-includ
 in `pyproject.toml`: `detection-rules/hunting` → `src/detection-rules/hunting`).
 
 Because the parent repo does not track `detection-rules/`, any local fix we make to a
-vendored rule has no durable home here — it would be lost if `detection-rules/` is
+vendored rule has no durable home here - it would be lost if `detection-rules/` is
 re-cloned or reset from upstream. The patches in this directory are that durable home:
 each one re-applies a set of CrowdSentinel-local fixes on top of a fresh clone.
 
@@ -26,5 +26,5 @@ git apply --check ../scripts/patches/detection-rules-esql-hunting-fixes.patch  #
 git apply         ../scripts/patches/detection-rules-esql-hunting-fixes.patch  # apply
 ```
 
-If upstream later fixes a rule itself, `git apply --check` will fail for that hunk —
+If upstream later fixes a rule itself, `git apply --check` will fail for that hunk -
 drop the now-redundant hunk from the patch.

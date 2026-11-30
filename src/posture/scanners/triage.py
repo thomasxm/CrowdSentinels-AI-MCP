@@ -1300,5 +1300,5 @@ def keys_gap(sshd_listed: list[tuple[str, str, str, list[str] | None]], config: 
     # extra_keys; only a non-default *relative* location (searched under homes by pattern) may be missed
     relative = {f for f in files if not f.startswith("/") and f not in DEFAULT_KEYS_FILE}
     if relative:
-        return f"sshd reads keys from another AuthorizedKeysFile posture did not list: {sorted(relative)[0]}"
+        return f"sshd reads keys from another AuthorizedKeysFile posture did not list: {min(relative)}"
     return None

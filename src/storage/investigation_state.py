@@ -571,10 +571,7 @@ class InvestigationStateClient:
             # _source here too — else the timeline/summary extractors (which read
             # @timestamp at the top level) silently drop every event.
             if not events:
-                events = [
-                    e.get("_source", e) if isinstance(e, dict) else e
-                    for e in results.get("events", [])
-                ]
+                events = [e.get("_source", e) if isinstance(e, dict) else e for e in results.get("events", [])]
         elif source_type == SourceType.CHAINSAW:
             events = results.get("detections", [])
         elif source_type == SourceType.VELOCIRAPTOR:
@@ -608,11 +605,7 @@ class InvestigationStateClient:
         # artefact-specific timestamp columns (not @timestamp), so route them to
         # the VR timeline extractor when the artefact is recognised.
         if extract_timeline and events:
-            vr_artefact = (
-                self.extractor.detect_vr_artefact(events)
-                if source_type == SourceType.VELOCIRAPTOR
-                else None
-            )
+            vr_artefact = self.extractor.detect_vr_artefact(events) if source_type == SourceType.VELOCIRAPTOR else None
             if vr_artefact:
                 timeline_events = self.extractor.extract_timeline_events_from_velociraptor(
                     events, source_tool, vr_artefact

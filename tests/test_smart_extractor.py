@@ -3,6 +3,7 @@
 A: analyse maps MITRE on flat-dotted-key indices (_get_nested_value flat-key fix).
 B: Windows Security 'message' text mining + enrich tagging via Phase 0.
 """
+
 from __future__ import annotations
 
 import sys
@@ -53,9 +54,7 @@ WIN_4672_MSG = (
     "\tSource Network Address:\t10.0.0.5\r\n"
 )
 WIN_4688_MSG = (
-    "A new process has been created.\r\n"
-    "\tAccount Name:\t\tjdoe\r\n"
-    "\tNew Process Name:\tC:\\Windows\\Temp\\evil.exe\r\n"
+    "A new process has been created.\r\n\tAccount Name:\t\tjdoe\r\n\tNew Process Name:\tC:\\Windows\\Temp\\evil.exe\r\n"
 )
 
 
@@ -81,7 +80,9 @@ def test_extract_iocs_from_message_new_process():
 def test_event_with_message_and_code_tags_via_enrich():
     ex = SmartExtractor()
     event = {"code": "4672", "message": WIN_4672_MSG}
-    iocs = ex._extract_from_event(event, __import__("src.storage.models", fromlist=["SourceType"]).SourceType.ELASTICSEARCH, "es", None)
+    iocs = ex._extract_from_event(
+        event, __import__("src.storage.models", fromlist=["SourceType"]).SourceType.ELASTICSEARCH, "es", None
+    )
     users = [i for i in iocs if i.type == IoCType.USER]
     ips = [i for i in iocs if i.type == IoCType.IP]
     assert users, "USER mined from message"
@@ -95,7 +96,9 @@ def test_message_mining_no_double_count():
     ex = SmartExtractor()
     # user.name AND message both yield 'admin' -> single IoC after dedup
     event = {"code": "4672", "user": {"name": "admin"}, "message": WIN_4672_MSG}
-    iocs = ex._extract_from_event(event, __import__("src.storage.models", fromlist=["SourceType"]).SourceType.ELASTICSEARCH, "es", None)
+    iocs = ex._extract_from_event(
+        event, __import__("src.storage.models", fromlist=["SourceType"]).SourceType.ELASTICSEARCH, "es", None
+    )
     admins = [i for i in iocs if i.type == IoCType.USER and i.value == "admin"]
     assert len(admins) <= 1 or len({id(a) for a in admins}) == len(admins)
 
@@ -142,9 +145,7 @@ def test_projected_flat_key_event_round_trips_into_analyse():
     assert simplified.get("code") == "4688", simplified
 
     an = IoCAnalysisClient.__new__(IoCAnalysisClient)
-    res = an.analyze_search_results(
-        {"sample_events": [simplified], "summary": {"total_hits": 1}}, context="pipe"
-    )
+    res = an.analyze_search_results({"sample_events": [simplified], "summary": {"total_hits": 1}}, context="pipe")
     techs = res.get("mitre_attack_techniques", [])
     assert any(t["technique_id"] == "T1059" for t in techs), techs
 

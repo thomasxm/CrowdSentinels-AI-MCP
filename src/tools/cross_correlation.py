@@ -116,8 +116,12 @@ class CrossCorrelationTools:
             correlations: list[dict[str, Any]] = []
             errors: list[str] = []
             checked = {
-                "processes": 0, "ips": 0, "services": 0,
-                "hashes": 0, "scheduled_tasks": 0, "users": 0,
+                "processes": 0,
+                "ips": 0,
+                "services": 0,
+                "hashes": 0,
+                "scheduled_tasks": 0,
+                "users": 0,
             }
 
             process_iocs = [ioc for ioc in iocs if ioc.type == IoCType.PROCESS]
@@ -558,9 +562,7 @@ class CrossCorrelationTools:
                 if not (start_dt <= ts <= end_dt):
                     continue
                 key = (event.host or "unknown", event.user or "unknown")
-                grp = groups.setdefault(
-                    key, {"host": key[0], "user": key[1], "sources": set(), "events": 0}
-                )
+                grp = groups.setdefault(key, {"host": key[0], "user": key[1], "sources": set(), "events": 0})
                 src = event.source.value if hasattr(event.source, "value") else str(event.source)
                 grp["sources"].add(src)
                 grp["events"] += 1

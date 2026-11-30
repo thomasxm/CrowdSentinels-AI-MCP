@@ -323,7 +323,7 @@ size of the vulnerability databases and the number of packages.
 
 New to posture, or onboarding a fresh controller? `quickstart` asks a short series of questions,
 writes the two source-of-truth files from your answers (`scope.yaml` and `setup.answers.yaml`), and
-then — only if you confirm — imports the scope and converges the controller. No host is contacted and
+then - only if you confirm - imports the scope and converges the controller. No host is contacted and
 no secret is read while it writes the files. Re-running `setup` afterwards changes nothing already in
 place.
 
@@ -337,7 +337,7 @@ It covers install mode, the scope (authoriser, validity window, included CIDRs/D
 exclusions, whether network scanning is allowed), the inventory source (a dynamic inventory fills a
 whole CIDR), host-key trust (a host CA that signs every host key, or a known_hosts file), remediation
 on/off, the feed-refresh schedule, and whether to wire the AI/MCP flow. The one thing it cannot do
-from the controller is place the scan account's **public** key on your hosts — that stays your
+from the controller is place the scan account's **public** key on your hosts - that stays your
 provisioning's job. Prefer to drive it by hand instead? The step-by-step is below.
 
 ## A first run

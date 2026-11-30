@@ -32,11 +32,7 @@ The Pyramid of Pain, created by David Bianco, illustrates the difficulty attacke
 
 **CrowdSentinel Hunting**:
 ```python
-hunt_for_ioc(
-    index="winlogbeat-*",
-    ioc="a1b2c3d4e5f6...",
-    ioc_type="hash"
-)
+hunt_for_ioc(index="winlogbeat-*", ioc="a1b2c3d4e5f6...", ioc_type="hash")
 ```
 
 **Limitations**:
@@ -52,11 +48,7 @@ hunt_for_ioc(
 
 **CrowdSentinel Hunting**:
 ```python
-hunt_for_ioc(
-    index="winlogbeat-*",
-    ioc="203.0.113.42",
-    ioc_type="ip"
-)
+hunt_for_ioc(index="winlogbeat-*", ioc="203.0.113.42", ioc_type="ip")
 ```
 
 **Considerations**:
@@ -72,11 +64,7 @@ hunt_for_ioc(
 
 **CrowdSentinel Hunting**:
 ```python
-hunt_for_ioc(
-    index="winlogbeat-*",
-    ioc="malicious-c2.evil",
-    ioc_type="domain"
-)
+hunt_for_ioc(index="winlogbeat-*", ioc="malicious-c2.evil", ioc_type="domain")
 ```
 
 **Techniques**:
@@ -93,16 +81,10 @@ hunt_for_ioc(
 **CrowdSentinel Hunting**:
 ```python
 # Registry persistence
-search_with_lucene(
-    index="winlogbeat-*",
-    lucene_query='registry.path:*\\CurrentVersion\\Run\\*'
-)
+search_with_lucene(index="winlogbeat-*", lucene_query="registry.path:*\\CurrentVersion\\Run\\*")
 
 # Specific user-agent
-search_with_lucene(
-    index="packetbeat-*",
-    lucene_query='user_agent.original:"Mozilla/4.0 (compatible)"'
-)
+search_with_lucene(index="packetbeat-*", lucene_query='user_agent.original:"Mozilla/4.0 (compatible)"')
 ```
 
 **Examples**:
@@ -120,11 +102,7 @@ search_with_lucene(
 **CrowdSentinel Hunting**:
 ```python
 # Hunt for known tools
-hunt_for_ioc(
-    index="winlogbeat-*",
-    ioc="mimikatz",
-    ioc_type="process"
-)
+hunt_for_ioc(index="winlogbeat-*", ioc="mimikatz", ioc_type="process")
 
 # Tool-specific detection rules
 rules = list_detection_rules(search_term="mimikatz")
@@ -146,17 +124,10 @@ for rule in rules["rules"]:
 **CrowdSentinel Hunting**:
 ```python
 # Hunt by kill chain stage (behavioural)
-hunt_by_kill_chain_stage(
-    index="winlogbeat-*",
-    stage="CREDENTIAL_ACCESS",
-    timeframe_minutes=1440
-)
+hunt_by_kill_chain_stage(index="winlogbeat-*", stage="CREDENTIAL_ACCESS", timeframe_minutes=1440)
 
 # TTP-based detection rules
-rules = search_rules_by_mitre_attack(
-    tactic="credential_access",
-    platform="windows"
-)
+rules = search_rules_by_mitre_attack(tactic="credential_access", platform="windows")
 ```
 
 **Examples**:
@@ -182,10 +153,10 @@ The `analyze_kill_chain_stage` tool uses Pyramid of Pain priorities:
 ```python
 analysis = analyze_kill_chain_stage(
     iocs=[
-        {"type": "hash", "value": "abc123..."},      # Priority 1 (trivial)
-        {"type": "ip", "value": "192.168.1.100"},    # Priority 2 (easy)
-        {"type": "domain", "value": "evil.com"},     # Priority 3 (simple)
-        {"type": "process", "value": "mimikatz.exe"} # Priority 5 (challenging)
+        {"type": "hash", "value": "abc123..."},  # Priority 1 (trivial)
+        {"type": "ip", "value": "192.168.1.100"},  # Priority 2 (easy)
+        {"type": "domain", "value": "evil.com"},  # Priority 3 (simple)
+        {"type": "process", "value": "mimikatz.exe"},  # Priority 5 (challenging)
     ]
 )
 # Returns IoCs sorted by priority (higher = more valuable to focus on)
@@ -218,19 +189,13 @@ ip_results = hunt_for_ioc(index="winlogbeat-*", ioc="203.0.113.42", ioc_type="ip
 # Look at process.name, process.command_line in results
 
 # Step 3: Determine the TTP
-analysis = analyze_search_results(
-    search_results=ip_results,
-    context="Suspicious outbound connection"
-)
+analysis = analyze_search_results(search_results=ip_results, context="Suspicious outbound connection")
 # Returns MITRE techniques (TTPs)
 
 # Step 4: Hunt for TTP across environment
 for technique in analysis.get("mitre_techniques", []):
     # Now hunting at TTP level - much more valuable
-    hunt_by_kill_chain_stage(
-        index="winlogbeat-*",
-        stage=technique_to_stage_mapping[technique]
-    )
+    hunt_by_kill_chain_stage(index="winlogbeat-*", stage=technique_to_stage_mapping[technique])
 ```
 
 ## Key Takeaways

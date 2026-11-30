@@ -6,14 +6,19 @@ P1b: a scheduled task / autorun launching a SIGNED LOLBin with an abused command
      (encoded PowerShell) must not be dropped by signature trust.
 P2 : payload-backed VR timeline rows must survive the benign-VR cap (marked non-INFO).
 """
+
 from src.clients.common.field_mapper import FieldMapper
 from src.storage.models import IoCType, Severity, SourceType
 from src.storage.smart_extractor import SmartExtractor
 
 # Classic Sysmon feed: winlog process fields populated, ECS empty, NO winlog.event_data.Type.
 SYSMON = {
-    "process.name": 0, "event.category": 0, "event.type": 0,
-    "winlog.event_data.Image": 50000, "winlog.event_data.Category": 45000, "winlog.event_id": 60000,
+    "process.name": 0,
+    "event.category": 0,
+    "event.type": 0,
+    "winlog.event_data.Image": 50000,
+    "winlog.event_data.Category": 45000,
+    "winlog.event_id": 60000,
 }
 AVAIL = set(SYSMON)  # note: winlog.event_data.Type is intentionally absent
 
@@ -101,12 +106,16 @@ def test_embedded_ip_url_extracted_from_process_args():
 
 def test_payload_task_timeline_event_is_not_info():
     ex = SmartExtractor()
-    rows = [{
-        "OSPath": "C:\\Windows\\System32\\Tasks\\Evil",
-        "Mtime": "2026-07-04T10:00:00Z",
-        "ExpandedCommand": "powershell -EncodedCommand VwBy",
-    }]
-    tl = ex.extract_timeline_events_from_velociraptor(rows, "velociraptor_scheduled_tasks", "Windows.System.TaskScheduler")
+    rows = [
+        {
+            "OSPath": "C:\\Windows\\System32\\Tasks\\Evil",
+            "Mtime": "2026-07-04T10:00:00Z",
+            "ExpandedCommand": "powershell -EncodedCommand VwBy",
+        }
+    ]
+    tl = ex.extract_timeline_events_from_velociraptor(
+        rows, "velociraptor_scheduled_tasks", "Windows.System.TaskScheduler"
+    )
     assert tl, "payload-backed task must produce a timeline event"
     assert tl[0].severity == Severity.MEDIUM, "so it is NOT capped as benign VR (info)"
     assert tl[0].source == SourceType.VELOCIRAPTOR

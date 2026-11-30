@@ -5,6 +5,7 @@ feed leaves winlog.event_data.Image empty while process.name holds the data. Con
 live: the Sysmon query matched 0 rows AND 400'd on the absent field. Population-aware
 correction switches to the ECS schema in that case.
 """
+
 from unittest.mock import MagicMock
 
 from src.clients.common.schemas import ECS_SCHEMA, SYSMON_SCHEMA
@@ -51,8 +52,10 @@ def test_ecs_schema_matches_process_start_via_event_type():
 
     assert ECS_SCHEMA.event_code_field == "event.type"
     assert ECS_SCHEMA.event_types["process_create"].event_code == "start"
-    q = SchemaAwareQueryBuilder(schema=ECS_SCHEMA, index="winlogbeat-*", max_results=5).build_process_bounds_query(
-        "powershell.exe"
-    ).query
+    q = (
+        SchemaAwareQueryBuilder(schema=ECS_SCHEMA, index="winlogbeat-*", max_results=5)
+        .build_process_bounds_query("powershell.exe")
+        .query
+    )
     assert 'event.type == "start"' in q
     assert "event.action ==" not in q

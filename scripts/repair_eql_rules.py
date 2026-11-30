@@ -17,6 +17,7 @@ Usage:
     python scripts/repair_eql_rules.py            # dry-run: report counts only
     python scripts/repair_eql_rules.py --apply    # rewrite the .eql files in place
 """
+
 from __future__ import annotations
 
 import ast

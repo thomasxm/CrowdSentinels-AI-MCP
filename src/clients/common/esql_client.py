@@ -224,9 +224,7 @@ class ESQLClient(SearchClientBase):
             ),
             "incompatible": True,
             "cluster_version": self._es_version,
-            "unsupported_features": [
-                {"key": f.key, "label": f.label, "hint": f.hint} for f in feats
-            ],
+            "unsupported_features": [{"key": f.key, "label": f.label, "hint": f.hint} for f in feats],
             "suggestion": (
                 "Run this hunt against a newer Elasticsearch cluster, or choose an "
                 "alternative hunt. The query itself is valid for newer ES versions."
@@ -518,7 +516,10 @@ class ESQLClient(SearchClientBase):
                     total += counts.get(bn, (0, ""))[0]
                 if total > 0:
                     targets[ds_name] = {
-                        "index": ds_name, "doc_count": total, "size": "n/a", "type": "data_stream",
+                        "index": ds_name,
+                        "doc_count": total,
+                        "size": "n/a",
+                        "type": "data_stream",
                     }
         except Exception as e:
             logger.warning(f"list_queryable_indices: get_data_stream failed: {e}")

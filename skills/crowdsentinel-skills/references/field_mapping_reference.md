@@ -178,11 +178,7 @@ winlog.event_id:4688 AND winlog.event_data.NewProcessName:*powershell.exe AND wi
 detect_schema_for_index(index_pattern="winlogbeat-*")
 
 # Get field mapping for specific field
-get_field_mapping(
-    semantic_field="process.name",
-    event_type="process_create",
-    schema_id="sysmon"
-)
+get_field_mapping(semantic_field="process.name", event_type="process_create", schema_id="sysmon")
 
 # List all available schemas
 list_available_schemas()

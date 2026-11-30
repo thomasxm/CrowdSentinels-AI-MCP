@@ -4,6 +4,7 @@ Regression: active_only filtered to InvestigationStatus.ACTIVE — i.e. EVERY ca
 status is "active" (dozens can be open at once) — so it leaked cross-case and historical
 IoCs into the current hunt instead of returning only the case you're working in.
 """
+
 import shutil
 import sys
 from pathlib import Path

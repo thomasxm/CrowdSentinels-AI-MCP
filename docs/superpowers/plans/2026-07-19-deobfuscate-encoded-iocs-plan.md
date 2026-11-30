@@ -31,19 +31,19 @@ telemetry. Consequences observed live:
 - `threat_hunt_search "*10.50.1.99*"` → **0 hits** (plaintext search can't match encoded bytes).
 - `analyze_search_results` on the encoded hits → **`iocs_found: []`**. It correctly flags
   `T1027 (Encoded PowerShell)` via `attack_mapping.py` but **never decodes**, so it surfaces
-  **zero** inner IoCs — no C2 IP, no URL, no marker.
+  **zero** inner IoCs - no C2 IP, no URL, no marker.
 - The decode/extract tools (`generate_iocs`, `extract_objects`, `decode_traffic`) are all
   **PCAP-only** (`pcap_path` arg); none decode an `-EncodedCommand` string from a log field.
 
 Net: an analyst relying on the MCP tools alone sees "encoded PowerShell, 0 IoCs" and misses the
 C2. The only reason the manual investigation got `10.50.1.99` right is that the LLM decoded the
-base64 itself — a tool must not depend on that.
+base64 itself - a tool must not depend on that.
 
-## 2. Decision & rationale — DIY core, optional `chepy`, no Node/CyberChef
+## 2. Decision & rationale - DIY core, optional `chepy`, no Node/CyberChef
 
 - **90% of cases are stdlib-trivial:** `-EncodedCommand`/`-enc` → base64 → UTF-16LE;
   `FromBase64String`; `certutil -decode`; base64→gzip/deflate. Each is a few lines of
-  `base64`/`zlib`/`codecs`/`binascii`. "Reputability" buys nothing for a base64 op — it's the
+  `base64`/`zlib`/`codecs`/`binascii`. "Reputability" buys nothing for a base64 op - it's the
   same operation everywhere; CyberChef's value is breadth + Magic auto-detect, not correctness.
 - **Node/CyberChef is the wrong weight class** for a pure-Python MCP server that also runs in
   CI/headless: a JS runtime + `cyberchef-server` is heavy install, big dep tree, more
@@ -68,7 +68,7 @@ event command_line ──► deobfuscate(text)  ──────────�
         new MCP tool: decode_command / deobfuscate  (src/tools/ioc_analysis.py)
 ```
 
-### 3.1 New module — `src/clients/common/deobfuscate.py` (DIY core)
+### 3.1 New module - `src/clients/common/deobfuscate.py` (DIY core)
 
 Pure functions, no I/O, fully unit-testable.
 
@@ -108,7 +108,7 @@ total decoded bytes (`max_output`) to defuse decompression bombs; reject non-pri
 below a printable-ratio threshold so we don't emit binary garbage; wrap every decode in
 try/except so a malformed blob yields "no layer", never an exception.
 
-### 3.2 Hook 1 — `_extract_iocs_from_events` (`src/clients/common/ioc_analysis.py:132`)
+### 3.2 Hook 1 - `_extract_iocs_from_events` (`src/clients/common/ioc_analysis.py:132`)
 
 After the existing command-line capture, for each command-line-bearing field
 (`winlog.event_data.CommandLine`, `process.command_line`, `powershell.file.script_block_text`):
@@ -122,16 +122,16 @@ After the existing command-line capture, for each command-line-bearing field
 
 This is what finally makes `iocs_found` contain `10.50.1.99` + the URL + `cs-range-*`.
 
-### 3.3 Hook 2 — `_map_to_mitre_attack` (`src/clients/common/ioc_analysis.py:209`)
+### 3.3 Hook 2 - `_map_to_mitre_attack` (`src/clients/common/ioc_analysis.py:209`)
 
 The content-pattern scan (lines ~255–274 today) already reads `process.command_line` +
 `winlog.event_data.CommandLine`. Extend the scanned text with `deobfuscate(...).combined_text`
 so patterns match the **decoded** cradle → adds `T1105` (DownloadString/Net.WebClient),
 `T1059.001`, `T1140`, keeping `T1027` on the wrapper. (`attack_mapping.py` already owns the
-pattern table; we only widen the text it scans — the DownloadString/Net.WebClient patterns are
+pattern table; we only widen the text it scans - the DownloadString/Net.WebClient patterns are
 added there.)
 
-### 3.4 New MCP tool — `decode_command` (`src/tools/ioc_analysis.py`)
+### 3.4 New MCP tool - `decode_command` (`src/tools/ioc_analysis.py`)
 
 ```
 decode_command(text: str, extract_iocs: bool = True) -> dict
@@ -146,13 +146,13 @@ is the unit-of-work the auto-hook reuses.
 
 | File | Change |
 |---|---|
-| `src/clients/common/deobfuscate.py` | **new** — DIY core + optional `chepy` shim |
+| `src/clients/common/deobfuscate.py` | **new** - DIY core + optional `chepy` shim |
 | `src/clients/common/ioc_analysis.py` | hook decode into `_extract_iocs_from_events` + `_map_to_mitre_attack`; add `decode_command` client method |
 | `src/clients/common/attack_mapping.py` | add `DownloadString` / `Net.WebClient` → `T1105` content patterns (decoded-cradle signal) |
 | `src/tools/ioc_analysis.py` | register `decode_command` MCP tool |
 | `pyproject.toml` | add optional extra `deobf = ["chepy>=6"]` (NOT a core dep) |
-| `tests/clients/test_deobfuscate.py` | **new** — unit tests (TDD) |
-| `tests/clients/test_ioc_analysis_decode.py` | **new** — analyze_search_results now surfaces decoded IoCs/techniques |
+| `tests/clients/test_deobfuscate.py` | **new** - unit tests (TDD) |
+| `tests/clients/test_ioc_analysis_decode.py` | **new** - analyze_search_results now surfaces decoded IoCs/techniques |
 
 ## 5. Testing
 
@@ -167,9 +167,9 @@ is the unit-of-work the auto-hook reuses.
 
 **Live (after unit green):** restart the MCP server on the range, call `analyze_search_results`
 on the actual `*EncodedCommand*` hunt, assert `10.50.1.99` now appears in `iocs_found` and
-`T1105` in techniques — i.e. the exact gap from §1 is closed end-to-end.
+`T1105` in techniques - i.e. the exact gap from §1 is closed end-to-end.
 
 ## 6. Non-goals
-- No CLI-parity implementation (sibling spec) — docs only carried on this branch.
+- No CLI-parity implementation (sibling spec) - docs only carried on this branch.
 - No PCAP/network decode changes (`decode_traffic` et al. untouched).
-- No execution/emulation of decoded content — decode + extract only.
+- No execution/emulation of decoded content - decode + extract only.

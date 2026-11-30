@@ -174,9 +174,14 @@ def test_update_undetermined_when_one_value_unreadable() -> None:
 
 def test_clean_host_is_silent_and_complete() -> None:
     reads = {
-        TS: _value(1), UA: _value(1), SL: _value(2),
-        AAL: _value("0"), PW: _missing(),
-        NAU: _value(0), WU: _value(3), USO: _value(2),
+        TS: _value(1),
+        UA: _value(1),
+        SL: _value(2),
+        AAL: _value("0"),
+        PW: _missing(),
+        NAU: _value(0),
+        WU: _value(3),
+        USO: _value(2),
     }
     findings, undetermined = wh.judge(HOST, reads)
     assert findings == []
@@ -185,9 +190,14 @@ def test_clean_host_is_silent_and_complete() -> None:
 
 def test_weak_host_fires_every_rule() -> None:
     reads = {
-        TS: _value(0), UA: _value(0), SL: _value(0),
-        AAL: _value("1"), PW: _value("stored"),
-        NAU: _value(1), WU: _value(4), USO: _value(4),
+        TS: _value(0),
+        UA: _value(0),
+        SL: _value(0),
+        AAL: _value("1"),
+        PW: _value("stored"),
+        NAU: _value(1),
+        WU: _value(4),
+        USO: _value(4),
     }
     findings, undetermined = wh.judge(HOST, reads)
     assert _ids(findings) == set(wh.RULES)

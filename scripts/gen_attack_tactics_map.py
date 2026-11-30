@@ -14,6 +14,7 @@ Regenerate after a catalog refresh:
     uv run python scripts/refresh_attack_catalog.py
     uv run python scripts/gen_attack_tactics_map.py
 """
+
 from __future__ import annotations
 
 import json
@@ -30,9 +31,7 @@ def build_mapping(cat: dict) -> tuple[str, dict[str, list[str]]]:
     version = str(cat.get("attack_version", ""))
     mapping: dict[str, list[str]] = {}
     for tid, entry in cat["techniques"].items():
-        tactics = sorted(
-            {shortname_to_display.get(s, s.replace("-", " ").title()) for s in entry.get("tactics", [])}
-        )
+        tactics = sorted({shortname_to_display.get(s, s.replace("-", " ").title()) for s in entry.get("tactics", [])})
         if tactics:
             mapping[tid] = tactics
     return version, mapping

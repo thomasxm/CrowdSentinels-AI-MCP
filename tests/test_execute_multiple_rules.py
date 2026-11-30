@@ -36,8 +36,13 @@ class FakeMCP:
 
 def _rule(rid, rtype):
     return SimpleNamespace(
-        rule_id=rid, display_name=rid.upper(), rule_type=rtype, query="q",
-        platform="linux", log_source="auditbeat", mitre_tactics={"defense_evasion"},
+        rule_id=rid,
+        display_name=rid.upper(),
+        rule_type=rtype,
+        query="q",
+        platform="linux",
+        log_source="auditbeat",
+        mitre_tactics={"defense_evasion"},
     )
 
 
@@ -66,8 +71,12 @@ class FakeSearch:
                 ],
             },
             "aggregations": {
-                "ioc__destination.ip": {"buckets": [{"key": "8.8.8.8", "doc_count": 40}, {"key": "9.9.9.9", "doc_count": 1}]},
-                "ioc__process.name": {"buckets": [{"key": "base64", "doc_count": 30}, {"key": "curl", "doc_count": 16}]},
+                "ioc__destination.ip": {
+                    "buckets": [{"key": "8.8.8.8", "doc_count": 40}, {"key": "9.9.9.9", "doc_count": 1}]
+                },
+                "ioc__process.name": {
+                    "buckets": [{"key": "base64", "doc_count": 30}, {"key": "curl", "doc_count": 16}]
+                },
             },
         }
 
@@ -111,7 +120,9 @@ def test_flood_does_not_bury_a_rare_ioc():
         },
         "aggregations": {
             # The needle: a C2 IP seen once across all 5000 events, surfaced by the agg.
-            "ioc__destination.ip": {"buckets": [{"key": "10.0.0.1", "doc_count": 4999}, {"key": "203.0.113.5", "doc_count": 1}]},
+            "ioc__destination.ip": {
+                "buckets": [{"key": "10.0.0.1", "doc_count": 4999}, {"key": "203.0.113.5", "doc_count": 1}]
+            },
         },
     }
     run = _exec_tool({"r": _rule("r", "lucene")}, search=FakeSearch(flood))
@@ -149,6 +160,7 @@ def test_missing_rule_is_a_failure_not_a_crash():
 def test_long_rule_error_is_clipped():
     """A broken rule's multi-KB ES error must be clipped so a batch of them can't re-overflow
     the response cap (observed live: EQL verification_exception ~6 KB, repeated)."""
+
     class BoomSearch(FakeSearch):
         def eql_search(self, index, query, start_time=None, size=100):
             raise RuntimeError("x" * 5000)

@@ -13,9 +13,9 @@ in the pyramid fails loudly.
 | **Integration** | `tests/integration/` | App ↔ Elasticsearch trust boundary: authentication (right/wrong/no creds), permitted protocols only (no silent HTTPS→HTTP downgrade), deterministic request/response on seeded data | Real ES 8.17.2 (testcontainers, security enabled) |
 | **API** | `tests/api/` | MCP-over-HTTP contract: status codes, request/response schemas (validated against official `mcp.types` models), error handling for valid AND invalid inputs, Origin security, every exchange logged | Real ES + the real server subprocess over streamable-http |
 | **E2E** | `tests/e2e/` | Full analyst journey from the user's perspective: connect → discover tools → hunt seeded attack → pivot → survive mistakes → log off; journey reconstructable from server logs | Real ES + real server + real `fastmcp.Client` over the wire |
-| **System** | `tests/system/` (pre-existing) | Full pipeline against a BYO range cluster + live internet enrichment | Your own ES (`ELASTICSEARCH_HOSTS`) — opt in with `--run-system` |
+| **System** | `tests/system/` (pre-existing) | Full pipeline against a BYO range cluster + live internet enrichment | Your own ES (`ELASTICSEARCH_HOSTS`) - opt in with `--run-system` |
 
-For an MCP server the "browser user" is an MCP client — so the E2E tier's
+For an MCP server the "browser user" is an MCP client - so the E2E tier's
 Playwright-equivalent is the real `fastmcp.Client`, and the API tier speaks
 raw HTTP to assert on what high-level clients hide (status codes, headers,
 error envelopes).
@@ -33,7 +33,7 @@ make test-suite         # the whole pyramid, bottom-up, with a summary table
 ```
 
 Live tiers are opt-in (`--run-integration` / `--run-api` / `--run-e2e` /
-`--run-system`), so plain `pytest tests/` stays exactly as fast as before —
+`--run-system`), so plain `pytest tests/` stays exactly as fast as before -
 and stays hermetic even when `ELASTICSEARCH_HOSTS` is exported in your shell.
 
 ### Bring your own Elasticsearch
@@ -55,20 +55,20 @@ Test data is namespaced under `cs-suite-*` indices and deleted afterwards.
 `tests/suite/seed.py` ships a fixed attack scenario (3× failed logon 4625
 from one IP, 1× encoded PowerShell 4104, 1× process creation 4688) with
 constant timestamps and document IDs. Assertions are on exact counts and
-IDs — never on wall-clock time or pre-existing cluster state.
+IDs - never on wall-clock time or pre-existing cluster state.
 
 ## Policy-as-code
 
-1. **Coverage gate** — `[tool.coverage.report] fail_under` in
+1. **Coverage gate** - `[tool.coverage.report] fail_under` in
    `pyproject.toml`, enforced by `make coverage` and the `Test Suite` CI
    workflow. Current floor is a **ratchet** (measured 59.0% on 2026-07-18,
    gate at 58): raise it as coverage climbs toward the 80% target; never
    lower it.
-2. **Test accompaniment** — `scripts/ci/check_test_accompaniment.py` fails
+2. **Test accompaniment** - `scripts/ci/check_test_accompaniment.py` fails
    any PR that adds a public function in `src/` with no test referencing it
    (AST + git diff; escape hatch: `# no-test-required: <reason>` on the def
    line, visible in review).
-3. **New MCP tools** — the API tier validates *every* tool in `tools/list`
+3. **New MCP tools** - the API tier validates *every* tool in `tools/list`
    against the official MCP schema automatically, so a new tool with a
    malformed schema fails CI without any new test boilerplate. Behavioural
    coverage for the new tool is on you (see workflow below).
@@ -99,4 +99,3 @@ lint/typecheck/SAST/secrets/CodeQL/DAST duties.
 the posture tests are not collected; on Python 3.10 they are skipped (posture needs ansible-core,
 which needs 3.11). They never see the machine's podman or docker unless marked
 `container_runtime`, so they behave the same on a laptop and on CI runners.
-

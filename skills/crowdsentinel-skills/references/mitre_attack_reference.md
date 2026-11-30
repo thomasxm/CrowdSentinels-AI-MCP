@@ -80,10 +80,7 @@ Tactics represent the adversary's tactical goals - the reason for performing an 
 
 ```python
 # analyze_search_results automatically maps to MITRE
-analysis = analyze_search_results(
-    search_results=results,
-    context="PowerShell execution investigation"
-)
+analysis = analyze_search_results(search_results=results, context="PowerShell execution investigation")
 # Returns: mitre_techniques: ["T1059.001", ...]
 ```
 
@@ -91,18 +88,11 @@ analysis = analyze_search_results(
 
 ```python
 # Find all credential access rules
-rules = search_rules_by_mitre_attack(
-    tactic="credential_access",
-    platform="windows"
-)
+rules = search_rules_by_mitre_attack(tactic="credential_access", platform="windows")
 
 # Execute matching rules
 for rule in rules["rules"]:
-    execute_detection_rule(
-        rule_id=rule["id"],
-        index="winlogbeat-*",
-        timeframe_minutes=1440
-    )
+    execute_detection_rule(rule_id=rule["id"], index="winlogbeat-*", timeframe_minutes=1440)
 ```
 
 ### Kill Chain to MITRE Mapping

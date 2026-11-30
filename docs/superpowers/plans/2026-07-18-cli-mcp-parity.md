@@ -16,44 +16,44 @@
 
 ### Files to create
 
-- `src/cli/errors.py` — CLI-specific exceptions and exit codes.
-- `src/cli/output.py` — shared JSON/table/summary output and stdout/stderr discipline.
-- `src/cli/inputs.py` — JSON, `@file`, stdin, scalar, array, and object conversion.
-- `src/cli/policy.py` — immutable destructive-operation blocklist and confirmations.
-- `src/cli/catalog.py` — command specifications and exhaustive MCP-tool classification.
-- `src/cli/runtime.py` — lazy group-scoped FastMCP discovery, invocation, resources, and prompts.
-- `src/cli/parser.py` — grouped routing and schema-derived leaf argument parsers.
-- `src/cli/commands/__init__.py` — combines command-spec collections.
-- `src/cli/commands/system.py` — system, cluster, index, alias, and data-stream read paths.
-- `src/cli/commands/search.py` — search, threat hunting, schema, and asset paths.
-- `src/cli/commands/rules.py` — detection rule, ES|QL hunt, prompt, and analysis paths.
-- `src/cli/commands/investigation.py` — investigation lifecycle and IoC paths.
-- `src/cli/commands/forensics.py` — PCAP and Chainsaw paths.
-- `src/cli/commands/endpoint.py` — Velociraptor, osquery, and correlation paths.
-- `src/cli/commands/intel.py` — threat-intelligence paths and active-operation metadata.
-- `src/cli/commands/guidance.py` — workflow tools plus resource/prompt routing.
-- `src/cli/commands/tools.py` — generic `tool list/describe/call` handlers.
-- `tests/cli/test_cli_policy.py` — immutable safety policy tests.
-- `tests/cli/test_cli_inputs.py` — schema conversion tests.
-- `tests/cli/test_cli_runtime.py` — FastMCP runtime and lazy initialization tests.
-- `tests/cli/test_cli_grouped_parser.py` — grouped command/parser tests.
-- `tests/cli/test_cli_investigations.py` — cross-process investigation/IoC tests.
-- `tests/cli/test_cli_command_catalog.py` — command-to-tool routing tests.
-- `tests/cli/test_cli_forensics.py` — PCAP/Chainsaw routing tests.
-- `tests/cli/test_cli_endpoint.py` — optional endpoint routing tests.
-- `tests/cli/test_cli_tool_gateway.py` — generic tools/resources/prompts tests.
-- `tests/security/test_cli_read_only_policy.py` — end-to-end mutation denial tests.
-- `tests/system/test_cli_mcp_parity.py` — live representative MCP/CLI equivalence tests.
+- `src/cli/errors.py` - CLI-specific exceptions and exit codes.
+- `src/cli/output.py` - shared JSON/table/summary output and stdout/stderr discipline.
+- `src/cli/inputs.py` - JSON, `@file`, stdin, scalar, array, and object conversion.
+- `src/cli/policy.py` - immutable destructive-operation blocklist and confirmations.
+- `src/cli/catalog.py` - command specifications and exhaustive MCP-tool classification.
+- `src/cli/runtime.py` - lazy group-scoped FastMCP discovery, invocation, resources, and prompts.
+- `src/cli/parser.py` - grouped routing and schema-derived leaf argument parsers.
+- `src/cli/commands/__init__.py` - combines command-spec collections.
+- `src/cli/commands/system.py` - system, cluster, index, alias, and data-stream read paths.
+- `src/cli/commands/search.py` - search, threat hunting, schema, and asset paths.
+- `src/cli/commands/rules.py` - detection rule, ES|QL hunt, prompt, and analysis paths.
+- `src/cli/commands/investigation.py` - investigation lifecycle and IoC paths.
+- `src/cli/commands/forensics.py` - PCAP and Chainsaw paths.
+- `src/cli/commands/endpoint.py` - Velociraptor, osquery, and correlation paths.
+- `src/cli/commands/intel.py` - threat-intelligence paths and active-operation metadata.
+- `src/cli/commands/guidance.py` - workflow tools plus resource/prompt routing.
+- `src/cli/commands/tools.py` - generic `tool list/describe/call` handlers.
+- `tests/cli/test_cli_policy.py` - immutable safety policy tests.
+- `tests/cli/test_cli_inputs.py` - schema conversion tests.
+- `tests/cli/test_cli_runtime.py` - FastMCP runtime and lazy initialization tests.
+- `tests/cli/test_cli_grouped_parser.py` - grouped command/parser tests.
+- `tests/cli/test_cli_investigations.py` - cross-process investigation/IoC tests.
+- `tests/cli/test_cli_command_catalog.py` - command-to-tool routing tests.
+- `tests/cli/test_cli_forensics.py` - PCAP/Chainsaw routing tests.
+- `tests/cli/test_cli_endpoint.py` - optional endpoint routing tests.
+- `tests/cli/test_cli_tool_gateway.py` - generic tools/resources/prompts tests.
+- `tests/security/test_cli_read_only_policy.py` - end-to-end mutation denial tests.
+- `tests/system/test_cli_mcp_parity.py` - live representative MCP/CLI equivalence tests.
 
 ### Files to modify
 
-- `src/server.py` — support non-eager connection verification and selected tool groups without changing server defaults.
-- `src/cli/main.py` — retain setup/auth/agent behavior, delegate tool-backed commands, and shrink to orchestration.
-- `src/agent/mcp_bridge.py` — reuse one result-normalization helper instead of duplicating FastMCP result handling.
-- `tests/cli/test_cli_commands.py` — retain all legacy subprocess contracts and add root/group help coverage.
-- `tests/cli/test_cli_formatters.py` — import formatters from their new module.
-- `tests/system/test_tool_registration.py` — verify default server registration remains unchanged.
-- `README.md`, `HOW_TO_USE.md`, `QUICK_START.md`, `tests/README.md` — document the expanded CLI and validation tiers.
+- `src/server.py` - support non-eager connection verification and selected tool groups without changing server defaults.
+- `src/cli/main.py` - retain setup/auth/agent behavior, delegate tool-backed commands, and shrink to orchestration.
+- `src/agent/mcp_bridge.py` - reuse one result-normalization helper instead of duplicating FastMCP result handling.
+- `tests/cli/test_cli_commands.py` - retain all legacy subprocess contracts and add root/group help coverage.
+- `tests/cli/test_cli_formatters.py` - import formatters from their new module.
+- `tests/system/test_tool_registration.py` - verify default server registration remains unchanged.
+- `README.md`, `HOW_TO_USE.md`, `QUICK_START.md`, `tests/README.md` - document the expanded CLI and validation tiers.
 
 ### Command naming rule
 
@@ -168,9 +168,7 @@ def emit(
 
     destination = Path(output_file).expanduser()
     if destination.exists() and not force:
-        raise FileExistsError(
-            f"Output file already exists: {destination}; rerun with --force to replace it"
-        )
+        raise FileExistsError(f"Output file already exists: {destination}; rerun with --force to replace it")
     destination.write_text(rendered)
 
 
@@ -401,18 +399,14 @@ def require_cli_permission(
         and arguments.get("store_files") is True
         and not arguments.get("output_directory")
     ):
-        raise PolicyDenied(
-            "extract_objects: store_files=true requires an explicit output_directory"
-        )
+        raise PolicyDenied("extract_objects: store_files=true requires an explicit output_directory")
 
     action = CONFIRMATION_TOOLS.get(tool_name)
     if tool_name == "export_to_misp" and arguments.get("push") is True:
         action = "push a new event to the configured MISP server"
 
     if action and not assume_yes:
-        raise ConfirmationRequired(
-            f"{tool_name} would {action}; rerun with --yes or confirm interactively"
-        )
+        raise ConfirmationRequired(f"{tool_name} would {action}; rerun with --yes or confirm interactively")
 ```
 
 - [ ] **Step 5: Run policy tests**
@@ -545,11 +539,7 @@ class SearchMCPServer:
         enabled_tool_groups: set[str] | frozenset[str] | None = None,
     ):
         self.engine_type = engine_type
-        self.enabled_tool_groups = (
-            ALL_TOOL_GROUPS
-            if enabled_tool_groups is None
-            else frozenset(enabled_tool_groups)
-        )
+        self.enabled_tool_groups = ALL_TOOL_GROUPS if enabled_tool_groups is None else frozenset(enabled_tool_groups)
         unknown = self.enabled_tool_groups - ALL_TOOL_GROUPS
         if unknown:
             raise ValueError(f"Unknown tool groups: {sorted(unknown)}")
@@ -563,11 +553,7 @@ class SearchMCPServer:
             self.engine_type,
             verify_connection=verify_connection,
         )
-        self.rule_loader = (
-            self._initialize_rule_loader()
-            if "rules" in self.enabled_tool_groups
-            else None
-        )
+        self.rule_loader = self._initialize_rule_loader() if "rules" in self.enabled_tool_groups else None
         self.hunting_loader = None
         self.esql_client = None
         if self.engine_type == "elasticsearch" and "esql" in self.enabled_tool_groups:
@@ -867,9 +853,7 @@ def parse_named_arguments(
             raise InputValidationError(f"Expected NAME=VALUE, got: {pair}")
         name, raw = pair.split("=", 1)
         if name not in properties:
-            raise InputValidationError(
-                f"Unknown argument {name!r}; accepted: {', '.join(sorted(properties))}"
-            )
+            raise InputValidationError(f"Unknown argument {name!r}; accepted: {', '.join(sorted(properties))}")
         if name in result:
             raise InputValidationError(f"Argument {name!r} was provided more than once")
         result[name] = coerce_value(raw, properties[name])
@@ -889,9 +873,7 @@ def parse_tool_arguments(
         initial = coerce_value(args_json, {"type": "object"})
         unknown = set(initial) - set(input_schema.get("properties", {}))
         if unknown:
-            raise InputValidationError(
-                f"Unknown arguments: {', '.join(sorted(unknown))}"
-            )
+            raise InputValidationError(f"Unknown arguments: {', '.join(sorted(unknown))}")
     return parse_named_arguments(pairs, input_schema, initial=initial)
 ```
 
@@ -1001,9 +983,7 @@ class CLIToolRuntime:
         try:
             result = run_sync(tool.run(arguments), timeout=self.timeout)
         except asyncio.TimeoutError as exc:
-            raise ToolExecutionError(
-                f"{tool_name}: timed out after {self.timeout:g} seconds"
-            ) from exc
+            raise ToolExecutionError(f"{tool_name}: timed out after {self.timeout:g} seconds") from exc
         except Exception as exc:
             raise ToolExecutionError(f"{tool_name}: {exc}") from exc
         return normalize_mcp_result(result)
@@ -1204,11 +1184,7 @@ class CommandRegistry:
             raise ValueError("Duplicate CLI command path")
 
     def resolve(self, argv: list[str]) -> CommandSpec | None:
-        matches = [
-            spec
-            for spec in self.specs
-            if tuple(argv[: len(spec.path)]) == spec.path
-        ]
+        matches = [spec for spec in self.specs if tuple(argv[: len(spec.path)]) == spec.path]
         return max(matches, key=lambda spec: len(spec.path), default=None)
 
     def groups(self) -> dict[str, list[CommandSpec]]:
@@ -1325,9 +1301,7 @@ def parse_grouped_command(
     timeout: float = 300.0,
     runtime_factory: Callable[..., CLIToolRuntime] = CLIToolRuntime,
 ) -> ParsedCommand | None:
-    if argv and argv[0] in registry.groups() and (
-        len(argv) == 1 or argv[1] in {"-h", "--help"}
-    ):
+    if argv and argv[0] in registry.groups() and (len(argv) == 1 or argv[1] in {"-h", "--help"}):
         _print_group_help(argv[0], registry)
         raise SystemExit(0)
 
@@ -1396,6 +1370,7 @@ Add to `src/cli/main.py`:
 def _dispatch_grouped(argv: list[str]) -> int | None:
     from src.cli.commands import COMMAND_REGISTRY
     from src.cli.parser import parse_grouped_command
+
     parsed = parse_grouped_command(argv, COMMAND_REGISTRY)
     if parsed is None:
         return None
@@ -1510,11 +1485,7 @@ import sys
 
 
 def run_cli(storage_path, *args):
-    script = (
-        "import sys; "
-        f"sys.argv = ['crowdsentinel'] + {list(args)!r}; "
-        "from src.cli.main import main; main()"
-    )
+    script = f"import sys; sys.argv = ['crowdsentinel'] + {list(args)!r}; from src.cli.main import main; main()"
     return subprocess.run(
         [sys.executable, "-c", script],
         capture_output=True,
@@ -1589,16 +1560,69 @@ from src.cli.catalog import CommandSpec
 
 
 INVESTIGATION_SPECS = (
-    CommandSpec(("investigation", "list"), "list_investigations", frozenset({"investigation"}), description="List stored investigations"),
-    CommandSpec(("investigation", "create"), "create_investigation", frozenset({"investigation"}), positionals=("name",), description="Create and activate an investigation"),
-    CommandSpec(("investigation", "resume"), "resume_investigation", frozenset({"investigation"}), positionals=("investigation_id",), description="Resume an investigation"),
-    CommandSpec(("investigation", "current"), "get_investigation_summary", frozenset({"investigation"}), fixed_args=(("format", "compact"),), description="Show the active investigation"),
-    CommandSpec(("investigation", "summary"), "get_investigation_summary", frozenset({"investigation"}), description="Show investigation details"),
-    CommandSpec(("investigation", "add-iocs"), "add_iocs_to_investigation", frozenset({"investigation"}), description="Add manual IoCs"),
-    CommandSpec(("investigation", "iocs"), "get_shared_iocs", frozenset({"investigation"}), description="Read shared cross-tool IoCs"),
-    CommandSpec(("investigation", "export"), "export_iocs", frozenset({"investigation"}), description="Export investigation IoCs"),
-    CommandSpec(("investigation", "close"), "close_investigation", frozenset({"investigation"}), description="Close without deleting an investigation"),
-    CommandSpec(("investigation", "context"), "get_progressive_disclosure", frozenset({"investigation"}), description="Show recent investigation context"),
+    CommandSpec(
+        ("investigation", "list"),
+        "list_investigations",
+        frozenset({"investigation"}),
+        description="List stored investigations",
+    ),
+    CommandSpec(
+        ("investigation", "create"),
+        "create_investigation",
+        frozenset({"investigation"}),
+        positionals=("name",),
+        description="Create and activate an investigation",
+    ),
+    CommandSpec(
+        ("investigation", "resume"),
+        "resume_investigation",
+        frozenset({"investigation"}),
+        positionals=("investigation_id",),
+        description="Resume an investigation",
+    ),
+    CommandSpec(
+        ("investigation", "current"),
+        "get_investigation_summary",
+        frozenset({"investigation"}),
+        fixed_args=(("format", "compact"),),
+        description="Show the active investigation",
+    ),
+    CommandSpec(
+        ("investigation", "summary"),
+        "get_investigation_summary",
+        frozenset({"investigation"}),
+        description="Show investigation details",
+    ),
+    CommandSpec(
+        ("investigation", "add-iocs"),
+        "add_iocs_to_investigation",
+        frozenset({"investigation"}),
+        description="Add manual IoCs",
+    ),
+    CommandSpec(
+        ("investigation", "iocs"),
+        "get_shared_iocs",
+        frozenset({"investigation"}),
+        description="Read shared cross-tool IoCs",
+    ),
+    CommandSpec(
+        ("investigation", "export"),
+        "export_iocs",
+        frozenset({"investigation"}),
+        description="Export investigation IoCs",
+    ),
+    CommandSpec(
+        ("investigation", "close"),
+        "close_investigation",
+        frozenset({"investigation"}),
+        description="Close without deleting an investigation",
+    ),
+    CommandSpec(
+        ("investigation", "context"),
+        "get_progressive_disclosure",
+        frozenset({"investigation"}),
+        description="Show recent investigation context",
+    ),
 )
 ```
 
@@ -1754,16 +1778,43 @@ from src.cli.catalog import CommandSpec
 
 
 SYSTEM_SPECS = (
-    CommandSpec(("system", "status"), "get_system_status", frozenset({"system"}), description="Show connector readiness"),
-    CommandSpec(("system", "capabilities"), "list_available_capabilities", frozenset({"system"}), description="List available capabilities"),
+    CommandSpec(
+        ("system", "status"), "get_system_status", frozenset({"system"}), description="Show connector readiness"
+    ),
+    CommandSpec(
+        ("system", "capabilities"),
+        "list_available_capabilities",
+        frozenset({"system"}),
+        description="List available capabilities",
+    ),
     CommandSpec(("cluster", "health"), "get_cluster_health", frozenset({"core"}), description="Show cluster health"),
     CommandSpec(("cluster", "stats"), "get_cluster_stats", frozenset({"core"}), description="Show cluster statistics"),
     CommandSpec(("index", "list"), "list_indices", frozenset({"core"}), description="List indices"),
-    CommandSpec(("index", "show"), "get_index", frozenset({"core"}), positionals=("index",), description="Show index metadata"),
+    CommandSpec(
+        ("index", "show"), "get_index", frozenset({"core"}), positionals=("index",), description="Show index metadata"
+    ),
     CommandSpec(("alias", "list"), "list_aliases", frozenset({"core"}), description="List aliases"),
-    CommandSpec(("alias", "show"), "get_alias", frozenset({"core"}), positionals=("index",), description="Show aliases for an index"),
-    CommandSpec(("data-stream", "list"), "get_data_stream", frozenset({"core"}), fixed_args=(("name", None),), description="List data streams"),
-    CommandSpec(("data-stream", "show"), "get_data_stream", frozenset({"core"}), positionals=("name",), description="Show a data stream"),
+    CommandSpec(
+        ("alias", "show"),
+        "get_alias",
+        frozenset({"core"}),
+        positionals=("index",),
+        description="Show aliases for an index",
+    ),
+    CommandSpec(
+        ("data-stream", "list"),
+        "get_data_stream",
+        frozenset({"core"}),
+        fixed_args=(("name", None),),
+        description="List data streams",
+    ),
+    CommandSpec(
+        ("data-stream", "show"),
+        "get_data_stream",
+        frozenset({"core"}),
+        positionals=("name",),
+        description="Show a data stream",
+    ),
 )
 ```
 
@@ -1778,40 +1829,157 @@ from src.cli.catalog import CommandSpec
 
 
 SEARCH_SPECS = (
-    CommandSpec(("search", "documents"), "search_documents", frozenset({"core"}), positionals=("index",), description="Run a read-only Query DSL search"),
-    CommandSpec(("search", "document"), "get_document", frozenset({"core"}), positionals=("index", "id"), description="Read one document"),
-    CommandSpec(("search", "smart"), "smart_search", frozenset({"search"}), positionals=("query",), description="Run token-efficient smart search"),
-    CommandSpec(("search", "threat"), "threat_hunt_search", frozenset({"search"}), positionals=("query",), description="Run an IoC-extracting threat search"),
-    CommandSpec(("search", "count"), "quick_count", frozenset({"search"}), description="Count and group matching events"),
-    CommandSpec(("search", "eql"), "eql_search", frozenset({"search"}), positionals=("query",), description="Run an EQL query"),
-    CommandSpec(("search", "eql-status"), "eql_get_status", frozenset({"search"}), positionals=("eql_search_id",), description="Read asynchronous EQL status"),
-    CommandSpec(("search", "esql"), "esql_query", frozenset({"esql"}), positionals=("query",), description="Run an ES|QL query"),
+    CommandSpec(
+        ("search", "documents"),
+        "search_documents",
+        frozenset({"core"}),
+        positionals=("index",),
+        description="Run a read-only Query DSL search",
+    ),
+    CommandSpec(
+        ("search", "document"),
+        "get_document",
+        frozenset({"core"}),
+        positionals=("index", "id"),
+        description="Read one document",
+    ),
+    CommandSpec(
+        ("search", "smart"),
+        "smart_search",
+        frozenset({"search"}),
+        positionals=("query",),
+        description="Run token-efficient smart search",
+    ),
+    CommandSpec(
+        ("search", "threat"),
+        "threat_hunt_search",
+        frozenset({"search"}),
+        positionals=("query",),
+        description="Run an IoC-extracting threat search",
+    ),
+    CommandSpec(
+        ("search", "count"), "quick_count", frozenset({"search"}), description="Count and group matching events"
+    ),
+    CommandSpec(
+        ("search", "eql"), "eql_search", frozenset({"search"}), positionals=("query",), description="Run an EQL query"
+    ),
+    CommandSpec(
+        ("search", "eql-status"),
+        "eql_get_status",
+        frozenset({"search"}),
+        positionals=("eql_search_id",),
+        description="Read asynchronous EQL status",
+    ),
+    CommandSpec(
+        ("search", "esql"), "esql_query", frozenset({"esql"}), positionals=("query",), description="Run an ES|QL query"
+    ),
 )
 
 THREAT_SPECS = (
-    CommandSpec(("threat", "timeframe"), "hunt_by_timeframe", frozenset({"search"}), positionals=("index",), description="Hunt selected behaviors in a time range"),
-    CommandSpec(("threat", "failed-logins"), "analyze_failed_logins", frozenset({"search"}), positionals=("index",), description="Analyze failed authentication"),
-    CommandSpec(("threat", "process"), "analyze_process_creation", frozenset({"search"}), positionals=("index",), description="Analyze process creation"),
-    CommandSpec(("threat", "ioc"), "hunt_for_ioc", frozenset({"search"}), positionals=("ioc",), description="Hunt an IoC"),
-    CommandSpec(("threat", "host"), "get_host_activity_timeline", frozenset({"search"}), positionals=("hostname",), description="Build a host activity timeline"),
-    CommandSpec(("threat", "lucene"), "search_with_lucene", frozenset({"search"}), positionals=("lucene_query",), description="Run a Lucene threat query"),
-    CommandSpec(("threat", "kill-chain"), "hunt_by_kill_chain_stage", frozenset({"search"}), positionals=("stage",), description="Hunt a Cyber Kill Chain stage"),
-    CommandSpec(("threat", "adjacent"), "hunt_adjacent_stages", frozenset({"search"}), description="Hunt stages adjacent to known activity"),
+    CommandSpec(
+        ("threat", "timeframe"),
+        "hunt_by_timeframe",
+        frozenset({"search"}),
+        positionals=("index",),
+        description="Hunt selected behaviors in a time range",
+    ),
+    CommandSpec(
+        ("threat", "failed-logins"),
+        "analyze_failed_logins",
+        frozenset({"search"}),
+        positionals=("index",),
+        description="Analyze failed authentication",
+    ),
+    CommandSpec(
+        ("threat", "process"),
+        "analyze_process_creation",
+        frozenset({"search"}),
+        positionals=("index",),
+        description="Analyze process creation",
+    ),
+    CommandSpec(
+        ("threat", "ioc"), "hunt_for_ioc", frozenset({"search"}), positionals=("ioc",), description="Hunt an IoC"
+    ),
+    CommandSpec(
+        ("threat", "host"),
+        "get_host_activity_timeline",
+        frozenset({"search"}),
+        positionals=("hostname",),
+        description="Build a host activity timeline",
+    ),
+    CommandSpec(
+        ("threat", "lucene"),
+        "search_with_lucene",
+        frozenset({"search"}),
+        positionals=("lucene_query",),
+        description="Run a Lucene threat query",
+    ),
+    CommandSpec(
+        ("threat", "kill-chain"),
+        "hunt_by_kill_chain_stage",
+        frozenset({"search"}),
+        positionals=("stage",),
+        description="Hunt a Cyber Kill Chain stage",
+    ),
+    CommandSpec(
+        ("threat", "adjacent"),
+        "hunt_adjacent_stages",
+        frozenset({"search"}),
+        description="Hunt stages adjacent to known activity",
+    ),
 )
 
 SCHEMA_SPECS = (
     CommandSpec(("schema", "list"), "list_available_schemas", frozenset({"schema"}), description="List log schemas"),
-    CommandSpec(("schema", "show"), "get_schema_details", frozenset({"schema"}), positionals=("schema_id",), description="Show a log schema"),
-    CommandSpec(("schema", "map"), "get_field_mapping", frozenset({"schema"}), positionals=("semantic_field", "event_type"), description="Resolve a canonical field"),
-    CommandSpec(("schema", "detect"), "detect_schema_for_index", frozenset({"schema"}), positionals=("index_pattern",), description="Detect index schema"),
-    CommandSpec(("schema", "event-fields"), "get_event_type_fields", frozenset({"schema"}), positionals=("event_type",), description="List event-type fields"),
+    CommandSpec(
+        ("schema", "show"),
+        "get_schema_details",
+        frozenset({"schema"}),
+        positionals=("schema_id",),
+        description="Show a log schema",
+    ),
+    CommandSpec(
+        ("schema", "map"),
+        "get_field_mapping",
+        frozenset({"schema"}),
+        positionals=("semantic_field", "event_type"),
+        description="Resolve a canonical field",
+    ),
+    CommandSpec(
+        ("schema", "detect"),
+        "detect_schema_for_index",
+        frozenset({"schema"}),
+        positionals=("index_pattern",),
+        description="Detect index schema",
+    ),
+    CommandSpec(
+        ("schema", "event-fields"),
+        "get_event_type_fields",
+        frozenset({"schema"}),
+        positionals=("event_type",),
+        description="List event-type fields",
+    ),
 )
 
 ASSET_SPECS = (
-    CommandSpec(("assets", "discover"), "discover_all_assets", frozenset({"assets"}), description="Discover indexed assets"),
+    CommandSpec(
+        ("assets", "discover"), "discover_all_assets", frozenset({"assets"}), description="Discover indexed assets"
+    ),
     CommandSpec(("assets", "saved"), "get_saved_assets", frozenset({"assets"}), description="Show saved assets"),
-    CommandSpec(("assets", "by-type"), "get_indices_by_type", frozenset({"assets"}), positionals=("log_type",), description="Find indices by telemetry type"),
-    CommandSpec(("assets", "metadata"), "get_index_metadata", frozenset({"assets"}), positionals=("index_pattern",), description="Read index metadata"),
+    CommandSpec(
+        ("assets", "by-type"),
+        "get_indices_by_type",
+        frozenset({"assets"}),
+        positionals=("log_type",),
+        description="Find indices by telemetry type",
+    ),
+    CommandSpec(
+        ("assets", "metadata"),
+        "get_index_metadata",
+        frozenset({"assets"}),
+        positionals=("index_pattern",),
+        description="Read index metadata",
+    ),
 )
 ```
 
@@ -1820,14 +1988,7 @@ ASSET_SPECS = (
 Set `COMMAND_SPECS` in `src/cli/commands/__init__.py` to:
 
 ```python
-COMMAND_SPECS = (
-    INVESTIGATION_SPECS
-    + SYSTEM_SPECS
-    + SEARCH_SPECS
-    + THREAT_SPECS
-    + SCHEMA_SPECS
-    + ASSET_SPECS
-)
+COMMAND_SPECS = INVESTIGATION_SPECS + SYSTEM_SPECS + SEARCH_SPECS + THREAT_SPECS + SCHEMA_SPECS + ASSET_SPECS
 ```
 
 - [ ] **Step 6: Redirect legacy handlers to the shared runtime**
@@ -1888,32 +2049,32 @@ git commit -m "feat(cli): add read-only search and discovery commands"
 Append to the parameterization in `tests/cli/test_cli_command_catalog.py`:
 
 ```python
-(("rules", "list"), "list_detection_rules"),
-(("rules", "show"), "get_rule_details"),
-(("rules", "run"), "execute_detection_rule"),
-(("rules", "run-many"), "execute_multiple_rules"),
-(("rules", "mitre"), "search_rules_by_mitre_attack"),
-(("rules", "stats"), "get_rule_statistics"),
-(("rules", "category"), "hunt_with_rule_category"),
-(("rules", "validate"), "validate_rule_for_data"),
-(("rules", "suggest"), "suggest_rules_for_data"),
-(("analysis", "results"), "analyze_search_results"),
-(("analysis", "report"), "generate_investigation_report"),
-(("analysis", "kill-chain"), "analyze_kill_chain_stage"),
-(("analysis", "kill-chain-overview"), "get_kill_chain_overview"),
-(("analysis", "map-kill-chain"), "map_events_to_kill_chain"),
-(("esql-hunt", "list"), "list_esql_hunts"),
-(("esql-hunt", "show"), "get_esql_hunt_details"),
-(("esql-hunt", "run"), "execute_esql_hunt"),
-(("esql-hunt", "indices"), "discover_esql_indices"),
-(("esql-hunt", "history"), "get_esql_execution_history"),
-(("esql-hunt", "support"), "check_esql_support"),
-(("esql-hunt", "process"), "hunt_suspicious_process_activity"),
-(("prompt", "list"), "show_investigation_prompts"),
-(("prompt", "start"), "start_guided_investigation"),
-(("prompt", "run"), "investigate_with_prompt"),
-(("prompt", "query"), "get_investigation_query"),
-(("prompt", "triage"), "quick_triage"),
+((("rules", "list"), "list_detection_rules"),)
+((("rules", "show"), "get_rule_details"),)
+((("rules", "run"), "execute_detection_rule"),)
+((("rules", "run-many"), "execute_multiple_rules"),)
+((("rules", "mitre"), "search_rules_by_mitre_attack"),)
+((("rules", "stats"), "get_rule_statistics"),)
+((("rules", "category"), "hunt_with_rule_category"),)
+((("rules", "validate"), "validate_rule_for_data"),)
+((("rules", "suggest"), "suggest_rules_for_data"),)
+((("analysis", "results"), "analyze_search_results"),)
+((("analysis", "report"), "generate_investigation_report"),)
+((("analysis", "kill-chain"), "analyze_kill_chain_stage"),)
+((("analysis", "kill-chain-overview"), "get_kill_chain_overview"),)
+((("analysis", "map-kill-chain"), "map_events_to_kill_chain"),)
+((("esql-hunt", "list"), "list_esql_hunts"),)
+((("esql-hunt", "show"), "get_esql_hunt_details"),)
+((("esql-hunt", "run"), "execute_esql_hunt"),)
+((("esql-hunt", "indices"), "discover_esql_indices"),)
+((("esql-hunt", "history"), "get_esql_execution_history"),)
+((("esql-hunt", "support"), "check_esql_support"),)
+((("esql-hunt", "process"), "hunt_suspicious_process_activity"),)
+((("prompt", "list"), "show_investigation_prompts"),)
+((("prompt", "start"), "start_guided_investigation"),)
+((("prompt", "run"), "investigate_with_prompt"),)
+((("prompt", "query"), "get_investigation_query"),)
+((("prompt", "triage"), "quick_triage"),)
 ```
 
 Also assert `execute_esql_hunt` and `esql_query` are absent when `engine="opensearch"` reports them unavailable.
@@ -1938,39 +2099,165 @@ from src.cli.catalog import CommandSpec
 
 RULE_SPECS = (
     CommandSpec(("rules", "list"), "list_detection_rules", frozenset({"rules"}), description="List detection rules"),
-    CommandSpec(("rules", "show"), "get_rule_details", frozenset({"rules"}), positionals=("rule_id",), description="Show rule details"),
-    CommandSpec(("rules", "run"), "execute_detection_rule", frozenset({"rules"}), positionals=("rule_id",), description="Execute one rule"),
-    CommandSpec(("rules", "run-many"), "execute_multiple_rules", frozenset({"rules"}), description="Execute multiple rules"),
-    CommandSpec(("rules", "mitre"), "search_rules_by_mitre_attack", frozenset({"rules"}), positionals=("tactic",), description="Find rules by MITRE tactic"),
+    CommandSpec(
+        ("rules", "show"),
+        "get_rule_details",
+        frozenset({"rules"}),
+        positionals=("rule_id",),
+        description="Show rule details",
+    ),
+    CommandSpec(
+        ("rules", "run"),
+        "execute_detection_rule",
+        frozenset({"rules"}),
+        positionals=("rule_id",),
+        description="Execute one rule",
+    ),
+    CommandSpec(
+        ("rules", "run-many"), "execute_multiple_rules", frozenset({"rules"}), description="Execute multiple rules"
+    ),
+    CommandSpec(
+        ("rules", "mitre"),
+        "search_rules_by_mitre_attack",
+        frozenset({"rules"}),
+        positionals=("tactic",),
+        description="Find rules by MITRE tactic",
+    ),
     CommandSpec(("rules", "stats"), "get_rule_statistics", frozenset({"rules"}), description="Show rule statistics"),
-    CommandSpec(("rules", "category"), "hunt_with_rule_category", frozenset({"rules"}), positionals=("category",), description="Hunt a rule category"),
-    CommandSpec(("rules", "validate"), "validate_rule_for_data", frozenset({"rules"}), positionals=("rule_id", "index"), description="Validate a rule against data"),
-    CommandSpec(("rules", "suggest"), "suggest_rules_for_data", frozenset({"rules"}), positionals=("index",), description="Suggest rules for indexed data"),
+    CommandSpec(
+        ("rules", "category"),
+        "hunt_with_rule_category",
+        frozenset({"rules"}),
+        positionals=("category",),
+        description="Hunt a rule category",
+    ),
+    CommandSpec(
+        ("rules", "validate"),
+        "validate_rule_for_data",
+        frozenset({"rules"}),
+        positionals=("rule_id", "index"),
+        description="Validate a rule against data",
+    ),
+    CommandSpec(
+        ("rules", "suggest"),
+        "suggest_rules_for_data",
+        frozenset({"rules"}),
+        positionals=("index",),
+        description="Suggest rules for indexed data",
+    ),
 )
 
 ANALYSIS_SPECS = (
-    CommandSpec(("analysis", "results"), "analyze_search_results", frozenset({"analysis"}), description="Analyze search-result JSON"),
-    CommandSpec(("analysis", "report"), "generate_investigation_report", frozenset({"analysis", "investigation"}), description="Generate an investigation report"),
-    CommandSpec(("analysis", "kill-chain"), "analyze_kill_chain_stage", frozenset({"analysis"}), description="Analyze a kill-chain stage"),
-    CommandSpec(("analysis", "kill-chain-overview"), "get_kill_chain_overview", frozenset({"analysis"}), description="Show kill-chain guidance"),
-    CommandSpec(("analysis", "map-kill-chain"), "map_events_to_kill_chain", frozenset({"analysis"}), description="Map event JSON to kill-chain stages"),
+    CommandSpec(
+        ("analysis", "results"),
+        "analyze_search_results",
+        frozenset({"analysis"}),
+        description="Analyze search-result JSON",
+    ),
+    CommandSpec(
+        ("analysis", "report"),
+        "generate_investigation_report",
+        frozenset({"analysis", "investigation"}),
+        description="Generate an investigation report",
+    ),
+    CommandSpec(
+        ("analysis", "kill-chain"),
+        "analyze_kill_chain_stage",
+        frozenset({"analysis"}),
+        description="Analyze a kill-chain stage",
+    ),
+    CommandSpec(
+        ("analysis", "kill-chain-overview"),
+        "get_kill_chain_overview",
+        frozenset({"analysis"}),
+        description="Show kill-chain guidance",
+    ),
+    CommandSpec(
+        ("analysis", "map-kill-chain"),
+        "map_events_to_kill_chain",
+        frozenset({"analysis"}),
+        description="Map event JSON to kill-chain stages",
+    ),
 )
 
 ESQL_HUNT_SPECS = (
-    CommandSpec(("esql-hunt", "list"), "list_esql_hunts", frozenset({"esql"}), description="List curated ES|QL hunts", availability="Elasticsearch 8.11+"),
-    CommandSpec(("esql-hunt", "show"), "get_esql_hunt_details", frozenset({"esql"}), positionals=("rule_id",), description="Show a curated ES|QL hunt", availability="Elasticsearch 8.11+"),
-    CommandSpec(("esql-hunt", "run"), "execute_esql_hunt", frozenset({"esql"}), positionals=("rule_id",), description="Execute a curated ES|QL hunt", availability="Elasticsearch 8.11+"),
-    CommandSpec(("esql-hunt", "indices"), "discover_esql_indices", frozenset({"esql"}), description="Discover ES|QL-compatible indices", availability="Elasticsearch 8.11+"),
-    CommandSpec(("esql-hunt", "history"), "get_esql_execution_history", frozenset({"esql"}), description="Show ES|QL execution history", availability="Elasticsearch 8.11+"),
-    CommandSpec(("esql-hunt", "support"), "check_esql_support", frozenset({"esql"}), description="Check ES|QL support", availability="Elasticsearch 8.11+"),
-    CommandSpec(("esql-hunt", "process"), "hunt_suspicious_process_activity", frozenset({"esql"}), description="Run the process-activity ES|QL hunt", availability="Elasticsearch 8.11+"),
+    CommandSpec(
+        ("esql-hunt", "list"),
+        "list_esql_hunts",
+        frozenset({"esql"}),
+        description="List curated ES|QL hunts",
+        availability="Elasticsearch 8.11+",
+    ),
+    CommandSpec(
+        ("esql-hunt", "show"),
+        "get_esql_hunt_details",
+        frozenset({"esql"}),
+        positionals=("rule_id",),
+        description="Show a curated ES|QL hunt",
+        availability="Elasticsearch 8.11+",
+    ),
+    CommandSpec(
+        ("esql-hunt", "run"),
+        "execute_esql_hunt",
+        frozenset({"esql"}),
+        positionals=("rule_id",),
+        description="Execute a curated ES|QL hunt",
+        availability="Elasticsearch 8.11+",
+    ),
+    CommandSpec(
+        ("esql-hunt", "indices"),
+        "discover_esql_indices",
+        frozenset({"esql"}),
+        description="Discover ES|QL-compatible indices",
+        availability="Elasticsearch 8.11+",
+    ),
+    CommandSpec(
+        ("esql-hunt", "history"),
+        "get_esql_execution_history",
+        frozenset({"esql"}),
+        description="Show ES|QL execution history",
+        availability="Elasticsearch 8.11+",
+    ),
+    CommandSpec(
+        ("esql-hunt", "support"),
+        "check_esql_support",
+        frozenset({"esql"}),
+        description="Check ES|QL support",
+        availability="Elasticsearch 8.11+",
+    ),
+    CommandSpec(
+        ("esql-hunt", "process"),
+        "hunt_suspicious_process_activity",
+        frozenset({"esql"}),
+        description="Run the process-activity ES|QL hunt",
+        availability="Elasticsearch 8.11+",
+    ),
 )
 
 PROMPT_SPECS = (
-    CommandSpec(("prompt", "list"), "show_investigation_prompts", frozenset({"prompts"}), description="List guided prompts"),
-    CommandSpec(("prompt", "start"), "start_guided_investigation", frozenset({"prompts"}), description="Start a guided investigation"),
-    CommandSpec(("prompt", "run"), "investigate_with_prompt", frozenset({"prompts"}), positionals=("prompt_id",), description="Run a prompt query"),
-    CommandSpec(("prompt", "query"), "get_investigation_query", frozenset({"prompts"}), positionals=("prompt_id",), description="Show a prompt query"),
+    CommandSpec(
+        ("prompt", "list"), "show_investigation_prompts", frozenset({"prompts"}), description="List guided prompts"
+    ),
+    CommandSpec(
+        ("prompt", "start"),
+        "start_guided_investigation",
+        frozenset({"prompts"}),
+        description="Start a guided investigation",
+    ),
+    CommandSpec(
+        ("prompt", "run"),
+        "investigate_with_prompt",
+        frozenset({"prompts"}),
+        positionals=("prompt_id",),
+        description="Run a prompt query",
+    ),
+    CommandSpec(
+        ("prompt", "query"),
+        "get_investigation_query",
+        frozenset({"prompts"}),
+        positionals=("prompt_id",),
+        description="Show a prompt query",
+    ),
     CommandSpec(("prompt", "triage"), "quick_triage", frozenset({"prompts"}), description="Run quick triage"),
 )
 ```
@@ -2067,25 +2354,119 @@ from src.cli.catalog import CommandSpec
 
 
 PCAP_SPECS = (
-    CommandSpec(("pcap", "overview"), "pcap_overview", frozenset({"pcap"}), positionals=("pcap_path",), description="Summarize a PCAP"),
-    CommandSpec(("pcap", "baseline"), "build_baseline", frozenset({"pcap"}), positionals=("pcap_path", "baseline_name"), description="Build a network baseline"),
-    CommandSpec(("pcap", "iocs"), "hunt_iocs", frozenset({"pcap"}), positionals=("pcap_path",), description="Hunt IoCs in a PCAP"),
-    CommandSpec(("pcap", "anomalies"), "hunt_anomalies", frozenset({"pcap"}), positionals=("pcap_path",), description="Hunt network anomalies"),
-    CommandSpec(("pcap", "sessions"), "track_sessions", frozenset({"pcap"}), positionals=("pcap_path",), description="Track network sessions"),
-    CommandSpec(("pcap", "extract"), "extract_objects", frozenset({"pcap"}), positionals=("pcap_path",), description="Extract protocol objects"),
-    CommandSpec(("pcap", "beaconing"), "detect_beaconing", frozenset({"pcap"}), positionals=("pcap_path",), description="Detect beaconing"),
-    CommandSpec(("pcap", "lateral"), "detect_lateral_movement", frozenset({"pcap"}), positionals=("pcap_path",), description="Detect lateral movement"),
-    CommandSpec(("pcap", "generate-iocs"), "generate_iocs", frozenset({"pcap"}), positionals=("pcap_path",), description="Generate PCAP IoCs"),
-    CommandSpec(("pcap", "report"), "generate_report", frozenset({"pcap"}), positionals=("pcap_path",), description="Generate a PCAP report"),
-    CommandSpec(("pcap", "decode"), "decode_traffic", frozenset({"pcap"}), positionals=("pcap_path", "port", "protocol"), description="Decode traffic on a non-standard port"),
+    CommandSpec(
+        ("pcap", "overview"),
+        "pcap_overview",
+        frozenset({"pcap"}),
+        positionals=("pcap_path",),
+        description="Summarize a PCAP",
+    ),
+    CommandSpec(
+        ("pcap", "baseline"),
+        "build_baseline",
+        frozenset({"pcap"}),
+        positionals=("pcap_path", "baseline_name"),
+        description="Build a network baseline",
+    ),
+    CommandSpec(
+        ("pcap", "iocs"),
+        "hunt_iocs",
+        frozenset({"pcap"}),
+        positionals=("pcap_path",),
+        description="Hunt IoCs in a PCAP",
+    ),
+    CommandSpec(
+        ("pcap", "anomalies"),
+        "hunt_anomalies",
+        frozenset({"pcap"}),
+        positionals=("pcap_path",),
+        description="Hunt network anomalies",
+    ),
+    CommandSpec(
+        ("pcap", "sessions"),
+        "track_sessions",
+        frozenset({"pcap"}),
+        positionals=("pcap_path",),
+        description="Track network sessions",
+    ),
+    CommandSpec(
+        ("pcap", "extract"),
+        "extract_objects",
+        frozenset({"pcap"}),
+        positionals=("pcap_path",),
+        description="Extract protocol objects",
+    ),
+    CommandSpec(
+        ("pcap", "beaconing"),
+        "detect_beaconing",
+        frozenset({"pcap"}),
+        positionals=("pcap_path",),
+        description="Detect beaconing",
+    ),
+    CommandSpec(
+        ("pcap", "lateral"),
+        "detect_lateral_movement",
+        frozenset({"pcap"}),
+        positionals=("pcap_path",),
+        description="Detect lateral movement",
+    ),
+    CommandSpec(
+        ("pcap", "generate-iocs"),
+        "generate_iocs",
+        frozenset({"pcap"}),
+        positionals=("pcap_path",),
+        description="Generate PCAP IoCs",
+    ),
+    CommandSpec(
+        ("pcap", "report"),
+        "generate_report",
+        frozenset({"pcap"}),
+        positionals=("pcap_path",),
+        description="Generate a PCAP report",
+    ),
+    CommandSpec(
+        ("pcap", "decode"),
+        "decode_traffic",
+        frozenset({"pcap"}),
+        positionals=("pcap_path", "port", "protocol"),
+        description="Decode traffic on a non-standard port",
+    ),
 )
 
 CHAINSAW_SPECS = (
-    CommandSpec(("chainsaw", "hunt"), "hunt_with_sigma_rules", frozenset({"chainsaw"}), positionals=("evtx_path",), description="Hunt EVTX with Sigma"),
-    CommandSpec(("chainsaw", "search"), "search_ioc_in_evtx", frozenset({"chainsaw"}), positionals=("evtx_path", "ioc"), description="Search EVTX for an IoC"),
-    CommandSpec(("chainsaw", "iterative"), "iterative_hunt", frozenset({"chainsaw"}), positionals=("evtx_path",), description="Run iterative EVTX hunting"),
-    CommandSpec(("chainsaw", "pyramid-guide"), "get_pyramid_of_pain_guide", frozenset({"chainsaw"}), description="Show Pyramid of Pain guidance"),
-    CommandSpec(("chainsaw", "diamond-guide"), "get_diamond_model_guide", frozenset({"chainsaw"}), description="Show Diamond Model guidance"),
+    CommandSpec(
+        ("chainsaw", "hunt"),
+        "hunt_with_sigma_rules",
+        frozenset({"chainsaw"}),
+        positionals=("evtx_path",),
+        description="Hunt EVTX with Sigma",
+    ),
+    CommandSpec(
+        ("chainsaw", "search"),
+        "search_ioc_in_evtx",
+        frozenset({"chainsaw"}),
+        positionals=("evtx_path", "ioc"),
+        description="Search EVTX for an IoC",
+    ),
+    CommandSpec(
+        ("chainsaw", "iterative"),
+        "iterative_hunt",
+        frozenset({"chainsaw"}),
+        positionals=("evtx_path",),
+        description="Run iterative EVTX hunting",
+    ),
+    CommandSpec(
+        ("chainsaw", "pyramid-guide"),
+        "get_pyramid_of_pain_guide",
+        frozenset({"chainsaw"}),
+        description="Show Pyramid of Pain guidance",
+    ),
+    CommandSpec(
+        ("chainsaw", "diamond-guide"),
+        "get_diamond_model_guide",
+        frozenset({"chainsaw"}),
+        description="Show Diamond Model guidance",
+    ),
 )
 ```
 
@@ -2269,18 +2650,75 @@ VELOCIRAPTOR_SPECS = (
 )
 
 OSQUERY_SPECS = (
-    CommandSpec(("endpoint", "osquery", "processes"), "osquery_processes", frozenset({"osquery"}), description="List endpoint processes", availability="local osqueryi binary"),
-    CommandSpec(("endpoint", "osquery", "sockets"), "osquery_sockets", frozenset({"osquery"}), description="List endpoint sockets", availability="local osqueryi binary"),
-    CommandSpec(("endpoint", "osquery", "users"), "osquery_users", frozenset({"osquery"}), description="List endpoint users", availability="local osqueryi binary"),
-    CommandSpec(("endpoint", "osquery", "query"), "osquery_query", frozenset({"osquery"}), positionals=("sql",), description="Run a validated read-only SELECT", availability="local osqueryi binary"),
+    CommandSpec(
+        ("endpoint", "osquery", "processes"),
+        "osquery_processes",
+        frozenset({"osquery"}),
+        description="List endpoint processes",
+        availability="local osqueryi binary",
+    ),
+    CommandSpec(
+        ("endpoint", "osquery", "sockets"),
+        "osquery_sockets",
+        frozenset({"osquery"}),
+        description="List endpoint sockets",
+        availability="local osqueryi binary",
+    ),
+    CommandSpec(
+        ("endpoint", "osquery", "users"),
+        "osquery_users",
+        frozenset({"osquery"}),
+        description="List endpoint users",
+        availability="local osqueryi binary",
+    ),
+    CommandSpec(
+        ("endpoint", "osquery", "query"),
+        "osquery_query",
+        frozenset({"osquery"}),
+        positionals=("sql",),
+        description="Run a validated read-only SELECT",
+        availability="local osqueryi binary",
+    ),
 )
 
 CORRELATION_SPECS = (
-    CommandSpec(("correlate", "siem-endpoint"), "correlate_siem_with_endpoint", frozenset({"velociraptor", "correlation"}), description="Pivot SIEM IoCs to an endpoint", availability="Elasticsearch and Velociraptor"),
-    CommandSpec(("correlate", "endpoint-siem"), "endpoint_to_siem_pivot", frozenset({"velociraptor", "correlation"}), description="Pivot endpoint IoCs to SIEM", availability="Elasticsearch and Velociraptor"),
-    CommandSpec(("correlate", "endpoint-ioc"), "endpoint_hunt_from_ioc", frozenset({"velociraptor", "correlation"}), positionals=("ioc_value", "ioc_type"), description="Hunt an IoC on an endpoint", availability="Velociraptor"),
-    CommandSpec(("correlate", "time"), "correlate_by_time", frozenset({"correlation"}), positionals=("start", "end"), description="Correlate stored events by time", availability="active or selected investigation"),
-    CommandSpec(("correlate", "timeline"), "build_unified_timeline", frozenset({"correlation"}), description="Build a unified investigation timeline", availability="active or selected investigation"),
+    CommandSpec(
+        ("correlate", "siem-endpoint"),
+        "correlate_siem_with_endpoint",
+        frozenset({"velociraptor", "correlation"}),
+        description="Pivot SIEM IoCs to an endpoint",
+        availability="Elasticsearch and Velociraptor",
+    ),
+    CommandSpec(
+        ("correlate", "endpoint-siem"),
+        "endpoint_to_siem_pivot",
+        frozenset({"velociraptor", "correlation"}),
+        description="Pivot endpoint IoCs to SIEM",
+        availability="Elasticsearch and Velociraptor",
+    ),
+    CommandSpec(
+        ("correlate", "endpoint-ioc"),
+        "endpoint_hunt_from_ioc",
+        frozenset({"velociraptor", "correlation"}),
+        positionals=("ioc_value", "ioc_type"),
+        description="Hunt an IoC on an endpoint",
+        availability="Velociraptor",
+    ),
+    CommandSpec(
+        ("correlate", "time"),
+        "correlate_by_time",
+        frozenset({"correlation"}),
+        positionals=("start", "end"),
+        description="Correlate stored events by time",
+        availability="active or selected investigation",
+    ),
+    CommandSpec(
+        ("correlate", "timeline"),
+        "build_unified_timeline",
+        frozenset({"correlation"}),
+        description="Build a unified investigation timeline",
+        availability="active or selected investigation",
+    ),
 )
 ```
 
@@ -2303,9 +2741,7 @@ try:
     )
 except CapabilityUnavailable as exc:
     if parsed.spec.availability:
-        raise CapabilityUnavailable(
-            f"{exc}. Requirement: {parsed.spec.availability}"
-        ) from exc
+        raise CapabilityUnavailable(f"{exc}. Requirement: {parsed.spec.availability}") from exc
     raise
 ```
 
@@ -2406,12 +2842,40 @@ from src.cli.catalog import CommandSpec
 
 
 INTEL_SPECS = (
-    CommandSpec(("intel", "enrich"), "enrich_iocs", frozenset({"intel", "investigation"}), description="Enrich stored IoCs"),
-    CommandSpec(("intel", "lookup"), "lookup_ioc", frozenset({"intel"}), positionals=("ioc_type", "ioc_value"), description="Look up one IoC"),
-    CommandSpec(("intel", "status"), "get_enrichment_status", frozenset({"intel"}), description="Show configured providers"),
-    CommandSpec(("intel", "misp-export"), "export_to_misp", frozenset({"intel", "investigation"}), fixed_args=(("push", False),), description="Preview a MISP event"),
-    CommandSpec(("intel", "misp-push"), "export_to_misp", frozenset({"intel", "investigation"}), fixed_args=(("push", True),), description="Push a MISP event"),
-    CommandSpec(("intel", "misp-search"), "search_misp", frozenset({"intel"}), positionals=("ioc_value",), description="Search MISP"),
+    CommandSpec(
+        ("intel", "enrich"), "enrich_iocs", frozenset({"intel", "investigation"}), description="Enrich stored IoCs"
+    ),
+    CommandSpec(
+        ("intel", "lookup"),
+        "lookup_ioc",
+        frozenset({"intel"}),
+        positionals=("ioc_type", "ioc_value"),
+        description="Look up one IoC",
+    ),
+    CommandSpec(
+        ("intel", "status"), "get_enrichment_status", frozenset({"intel"}), description="Show configured providers"
+    ),
+    CommandSpec(
+        ("intel", "misp-export"),
+        "export_to_misp",
+        frozenset({"intel", "investigation"}),
+        fixed_args=(("push", False),),
+        description="Preview a MISP event",
+    ),
+    CommandSpec(
+        ("intel", "misp-push"),
+        "export_to_misp",
+        frozenset({"intel", "investigation"}),
+        fixed_args=(("push", True),),
+        description="Push a MISP event",
+    ),
+    CommandSpec(
+        ("intel", "misp-search"),
+        "search_misp",
+        frozenset({"intel"}),
+        positionals=("ioc_value",),
+        description="Search MISP",
+    ),
 )
 ```
 
@@ -2593,9 +3057,7 @@ def test_runtime_lists_and_renders_fastmcp_prompts() -> None:
         {
             "name": "triage",
             "description": "",
-            "arguments": [
-                {"name": "index", "description": "", "required": True}
-            ],
+            "arguments": [{"name": "index", "description": "", "required": True}],
         }
     ]
     assert runtime.get_prompt("triage", {"index": "logs-*"}) == [
@@ -2612,11 +3074,7 @@ Append the end-to-end ownership guard to `tests/cli/test_cli_investigations.py`,
 def test_cleanup_storage_is_denied_without_deleting_state(tmp_path) -> None:
     created = run_cli(tmp_path, "investigation", "create", "Keep Me")
     assert created.returncode == 0, created.stderr
-    before = {
-        path.relative_to(tmp_path): path.read_bytes()
-        for path in tmp_path.rglob("*")
-        if path.is_file()
-    }
+    before = {path.relative_to(tmp_path): path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
 
     denied = run_cli(
         tmp_path,
@@ -2628,11 +3086,7 @@ def test_cleanup_storage_is_denied_without_deleting_state(tmp_path) -> None:
 
     assert denied.returncode == 4
     assert "cleanup_storage" in denied.stderr
-    after = {
-        path.relative_to(tmp_path): path.read_bytes()
-        for path in tmp_path.rglob("*")
-        if path.is_file()
-    }
+    after = {path.relative_to(tmp_path): path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
     assert after == before
 ```
 
@@ -2655,8 +3109,19 @@ from src.cli.catalog import CommandSpec
 
 
 GUIDANCE_SPECS = (
-    CommandSpec(("guide", "workflow"), "get_investigation_workflow", frozenset({"guidance"}), description="Show the investigation workflow"),
-    CommandSpec(("guide", "next"), "get_next_step", frozenset({"guidance"}), positionals=("tool_name",), description="Recommend the next investigation step"),
+    CommandSpec(
+        ("guide", "workflow"),
+        "get_investigation_workflow",
+        frozenset({"guidance"}),
+        description="Show the investigation workflow",
+    ),
+    CommandSpec(
+        ("guide", "next"),
+        "get_next_step",
+        frozenset({"guidance"}),
+        positionals=("tool_name",),
+        description="Recommend the next investigation step",
+    ),
 )
 
 GUIDANCE_RESOURCE_GROUPS = frozenset({"guidance", "schema", "dfir", "velociraptor"})
@@ -2693,10 +3158,7 @@ def get_prompt(self, name: str, arguments: dict[str, str]) -> Any:
     self._ensure_loaded()
     prompt = run_sync(self._server.mcp.get_prompt(name))
     messages = run_sync(prompt.render(arguments))
-    return [
-        message.model_dump(mode="json", exclude_none=True)
-        for message in messages
-    ]
+    return [message.model_dump(mode="json", exclude_none=True) for message in messages]
 ```
 
 This uses the installed FastMCP 2.8 public API directly: `FastMCP.get_prompts()`, `FastMCP.get_prompt(key)`, and `Prompt.render(arguments)`. Serializing each returned MCP `PromptMessage` with Pydantic preserves roles and typed content without routing prompt objects through tool-result text normalization.
@@ -2718,18 +3180,9 @@ from src.cli.policy import (
 
 
 def list_tools(runtime, *, include_blocked: bool) -> list[dict[str, Any]]:
-    visible = [
-        item
-        for item in runtime.list_tools()
-        if include_blocked or item["name"] not in BLOCKED_TOOLS
-    ]
+    visible = [item for item in runtime.list_tools() if include_blocked or item["name"] not in BLOCKED_TOOLS]
     return [
-        item
-        | (
-            {"blocked": True, "reason": BLOCKED_TOOLS[item["name"]]}
-            if item["name"] in BLOCKED_TOOLS
-            else {}
-        )
+        item | ({"blocked": True, "reason": BLOCKED_TOOLS[item["name"]]} if item["name"] in BLOCKED_TOOLS else {})
         for item in visible
     ]
 
@@ -2739,9 +3192,7 @@ def preflight_tool_name(tool_name: str, registry, *, allow_blocked: bool = False
         return
     require_cli_permission(tool_name, {}, assume_yes=True)
     if tool_name not in registry.tool_names:
-        raise CapabilityUnavailable(
-            f"Tool is not classified for CLI access: {tool_name}"
-        )
+        raise CapabilityUnavailable(f"Tool is not classified for CLI access: {tool_name}")
 
 
 def describe_tool(runtime, tool_name: str) -> dict[str, Any]:
@@ -2894,11 +3345,7 @@ def test_no_destructive_command_path_is_registered() -> None:
 
     destructive_words = {"delete", "cleanup", "create-index", "put-alias", "index-document"}
     rendered = {"-".join(spec.path) for spec in COMMAND_REGISTRY.specs}
-    assert not {
-        path
-        for path in rendered
-        if any(word in path for word in destructive_words)
-    }
+    assert not {path for path in rendered if any(word in path for word in destructive_words)}
 
 
 def test_allowed_cluster_read_never_reaches_any_mutation_method(monkeypatch) -> None:
@@ -2919,9 +3366,7 @@ def test_allowed_cluster_read_never_reaches_any_mutation_method(monkeypatch) -> 
         "eql_delete",
     }
     for method_name in mutation_methods:
-        getattr(client, method_name).side_effect = AssertionError(
-            f"mutation method reached: {method_name}"
-        )
+        getattr(client, method_name).side_effect = AssertionError(f"mutation method reached: {method_name}")
     monkeypatch.setattr(
         server_module,
         "create_search_client",
@@ -3042,10 +3487,7 @@ def tool_schemas(server) -> dict[str, dict]:
     loop = asyncio.new_event_loop()
     try:
         tools = loop.run_until_complete(server.mcp.get_tools())
-        return {
-            name: tool.to_mcp_tool().inputSchema or {}
-            for name, tool in tools.items()
-        }
+        return {name: tool.to_mcp_tool().inputSchema or {} for name, tool in tools.items()}
     finally:
         loop.close()
 

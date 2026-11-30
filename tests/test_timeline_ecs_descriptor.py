@@ -5,6 +5,7 @@ Regression (OBS24): build_unified_timeline rendered auditbeat events as a wall o
 winlog.* fields and never unwrapped raw ES hits (_source), so host, user,
 event_type and summary all came back empty for Linux process telemetry.
 """
+
 from src.storage.models import Severity, SourceType
 from src.storage.smart_extractor import SmartExtractor
 
@@ -14,13 +15,15 @@ def _extract(events):
 
 
 def test_auditbeat_process_event_gets_real_summary_not_unknown():
-    events = [{
-        "@timestamp": "2026-07-04T10:00:00Z",
-        "event": {"action": "executed", "category": ["process"]},
-        "process": {"name": "curl", "args": ["curl", "-s", "http://10.50.1.99/x"]},
-        "host": {"name": "range-linux"},
-        "user": {"name": "root"},
-    }]
+    events = [
+        {
+            "@timestamp": "2026-07-04T10:00:00Z",
+            "event": {"action": "executed", "category": ["process"]},
+            "process": {"name": "curl", "args": ["curl", "-s", "http://10.50.1.99/x"]},
+            "host": {"name": "range-linux"},
+            "user": {"name": "root"},
+        }
+    ]
     tl = _extract(events)
     assert len(tl) == 1
     ev = tl[0]
@@ -34,16 +37,18 @@ def test_auditbeat_process_event_gets_real_summary_not_unknown():
 
 def test_raw_es_hit_with_source_wrapper_is_unwrapped():
     # results.hits.hits shape — the document is nested under _source.
-    events = [{
-        "_index": "auditbeat-000001",
-        "_source": {
-            "@timestamp": "2026-07-04T10:01:00Z",
-            "event": {"action": "process_started"},
-            "process": {"name": "base64"},
-            "host": {"name": "range-linux"},
-            "user": {"name": "svc"},
-        },
-    }]
+    events = [
+        {
+            "_index": "auditbeat-000001",
+            "_source": {
+                "@timestamp": "2026-07-04T10:01:00Z",
+                "event": {"action": "process_started"},
+                "process": {"name": "base64"},
+                "host": {"name": "range-linux"},
+                "user": {"name": "svc"},
+            },
+        }
+    ]
     tl = _extract(events)
     assert len(tl) == 1
     assert tl[0].host == "range-linux"
@@ -71,12 +76,14 @@ def test_simplified_short_keys_unknown_but_full_source_resolves():
 
 
 def test_windows_event_code_path_unchanged():
-    events = [{
-        "@timestamp": "2026-07-04T10:02:00Z",
-        "event": {"code": "4625"},
-        "host": {"name": "WIN-DC01"},
-        "winlog": {"event_data": {"TargetUserName": "admin"}},
-    }]
+    events = [
+        {
+            "@timestamp": "2026-07-04T10:02:00Z",
+            "event": {"code": "4625"},
+            "host": {"name": "WIN-DC01"},
+            "winlog": {"event_data": {"TargetUserName": "admin"}},
+        }
+    ]
     tl = _extract(events)
     assert tl[0].event_type == "4625"
     assert tl[0].severity == Severity.HIGH
