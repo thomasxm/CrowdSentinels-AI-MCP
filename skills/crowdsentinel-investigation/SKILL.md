@@ -149,26 +149,9 @@ built from analysis results alone — but using it makes Law 1's report richer.
 3. `get_shared_iocs()` - Retrieve for cross-correlation
 4. `get_investigation_summary()` - Check current state
 
-### Phase 3.5: Frameworks (MANDATORY — from the event data, never typed in by hand)
-
-Every investigation, quick or not, maps its evidence with CrowdSentinel's own tools:
-
-```
-analyze_search_results(hits, ctx)  # MITRE ATT&CK techniques from the real hits
-map_events_to_kill_chain(events)   # kill-chain stage per real event
-get_kill_chain_overview()          # reference: the kill-chain stages and what to hunt at each
-get_pyramid_of_pain_guide()        # reference: the levels; get_investigation_summary lists IoCs highest-pain first
-get_diamond_model_guide()          # reference: the four vertices and how to fill them
-generate_investigation_report(investigation_id=...)
-                                   # builds pyramid_of_pain + diamond_model from the case's evidence
-```
-
-The final summary MUST carry three sections: the ATT&CK mapping (technique IDs from the tools,
-not from memory), the Pyramid of Pain ranking, and the Diamond Model.
-
 ### Phase 4: Reporting (summary of a CLOSED loop — not the stop signal)
 
-Only after the adjacency loop (Phase 2.5) is closed and the frameworks (Phase 3.5) are mapped, summarize:
+Only after the adjacency loop (Phase 2.5) is closed, summarize:
 
 ```
 generate_investigation_report(
@@ -246,10 +229,9 @@ the high-signal Linux index and use osquery for endpoint validation:
 
 ```python
 # Step 1: Enumerate indices/hosts FIRST, then hunt the richest Linux index.
-# Hunt the BEHAVIOUR, not tool names: real malware rarely labels itself in a way you can rely on,
-# so grepping for framework strings ("atomic" / "mimikatz" / "metasploit" / bare ATT&CK IDs) often
-# matches nothing in a real compromise — a cheap signature pass is fine, but its ABSENCE is not
-# "clean". Hunt what an intrusion actually DOES:
+# Hunt the BEHAVIOUR, not tool names: real malware never labels itself, so grepping for framework
+# strings ("atomic" / "mimikatz" / "metasploit" / bare ATT&CK IDs) matches nothing in a real
+# compromise. Hunt what an intrusion actually DOES:
 results = threat_hunt_search(
     index="auditbeat-*",
     query=('process.name:(curl OR wget) AND process.args:*http* '          # ingress download
@@ -324,9 +306,8 @@ Before presenting findings, verify:
 - [ ] Enumerated indices/hosts up front, hunted the high-signal index (auditbeat on Linux)
 - [ ] Used `analyze_search_results` on query results
 - [ ] Used `analyze_kill_chain_stage` on extracted IoCs (passed `techniques=[...]` when known)
-- [ ] MITRE ATT&CK techniques identified with `analyze_search_results` on real hits (not typed in by hand)
+- [ ] MITRE ATT&CK techniques identified
 - [ ] Kill chain position determined
-- [ ] IoCs ranked by the Pyramid of Pain and the Diamond Model filled (Phase 3.5); both in the final summary
 - [ ] **Adjacent stages hunted until confirmed or excluded (loop closed)**
 - [ ] Endpoint validated on the live host (osquery or Velociraptor)
 - [ ] Detection content validated (rules catch the activity)
