@@ -128,6 +128,7 @@ CLI_ONLY = {
     "webhooks reset": "skipping undelivered events is the operator's decision, at this terminal",
     "webhooks skip": "skipping an undelivered event is the operator's decision, at this terminal",
     "tenants list": "an MCP server serves one team and never sees the others (the controller's administrator)",
+    "quickstart": "first-run interactive wizard: it asks a person at the terminal, so an MCP tool is not a fit",
 }
 
 

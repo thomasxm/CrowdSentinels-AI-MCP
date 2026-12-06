@@ -53,7 +53,8 @@ from src.posture.service import ServiceContext, _new_run_id, _recorded_run, _sha
 COLLECT, FACTS = "remediate_windows_fix_collect.yml", "remediate_windows_fix_facts.yml"
 SCANNERS = ("windows-autostart", "windows-autostart-admin")
 RULES = ("persistence.unsigned_autorun", "integrity.unsigned_system_file", "persistence.replaced_program",
-         "persistence.hijackable_autorun", "persistence.redirected_program")  # fmt: skip
+         "persistence.hijackable_autorun", "persistence.redirected_program",
+         "persistence.encoded_autorun")  # fmt: skip
 VALUE_KINDS = {"run", "user_run", "ifeo", "silent_exit", "cmd_autorun", "appinit", "lsa", "netsh", "native",
                "print_monitor", "time_provider", "profiler", "winlogon"}  # entries that are a registry value  # fmt: skip
 SEPARATORS = {"winlogon": ",", "appinit": " "}  # values that list several programs in one string
@@ -141,6 +142,8 @@ def _intents(plan: _Plan, finding: dict[str, Any]) -> list[dict[str, Any]]:
     if rule == "persistence.redirected_program":
         return [{"op": "value_remove", "fp": fp, "key": e.k, "value": e.n, "ask": plan.ask({"t": "value", "k": e.k, "n": e.n})}
                 for e in plan.collected.entries if e.label() == path and e.m in ("ifeo", "silent_exit")]  # fmt: skip
+    if rule == "persistence.encoded_autorun":  # the entry that hides its code is turned off (the undo turns it on)
+        return _encoded_off(plan, fp, path)
     if rule == "persistence.hijackable_autorun" and not _WINDOWS_PATH.fullmatch(path):
         return _service_access(plan, fp, path)
     if not _WINDOWS_PATH.fullmatch(path):
@@ -197,6 +200,26 @@ def _rule(step: dict[str, Any]) -> str:
     if step["op"] == "task_off":
         return f"task_off {step['path']}{step['name']}"
     return f"{step['op']} {step.get('path') or step.get('name') or (step.get('key', '') + chr(92) + step.get('value', ''))}"
+
+
+def _encoded_off(plan: _Plan, fp: str, path: str) -> list[dict[str, Any]]:
+    """Turning off the entry that runs PowerShell code hidden in an encoded command, only while the
+    host still has it so (a finding from before the entry was cleaned names a working one now)."""
+    named = [e for e in plan.collected.entries if e.label() == path]
+    hiding = [e for e in named if _runs_encoded(e, plan.collected.env)]
+    intents = [i for e in hiding for i in _entry_off(plan, fp, e, path)]
+    if intents:
+        plan.verdict[path.lower()] = "off"  # its own verdict: the entry goes off, no file moves
+    elif named and not hiding:
+        plan.note(path, "it no longer runs an encoded command; nothing to do")
+    elif not named:
+        plan.note(path, "no such entry now; nothing to do")
+    return intents
+
+
+def _runs_encoded(entry: we.Entry, env: dict[str, str]) -> bool:
+    """Whether the entry, as the host has it now, runs PowerShell code hidden in an encoded command."""
+    return any(note.startswith(we.wc.ENCODED) for note in we.starts(entry, env).notes)
 
 
 def _entry_off(plan: _Plan, fp: str, entry: we.Entry, path: str) -> list[dict[str, Any]]:
@@ -272,11 +295,18 @@ def _step(plan: _Plan, intent: dict[str, Any], fact: dict[str, Any]) -> None:
             plan.verdict.setdefault(target.lower(), "gone")
         if op != "path_entry":
             return
-    if "for" in intent and plan.verdict.get(intent["for"].lower()) != "move":
+    if "for" in intent and plan.verdict.get(intent["for"].lower()) not in ("move", "off"):
         return  # the file is Windows' own (put back by System File Checker), valid, or gone: its entries stay
     {"file": _file_step, "service_off": _service_step, "task_off": _task_step, "value": _value_step,
      "value_remove": _value_step, "path_entry": _path_step, "access": _access_step, "key_access": _access_step,
      "service_access": _access_step}[op](plan, intent, fact)  # fmt: skip
+
+
+def _settle(plan: _Plan, path: str, verdict: str) -> None:
+    """A file's verdict when one finding needs no change to it: never over another finding's that
+    moves or repairs the file (the file moves; whatever starts it is turned off with it)."""
+    if plan.verdict.get(path.lower()) not in ("move", "protected"):
+        plan.verdict[path.lower()] = verdict
 
 
 def _file_step(plan: _Plan, intent: dict[str, Any], fact: dict[str, Any]) -> None:
@@ -290,14 +320,18 @@ def _file_step(plan: _Plan, intent: dict[str, Any], fact: dict[str, Any]) -> Non
     if intent["rule"] in UNSIGNED:  # a replaced program is a copy of a signed one: its signature says nothing
         sig = fact.get("sig")
         if sig == "Valid":
-            plan.verdict[path.lower()] = "valid"
+            _settle(plan, path, "valid")
             plan.note(path, "its signature is valid when an administrator reads it (the scan identity could not "
                             "check it): nothing to fix")  # fmt: skip
             return
         if not (sig in NOT_VALID or (sig == "UnknownError" and fact.get("signer") is True)):
-            plan.verdict[path.lower()] = "unconfirmed"
+            _settle(plan, path, "unconfirmed")
             plan.note(path, f"an administrator's check could not confirm it is unsigned ({str(sig)[:40]}): left alone")
             return
+    if intent["rule"] == "persistence.replaced_program" and not fact.get("twin"):
+        _settle(plan, path, "valid")  # the host now: not a copy of another program (Windows' own file, or changed)
+        plan.note(path, "no longer a copy of the program its version resource names: nothing to fix")
+        return
     protected = fact.get("protected") is True and intent["rule"] != "startup"
     plan.verdict[path.lower()] = "protected" if protected else "move"
     plan.steps.append({"op": "sfc" if protected else "quarantine", "path": path, "sha256": fact["sha256"],

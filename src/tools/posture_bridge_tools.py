@@ -1,5 +1,6 @@
 """MCP tools on the IR server for the IR <-> posture bridge (src/storage/posture_bridge.py):
-hand an investigation's hosts to posture, and read posture's answer back as context."""
+hand an investigation's hosts to posture, read posture's answer back as context, and hold the hosts
+under investigation so posture changes nothing there (src/storage/ir_holds.py)."""
 
 import getpass
 import socket
@@ -8,6 +9,7 @@ from typing import Any
 
 from fastmcp import FastMCP
 
+from src.storage import ir_holds
 from src.storage.auto_capture import get_client as get_investigation_client
 from src.storage.posture_bridge import BridgeError, candidate_hosts, export_handoff, import_report
 
@@ -54,6 +56,41 @@ class PostureBridgeTools:
                                       created_by=f"{getpass.getuser()}@{socket.gethostname()}", out_dir=_bridge_dir())  # fmt: skip
             except BridgeError as exc:
                 return {"error": str(exc)}
+
+        @mcp.tool()
+        def place_ir_hold(
+            investigation_id: str,
+            name: str | None = None,
+            fqdn: str | None = None,
+            addresses: list[str] | None = None,
+            reason: str = "",
+        ) -> dict[str, Any]:
+            """Hold a host the investigation finds compromised (or likely), before its evidence is
+            collected: the posture toolset then changes nothing there (no patch, no remediation; a
+            scan needs an operator's acknowledgement) until the hold is released. Name the host by
+            `name`, `fqdn` and/or `addresses` (as the organisation knows it, never attacker
+            infrastructure) and give the `reason`. Holding it again for the same investigation
+            changes nothing. Written to IR's holds file, which posture reads (ir_bridge.holds_file)."""
+            return ir_holds.place(investigation_id, name=name, fqdn=fqdn, addresses=addresses or (), reason=reason)
+
+        @mcp.tool()
+        def release_ir_hold(
+            investigation_id: str,
+            evidence_collected: bool,
+            name: str | None = None,
+            fqdn: str | None = None,
+            addresses: list[str] | None = None,
+        ) -> dict[str, Any]:
+            """Release an investigation's hold on a host once its evidence is collected (or the
+            host is cleared), recording `evidence_collected`. Any identifier given (name, FQDN,
+            address) matches the held host. Posture may change the host again afterwards."""
+            return ir_holds.release(investigation_id, evidence_collected, name=name, fqdn=fqdn,
+                                    addresses=addresses or ())  # fmt: skip
+
+        @mcp.tool()
+        def list_ir_holds(active_only: bool = True, investigation_id: str | None = None) -> dict[str, Any]:
+            """The hosts IR holds (active ones by default), newest first, from IR's holds file."""
+            return ir_holds.list_holds(active_only=active_only, investigation_id=investigation_id)
 
         @mcp.tool()
         def import_posture_report(path: str) -> dict[str, Any]:

@@ -54,9 +54,13 @@ For anything that matters, configure approver keys.
 
 - A Linux controller with Python 3.11 or later: ansible-core needs it. On 3.10 the extra installs
   without Ansible, and `crowdsentinel posture doctor` says why.
+- `ssh` and `ssh-keygen` on the controller (`openssh-client` on Debian/Ubuntu, `openssh-clients` on
+  EL): setup stops at its preflight without them.
 - Targets:
   - Linux (Debian, Ubuntu LTS, RHEL-family 8–10) and FreeBSD over SSH, with host keys verified;
-    posture never accepts an unknown key.
+    posture never accepts an unknown key. To patch a Debian or Ubuntu host it also needs
+    `python3-apt`: Ansible's apt module uses it for the dry run, and without it the plan refuses the
+    host and says so.
   - Windows Server 2016–2025 over PowerShell remoting (PSRP) with certificate validation.
   - Active Directory, read through a domain-joined Windows host.
 
@@ -343,14 +347,39 @@ provisioning's job. Prefer to drive it by hand instead? The step-by-step is belo
 ## A first run
 
 ```bash
-# 1. The scope: copy the example, fill it in, import it
-cp src/posture/setup/templates/scope.yaml.example my-scope.yaml
+# 1. The scope: copy the example `setup` wrote, fill it in, import it
+cp ~/.crowdsentinel/posture/config/scope.yaml.example my-scope.yaml
 crowdsentinel posture scope import my-scope.yaml
 
 # 2. The inventory: Ansible inventory files named in posture.yaml (inventory.sources); see what
 #    the scope admits
 crowdsentinel posture inventory resolve all
+```
 
+The inventory names, for each host, the account and the private key posture logs in with. Setup
+made the scan key; its public half (`~/.crowdsentinel/posture/ssh/id_ed25519_scan-linux.pub`) goes
+into that account's `authorized_keys` on each host, and the host's key into posture's
+`~/.crowdsentinel/posture/ssh/known_hosts`. Without `ansible_ssh_private_key_file` posture offers no
+key and the login is refused:
+
+```yaml
+# ~/.crowdsentinel/posture/config/posture.yaml (added to what setup wrote)
+inventory:
+  sources:
+    - /home/me/inventory.yml
+
+# /home/me/inventory.yml
+all:
+  children:
+    linux:
+      hosts:
+        web01:
+          ansible_host: 192.0.2.10
+          ansible_user: scanner
+          ansible_ssh_private_key_file: ~/.crowdsentinel/posture/ssh/id_ed25519_scan-linux
+```
+
+```bash
 # 3. Readiness, the pinned scanners and the vulnerability data
 crowdsentinel posture doctor
 crowdsentinel posture tools install
@@ -753,7 +782,7 @@ Limits:
 ## Working with incident response
 
 Posture and CrowdSentinel's incident-response (IR) tools stay separate programs. They work together
-in four ways.
+in five ways.
 
 **1. IR asks posture about hosts (handoffs).** During an investigation, IR writes a handoff: the
 organisation's hosts it wants examined, with why, and hints (CVE ids, ATT&CK techniques,
@@ -805,6 +834,25 @@ IR reads posture's indices with the reader role and never imports posture's code
 
 **4. Posture tells IR what looks wrong (leads).** `posture leads export` writes integrity
 anomalies for IR to import. See the leads section.
+
+**5. IR holds hosts under investigation (holds).** Before collecting a compromised host's
+evidence, IR holds it; posture then changes nothing there (remediation is refused, a scan needs an
+operator's acknowledgement naming the investigation) until IR releases the hold.
+
+```sh
+crowdsentinel handoff hold --investigation INV-2026-0042 --host ws-042 --host 192.0.2.30 --reason "suspected credential theft"
+crowdsentinel posture holds list                                     # posture sees it
+crowdsentinel handoff release --investigation INV-2026-0042 --host ws-042 --evidence-collected
+```
+
+- **MCP:** `place_ir_hold`, `release_ir_hold`, `list_ir_holds` on the IR server; its instructions
+  tell the assistant to hold a compromised host before collecting evidence.
+- **The file:** IR writes `~/.crowdsentinel/ir/holds.json` (folder 700, file 600); the IR server
+  and `crowdsentinel setup` create it empty. Posture reads it through `ir_bridge.holds_file`, which
+  `posture setup` sets to that path when it writes a new `posture.yaml` in user mode. An existing
+  `posture.yaml` is never changed: add `ir_bridge: {holds_file: ~/.crowdsentinel/ir/holds.json}`
+  (`posture doctor` says so). In system mode posture runs as another user: name IR's file and add
+  its owner to `ir_bridge.holds_owners`.
 
 ## Approver keys and the approval gate
 

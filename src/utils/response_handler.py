@@ -7,7 +7,10 @@ import json
 import logging
 from typing import Any
 
-logger = logging.getLogger(__name__)
+# Root into the crowdsentinel logger tree so "Response size …" warnings pick up
+# the standard formatter (ts + level + message) and reach the server's
+# configured file + stderr handlers, same as the rest of the codebase.
+logger = logging.getLogger("crowdsentinel.response_handler")
 
 # Maximum tokens for MCP responses (conservative estimate: 1 token ≈ 4 characters)
 MAX_RESPONSE_TOKENS = 8000  # ~32KB of text

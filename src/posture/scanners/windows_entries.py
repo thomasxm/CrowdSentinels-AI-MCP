@@ -88,6 +88,7 @@ class Collected:
     gaps: tuple[str, ...]  # places that could not be read
     user_gaps: tuple[str, ...]
     denied: tuple[str, ...] = ()  # places only an administrator may read (the audit identity reads them)
+    orphans: int = 0  # task-cache names with no task definition behind them: left over, nothing runs
 
 
 def _text(value: Any) -> str | None:
@@ -151,8 +152,9 @@ def parse(stdout: str) -> Collected:
         unread=tuple(
             (str(u.get("p") or "")[:MAX_TEXT], str(u["a"])[:MAX_BLOB] if u.get("a") else None)
             for u in _list(doc.get("unread"))[:MAX_ENTRIES]
-            if isinstance(u, dict)
+            if isinstance(u, dict) and u.get("o") is not True
         ),
+        orphans=sum(1 for u in _list(doc.get("unread"))[:MAX_ENTRIES] if isinstance(u, dict) and u.get("o") is True),
         unread_cut=doc.get("unread_cut") is True,
         unsigned=tuple(
             (str(u.get("p") or ""), str(u.get("s") or ""), u.get("b") is True)

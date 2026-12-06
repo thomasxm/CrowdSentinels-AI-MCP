@@ -175,9 +175,13 @@ def _fix(n: int, s: dict[str, Any]) -> str:
                 f"catch {{ Fail {n} $p $_ }}")  # fmt: skip
     if op == "sfc":
         return (f"try {{ $p = {_t(s['path'])}; if ((Sha $p) -eq '{s['sha256']}') {{ "
-                f"Copy-Item -LiteralPath $p -Destination (Join-Path $Q '{n}'); & sfc.exe /scanfile=$p | Out-Null; "
+                f"Copy-Item -LiteralPath $p -Destination (Join-Path $Q '{n}'); "
+                # sfc writes UTF-16: its last line (what it did) and exit code are kept for the operator
+                f"$said = @((& sfc.exe /scanfile=$p 2>&1 | Out-String) -replace \"`0\", '' -split \"`r?`n\" | Where-Object {{ $_.Trim() }}) | Select-Object -Last 1; "
+                f"$why = \"sfc exit $LASTEXITCODE\" + $(if ($said) {{ ': ' + ([string]$said).Trim() }} else {{ '' }}); "
+                f"if ($why.Length -gt 240) {{ $why = $why.Substring(0, 240) }}; "
                 f"if ((Sha $p) -ne '{s['sha256']}' -and (Get-AuthenticodeSignature -LiteralPath $p).Status -eq 'Valid') "
-                f"{{ Mark {n} (Sha $p); Report {n} done $p }} else {{ $script:failed = $true; Report {n} failed \"$($p): System File Checker did not put Windows' copy back\" }} }} "
+                f"{{ Mark {n} (Sha $p); Report {n} done $p }} else {{ $script:failed = $true; Report {n} failed \"$($p): System File Checker did not put Windows' copy back ($why)\" }} }} "
                 f"else {{ Report {n} skipped \"$p changed since the plan\" }} }} catch {{ Fail {n} $p $_ }}")  # fmt: skip
     if op == "service_off":
         return (f"try {{ $n = {_t(s['name'])}; $k = 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\' + $n; "

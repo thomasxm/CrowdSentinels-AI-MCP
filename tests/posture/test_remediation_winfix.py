@@ -162,7 +162,8 @@ def _facts(request: dict) -> dict:
         if request["p"].lower() == "c:\\labmissing":
             return {"ok": True, "exists": False}
         return {"ok": True, "exists": True, "folder": request["p"] == "C:\\Users\\Public", "sha256": "c" * 64,
-                "sddl": USERS_MODIFY, "protected": request["p"].lower().endswith("sethc.exe"), "sig": "NotSigned"}  # fmt: skip
+                "sddl": USERS_MODIFY, "protected": request["p"].lower().endswith("sethc.exe"), "sig": "NotSigned",
+                "twin": "C:\\Windows\\System32\\cmd.exe"}  # still a copy of the program it names  # fmt: skip
     if kind == "value":
         data = {"LabUpd": TOOL, "Userinit": f"C:\\Windows\\system32\\userinit.exe,{TOOL},", "Debugger": "cmd.exe",
                 "Path": "%SystemRoot%\\system32;C:\\LabMissing;%SystemRoot%"}[request["n"]]  # fmt: skip
@@ -318,7 +319,8 @@ def test_a_protected_file_is_only_put_back_and_its_entries_stay():
     entries = [{"m": "service", "k": rpcss, "n": "RpcSs",
                 "c": f"{svchost} -k rpcss", "t": 32, "s": 2}]  # fmt: skip
     plan = _plan_with(entries, [_finding("persistence.replaced_program", svchost)],
-                      lambda r: {**_facts(r), "protected": True} if r["t"] == "file" else _facts(r))  # fmt: skip
+                      lambda r: {**_facts(r), "protected": True, "twin": "C:\\Windows\\System32\\cmd.exe"}
+                      if r["t"] == "file" else _facts(r))  # fmt: skip
     assert [s["op"] for s in plan.steps] == ["sfc"]
 
 
@@ -389,8 +391,32 @@ def test_a_replaced_program_is_put_back_even_though_its_copy_is_signed():
     check says Valid, and it is still the finding."""
     sethc = "C:\\Windows\\System32\\sethc.exe"
     plan = _plan_with([], [_finding("persistence.replaced_program", sethc)],
-                      lambda r: {**_facts(r), "protected": True, "sig": "Valid"})  # fmt: skip
+                      lambda r: {**_facts(r), "protected": True, "sig": "Valid",
+                                 "twin": "C:\\Windows\\System32\\cmd.exe"})  # fmt: skip
     assert [s["op"] for s in plan.steps] == ["sfc"]
+
+
+def test_a_program_that_is_no_longer_a_copy_is_not_repaired():
+    """dc2022, 2026-12-03: a Magnify.exe finding from an earlier machine of that name was planned for
+    System File Checker although the file was Windows' own; the step could only fail. The planner's
+    host check says whether it is still a copy now."""
+    magnify = "C:\\Windows\\System32\\Magnify.exe"
+    plan = _plan_with([], [_finding("persistence.replaced_program", magnify)],
+                      lambda r: {**_facts(r), "protected": True, "sig": "Valid", "twin": None})  # fmt: skip
+    assert plan.steps == [] and any("no longer a copy" in n for n in plan.notes)
+
+
+@pytest.mark.parametrize("order", [("persistence.replaced_program", "persistence.unsigned_autorun"),
+                                   ("persistence.unsigned_autorun", "persistence.replaced_program")])  # fmt: skip
+def test_a_program_that_moves_takes_its_service_with_it_whatever_else_is_found(order):
+    """dc2022, 2026-12-03 (LabSvc4): a copy of a signed program is valid to an administrator (one
+    finding: nothing to fix) and a replaced program (another: moved aside). The file moved and the
+    service that starts it stayed, pointing at nothing. Whatever starts a file that moves is turned off."""
+    plan = _plan_with(ENTRIES, [_finding(rule, TOOL) for rule in order],
+                      lambda r: {**_facts(r), "sig": "Valid", "twin": "C:\\Windows\\System32\\notepad.exe"}
+                      if r["t"] == "file" else _facts(r))  # fmt: skip
+    ops = {(s["op"], s.get("name") or s.get("path")) for s in plan.steps}
+    assert ("quarantine", TOOL) in ops and ("service_off", "LabSvc") in ops, ops
 
 
 def test_only_a_signature_an_administrator_finds_not_valid_moves_a_file():
@@ -759,3 +785,31 @@ def test_a_task_gone_is_named_by_its_full_path():
 
     plan = _plan([_finding("persistence.unsigned_autorun", TOOL)], facts)
     assert any(n.startswith("\\LabTask: no longer there") for n in plan.notes), plan.notes
+
+
+def test_a_narrowed_folder_lists_each_entry_once():
+    """dc2022, 2026-12-03 (C:\\LabApps): Users' inherited read and their own modify, narrowed to read,
+    were the same entry twice."""
+    from src.posture.remediation import win_acl
+
+    sddl = "O:BAD:AI(A;OICI;0x1301bf;;;BU)(A;OICIID;FA;;;SY)(A;OICIID;FA;;;BA)(A;OICIID;0x1200a9;;;BU)"
+    new = win_acl.narrowed(sddl, "file", frozenset(), None)
+    assert new.count(";;;BU)") == 1 and "(A;OICI;0x1200a9;;;BU)" in new, new
+
+
+def test_an_entry_cleaned_since_the_scan_is_not_turned_off():
+    """PR 70 review: the finding is from the last scan; the entry, as the host has it now, runs a plain
+    program. Turning it off would stop a working task."""
+    task = {"m": "task", "k": "\\LabEncoded", "n": "LabEncoded", "s": True, "c": "C:\\Windows\\System32\\whoami.exe"}
+    plan = _plan_with([task], [_finding("persistence.encoded_autorun", "\\LabEncoded\\LabEncoded")],
+                      lambda r: {"ok": True, "exists": True, "enabled": True} if r["t"] == "task" else _facts(r))  # fmt: skip
+    assert plan.steps == [] and any("no longer runs an encoded command" in n for n in plan.notes), plan.notes
+
+
+def test_an_entry_that_hides_its_code_is_turned_off():
+    """dc2022, 2026-12-03: LabEncoded (powershell -EncodedCommand, as SYSTEM) was only an info lead."""
+    task = {"m": "task", "k": "\\LabEncoded", "n": "LabEncoded", "s": True,
+            "c": "powershell.exe -NoProfile -EncodedCommand ZQBjAGgAbwAgAGgAaQA="}  # fmt: skip  # pragma: allowlist secret
+    plan = _plan_with([task], [_finding("persistence.encoded_autorun", "\\LabEncoded\\LabEncoded")],
+                      lambda r: {"ok": True, "exists": True, "enabled": True} if r["t"] == "task" else _facts(r))  # fmt: skip
+    assert [(s["op"], s.get("name")) for s in plan.steps] == [("task_off", "LabEncoded")], (plan.steps, plan.notes)

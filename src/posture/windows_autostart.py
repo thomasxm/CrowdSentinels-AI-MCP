@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 from typing import Any
 
 from src.posture.config.loader import load_posture_config
@@ -125,16 +126,34 @@ def _lookups(
     }, warning
 
 
-def _held(ctx: ServiceContext, host: Host) -> frozenset[str]:
-    """The lower-case paths of the host's active autostart findings (info notes aside): a run that
-    cannot read one of them retires nothing."""
+_ACCOUNT_KEY = re.compile(r"(?i)HKEY_USERS\\(S-1-5-21-[\d-]+)\\")  # an entry in one account's own registry
+_ACCOUNT = re.compile(r"S-1-5-21-[\d-]+")
+
+
+def _held(ctx: ServiceContext, host: Host) -> tuple[frozenset[str], frozenset[str]]:
+    """(the lower-case paths of the host's active autostart findings (info notes aside): a run that
+    cannot read one of them retires nothing; the accounts whose own registry raised one of them)."""
     store = FindingsStore(ctx.home.findings_db)
     if not store.exists():
-        return frozenset()
+        return frozenset(), frozenset()
     tenant = load_posture_config(ctx.home).config.tenant
     page = store.query(tenant, Filters(hosts=(host.host_id,), layers=(judge.LAYER,), limit=500))
-    return frozenset(str((f.get("package") or {}).get("path") or "").lower() for f in page["findings"]
-                     if (f.get("rule") or {}).get("severity") != "info") - {""}  # fmt: skip
+    active = [f for f in page["findings"] if (f.get("rule") or {}).get("severity") != "info"]
+    paths = frozenset(str((f.get("package") or {}).get("path") or "").lower() for f in active) - {""}
+    return paths, _named_accounts(active)
+
+
+def _named_accounts(findings: list[dict[str, Any]]) -> frozenset[str]:
+    """The accounts (SIDs, upper case) whose own registry started what a finding is about, as its
+    title, or the other places it names ("Also: ..."), say: the store keeps both under
+    posture.untrusted (the scanner's own words)."""
+    return frozenset(
+        sid.upper()
+        for f in findings
+        for said in [((f.get("posture") or {}).get("untrusted") or {})]
+        for text in (said.get("title"), said.get("advice"))
+        for sid in _ACCOUNT_KEY.findall(str(text or ""))
+    )
 
 
 def _files(collected: entries.Collected, answer: dict[str, Any] | None) -> tuple[dict[str, judge.File], list[str]]:
@@ -151,17 +170,32 @@ def _files(collected: entries.Collected, answer: dict[str, Any] | None) -> tuple
 
 
 def _judged(
-    host: Host, collected: entries.Collected, cut: bool, files: tuple, admin: bool, held: frozenset[str]
+    host: Host,
+    collected: entries.Collected,
+    cut: bool,
+    files: tuple,
+    admin: bool,
+    held: frozenset[str],
+    accounts: frozenset[str] = frozenset(),
 ) -> tuple:
-    """(row detail, status, findings, coverage) for one host's collection. As the scan identity, the
+    """(row detail, status, findings, coverage, whether a finding's file was there but unreadable) for
+    one host's collection. As the scan identity, the
     places only an administrator may read are said, not counted (the audit identity's run, its own
     scanner, reads them); as the audit identity, every place counts."""
     read, failed = files
     found, gaps, denied = judge.judge(host.host_id, collected, read, cut, held)
     gaps = failed + gaps + (denied if admin else [])
+    # an account not logged on now: its registry is not loaded, so what it starts is not read; a finding its
+    # registry raised cannot be seen gone, and the run retires nothing (the account's next logon decides)
+    if away := {s.upper() for g in collected.user_gaps for s in _ACCOUNT.findall(g)} & accounts:
+        gaps.append(f"the registry of {len(away)} account(s) not logged on now, where an open finding came from")
     who = collected.user or ("the audit identity" if admin else "the scan identity")
     detail = f"{len(collected.entries)} autostart entries read as {who}; {len(found)} findings"
     detail += f"; not read: {'; '.join(gaps)}" if gaps else ""
+    if collected.orphans:
+        detail += (
+            f"; {collected.orphans} task names with no task behind them (left over in the task cache; nothing runs)"
+        )
     if denied and not admin:
         detail += f"; only an administrator may read (posture_audit_user): {'; '.join(denied)}"
     if collected.user_gaps:
@@ -171,7 +205,8 @@ def _judged(
         )
     coverage = {"host_id": host.host_id, "host_name": host.fqdn or host.name, "layer": judge.LAYER,
                 "complete": not gaps}  # fmt: skip
-    return detail[:2000], "partial" if gaps else "scanned", found, coverage
+    hidden = any(g.endswith(judge.HIDDEN) for g in gaps)  # a finding's file still there, unreadable to it
+    return detail[:2000], "partial" if gaps else "scanned", found, coverage, hidden
 
 
 def _ingest(
@@ -220,8 +255,10 @@ def scan_windows_autostart(
             else files
         )
         # no audit lookup: the admin view is partial (nothing retires), never judged on the scan account's answers
-        held = _held(ctx, host)
+        held, accounts = _held(ctx, host)
         parts, statuses, seen = [], [], set()
+        covers: dict[str, dict[str, Any]] = {}
+        hides = False
         for scanner, collected, cut in (
             (SCANNER, *(read[host.name][::2] if host.name in read else (None, False))),
             (ADMIN_SCANNER, audited.get(host.name), planned.get(host.name, ([], False))[1]),
@@ -229,14 +266,28 @@ def scan_windows_autostart(
             if collected is None:
                 continue
             admin = scanner == ADMIN_SCANNER
-            detail, status, more, covered = _judged(host, collected, cut, admin_files if admin else files, admin, held)
+            detail, status, more, covered, hidden = _judged(
+                host, collected, cut, admin_files if admin else files, admin, held, accounts
+            )
+            hides |= hidden and not admin
             parts.append(f"as the audit identity: {detail}" if admin else detail)
             statuses.append(status)
             found[scanner][0].extend(more)
-            found[scanner][1].append(covered)
+            covers[scanner] = covered
             seen |= {(f["rule"]["id"], f["package"]["path"].lower()) for f in more}
+        if covers.get(ADMIN_SCANNER, {}).get("complete") and SCANNER in covers and not hides:
+            # the administrator read every place the scan identity reads, and more: what neither run
+            # reports is not on the host, so the scan identity's findings retire too; not while one of
+            # its findings sits in a file it can no longer read (that source would turn absent while the
+            # administrator's still reports it: a conflict, not a fix)
+            covers[SCANNER] = {**covers[SCANNER], "complete": True}
+        for scanner, covered in covers.items():
+            found[scanner][1].append(covered)
         parts += [notes[host.name]] if host.name in notes else []
-        rows.append(_row(host, "partial" if "partial" in statuses else "scanned", "; ".join(parts)[:3000], len(seen)))
+        whole = (
+            covers.get(ADMIN_SCANNER, {}).get("complete") or "partial" not in statuses
+        )  # every place read by one run
+        rows.append(_row(host, "scanned" if whole else "partial", "; ".join(parts)[:3000], len(seen)))
     ingested: dict[str, Any] = {}
     for scanner, (findings, coverage) in found.items():
         if coverage:

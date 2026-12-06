@@ -27,9 +27,11 @@ def feeds(ctx: ServiceContext) -> Feeds:
 def data_status(ctx: ServiceContext) -> dict[str, Any]:
     now = ctx.now()
     databases = [{**s.to_dict(now), "kind": "database"} for s in vulndb(ctx).status(run_command)]
-    feed_rows = [{**f.to_dict(now), "kind": "feed"} for f in feeds(ctx).status()]
+    store = feeds(ctx)
+    feed_rows = [{**f.to_dict(now), "kind": "feed"} for f in store.status()]
+    wanted = set(store.default_feeds())  # an opt-in feed (msrc, vuxml) never fetched does not count
     return {
-        "fresh": all(row["fresh"] for row in databases + feed_rows),
+        "fresh": all(row["fresh"] for row in databases + feed_rows if row["kind"] == "database" or row["db"] in wanted),
         "scan_ready": all(row["fresh"] for row in databases),
         "databases": databases + feed_rows,
     }

@@ -235,6 +235,12 @@
                 uid=-
                 [ -n "$pid" ] && [ "$pid" != 0 ] && uid=$(awk '/^Uid:/ {print $2; exit}' "/proc/$pid/status" 2>/dev/null)
                 printf 'S\t%s\t%s\t%s\n' "$n" "${active:--}" "${uid:--}" ;;
+              B)  # how systemd starts the service: its DefaultDependencies, and the socket that starts it
+                case "$a" in *[!A-Za-z0-9@._:-]*|'') printf 'X\t%s\n' "$n"; continue ;; esac
+                defaults=$(systemctl show -p DefaultDependencies --value -- "$a" 2>/dev/null | head -n 1 | tr -c 'a-z\n' '_')
+                socket=$(systemctl show -p TriggeredBy --value -- "$a" 2>/dev/null | head -n 1 | cut -d ' ' -f 1)
+                socket=$(printf '%s' "$socket" | tr -c 'A-Za-z0-9@._:-' '_')
+                printf 'B\t%s\t%s\t%s\n' "$n" "${defaults:--}" "${socket:--}" ;;
               *) printf 'X\t%s\n' "$n" ;;
             esac
           done

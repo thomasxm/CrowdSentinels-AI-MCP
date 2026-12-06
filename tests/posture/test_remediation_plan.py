@@ -388,6 +388,44 @@ class TestPlanner:
         assert h2["status"] == "nothing_to_do" and "no newer version offered" in h2["notes"][0]
         assert h2["findings"] == [] and h2["not_offered"] == ["bb" * 32], "verify only expects what the plan upgrades"
 
+    def test_held_package_is_skipped_not_fatal(self, planning):
+        """A requested package held by the host (apt-mark / pin / versionlock) is left alone;
+        the rest of the request is still simulated, so one pinned package does not jam the plan."""
+        from src.posture.remediation.planner import make_plan
+
+        ctx, _, outputs, _ = planning
+        # h1 requests libc6 + perl-base; mark perl-base as held on the host
+        outputs["h1"] = _apt_outputs(apt_held=_out("perl-base\n"))
+        h1 = make_plan(ctx, "all", "alice", Criteria())["plan"]["hosts"][0]
+        assert h1["status"] == "ready" and h1["held"] == ["perl-base"]
+        assert any("held on the host" in n and "perl-base" in n for n in h1["notes"]), h1["notes"]
+
+    def test_every_requested_held_is_nothing_to_do(self, planning):
+        """A request where every package is held yields nothing-to-do (never 'not supported')."""
+        from src.posture.remediation.planner import make_plan
+
+        ctx, _, outputs, _ = planning
+        outputs["h2"] = _apt_outputs(apt_held=_out("libc6\n"), simulate_apt=None)
+        h2 = make_plan(ctx, "all", "alice", Criteria())["plan"]["hosts"][1]
+        assert h2["status"] == "nothing_to_do" and h2["held"] == ["libc6"]
+        assert not any("simulation failed" in r or "not supported" in r for r in h2["reasons"]), h2["reasons"]
+
+    def test_dnf_versionlock_name_is_parsed_to_a_package_name(self, planning):
+        """`dnf versionlock list` emits name-EPOCH:VERSION-REL.ARCH; the playbook's awk must
+        strip to the plain package name so the request-vs-held diff lines up with wanted
+        package names (an epoch-tagged name would never match and the pin would still jam)."""
+        from src.posture.remediation.planner import _held_packages
+
+        # the shape the collector feeds the planner: the awk has already stripped to names
+        outputs_dnf = {"dnf_held": _out("libc6\nopenssl\n"), "apt_held": None}
+        assert _held_packages(outputs_dnf, "dnf") == ["libc6", "openssl"]
+        # if the awk failed and left the full NVR in place, the planner still returns them
+        # verbatim (defensive; the intersection with `wanted["packages"]` then wouldn't match)
+        outputs_bad = {"dnf_held": _out("openssl-1:3.0.7-28.el9.*\n"), "apt_held": None}
+        assert _held_packages(outputs_bad, "dnf") == ["openssl-1:3.0.7-28.el9.*"], (
+            "the planner does not try to reparse NVRs; the playbook awk is authoritative"
+        )
+
     def test_duplicate_host_ids_are_never_planned(self, planning):
         from src.posture.remediation.planner import make_plan
 
@@ -551,7 +589,11 @@ def test_check_playbook_simulates_only():
         by_name["collect: simulate_apt"]["check_mode"] is True
         and by_name["collect: simulate_dnf"]["check_mode"] is True
     )
-    assert [t["name"] for t in play["tasks"] if t.get("check_mode") is False] == ["collect: refresh"]
+    assert [t["name"] for t in play["tasks"] if t.get("check_mode") is False] == [
+        "collect: refresh",
+        "collect: apt_held",
+        "collect: dnf_held",
+    ]  # the held collectors read dpkg/apt/dnf state; they change nothing
     assert "become" not in play, "the runner sets the identity and escalation, never the playbook"
 
 

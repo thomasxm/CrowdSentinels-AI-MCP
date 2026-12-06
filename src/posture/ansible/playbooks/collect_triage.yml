@@ -132,9 +132,10 @@
     # Read-only: /proc and systemctl show, never the service.
     - name: "collect: redis_proc"
       ansible.builtin.shell:
-        executable: /bin/sh
+        executable: /bin/bash
         cmd: |
           set -u
+          set -o pipefail
           inside=no
           case "$(cat /proc/self/cgroup 2>/dev/null)" in *docker*|*libpod*|*kubepods*|*containerd*|*nerdctl*|*crio*|*lxc*|*machine.slice*) inside=yes ;; esac
           for d in /proc/[0-9]*; do
@@ -161,9 +162,10 @@
     # sets User=, or an /etc copy of the unit). Read-only: systemctl show and the unit files.
     - name: "collect: unit_users"
       ansible.builtin.shell:
-        executable: /bin/sh
+        executable: /bin/bash
         cmd: |
           set -u
+          set -o pipefail
           systemctl list-units --type=service --state=running --no-legend --plain 2>/dev/null | awk '{print $1}' | head -n 400 |
           while read -r u; do
             case "$u" in *[!A-Za-z0-9@._:-]*|'') continue ;; esac
@@ -195,9 +197,10 @@
     # ones live under the homes the keys step already searched. The default locations are skipped here.
     - name: "collect: authkeys"
       ansible.builtin.shell:
-        executable: /bin/sh
+        executable: /bin/bash
         cmd: |
           set -u
+          set -o pipefail
           conf=$(sshd -T 2>/dev/null) || exit 3  # cannot read the effective config (not root?): a gap, not "none"
           akf=$(printf '%s\n' "$conf" | sed -n 's/^authorizedkeysfile //p' | head -n1)
           [ -n "$akf" ] || exit 0

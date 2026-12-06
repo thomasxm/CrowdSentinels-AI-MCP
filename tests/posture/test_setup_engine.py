@@ -340,10 +340,10 @@ class TestEngine:
         lock_path = tmp_path / "h" / "state" / "setup.lock"
         lock_path.parent.mkdir(parents=True)
         holder = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
-        os.write(holder, b"4242\n")
+        os.write(holder, b"4242\n")  # a stale pid in the file: the kernel's lock holder is named, not this
         fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
         try:
-            with pytest.raises(SetupBusyError, match="4242"):
+            with pytest.raises(SetupBusyError, match=rf"pid {os.getpid()}: not a `posture setup` run"):
                 run_setup(ctx_for(), (FakeStep(id="a"),))
         finally:
             os.close(holder)

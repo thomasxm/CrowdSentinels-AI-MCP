@@ -48,23 +48,42 @@ PROVIDER_WEIGHTS = {
 
 
 def aggregate_verdicts(results: list[EnrichmentResult]) -> tuple[bool | None, float]:
-    """Weighted verdict aggregation across providers.
+    """Verdict across providers: (is_malicious, confidence 0.0-1.0).
 
-    Returns (is_malicious, confidence) where confidence is 0.0-1.0.
+    A provider that flags the IoC decides it, at the strength of its strongest flag: a weighted
+    average let five VirusTotal engines saying "malicious" come out as clean (2026-12-05). Clean
+    only when every provider with data says clean; None when no provider has data.
     """
     verdicts = [r for r in results if r.is_malicious is not None and r.error is None]
     if not verdicts:
         return None, 0.5
 
-    weighted_score = sum(
-        (1.0 if r.is_malicious else 0.0) * PROVIDER_WEIGHTS.get(r.provider, 0.1) * r.confidence for r in verdicts
-    )
-    total_weight = sum(PROVIDER_WEIGHTS.get(r.provider, 0.1) for r in verdicts)
+    flagged = [r for r in verdicts if r.is_malicious]
+    if flagged:
+        return True, round(max(r.confidence for r in flagged), 3)
 
-    final_confidence = weighted_score / total_weight if total_weight > 0 else 0.5
-    is_malicious = final_confidence >= 0.5
+    # confidence is the confidence that it is malicious (STIX export uses it as such): none here
+    return False, 0.0
 
-    return is_malicious, round(final_confidence, 3)
+
+SHODAN_THREAT_TAGS = frozenset({"compromised", "malware", "c2", "botnet"})
+VT_ENGINES_FOR_CERTAINTY = 5  # engines flagging an IoC for full confidence (a suspicious one counts half)
+
+
+def _vt_verdict(stats: dict) -> tuple[bool | None, float]:
+    """VirusTotal's last_analysis_stats as (is_malicious, confidence).
+
+    No engine with an opinion (all "undetected": VirusTotal never analysed it) is no data, never
+    clean. Any engine flagging it is a positive, its confidence growing with the number of engines
+    (the old share of all ~92 engines made five "malicious" engines a confidence of 0.05)."""
+    malicious = stats.get("malicious", 0)
+    suspicious = stats.get("suspicious", 0)
+    harmless = stats.get("harmless", 0)
+    if malicious + suspicious + harmless == 0:
+        return None, 0.0
+    if malicious + suspicious:
+        return True, round(min(1.0, (malicious + 0.5 * suspicious) / VT_ENGINES_FOR_CERTAINTY), 3)
+    return False, 1.0
 
 
 def is_private_ip(ip: str) -> bool:
@@ -105,14 +124,17 @@ def enrich_shodan_internetdb(ioc_value: str) -> EnrichmentResult:
 
         vulns = data.get("vulns", [])
         tags = data.get("tags", [])
-        is_malicious = bool(vulns) or "compromised" in tags
-        confidence = min(0.6 + 0.05 * len(vulns), 0.9) if vulns else 0.3
+        # Known CVEs make a host vulnerable (often the target), not malicious; tags such as "cdn"
+        # are no evidence of clean. Only Shodan's threat tags are a verdict.
+        threat = sorted(set(tags) & SHODAN_THREAT_TAGS)
+        is_malicious = True if threat else None
+        confidence = 0.6 if threat else 0.0
 
         return EnrichmentResult(
             provider="shodan_internetdb",
             ioc_type="ip",
             ioc_value=ioc_value,
-            is_malicious=is_malicious if (vulns or tags) else None,
+            is_malicious=is_malicious,
             confidence=confidence,
             context={
                 "ports": data.get("ports", []),
@@ -174,7 +196,8 @@ def enrich_abuseipdb(ioc_value: str, api_key: str | None = None) -> EnrichmentRe
         data = resp.json().get("data", {})
 
         score = data.get("abuseConfidenceScore", 0)
-        is_malicious = score >= 50
+        # no report in the window is no data, not clean (2026-12-06 review)
+        is_malicious = (score >= 50) if data.get("totalReports", 0) else None
 
         return EnrichmentResult(
             provider="abuseipdb",
@@ -276,11 +299,8 @@ def enrich_virustotal(ioc_type: str, ioc_value: str, api_key: str | None = None)
 
         # Extract detection stats
         stats = data.get("last_analysis_stats", {})
+        is_mal, confidence = _vt_verdict(stats)
         malicious = stats.get("malicious", 0)
-        suspicious = stats.get("suspicious", 0)
-        total = sum(stats.values()) if stats else 0
-        is_mal = (malicious + suspicious) >= 3 if total > 0 else None
-        confidence = (malicious + suspicious) / total if total > 0 else 0.0
 
         context: dict[str, Any] = {
             "detection_stats": stats,

@@ -36,6 +36,7 @@ import json
 import os
 import re
 import secrets
+import shlex
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime, timedelta
@@ -73,10 +74,18 @@ def _path(home: PostureHome, request_id: str, suffix: str = ".json") -> Path:
     return _folder(home) / f"{request_id}{suffix}"
 
 
+def _key(signers: list[dict[str, str]] | None) -> str:
+    """The key file as the sign command takes it: the private key's path when posture found the one
+    authorized key pair on this controller (remediation/approvals.py authorized), so the command is
+    ready to run; else what to put there, in angle brackets."""
+    if signers and len(signers) == 1 and signers[0].get("key_file"):
+        return shlex.quote(signers[0]["key_file"])
+    return f"<{_who(signers)}>"
+
+
 def _who(signers: list[dict[str, str]] | None) -> str:
-    """How to name the key the operator signs with: the configured approver identity (and its
-    fingerprint) when posture knows it, so the instruction is not a bare placeholder. The private
-    key's location stays the operator's — posture never knows or asks for it."""
+    """How to name the key the operator signs with when posture did not find its file: the
+    configured approver identity (and its fingerprint), so the instruction is not a bare placeholder."""
     if not signers:
         return "your approver key"
     if len(signers) == 1:
@@ -94,7 +103,7 @@ def sign_command(
     encoded = base64.b64encode(message).decode()
     head = f"# {request_id} {action}: signs exactly the request's `message`\n" if request_id else ""
     return (f"{head}printf %s '{encoded}' | base64 -d | ssh-keygen -Y sign -n {approvals.NAMESPACE} "
-            f"-f <{_who(signers)}>")  # fmt: skip
+            f"-f {_key(signers)}")  # fmt: skip
 
 
 def new_request_id() -> str:
@@ -209,7 +218,7 @@ def request(  # noqa: PLR0913 - callers outside this module (remediation/command
                  detail={"action": action, "subject": subject, "valid_until": record["valid_until"]})  # fmt: skip
     return {**{k: record[k] for k in ("request_id", "action", "subject", "valid_until")},
             "message": message.decode(), "authorized_signers": signers or [],
-            "sign_on_controller": f"crowdsentinel posture approvals sign {request_id} --key <{_who(signers)}>",
+            "sign_on_controller": f"crowdsentinel posture approvals sign {request_id} --key {_key(signers)}",
             "sign_anywhere": sign_command(message, request_id, action, signers)}  # fmt: skip
 
 

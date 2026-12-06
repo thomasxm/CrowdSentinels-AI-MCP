@@ -35,6 +35,20 @@ SCOPE_HELP = (
 )
 
 
+IR_HOLDS_FILE = "~/.crowdsentinel/ir/holds.json"  # written by the IR side (src/storage/ir_holds.py)
+
+
+def _with_ir_holds(desired: dict[str, Any], ctx: SetupContext) -> dict[str, Any]:
+    """User mode: posture reads the holds IR writes (place_ir_hold, `crowdsentinel handoff hold`)
+    unless posture.yaml or the answers already name a holds file (or null). System mode runs as
+    another user: the operator names IR's file and its owner (ir_bridge.holds_owners).
+    2026-12-06: holds_file was never set, so held hosts were never protected (doctor: ir_holds)."""
+    bridge = desired.get("ir_bridge")
+    if ctx.system or (isinstance(bridge, dict) and "holds_file" in bridge):
+        return desired
+    return _set(desired, (("ir_bridge", "holds_file"), IR_HOLDS_FILE))
+
+
 def _plain(value: Any) -> Any:
     return [_plain(item) for item in value] if isinstance(value, tuple | list) else value
 
@@ -63,6 +77,8 @@ class ConfigStep(Step):
         except ConfigError as exc:
             raise StepError(f"{exc}; setup never rewrites an invalid file: fix it first") from exc
         desired = reduce(_set, ctx.settings.config_overrides, installed)
+        if current is None:  # a new posture.yaml only: an operator's file is never changed for a default
+            desired = _with_ir_holds(desired, ctx)
         if ctx.home.tenant and "tenant" not in desired:
             desired = {**desired, "tenant": ctx.home.tenant}  # a team's home names its team
         if current is not None and desired == installed:

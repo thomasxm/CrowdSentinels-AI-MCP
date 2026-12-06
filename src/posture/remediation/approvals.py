@@ -63,10 +63,50 @@ def fingerprint(key: str) -> str:
     return ""
 
 
-def authorized(keys: tuple[Any, ...]) -> list[dict[str, str]]:
+MAX_PUBLIC_KEYS = 200  # .pub files looked at per folder
+MAX_PUBLIC_KEY_BYTES = 16384
+
+
+def key_folders(config: Any) -> tuple[Path, ...]:
+    """Where an approver's key pair may sit on this controller: the folders of the keys posture was
+    set up with (onboarding), then the account's ~/.ssh."""
+    onboarding = config.onboarding
+    files = (onboarding.scan_public_key_file, onboarding.patch_public_key_file, onboarding.ssh_user_ca_file)
+    return tuple(dict.fromkeys([*(Path(f).parent for f in files if f), Path.home() / ".ssh"]))
+
+
+def private_key_file(public_key: str, folders: tuple[Path, ...]) -> Path | None:
+    """The private key of `public_key` on this controller: the file next to the `.pub` in `folders`
+    that holds that key (matched on type and key, not the comment); None when there is none. Only
+    public files are read; of the private one, only that it is there."""
+    wanted = public_key.split()[:2]
+    for folder in folders:
+        try:
+            publics = sorted(folder.glob("*.pub"))[:MAX_PUBLIC_KEYS]
+        except OSError:
+            continue
+        for public in publics:
+            try:
+                if not public.is_file() or public.stat().st_size > MAX_PUBLIC_KEY_BYTES:
+                    continue
+                if public.read_text(errors="replace").split()[:2] == wanted and public.with_suffix("").is_file():
+                    return public.with_suffix("")
+            except OSError:
+                continue
+    return None
+
+
+def authorized(keys: tuple[Any, ...], folders: tuple[Path, ...] = ()) -> list[dict[str, str]]:
     """The approver identities allowed to sign, each with its key fingerprint — what the approval
-    request shows so the operator knows which key to sign with (never where the private key lives)."""
-    return [{"identity": k.identity, "fingerprint": fingerprint(k.key)} for k in keys]
+    request shows so the operator knows which key to sign with — and, when that key pair sits on
+    this controller in one of `folders` (key_folders), the private key's path, so the sign command
+    names the file (nothing for the operator to type or look up)."""
+    signers = []
+    for k in keys:
+        one = {"identity": k.identity, "fingerprint": fingerprint(k.key)}
+        found = private_key_file(k.key, folders) if folders else None
+        signers.append({**one, "key_file": str(found)} if found else one)
+    return signers
 
 
 def signer_of(keys: tuple[Any, ...], signature: bytes, message: bytes) -> str | None:

@@ -4,14 +4,10 @@ name: Test Suite
 #   unit + coverage gate  ->  integration + api (real ES via testcontainers,
 #   real MCP server over HTTP)  ->  e2e (real MCP client journey)
 #
-# Runs pre-merge (pull_request), post-merge (push to main), and on demand
-# (workflow_dispatch) as a self-sufficient full test run.
+# Runs only on demand (Actions -> Test Suite -> Run workflow) as a self-sufficient full test run.
+# Pull requests and pushes to main no longer start it: CI minutes (see ci.yml).
 
 on:
-  push:
-    branches: [main]
-  pull_request:
-    branches: [main]
   workflow_dispatch:
 
 concurrency:

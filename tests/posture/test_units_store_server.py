@@ -601,7 +601,7 @@ class TestAuthMiddleware:
         verifier = PostureTokenVerifier(keyed, ServiceAuthConfig())
         chain = auth_middleware(verifier, ("posture:read", "posture:scan"))
         assert [m.cls for m in chain] == [AuthenticationMiddleware, AuthContextMiddleware, RequireToken]
-        assert chain[0].kwargs["backend"].provider is verifier
+        assert chain[0].kwargs["backend"].token_verifier is verifier
         assert chain[2].kwargs == {"required_scopes": ("posture:read", "posture:scan")}
 
     def test_the_chain_answers_401_403_and_lets_a_good_token_through(self, keyed):

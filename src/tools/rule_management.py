@@ -1,7 +1,26 @@
 """MCP Tools for Detection Rule Management."""
 
+import re
+import time
+
 from fastmcp import FastMCP
 
+from src.clients.common.lucene_bounds import query_string_clause
+from src.tools.rule_suggestion import (
+    MAX_FIRED,
+    MAX_FIRED_NOT_LISTED,
+    MAX_SUGGESTED,
+    base_id,
+    count_rule_hits,
+    extra_log_sources,
+    one_form_each,
+    profile_aggs,
+    profile_from_aggs,
+    rank_rules,
+    share_out,
+    suggestion_entry,
+    testable_forms,
+)
 from src.utils import sanitize_ip_field_wildcards
 
 # --- execute_multiple_rules batch-summary tuning --------------------------------------------
@@ -130,6 +149,35 @@ def _suggested_log_sources(
     return sources
 
 
+# Elasticsearch in distress (2026-12-05: a 1 GB range node tripped its memory breaker during a rule
+# batch, then stopped answering): stop sending rules rather than knock it over.
+_BREAKER = re.compile(r"circuit_breaking_exception|Data too large", re.IGNORECASE)
+_UNREACHABLE = re.compile(
+    r"ConnectionTimeout|Connection timed out|timed out|UNEXPECTED_EOF|TLS error|ConnectionError|"
+    r"Connection refused|\b503\b",
+    re.IGNORECASE,
+)
+_HEAP_STOP_PERCENT = 90
+_HEAP_WAIT_SECONDS = 5.0
+
+
+def _distress(error: str) -> str | None:
+    """Why Elasticsearch cannot take more rules now, from an error message; None if it can."""
+    if _BREAKER.search(error):
+        return "Elasticsearch ran out of memory (its circuit breaker tripped)"
+    if _UNREACHABLE.search(error):
+        return "Elasticsearch stopped answering (timeout or dropped connection)"
+    return None
+
+
+def _not_applicable(index: str, missing: list[str]) -> dict:
+    """A rule whose fields this index does not have, and that no equivalent field could replace."""
+    return {
+        "missing_fields": missing,
+        "reason": f"{index} has no field {', '.join(missing)} and no equivalent: not run on this data",
+    }
+
+
 class RuleManagementTools:
     """Tools for managing and executing detection rules."""
 
@@ -212,6 +260,39 @@ class RuleManagementTools:
             flat["command"] = cmd
         return flat
 
+    def _heap_percent(self) -> int | None:
+        """The highest JVM heap use across the Elasticsearch nodes, or None when it cannot be read."""
+        try:
+            stats = self.search_client.client.nodes.stats(metric="jvm")
+            used = [node["jvm"]["mem"]["heap_used_percent"] for node in stats.get("nodes", {}).values()]
+        except Exception:  # noqa: BLE001 - no reading is no reason to stop
+            return None
+        return max(used) if used else None
+
+    def _es_pressure(self) -> str | None:
+        """Elasticsearch's heap stays at or above the stop threshold: why the batch should stop."""
+        used = self._heap_percent()
+        deadline = time.monotonic() + _HEAP_WAIT_SECONDS
+        while used is not None and used >= _HEAP_STOP_PERCENT:
+            if time.monotonic() >= deadline:
+                return f"Elasticsearch heap at {used}% (stops at {_HEAP_STOP_PERCENT}%): memory pressure"
+            time.sleep(1)  # give its garbage collector a moment
+            used = self._heap_percent()
+        return None
+
+    @staticmethod
+    def _stopped(reason: str, results: dict, rule_ids: list[str]) -> dict:
+        return {
+            "reason": reason,
+            "ran": results["total_rules_executed"],
+            "of": len(rule_ids),
+            "not_run": rule_ids[results["total_rules_executed"] :],
+            "advice": (
+                "narrow the index or the time window (timeframe_minutes), or run fewer rules at a time, "
+                "then run the rules in not_run"
+            ),
+        }
+
     def _summarize_rule_match(self, rule, index: str, timeframe_minutes: int | None, max_results_per_rule: int) -> dict:
         """Run one rule and return a COMPACT, coverage-preserving summary: exact hit count,
         distinct IoCs aggregated across ALL matching events, and a small deduplicated sample.
@@ -222,19 +303,44 @@ class RuleManagementTools:
         distinct: dict = {}
 
         if rule.rule_type == "lucene":
-            query = sanitize_ip_field_wildcards(rule.query)
+            query = rule.query
+            mapper = getattr(self.search_client, "field_mapper", None)
+            available = mapper.get_index_fields(index) if mapper else set()
+            if available:
+                # The rule's fields as this index names them (an unknown Lucene field matches nothing,
+                # in silence); a rule none of whose fields exist here is not run.
+                try:  # doc counts: keep an ECS field that holds data over an empty winlog.* alias
+                    counts = mapper.get_query_field_counts(index, query, available)
+                except Exception:  # noqa: BLE001 - name-only substitution without counts
+                    counts = None
+                adapted = mapper.adapt_lucene(query, available, counts or None)
+                if adapted["not_applicable"]:
+                    return {**base, "hits": 0, "not_applicable": _not_applicable(index, adapted["unresolved"])}
+                query = adapted["query"]
+                if adapted["substitutions"]:
+                    base["field_substitutions"] = adapted["substitutions"]
+                if adapted["unresolved"]:
+                    base["unresolved_fields"] = adapted["unresolved"]
+            query = sanitize_ip_field_wildcards(query)
             flt = [{"range": {"@timestamp": {"gte": f"now-{tf}m"}}}] if tf else []
             body = {
                 "size": sample_pool,
                 "track_total_hits": True,
                 "_source": list(_IOC_SOURCE_FIELDS),
-                "query": {"bool": {"must": [{"query_string": {"query": query}}], "filter": flt}},
+                "query": {
+                    "bool": {
+                        "must": [query_string_clause(query, mapper.get_searchable_fields(index) if mapper else None)],
+                        "filter": flt,
+                    }
+                },
                 "sort": [{"@timestamp": {"order": "desc"}}],
                 "aggs": {f"ioc__{f}": {"terms": {"field": f, "size": _IOC_BUCKET_SIZE}} for f in _IOC_AGG_FIELDS},
             }
             try:
                 res = self.search_client.search_documents(index=index, body=body, raw=True)
-            except Exception:
+            except Exception as first:
+                if _distress(str(first)):  # never send again to an Elasticsearch in distress
+                    return {**base, "hits": 0, "error": _clip_error(f"rule search failed: {first}")}
                 # A field mapped non-aggregatable in this index can 400 the agg query; retry
                 # without aggs so exact counts + sample still come back.
                 body.pop("aggs", None)
@@ -259,6 +365,11 @@ class RuleManagementTools:
             if "error" in rr:
                 return {**base, "hits": 0, "error": _clip_error(rr["error"])}
             payload = rr.get("response") if isinstance(rr.get("response"), dict) else rr
+            substituted = (payload.get("field_substitutions") or {}).get("substitutions")
+            if substituted:
+                base["field_substitutions"] = substituted
+            if payload.get("not_applicable"):
+                return {**base, "hits": 0, "not_applicable": payload["not_applicable"]}
             exact = payload.get("total_hits", 0)
             raw_hits = payload.get("events") or []
 
@@ -583,10 +694,20 @@ class RuleManagementTools:
                 "total_hits": 0,
                 "rules_with_findings": 0,
                 "failed_rules": 0,
+                "rules_not_applicable": 0,
                 "results_by_rule": {},
             }
 
+            results["time_window"] = (
+                f"the last {timeframe_minutes} minutes"
+                if timeframe_minutes and timeframe_minutes > 0
+                else "none: the whole index was searched"
+            )
             for rule_id in rule_ids:
+                pressure = self._es_pressure()
+                if pressure:
+                    results["stopped_early"] = self._stopped(pressure, results, rule_ids)
+                    break
                 results["total_rules_executed"] += 1
 
                 rule = self.rule_loader.get_rule(rule_id)
@@ -603,6 +724,14 @@ class RuleManagementTools:
 
                 if "error" in summary:
                     results["failed_rules"] += 1
+                    reason = _distress(summary["error"])
+                    if reason:
+                        results["results_by_rule"][rule_id] = summary
+                        results["stopped_early"] = self._stopped(reason, results, rule_ids)
+                        break
+                elif "not_applicable" in summary:
+                    # the rule needs fields this index lacks, with no equivalent: not run, not a failure
+                    results["rules_not_applicable"] += 1
                 else:
                     hit_count = summary.get("hits", 0)
                     results["total_hits"] += hit_count
@@ -951,25 +1080,35 @@ class RuleManagementTools:
                 }
 
         @mcp.tool()
-        def suggest_rules_for_data(index: str, sample_size: int = 100, max_rules_per_source: int = 25) -> dict:
+        def suggest_rules_for_data(
+            index: str,
+            sample_size: int = 100,
+            max_rules_per_source: int = 25,
+            timeframe_minutes: int | None = None,
+            test_rules: bool = True,
+        ) -> dict:
             """
-            Analyze your data and suggest applicable detection rules.
+            Find the detection rules that fire on your data.
 
-            This tool samples your data to identify what log sources and event
-            types are present, then recommends detection rules that are likely
-            to work with your data.
+            Counts the event types in the index (Sysmon event ids map to their rule categories:
+            process creation, registry, DNS, network, ...), takes every rule of those categories,
+            and test-runs them (count only, 50 to a request, inside a time budget, stopping when
+            Elasticsearch is under memory pressure). Rules that fire come first, with their hit
+            counts; then untested candidates, ranked by the programs they name that ran here.
 
             Args:
                 index: Index pattern to analyze (e.g., "winlogbeat-*")
-                sample_size: Number of events to sample (default: 100)
-                max_rules_per_source: Max rules returned per matched log_source
-                    (default: 25). The previous hardcoded 5 hid most of an
-                    applicable pack (e.g. returned 5 of the 10 auditbeat rules).
+                sample_size: Number of events to sample for the platform (default: 100)
+                max_rules_per_source: Max untested candidates per category (default: 25)
+                timeframe_minutes: Test-run the rules on this window (e.g. 1440 for 24 hours);
+                    None = the whole index
+                test_rules: False skips the test run (ranked suggestions only)
 
             Returns:
                 Dictionary containing:
                 - data_profile: Summary of your data characteristics
-                - suggested_rules: Rules likely to work with your data
+                - suggested_rules: rules that fired (with "hits"), then untested candidates
+                - rules_tested: how many were test-run, how many fired, and why it stopped early
                 - coverage: MITRE ATT&CK tactics covered by suggested rules
 
             Example:
@@ -991,7 +1130,22 @@ class RuleManagementTools:
                     "event.module",
                 ]
                 sample_body = {"size": sample_size, "query": {"match_all": {}}, "_source": profile_fields}
-                sample_result = self.search_client.search_documents(index=index, body=sample_body, raw=True)
+                # Whole-index counts of the event types and the programs that ran (the first
+                # documents of an index are no cross-section of it): see rule_suggestion.
+                mapper = getattr(self.search_client, "field_mapper", None)
+                try:
+                    aggs = profile_aggs(mapper.get_searchable_fields(index)) if mapper else {}
+                except Exception:  # noqa: BLE001 - the sample alone still profiles the data
+                    aggs = {}
+                if aggs:
+                    sample_body["aggs"] = aggs
+                try:
+                    sample_result = self.search_client.search_documents(index=index, body=sample_body, raw=True)
+                except Exception as first:
+                    if not aggs or _distress(str(first)):
+                        raise
+                    sample_body.pop("aggs")
+                    sample_result = self.search_client.search_documents(index=index, body=sample_body, raw=True)
 
                 events = (sample_result.get("hits") or {}).get("hits", [])
                 if not events:
@@ -1037,30 +1191,52 @@ class RuleManagementTools:
                 # Determine primary platform (values are lowercased; sorted() for determinism)
                 platform = "windows" if "windows" in platforms else (sorted(platforms)[0] if platforms else "unknown")
 
-                # Map the sampled profile (Windows channels/providers AND Linux
-                # module/agent.type) to rule log_sources via the pure helper.
-                suggested_log_sources = _suggested_log_sources(channels, providers, modules, agent_types)
+                # Whole-index counts replace the sample's where the aggregations ran
+                whole = profile_from_aggs(sample_result.get("aggregations") or {})
+                channels = whole.get("channels") or channels
+                event_codes = whole.get("event_codes") or event_codes
+                providers = whole.get("providers") or providers
+                modules = whole.get("modules") or modules
+                agent_types = whole.get("agent_types") or agent_types
 
-                # Get rules for suggested log sources
-                suggested_rules = []
+                # Map the profile (Windows channels/providers AND Linux module/agent.type) to rule
+                # log_sources, plus the category of each Sysmon event id the data has
+                by_type = extra_log_sources({**whole, "channels": channels})
+                sources = set(_suggested_log_sources(channels, providers, modules, agent_types)) | set(by_type)
+                suggested_log_sources = sorted(sources, key=lambda s: (-by_type.get(s, 0), s))
+
+                # Per category, the rules that fit the programs that ran here first
+                pools = []
                 for log_source in suggested_log_sources:
-                    rules = self.rule_loader.search_rules(
-                        platform=platform, log_source=log_source, limit=max_rules_per_source
+                    pool = self.rule_loader.search_rules(platform=platform, log_source=log_source, limit=100_000)
+                    pools.append(one_form_each(rank_rules(pool, whole.get("programs") or set())))
+                fits = {base_id(rule.rule_id): ran for pool in pools for rule, ran in pool}
+
+                # Test-run every candidate: the rules that fire on this data come first
+                tested = {"hits": {}, "tested": 0, "tested_ids": [], "of": 0, "errors": 0, "stopped": None}
+                if test_rules:
+                    candidates = testable_forms([rule for pool in pools for rule, _ in pool], self.rule_loader.rules)
+                    tested = count_rule_hits(
+                        self.search_client, candidates, index, timeframe_minutes, self._es_pressure
                     )
-                    for rule in rules:
-                        suggested_rules.append(
-                            {
-                                "rule_id": rule.rule_id,
-                                "name": rule.display_name,
-                                "log_source": rule.log_source,
-                                "mitre_tactics": list(rule.mitre_tactics),
-                            }
-                        )
+                tried = {base_id(rule_id) for rule_id in tested["tested_ids"]}
+                fired = sorted(tested["hits"].items(), key=lambda item: (item[1], item[0]))[:MAX_FIRED]
+                fired_rules = [
+                    suggestion_entry(self.rule_loader.rules[rid], fits.get(base_id(rid)), hits=n) for rid, n in fired
+                ]
+                untested = [
+                    [suggestion_entry(rule, ran) for rule, ran in pool if base_id(rule.rule_id) not in tried]
+                    for pool in pools
+                ]
+                room = max(MAX_SUGGESTED - len(fired_rules), 0)
+                suggested_rules = fired_rules + share_out(untested, max_rules_per_source, total=room)
+                all_rules = [rule for pool in pools for rule in pool]
 
                 # Get MITRE coverage
                 mitre_coverage = set()
                 for rule in suggested_rules:
                     mitre_coverage.update(rule.get("mitre_tactics", []))
+                event_types = dict(by_type)
 
                 return {
                     "data_profile": {
@@ -1071,11 +1247,26 @@ class RuleManagementTools:
                         "providers": dict(sorted(providers.items(), key=lambda x: -x[1])[:10]),
                         "modules": dict(sorted(modules.items(), key=lambda x: -x[1])[:10]),
                     },
+                    "event_types": event_types,
                     "suggested_log_sources": list(suggested_log_sources),
-                    "suggested_rules": suggested_rules[:20],
+                    "suggested_rules": suggested_rules,
+                    "rules_tested": {
+                        "tested": tested["tested"],
+                        "of": tested["of"],
+                        "fired": len(tested["hits"]),
+                        "listed": len(fired_rules),
+                        "fired_not_listed": sorted(set(tested["hits"]) - {r["rule_id"] for r in fired_rules})[
+                            :MAX_FIRED_NOT_LISTED
+                        ],
+                        "errors": tested["errors"],
+                        "stopped_early": tested["stopped"],
+                        "time_window": f"last {timeframe_minutes} minutes" if timeframe_minutes else "whole index",
+                    },
                     "mitre_coverage": list(mitre_coverage),
-                    "total_applicable_rules": len(suggested_rules),
+                    "total_applicable_rules": len(all_rules),
                     "tips": [
+                        "Rules with 'hits' fired on this data: run them with execute_multiple_rules (same "
+                        "timeframe) for their events and IoCs. Rules tested silent are not listed.",
                         f"Your data appears to be from {platform} systems",
                         f"Found {len(channels)} different log channels",
                         f"Suggested rules cover {len(mitre_coverage)} MITRE ATT&CK tactics",

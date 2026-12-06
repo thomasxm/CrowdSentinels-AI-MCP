@@ -137,6 +137,16 @@ Confirm your detection content actually catches the activity you found:
 | `hunt_with_sigma_rules` | Run Sigma rules over EVTX |
 | `execute_detection_rule` | Run an EQL/Lucene detection rule |
 
+### Phase 2.8: Threat-Intel Enrichment (MANDATORY when the case has public IoCs)
+
+Run `enrich_iocs` on the case's public IPs, domains, URLs and hashes (`lookup_ioc` for one).
+Shodan InternetDB needs no key; VirusTotal, AbuseIPDB and ThreatFox each need an API key. When a
+result says a provider was not queried for lack of a key (`needs_api_keys`, `action_required`),
+**ask the user for that key**, store it with `set_threat_intel_key(provider, api_key)` (it is
+checked with one real lookup and kept privately), then enrich again. If the user has no key,
+carry on and name the providers that were not queried in the summary. Provider names people use
+work: "shodan", "virustotal"/"vt", "abuseipdb", "threatfox".
+
 ### Phase 3: Investigation State (RECOMMENDED - especially multi-query)
 
 `create_investigation` is OPTIONAL but recommended, especially when running multiple queries: it
@@ -289,6 +299,7 @@ The AI agent ran raw ES|QL queries and manually summarized findings:
 | Endpoint validation | `osquery_processes`, `osquery_sockets`, `osquery_users`, `osquery_query`, `velociraptor_*` | Live host forensics |
 | Detection validation | `suggest_rules_for_data`, `search_rules_by_mitre_attack`, `hunt_with_sigma_rules`, `execute_detection_rule` | Do rules catch it? |
 | Behaviour analytics | `detect_beaconing`, `detect_lateral_movement` | C2 / lateral signal |
+| Threat intel | `enrich_iocs`, `lookup_ioc`, `get_enrichment_status`, `set_threat_intel_key` | Reputation, malware family; ask the user for missing keys |
 | State | `create_investigation`, `add_iocs_to_investigation`, `get_shared_iocs` | Track across queries |
 | Reporting | `generate_investigation_report` | Summarize a closed loop |
 
@@ -301,9 +312,11 @@ Before presenting findings, verify:
 - [ ] Used `analyze_kill_chain_stage` on extracted IoCs (passed `techniques=[...]` when known)
 - [ ] MITRE ATT&CK techniques identified
 - [ ] Kill chain position determined
+- [ ] Summary shows the kill chain (every stage reached, with its evidence and time) and a table linking each IoC to its ATT&CK technique, kill-chain stage and Pyramid of Pain level
 - [ ] **Adjacent stages hunted until confirmed or excluded (loop closed)**
 - [ ] Endpoint validated on the live host (osquery or Velociraptor)
 - [ ] Detection content validated (rules catch the activity)
+- [ ] Public IoCs enriched with threat intel; any missing API key asked for (`set_threat_intel_key`)
 - [ ] `generate_investigation_report` called - ALWAYS, with BOTH its executive summary AND the report/summary (Law 1)
 - [ ] (Optional) `create_investigation` used for multi-query cases so IoCs aggregate under one id
 - [ ] Recommendations included in response

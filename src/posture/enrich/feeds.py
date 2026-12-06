@@ -93,6 +93,8 @@ _SCHEMAS = {
 
 
 SHRINK_LIMIT = 0.9  # a feed that lost more than a tenth of its records is refused (KEV rarely loses any)
+UPSTREAM_GRACE = timedelta(days=21)  # fetched-recently keeps a feed fresh at most this long past its max_age
+# (since 2023 CISA went up to 18 days without a KEV addition: KEV allows 23 days)
 
 
 class FeedError(PostureError, RuntimeError):
@@ -111,9 +113,21 @@ class FeedStatus:
     records: int = 0
     sha256: str = ""
     detail: str = ""
+    fetched: datetime | None = None  # when posture last downloaded it (the newest the publisher offered)
 
     def fresh(self, now: datetime) -> bool:
-        return self.built is not None and self.built <= now + CLOCK_SKEW and now - self.built <= self.max_age
+        """Fresh when the data is recent, or when posture fetched the publisher's newest within
+        max_age: CISA can go days without a new KEV release, and holding its latest catalog is
+        current. Bounded: a mirror that stopped syncing (re-serving the same data) goes stale
+        UPSTREAM_GRACE past max_age, whatever the feed (KEV 23 days, vuxml 28, msrc 56)."""
+        if self.built is None or self.built > now + CLOCK_SKEW:
+            return False
+        if now - self.built <= self.max_age:
+            return True
+        checked_recently = (
+            self.fetched is not None and self.fetched <= now + CLOCK_SKEW and now - self.fetched <= self.max_age
+        )
+        return checked_recently and now - self.built <= self.max_age + UPSTREAM_GRACE
 
     def to_dict(self, now: datetime) -> dict[str, Any]:
         age = (now - self.built).total_seconds() / 3600 if self.built else None
@@ -364,7 +378,12 @@ class Feeds:
                     meta = dict(db.execute("SELECT key, value FROM meta").fetchall())
                 found.append(
                     FeedStatus(
-                        feed, _utc(meta.get("built")), max_age, int(meta.get("records", 0)), meta.get("sha256", "")
+                        feed,
+                        _utc(meta.get("built")),
+                        max_age,
+                        int(meta.get("records", 0)),
+                        meta.get("sha256", ""),
+                        fetched=_utc(meta.get("fetched_at")),
                     )
                 )
             except (sqlite3.Error, ValueError, TypeError) as exc:  # TypeError: a NULL where a value belongs

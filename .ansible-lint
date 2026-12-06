@@ -16,4 +16,5 @@ kinds:
   - tasks: "**/winpatch_identity.yml"
   - tasks: "**/onboard_identity.yml"
   - tasks: "**/windows_autostart_tasks.yml"
+  - tasks: "**/windows_files_tasks.yml"
 offline: true

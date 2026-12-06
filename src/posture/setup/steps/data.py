@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 from src.posture import bundle_data
 from src.posture.data.vulndb import SCANNER_TOOLS, DataError, VulnDb, record_refresh
@@ -19,11 +20,27 @@ from src.posture.errors import PostureError
 from src.posture.setup.engine import Change, SetupContext, Step, StepError
 from src.posture.setup.steps.config import planned_config
 from src.posture.toolstore.store import ToolStore
+from src.shared.download import DownloadError
+
+
+def _download_failure(exc: BaseException) -> str | None:
+    """The reason when exc comes from a download that did not complete (publisher or mirror down,
+    timed out, too large), else None: the data arrived and was refused, or could not be read."""
+    cause = exc.__cause__
+    while cause is not None:
+        if isinstance(cause, DownloadError):
+            return str(cause)
+        cause = cause.__cause__
+    return None
 
 
 class DataStep(Step):
     id = "data"
     requires = ("tool_store",)
+
+    # Feeds this run could not download, with the reason. Tied to the run's context, so the next run
+    # (also inside a long-lived MCP server) tries them again.
+    _not_downloaded: tuple[SetupContext | None, dict[str, str]] = (None, {})
 
     def _db(self, ctx: SetupContext) -> VulnDb:
         config = planned_config(ctx)
@@ -82,12 +99,40 @@ class DataStep(Step):
         ]
         feeds = self._feeds(ctx)
         wanted = feeds.default_feeds()  # msrc only once someone fetched it for Windows hosts
+        run, not_downloaded = self._not_downloaded
+        failed = not_downloaded if run is ctx else {}
         changes += [
             Change("refresh", f.feed, f.to_dict(now)["detail"] or f"older than {f.max_age}")
+            if f.feed not in failed
+            else Change(
+                "refresh",
+                f.feed,
+                f"download failed: {failed[f.feed]}; retry with `crowdsentinel posture data refresh --feed {f.feed}`",
+                manual=True,  # the step lands MANUAL (exit 4), not FAILED: nothing is wrong with the host
+            )
             for f in feeds.status()
             if f.feed in wanted and not f.fresh(now)
         ]
         return tuple(changes)
+
+    def _refresh_feeds(self, ctx: SetupContext, feeds: tuple[str, ...]) -> None:
+        """Each feed on its own, so one unreachable publisher does not hold back the others. A download
+        that did not complete is left for the operator; data that arrived and was refused (forged,
+        shrunken, replayed, future-dated) fails the step."""
+        installed: list[dict[str, Any]] = []
+        not_downloaded: dict[str, str] = {}
+        try:
+            for feed in feeds:
+                try:
+                    installed += self._feeds(ctx).refresh(ctx.now(), (feed,))
+                except FeedError as exc:
+                    reason = _download_failure(exc)
+                    if reason is None:
+                        raise
+                    not_downloaded[feed] = reason
+        finally:
+            self._not_downloaded = (ctx, not_downloaded)
+            record_refresh(ctx.home, ctx.actor, [f["feed"] for f in installed], detail={"feeds": installed})
 
     def apply(self, ctx: SetupContext, changes: tuple[Change, ...]) -> None:
         if ctx.settings.bundle is not None:
@@ -109,8 +154,7 @@ class DataStep(Step):
             if databases:
                 record_refresh(ctx.home, ctx.actor, self._db(ctx).refresh(ctx.run, databases))
             if feeds:
-                installed = self._feeds(ctx).refresh(ctx.now(), feeds)
-                record_refresh(ctx.home, ctx.actor, [f["feed"] for f in installed], detail={"feeds": installed})
+                self._refresh_feeds(ctx, feeds)
         except (DataError, FeedError) as exc:
             record_refresh(ctx.home, ctx.actor, exc.refreshed)  # the first may have succeeded
             raise StepError(str(exc)) from exc

@@ -944,6 +944,21 @@ def _cmd_auth(args):
     return 0
 
 
+def _loaded_rules(rules_dir: Path) -> str:
+    """What the server loads from the bundled rules, by type: its own loader's count (the converted
+    EQL/Lucene files plus Elastic's TOML rules), not a count of two file extensions."""
+    from src.clients.common.rule_loader import RuleLoader
+    from src.paths import get_toml_rules_dir
+
+    toml_dir = get_toml_rules_dir()
+    loader = RuleLoader(str(rules_dir), toml_rules_directory=str(toml_dir) if toml_dir else None)
+    total = loader.load_all_rules()
+    by_type = loader.get_statistics()["by_type"]
+    return (
+        f"{total} rules: EQL {by_type.get('eql', 0)}, Lucene {by_type.get('lucene', 0)}, ES|QL {by_type.get('esql', 0)}"
+    )
+
+
 def _cmd_setup(args):
     """Download detection rules and Chainsaw for offline use."""
     import platform
@@ -960,8 +975,7 @@ def _cmd_setup(args):
     bundled_rules = get_rules_dir()
     rules_dir = data_dir / "rules"
     if bundled_rules is not None:
-        rule_count = sum(1 for _ in bundled_rules.rglob("*.eql")) + sum(1 for _ in bundled_rules.rglob("*.lucene"))
-        print(f"  Detection rules: bundled with package ({rule_count} rules)")
+        print(f"  Detection rules: bundled with package ({_loaded_rules(bundled_rules)})")
     elif rules_dir.exists() and any(rules_dir.iterdir()):
         print(f"  Detection rules: already installed ({rules_dir})")
     else:
@@ -1071,8 +1085,77 @@ def _cmd_setup(args):
             print(f"  EVTX samples: download failed ({exc})", file=sys.stderr)
             print("  You can download manually: https://github.com/sbousseaden/EVTX-ATTACK-SAMPLES", file=sys.stderr)
 
+    # --- Optional tools: said, and offered at a terminal, so nobody has to find them in the docs ---
+    from src.cli import optional_tools
+
+    optional_tools.offer(interactive=sys.stdin.isatty() and sys.stdout.isatty())
+
+    # IR's holds file (empty), so posture's ir_bridge.holds_file finds it from the start
+    from src.storage import ir_holds
+
+    try:
+        print(f"\nIR holds file: {ir_holds.ensure_file()} (place_ir_hold / crowdsentinel handoff hold)")
+    except (ir_holds.HoldsWriteError, OSError) as exc:
+        print(f"\nIR holds file not created: {exc}", file=sys.stderr)
+
     print(f"\nSetup complete. Data stored in: {data_dir}")
     return 0
+
+
+def _cmd_ti(args):
+    """Threat-intel providers: which keys are set (`ti status`) and storing one (`ti set-key`)."""
+    from src.clients.common import ti_providers
+    from src.tools.threat_intel import ThreatIntelTools
+
+    if args.ti_command == "status":
+        _emit(ThreatIntelTools()._get_enrichment_status(), args.output)
+        return 0
+    if args.key_stdin:
+        key = sys.stdin.read()
+    else:
+        import getpass
+
+        key = getpass.getpass(f"{args.provider} API key (not echoed): ")
+    result = ti_providers.save_key(args.provider, key)
+    _emit(result, args.output)
+    return 0 if result.get("stored") else 2
+
+
+def _cmd_velociraptor(args):
+    """Connect to a Velociraptor server (`velociraptor connect FILE`) or show the connection."""
+    from src.clients import velociraptor_setup
+
+    if args.vr_command == "status":
+        _emit(velociraptor_setup.status(), args.output)
+        return 0
+    result = velociraptor_setup.connect(args.api_client)
+    _emit(result, args.output)
+    return 0 if result.get("stored") else 2
+
+
+def _cmd_decode(args):
+    """Decode an obfuscated command (argument or stdin) and show the IoCs and techniques it hides."""
+    if args.list_operations:
+        from src.clients.common import decoders
+
+        _emit({"operations": sorted(decoders.OPERATIONS)}, args.output)
+        return 0
+    text = sys.stdin.read() if args.text in (None, "-") else args.text
+    if not text or not text.strip():
+        print("Error: give the encoded text as an argument, or on stdin.", file=sys.stderr)
+        return 1
+    recipe = None
+    if args.recipe:
+        try:
+            recipe = json.loads(args.recipe)
+        except json.JSONDecodeError as exc:
+            print(f"Error: --recipe is JSON ({exc})", file=sys.stderr)
+            return 1
+    # decoding never queries Elasticsearch: no connectivity ping (works with no data source configured)
+    client = _create_client(verify_connection=False)
+    result = client.decode_command(text=text, extract_iocs=not args.no_iocs, recipe=recipe)
+    _emit(result, args.output)
+    return 2 if "error" in result else 0
 
 
 def _cmd_analyse(args):
@@ -1202,7 +1285,10 @@ def _cmd_doctor(args):
     if user_env.is_file():
         load_dotenv(user_env, override=False)  # don't override already-set vars
 
+    from src.cli import optional_tools
+
     result = get_system_status(engine_type=args.engine, include_details=not args.no_details)
+    result["optional_tools"] = optional_tools.status()  # installed or not, and how to add each
     _emit(result, args.output)
     return 0
 
@@ -1212,7 +1298,7 @@ def _cmd_doctor(args):
 # ---------------------------------------------------------------------------
 
 
-def _build_parser() -> argparse.ArgumentParser:
+def _build_parser(with_posture: bool = True) -> argparse.ArgumentParser:
     """Build the top-level argument parser with all subcommands."""
 
     # Shared parent parser that adds --output to every subcommand
@@ -1396,6 +1482,74 @@ def _build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--timeframe", type=int, default=None, help="Time window in minutes (default: all time)")
     sp.set_defaults(func=_cmd_ioc)
 
+    # --- ti (threat-intel providers) ------------------------------------
+    sp = subparsers.add_parser(
+        "ti",
+        parents=[output_parent],
+        help="Threat-intel providers: key status, and storing an API key",
+        epilog=(
+            "Examples:\n"
+            "  crowdsentinel ti status\n"
+            "  crowdsentinel ti set-key virustotal            # prompts, not echoed\n"
+            '  printf %s "$VT_KEY" | crowdsentinel ti set-key vt --key-stdin'
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    ti_sub = sp.add_subparsers(dest="ti_command", required=True)
+    ti_sub.add_parser("status", parents=[output_parent], help="Which providers have a key, where to get one")
+    set_key = ti_sub.add_parser(
+        "set-key", parents=[output_parent], help="Check an API key with one lookup, store it privately, use it"
+    )
+    set_key.add_argument("provider", help="virustotal (vt), abuseipdb or threatfox")
+    set_key.add_argument("--key-stdin", action="store_true", help="Read the key from stdin instead of a prompt")
+    sp.set_defaults(func=_cmd_ti)
+
+    # --- velociraptor (connect to a Velociraptor server) -------------------
+    sp = subparsers.add_parser(
+        "velociraptor",
+        parents=[output_parent],
+        help="Connect to your Velociraptor server (its API client config), or show the connection",
+        epilog=(
+            "Examples:\n"
+            "  crowdsentinel velociraptor connect ~/api_client.yaml   # made on the server, copied here\n"
+            "  crowdsentinel velociraptor status\n"
+            "On the server: velociraptor config api_client --name crowdsentinel --role administrator,api "
+            "api_client.yaml"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    vr_sub = sp.add_subparsers(dest="vr_command", required=True)
+    vr_connect = vr_sub.add_parser(
+        "connect", parents=[output_parent], help="Check an API client config with one API call, keep a private copy"
+    )
+    vr_connect.add_argument("api_client", help="path to api_client.yaml from your Velociraptor server")
+    vr_sub.add_parser("status", parents=[output_parent], help="Which Velociraptor config is in use (no network call)")
+    sp.set_defaults(func=_cmd_velociraptor)
+
+    # --- decode ----------------------------------------------------------
+    sp = subparsers.add_parser(
+        "decode",
+        parents=[output_parent],
+        help="Decode an obfuscated command and show the IoCs it hides",
+        epilog=(
+            "Examples:\n"
+            "  crowdsentinel decode 'powershell -enc aABvAHMAdABuAGEAbQBlAA=='\n"
+            "  echo '<encoded blob>' | crowdsentinel decode\n"
+            '  crowdsentinel decode \'<blob>\' --recipe \'[{"op": "from_base64"}, '
+            '{"op": "xor", "kwargs": {"key": "K3y", "key_type": "utf8"}}]\'\n'
+            "  crowdsentinel decode --list-operations"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    sp.add_argument("text", nargs="?", help="The encoded text (omit, or '-', to read stdin)")
+    sp.add_argument(
+        "--recipe",
+        help="Named decoding operations to apply first, as JSON (keyed ciphers, multi-byte XOR); see --list-operations",
+    )
+    sp.add_argument("--no-iocs", action="store_true", help="Decode only: no IoC extraction")
+    sp.add_argument("--list-operations", action="store_true", help="List the decoding operations a recipe can use")
+    sp.set_defaults(func=_cmd_decode)
+
     # --- analyse ---------------------------------------------------------
     sp = subparsers.add_parser(
         "analyse",
@@ -1546,13 +1700,36 @@ def _build_parser() -> argparse.ArgumentParser:
     register_handoff(subparsers)
 
     # --- posture (separate scanning/patching toolset in src/posture) -----
-    # The only IR -> posture import; src/posture/cli.py is stdlib-only at import time, so the IR
-    # CLI works without the posture extra (tests/posture/test_boundaries.py).
-    from src.posture.cli import register as register_posture
+    # The only IR -> posture import. src/posture/cli.py is stdlib-only at import time, but its
+    # commands import modules that need the posture extra (yaml, packaging, ...): without the extra,
+    # main() builds the parser again with_posture=False, and `posture` only says how to add it.
+    if with_posture:
+        from src.posture.cli import register as register_posture
 
-    register_posture(subparsers, output_parent)
+        register_posture(subparsers, output_parent)
+    else:
+        missing = subparsers.add_parser(
+            "posture", help="Security posture (optional, not installed)", add_help=False, prefix_chars="\0"
+        )
+        missing.add_argument("rest", nargs=argparse.REMAINDER)
+        missing.set_defaults(func=_cmd_posture_not_installed)
 
     return parser
+
+
+def _cmd_posture_not_installed(args):
+    """`crowdsentinel posture ...` where the posture extra is not installed."""
+    from src.cli import optional_tools
+
+    posture = next(tool for tool in optional_tools.TOOLS if tool.extra == "posture")
+    add = optional_tools.how_to_add(posture) if optional_tools.supported(posture) else "needs Python 3.11 or newer"
+    print(
+        "Security posture is not installed: it is an optional extra.\n"
+        f"  Add it:  {add}\n"
+        "  Then:    crowdsentinel posture quickstart",
+        file=sys.stderr,
+    )
+    return 2
 
 
 # ---------------------------------------------------------------------------
@@ -1615,8 +1792,20 @@ def main():
     # Graceful Ctrl+C handling
     signal.signal(signal.SIGINT, lambda _sig, _frame: sys.exit(130))
 
-    parser = _build_parser()
+    try:
+        parser = _build_parser()
+    except ImportError:
+        # the posture extra is not installed (its commands need packages only it brings); an import
+        # the IR commands need fails again here, so nothing is hidden
+        parser = _build_parser(with_posture=False)
     args = parser.parse_args()
+
+    from src.clients.common import ti_providers
+
+    ti_providers.load_saved_keys()  # threat-intel keys stored with `ti set-key` / set_threat_intel_key
+    from src.clients import velociraptor_setup
+
+    velociraptor_setup.load_stored_config()  # the server stored with `velociraptor connect`
 
     if not args.command:
         parser.print_help()

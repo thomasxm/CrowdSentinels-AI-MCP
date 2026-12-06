@@ -232,7 +232,14 @@ quarantine() {{  # <n> <path> <inode> <sha256> <unit or -> <exe: stop processes 
     done
     if [ -n "$bad" ]; then
       mv -fT -- "$Q/$1" "$name"; systemctl daemon-reload; cd /
-      for one in ${{svc//,/ }}; do systemctl try-restart -- "$one" 2>/dev/null; done
+      # with the file back: what was running and would not run without it is started again (try-restart
+      # leaves a service that just failed stopped); the others pick the file up again
+      for one in ${{svc//,/ }}; do
+        case " $bad " in  # its failed starts may have hit systemd's start limit: cleared, so it may start
+          *" $one "*) systemctl reset-failed -- "$one" 2>/dev/null; systemctl restart -- "$one" 2>/dev/null ;;
+          *) systemctl try-restart -- "$one" 2>/dev/null ;;
+        esac
+      done
       failed=1; report "$1" failed "$2:$bad did not run again without it; put back"; return
     fi
   fi

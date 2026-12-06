@@ -98,7 +98,7 @@ class TestCommands:
 
     @pytest.mark.parametrize(
         ("command", "note"),
-        [("powershell -enc SQBFAFgA", "encoded"), ("powershell -w hidden -c iex x", "command line"),
+        [("powershell -enc SQBFAFgA", "encoded"), ("powershell -w hidden -c iex x", "command line"),  # pragma: allowlist secret
          ("pwsh -EncodedCommand AA==", "encoded"), ("mshta http://x/a.hta", "URL"),
          ("regsvr32 /s /n /u /i:http://x/a.sct scrobj.dll", "URL"), ("rundll32 javascript:x", "command line")],
     )  # fmt: skip
@@ -303,8 +303,21 @@ class TestJudge:
                                                                                        "s": "HashMismatch"}})  # fmt: skip
         assert [f["package"]["path"] for f in found] == ["C:\\x\\a.exe"] and "HashMismatch" in found[0]["title"]
 
+    def test_code_hidden_in_an_encoded_command_is_its_own_finding(self):
+        """Was an info note (2026-12-03: "fix this too"): the code is decoded, quoted, and the entry
+        turned off by the plan."""
+        entry = {
+            "m": "task",
+            "k": "\\Updater",
+            "n": "Updater",
+            "c": '"powershell.exe" -enc SQBFAFgA',
+        }  # pragma: allowlist secret
+        found, _, _ = _judged([entry], {"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe": _signed()})
+        assert _rules(found) == {("persistence.encoded_autorun", "high")}
+        assert "'IEX'" in found[0]["title"]
+
     def test_code_posture_cannot_read_is_an_info_note(self):
-        entry = {"m": "task", "k": "\\Updater", "n": "Updater", "c": '"powershell.exe" -enc SQBFAFgA'}
+        entry = {"m": "task", "k": "\\Updater", "n": "Updater", "c": '"powershell.exe" -enc not*base64'}
         found, _, _ = _judged([entry], {"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe": _signed()})
         assert _rules(found) == {("persistence.untraced_autorun", "info")}
 
@@ -583,7 +596,7 @@ class TestRuns:
 
         batches = []
         monkeypatch.setattr(layer, "_recorded_run", run)
-        monkeypatch.setattr(layer, "_held", lambda ctx, host: frozenset())
+        monkeypatch.setattr(layer, "_held", lambda ctx, host: (frozenset(), frozenset()))
         monkeypatch.setattr(layer, "ingest_batch", lambda ctx, content, *a, **k: batches.append(json.loads(content))
                             or {"status": "ingested", "counts": {}, "warning": None})  # fmt: skip
         ctx = type("Ctx", (), {"now": staticmethod(lambda: datetime(2026, 11, 22, tzinfo=UTC))})()
@@ -634,7 +647,7 @@ class TestRuns:
 
         batches = []
         monkeypatch.setattr(layer, "_recorded_run", run)
-        monkeypatch.setattr(layer, "_held", lambda ctx, host: frozenset())
+        monkeypatch.setattr(layer, "_held", lambda ctx, host: (frozenset(), frozenset()))
         monkeypatch.setattr(windows_audit, "_in_container", lambda ctx, selection: False)
         monkeypatch.setattr(layer, "ingest_batch", lambda ctx, content, *a, **k: batches.append(json.loads(content))
                             or {"status": "ingested", "counts": {}, "warning": None})  # fmt: skip
@@ -883,7 +896,7 @@ def test_without_the_administrator_s_file_checks_the_admin_view_retires_nothing(
 
     batches = []
     monkeypatch.setattr(layer, "_recorded_run", run)
-    monkeypatch.setattr(layer, "_held", lambda ctx, host: frozenset())
+    monkeypatch.setattr(layer, "_held", lambda ctx, host: (frozenset(), frozenset()))
     monkeypatch.setattr(windows_audit, "_in_container", lambda ctx, selection: False)
     monkeypatch.setattr(layer, "ingest_batch", lambda ctx, content, *a, **k: batches.append(json.loads(content))
                         or {"status": "ingested", "counts": {}, "warning": None})  # fmt: skip
@@ -891,3 +904,169 @@ def test_without_the_administrator_s_file_checks_the_admin_view_retires_nothing(
     _summary, _warning, (row,), _ = layer.scan_windows_autostart(ctx, None, (host,), "tester")
     admin = next(b for b in batches if b["scanner"]["name"] == "windows-autostart-admin")
     assert row["status"] == "partial" and not admin["coverage"][0]["complete"], "nothing it found retires"
+
+
+def test_a_task_name_with_no_task_behind_it_is_no_unread_task():
+    """Windows Server images keep task-cache names whose definition is gone (dc2022, 2026-12-03: 23 such,
+    even SYSTEM gets 'file not found'): nothing runs, so they are no gap; a task the identity may not
+    read is still one."""
+    collected = we.parse(_collection([], unread=[{"p": "\\Microsoft\\Windows\\WS\\WSTask", "a": None, "o": True},
+                                                 {"p": "\\Hidden\\Real", "a": None, "o": False}]))  # fmt: skip
+    assert collected.orphans == 1 and [p for p, _ in collected.unread] == ["\\Hidden\\Real"]
+    _found, gaps, _denied = judge.judge("h", collected, {}, False)
+    assert gaps == ["1 scheduled tasks the scan identity may not read"]
+
+
+def _scan(monkeypatch, scan_doc: dict, held: frozenset[str] = frozenset(), unreadable: frozenset[str] = frozenset(),
+          admin_doc: dict | None = None, accounts: frozenset[str] = frozenset()):  # fmt: skip
+    """scan_windows_autostart on one domain controller with an audit identity: the administrator's run
+    complete, the scan identity's as `scan_doc` says. (row, {scanner: batch})."""
+    from datetime import UTC, datetime
+
+    from src.posture import windows_audit
+    from src.posture import windows_autostart as layer
+    from src.posture.executors.runner import HostResult, RunOutcome
+    from src.posture.inventory.models import Host
+
+    host = Host("dc", "id-dc", None, (), (), "server", "psrp", audit_user="audit", audit_password=True)
+    run_key = {"m": "run", "k": "HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run", "n": "v",  # pragma: allowlist secret
+               "c": "C:\\Windows\\System32\\ok.exe"}  # fmt: skip
+
+    def run(ctx, selection, playbook, chosen, actor, extravars=None, identity="scan", inputs=None, timeouts=None):
+        results = (HostResult("dc", "ok"),)
+        if playbook in (layer.FILES_PLAYBOOK, layer.AUDIT_FILES_PLAYBOOK):
+            (name,) = extravars["posture_collect_paths"]
+            asked = json.loads(base64.b64decode(inputs[extravars["posture_collect_paths"][name]]))["p"]
+            files = [{"p": p, "e": "x"} if identity == "scan" and p.lower() in unreadable else
+                     _signed() if p.endswith(".exe") else {"p": p, "e": "d", "sd": SYS_DIR} for p in asked]  # fmt: skip
+            files = [{"p": p, **f} if "p" not in f else f for p, f in zip(asked, files, strict=True)]
+            return RunOutcome("r3", playbook, "successful", 0, results, (),
+                              {"dc": {"files": {"stdout": json.dumps({"v": 1, "files": files})}}}), None  # fmt: skip
+        stdout = (_collection([run_key], user="LAB\\audit", elevated=True, **(admin_doc or {})) if identity == "audit"
+                  else _collection([run_key], **scan_doc))  # fmt: skip
+        return RunOutcome("r", playbook, "successful", 0, results, (), {"dc": {"autostart": {"stdout": stdout}}}), None
+
+    batches = {}
+    monkeypatch.setattr(layer, "_recorded_run", run)
+    monkeypatch.setattr(layer, "_held", lambda ctx, host: (held, accounts))
+    monkeypatch.setattr(windows_audit, "_in_container", lambda ctx, selection: False)
+    monkeypatch.setattr(layer, "ingest_batch", lambda ctx, content, *a, **k: batches.update(
+        {json.loads(content)["scanner"]["name"]: json.loads(content)}) or {"status": "ingested", "counts": {},
+                                                                          "warning": None})  # fmt: skip
+    ctx = type("Ctx", (), {"now": staticmethod(lambda: datetime(2026, 12, 4, tzinfo=UTC))})()
+    _summary, _warning, (row,), _ = layer.scan_windows_autostart(ctx, None, (host,), "tester")
+    return row, batches
+
+
+def test_a_complete_administrator_read_retires_what_neither_run_reports(monkeypatch):
+    """dc2022, 2026-12-03: the scan identity's read is partial on a domain controller, so findings from
+    an earlier machine of the same name stayed open for ever. The administrator read every place: what
+    neither run reports is not on the host."""
+    row, batches = _scan(monkeypatch, {"gaps": ["the task cache: access denied"]})
+    assert batches["windows-autostart-admin"]["coverage"][0]["complete"] is True
+    assert batches["windows-autostart"]["coverage"][0]["complete"] is True, "its findings retire too"
+    assert row["status"] == "scanned"
+
+
+def test_a_finding_in_a_file_the_scan_identity_can_no_longer_read_keeps_its_run_partial(monkeypatch):
+    """Retiring that source while the administrator's run still reports the finding would be a
+    conflict, not a fix: the scan identity's run stays partial."""
+    ok = "c:\\windows\\system32\\ok.exe"
+    row, batches = _scan(monkeypatch, {"gaps": ["the task cache: access denied"]}, held=frozenset({ok}),
+                         unreadable=frozenset({ok}))  # fmt: skip
+    assert batches["windows-autostart-admin"]["coverage"][0]["complete"] is True
+    assert batches["windows-autostart"]["coverage"][0]["complete"] is False
+
+
+AWAY = "S-1-5-21-1-2-3-1104"
+NOT_LOGGED_ON = [f"the registry autostarts of {AWAY} (not logged on: its registry is not loaded)"]
+
+
+def test_a_finding_from_an_account_not_logged_on_now_retires_nothing(monkeypatch):
+    """PR 70 review: a Run value in one account's own registry raised a finding while it was logged
+    on; logged off, its registry is not loaded, and a complete run would mark the finding fixed with
+    the program and the value still there. Neither run retires anything until that account is read."""
+    row, batches = _scan(monkeypatch, {"user_gaps": NOT_LOGGED_ON}, admin_doc={"user_gaps": NOT_LOGGED_ON},
+                         accounts=frozenset({AWAY}))  # fmt: skip
+    assert batches["windows-autostart-admin"]["coverage"][0]["complete"] is False
+    assert batches["windows-autostart"]["coverage"][0]["complete"] is False
+    assert row["status"] == "partial" and "1 account(s) not logged on now" in row["detail"], row
+
+
+def test_an_account_not_logged_on_that_raised_no_finding_changes_nothing(monkeypatch):
+    """dc2022 has two accounts never logged on (posture's own): the runs stay complete, as before."""
+    row, batches = _scan(monkeypatch, {"user_gaps": NOT_LOGGED_ON}, admin_doc={"user_gaps": NOT_LOGGED_ON},
+                         accounts=frozenset({"S-1-5-21-1-2-3-1105"}))  # fmt: skip
+    assert batches["windows-autostart-admin"]["coverage"][0]["complete"] is True
+    assert batches["windows-autostart"]["coverage"][0]["complete"] is True and row["status"] == "scanned"
+
+
+def test_the_accounts_a_finding_came_from_are_read_from_its_title_and_the_places_it_names():
+    from src.posture import windows_autostart as layer
+
+    user_run = f"user_run HKEY_USERS\\{AWAY.lower()}\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\\X"
+    said = [{"title": f"{user_run} starts C:\\Users\\bob\\x.exe, which is not signed"},
+            {"title": "run HKEY_LOCAL_MACHINE\\SOFTWARE\\Run\\Y starts C:\\y.exe", "advice": f"Also: {user_run}"},
+            {"title": "C:\\Apps: S-1-5-21-1-2-3-1106 may change it"}]  # fmt: skip
+    findings = [{"posture": {"untrusted": s}} for s in said]  # where the store keeps the scanner's words
+    assert layer._named_accounts(findings) == frozenset({AWAY}), "only an entry in an account's own registry"
+    assert layer._named_accounts([{"title": said[0]["title"]}]) == frozenset(), "a top-level title is not the store's"
+
+
+def test_every_place_that_starts_a_flagged_program_is_named_on_its_finding():
+    """dc2022, 2026-12-03: a Run key, a task and a WMI subscription all start labupd.exe; the finding
+    named only the Run key, so the WMI subscription was never shown."""
+    tool = "C:\\Users\\Public\\labupd.exe"
+    entries = [{"m": "run", "k": "HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run", "n": "LabUpd",  # pragma: allowlist secret
+                "c": tool},
+               {"m": "wmi", "k": "root/subscription", "n": "LabConsumer", "c": tool}]  # fmt: skip
+    found, _gaps, _asked = _judged(entries, {tool: {"e": "f", "sd": SYS_FILE, "s": "NotSigned"}})
+    (unsigned,) = [f for f in found if f["rule"]["id"] == "persistence.unsigned_autorun"]
+    assert "LabUpd" in unsigned["title"] and "LabConsumer" in unsigned["advice"], unsigned
+
+
+class TestEncodedCommands:
+    """-EncodedCommand is base64 of UTF-16LE: posture decodes it, judges the scripts it names and says
+    the code (the range's LabEncoded task: `echo hi`, as SYSTEM at logon)."""
+
+    LAB = "powershell.exe -NoProfile -EncodedCommand ZQBjAGgAbwAgAGgAaQA="  # pragma: allowlist secret
+
+    def test_the_code_is_decoded_and_quoted(self):
+        runs = wc.runs(self.LAB, ENV)
+        assert any(n.startswith(wc.ENCODED) and "'echo hi'" in n for n in runs.notes), runs
+
+    def test_a_script_the_code_names_is_judged(self):
+        code = base64.b64encode("& 'C:\\Lab\\run.ps1' -x".encode("utf-16-le")).decode()
+        assert ("C:\\Lab\\run.ps1",) in wc.runs(f"powershell -ec {code}", ENV).files
+
+    def test_code_that_is_not_base64_of_utf16_is_said_as_before(self):
+        runs = wc.runs("powershell -EncodedCommand not*base64", ENV)
+        assert "it runs an encoded PowerShell command, which posture does not read" in runs.notes
+
+    @pytest.mark.parametrize("cut", [4093, 4094, 4095, 4096])
+    def test_a_command_cut_short_is_still_decoded_and_its_own_finding(self, cut):
+        """PR 70 review: the collector keeps 4096 characters of a command line; a longer encoded command
+        cut there did not decode, and stayed a lead. Real ones are often several KB."""
+        code = "Write-Output start; " + "$x = 1; " * 600
+        command = f"powershell.exe -NoProfile -EncodedCommand {base64.b64encode(code.encode('utf-16-le')).decode()}"
+        runs = wc.runs(command[:cut], ENV)
+        (note,) = [n for n in runs.notes if n.startswith(wc.ENCODED)]
+        assert "Write-Output start" in note and note.endswith(wc.CUT), note
+        task = {"m": "task", "k": "\\LabLong", "n": "LabLong", "c": command[:cut], "u": "SYSTEM", "s": True}
+        found, _gaps, _asked = _judged([task], {})
+        assert [f["rule"]["id"] for f in found] == ["persistence.encoded_autorun"], found
+
+    def test_it_is_its_own_finding(self):
+        task = {"m": "task", "k": "\\LabEncoded", "n": "LabEncoded", "c": self.LAB, "u": "SYSTEM", "s": True}
+        found, _gaps, _asked = _judged([task], {})
+        (hit,) = [f for f in found if f["rule"]["id"] == "persistence.encoded_autorun"]
+        assert hit["rule"]["severity"] == "high" and "echo hi" in hit["title"], hit
+
+
+def test_an_entry_turned_off_that_hides_its_code_is_only_a_lead():
+    """dc2022, 2026-12-04: the plan disabled LabEncoded, and the finding stayed open (17 of 18 verified):
+    a disabled task starts nothing."""
+    task = {"m": "task", "k": "\\LabEncoded", "n": "LabEncoded", "u": "SYSTEM", "s": False,
+            "c": "powershell.exe -NoProfile -EncodedCommand ZQBjAGgAbwAgAGgAaQA="}  # fmt: skip  # pragma: allowlist secret
+    found, _gaps, _asked = _judged([task], {})
+    assert _rules(found) == {("persistence.untraced_autorun", "info")} and "turned off" in found[0]["title"], found

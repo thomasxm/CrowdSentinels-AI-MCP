@@ -1381,18 +1381,33 @@ def test_a_drop_in_that_moved_a_service_to_root_names_that_service_to_restart():
     path = "/etc/systemd/system/redis-server.service.d/override.conf"
     actions = [{"action": "quarantine", "path": path, "finding": "f1", "rule": "triage.service_runs_as_root",
                 "service": "redis-server.service"}]  # fmt: skip
-    plan = TestSteps()._plan(actions, _DROPIN_T + "\nW\t2\tyes")
+    plan = TestSteps()._plan(actions, _DROPIN_T + "\nW\t2\tyes\nB\t3\tyes\t-")
     (step,) = plan.steps
     assert step["op"] == "quarantine" and step["restart"] == "redis-server.service" and step["not_root"] is True
     assert any("redis-server.service is restarted" in n for n in plan.notes), plan.notes
 
 
-def test_any_other_drop_in_is_moved_with_no_restart():
-    # dbus, logind and the like are never restarted for a drop-in that only runs something at their next start
-    path = "/etc/systemd/system/dbus.service.d/override.conf"
+@pytest.mark.parametrize(("service", "answer", "restart", "said"), [
+    ("cron.service", "yes\t-", "cron.service", None),  # an ordinary service: restarted, back if it fails
+    ("dbus.service", "yes\tdbus.socket", None, "is started on demand through dbus.socket"),  # Debian's bus
+    ("dbus.service", "no\tdbus.socket", None, "is started early in boot"),  # Ubuntu's bus
+    ("nftables.service", "no\t-", None, "is started early in boot"),  # its stop flushes the ruleset
+    ("docker.service", "yes\tdocker.socket", None, "through docker.socket"),  # a restart stops every container
+    ("redis-server.service", None, None, "did not say how systemd starts it"),
+])  # fmt: skip
+def test_a_drop_in_restarts_its_service_unless_the_host_needs_it_running(service, answer, restart, said):
+    """2026-12-04 (redis-server.service.d/container.conf): a drop-in moved with no restart changes the
+    service only at its next start, an outage left for a reboot while the rescan calls it fixed. So a
+    drop-in's service is restarted (when running) and the file goes back if it does not run again. Not
+    the services the host itself runs on (the bus, the network, the firewall, docker): systemd says which
+    (DefaultDependencies=no, or started through a socket), and their drop-in is left for a person."""
+    path = f"/etc/systemd/system/{service}.d/override.conf"
     actions = [{"action": "quarantine", "path": path, "finding": "f1", "rule": "persistence.unowned_autorun"}]
-    (step,) = TestSteps()._plan(actions, _DROPIN_T).steps
-    assert step["restart"] == "-" and step["not_root"] is False
+    assert host_fix._requests(actions[0]) == [f"F\t{path}", f"B\t{service}"]
+    plan = TestSteps()._plan(actions, _DROPIN_T + (f"\nB\t2\t{answer}" if answer else ""))
+    assert [(s["restart"], s["not_root"]) for s in plan.steps] == ([(restart, False)] if restart else []), plan.notes
+    if said:
+        assert any(said in n and "by hand" in n for n in plan.notes), plan.notes
 
 
 @pytest.mark.parametrize(("path", "planned"), [
@@ -1417,8 +1432,8 @@ def test_systemd_on_the_host_says_whether_the_file_applies_to_the_flagged_servic
     # a lying host may name another service's unit (sshd.service): systemd's own view of that unit decides
     actions = [{"action": "quarantine", "path": "/etc/systemd/system/sshd.service", "finding": "f1",
                 "rule": "triage.service_runs_as_root", "service": "redis-server.service"}]  # fmt: skip
-    assert host_fix._requests(actions[0])[-1] == "W\tredis-server.service\t/etc/systemd/system/sshd.service"
-    plan = TestSteps()._plan(actions, _DROPIN_T + f"\nW\t2\t{answer}")
+    assert host_fix._requests(actions[0])[1] == "W\tredis-server.service\t/etc/systemd/system/sshd.service"
+    plan = TestSteps()._plan(actions, _DROPIN_T + f"\nW\t2\t{answer}\nB\t3\tyes\t-")
     assert [s["restart"] for s in plan.steps] == ([restart] if restart else []), plan.notes
     if not restart:
         assert any("systemd does not apply it to redis-server.service" in n for n in plan.notes), plan.notes
@@ -1428,8 +1443,9 @@ def test_one_drop_in_for_several_running_services_restarts_each():
     path = "/etc/systemd/system/postgresql@.service.d/root.conf"
     actions = [{"action": "quarantine", "path": path, "finding": f, "rule": "triage.service_runs_as_root", "service": s}
                for f, s in (("f1", "postgresql@15-main.service"), ("f2", "postgresql@16-main.service"))]  # fmt: skip
-    # one F for the shared path (request 1), then each service's W (requests 2 and 3)
-    (step,) = TestSteps()._plan(actions, f"{_DROPIN_T}\nW\t2\tyes\nW\t3\tyes").steps
+    # one F for the shared path (request 1), then each service's W and B (requests 2 to 5)
+    answers = "W\t2\tyes\nB\t3\tyes\t-\nW\t4\tyes\nB\t5\tyes\t-"
+    (step,) = TestSteps()._plan(actions, f"{_DROPIN_T}\n{answers}").steps
     assert step["restart"] == "postgresql@15-main.service,postgresql@16-main.service" and step["findings"] == [
         "f1",
         "f2",
@@ -1813,14 +1829,19 @@ def test_named_in_finds_a_name_in_a_long_config_under_pipefail(tmp_path):
     assert "postgresql.conf" in _named_in(common, etc, "/usr/lib/postgresql/16/lib/pg_sysmon.so")
 
 
-def _systemctl_lists(tmp_path: Path, frag: str, drop_ins: list[str]) -> Path:
-    """A systemctl that answers `show -p FragmentPath -p DropInPaths --value` as systemd does (two lines)."""
+def _systemctl_lists(
+    tmp_path: Path, frag: str, drop_ins: list[str], defaults: str = "yes", triggered: str = ""
+) -> Path:
+    """A systemctl that answers `show -p FragmentPath -p DropInPaths --value` as systemd does (two lines),
+    and `show -p DefaultDependencies` / `-p TriggeredBy` (one line each)."""
     stub = tmp_path / "sysbin"
     stub.mkdir(parents=True)
     (stub / "systemctl").write_text(  # only the properties asked for, in order, as systemd prints them
         "#!/bin/sh\n"
         f'case "$*" in *"-p FragmentPath"*) printf "%s\\n" {frag!r} ;; esac\n'
         f'case "$*" in *"-p DropInPaths"*) printf "%s\\n" {" ".join(drop_ins)!r} ;; esac\n'
+        f'case "$*" in *"-p DefaultDependencies"*) printf "%s\\n" {defaults!r} ;; esac\n'
+        f'case "$*" in *"-p TriggeredBy"*) printf "%s\\n" {triggered!r} ;; esac\n'
     )
     (stub / "systemctl").chmod(0o755)
     return stub
@@ -1845,6 +1866,22 @@ def test_the_real_check_and_planner_agree_on_whether_systemd_applies_the_file(tm
         assert bool(plan.steps) is planned, (ran.stdout, plan.notes)
         if planned:
             assert plan.steps[0]["restart"] == "redis-server.service"
+
+
+@pytest.mark.parametrize(("defaults", "triggered", "answer"), [
+    ("yes", "", {"kind": "B", "boot": False, "socket": ""}),
+    ("no", "", {"kind": "B", "boot": True, "socket": ""}),
+    ("yes", "dbus.socket", {"kind": "B", "boot": False, "socket": "dbus.socket"}),
+    ("yes", "a.socket b.socket", {"kind": "B", "boot": False, "socket": "a.socket"}),
+    ("", "", {"kind": "B", "boot": True, "socket": ""}),  # systemd said nothing: never restarted
+])  # fmt: skip
+def test_the_check_answers_b_from_systemd(tmp_path, defaults, triggered, answer):
+    stub = _systemctl_lists(tmp_path, "-", [], defaults, triggered)
+    ran = subprocess.run(["bash", "-c", _check_script(), "check"], input="B\tdbus.service\nB\tbad name\n",
+                         capture_output=True, text=True, timeout=60,
+                         env={"PATH": f"{stub}:/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C"})  # fmt: skip
+    found = host_fix._answers(ran.stdout)
+    assert found[1] == [answer] and found[2] == [{"kind": "X"}], ran.stdout
 
 
 @pytest.mark.parametrize(("frag", "drop_ins", "asked", "applies"), [

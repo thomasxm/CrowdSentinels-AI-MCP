@@ -155,11 +155,15 @@ def _ir_holds(ctx: ServiceContext) -> Check:
     except HoldsError as exc:
         return Check("ir_holds", FAIL, f"{exc}: host selection is refused until this is fixed")
     if loaded.path is None:
+        from src.posture.setup.steps.config import IR_HOLDS_FILE
+
         return Check(
             "ir_holds",
             WARN,
             "not configured (posture.yaml ir_bridge.holds_file): hosts IR is investigating are only protected "
-            "if the inventory marks them under_investigation",
+            f"if the inventory marks them under_investigation. CrowdSentinel's IR side writes its holds to "
+            f"{IR_HOLDS_FILE} (place_ir_hold, `crowdsentinel handoff hold`): add `ir_bridge: {{holds_file: "
+            f"{IR_HOLDS_FILE}}}` to posture.yaml",
         )
     if not loaded.present:
         return Check(

@@ -19,6 +19,7 @@ Host data only: every command is text the host sent.
 
 from __future__ import annotations
 
+import base64
 import re
 from dataclasses import dataclass, field
 
@@ -279,6 +280,45 @@ def _scripts(code: str) -> list[str]:
     return found
 
 
+ENCODED = "it runs PowerShell code hidden in an encoded command, which decodes to "  # its own finding
+MAX_ENCODED = 16384  # base64 characters decoded (Windows caps a command line at 32767)
+MAX_SHOWN = 200  # decoded characters quoted in the finding
+CUT = " (the command is cut short: posture decoded its start)"
+_BASE64 = re.compile(r"[A-Za-z0-9+/]+={0,2}")
+
+
+def _decoded(text: str) -> tuple[str, bool] | None:
+    """-EncodedCommand's code, base64 of UTF-16LE as PowerShell reads it, and whether all of it was
+    decoded; None when it is not base64. A command cut short (the collector reads the first 4096
+    characters of a command line) decodes as far as it goes: hidden code is hidden however long."""
+    body = text.strip("'\"")
+    if not _BASE64.fullmatch(body):
+        return None
+    if len(body) <= MAX_ENCODED:
+        try:
+            return base64.b64decode(body, validate=True).decode("utf-16-le"), True
+        except (ValueError, UnicodeDecodeError):
+            pass  # cut short (or not UTF-16): its whole groups of four, below
+    head = body.rstrip("=")[:MAX_ENCODED]
+    raw = base64.b64decode(head[: len(head) // 4 * 4], validate=True)  # base64 characters only: decodes
+    code = raw[: len(raw) // 2 * 2].decode("utf-16-le", errors="replace")
+    return (code, False) if code else None
+
+
+def _encoded(text: str, found: _Found) -> None:
+    """-EncodedCommand: the code decoded and quoted (its own finding), the scripts it names judged as
+    -Command's are; text that is not base64 is said, as before."""
+    decoded = _decoded(text) if text else None
+    if decoded is None:
+        found.notes.append("it runs an encoded PowerShell command, which posture does not read")
+        return
+    code, whole = decoded
+    for script in _scripts(code):
+        _file(script, found)
+    shown = "".join(c if c.isprintable() else " " for c in code)[:MAX_SHOWN]
+    found.notes.append(f"{ENCODED}{shown!r}" + ("" if whole else CUT))
+
+
 def _abbrev(arg: str, full: str, shortest: str) -> bool:
     """Whether a PowerShell parameter word names `full` (any prefix of it at least as long as `shortest`)."""
     return len(arg) >= len(shortest) and full.startswith(arg)
@@ -296,7 +336,7 @@ def _powershell(args: list[str], found: _Found, windows_powershell: bool = True)
             _file(args[i + 1], found) if i + 1 < len(args) else None
             return
         if arg == "-ec" or _abbrev(arg, "-encodedcommand", "-e"):
-            found.notes.append("it runs an encoded PowerShell command, which posture does not read")
+            _encoded(args[i + 1] if i + 1 < len(args) else "", found)
             return
         if _abbrev(arg, "-command", "-c"):
             for script in _scripts(" ".join(args[i + 1 :])):

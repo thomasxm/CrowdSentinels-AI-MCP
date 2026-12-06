@@ -34,6 +34,7 @@ from src.posture.tools.gated import register_gated_tools
 from src.posture.tools.operations import register_findings_tools, register_operation_tools
 from src.posture.tools.readonly import register_guidance_tool, register_readonly_tools
 from src.posture.tools.scan import register_scan_tools
+from src.toolcalls import TracedFastMCP
 from src.transport_audit import RequestAuditMiddleware
 from src.transport_security import (
     OriginValidationMiddleware,
@@ -56,7 +57,7 @@ INSTRUCTIONS = (
 
 
 def build_server(ctx: ServiceContext | None = None) -> FastMCP:
-    mcp: FastMCP[Any] = FastMCP(SERVER_NAME, instructions=INSTRUCTIONS)
+    mcp: FastMCP[Any] = TracedFastMCP(SERVER_NAME, instructions=INSTRUCTIONS)
     lowlevel = getattr(mcp, "_mcp_server", None)  # FastMCP 2.8 takes no version argument
     if lowlevel is not None:
         lowlevel.version = __version__

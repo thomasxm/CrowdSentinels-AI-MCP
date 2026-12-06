@@ -24,6 +24,7 @@ AUTOMATED = (
     "integrity.unsigned_system_file",
     "persistence.hijackable_autorun",
     "persistence.redirected_program",
+    "persistence.encoded_autorun",
 )  # the Windows host-fix plan
 _WINDOWS_PATH = re.compile(r"[A-Za-z]:\\[^\x00-\x1f\"<>|*?]{1,1000}")
 
@@ -70,6 +71,10 @@ def route(finding: dict[str, Any], checks: dict | None = None) -> tuple[str, lis
     path = _path(finding)
     layer = "integrity" if rule in AUTOMATED else None
     why = None if layer else "inventory: nothing to fix"
+    if rule == "persistence.encoded_autorun":
+        return ("Turn the entry off (a task is disabled, a Run value removed, a service disabled; the undo turns it "
+                "back on): it runs PowerShell code hidden in an encoded command, quoted in the finding.",
+                [], layer, why)  # fmt: skip
     if path is None:
         return ("Disable what the entry starts (a redirect is removed; a service's registry key and its own "
                 "permissions lose write for accounts that are not administrators).", [], layer, why)  # fmt: skip

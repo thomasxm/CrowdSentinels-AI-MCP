@@ -1,7 +1,11 @@
 """EQL (Event Query Language) Client for threat hunting and incident response."""
 
+import re
+
 from src.clients.base import SearchClientBase
 from src.clients.common.field_mapper import FieldMapper
+
+_UNKNOWN_COLUMN = re.compile(r"Unknown column \[([^\]]+)\]")
 
 
 class EQLQueryClient(SearchClientBase):
@@ -36,6 +40,7 @@ class EQLQueryClient(SearchClientBase):
         start_time: str | None = None,
         end_time: str | None = None,
         field_substitution: bool = True,
+        transport_options: dict | None = None,
     ) -> dict:
         """
         Execute an EQL query for threat hunting with automatic field substitution.
@@ -58,6 +63,7 @@ class EQLQueryClient(SearchClientBase):
         """
         field_substitutions = {}
         value_translations: list[str] = []
+        available_fields: set[str] = set()
 
         # Apply field substitution if enabled
         if field_substitution:
@@ -79,6 +85,15 @@ class EQLQueryClient(SearchClientBase):
 
                 # Apply substitutions to the query
                 query = self.field_mapper.substitute_fields_eql(query, available_fields, field_counts=field_counts)
+
+                # Fields the alias table does not know: find them in the index's own mapping
+                # (process.pe.original_file_name -> winlog.event_data.OriginalFileName). A field with
+                # no equivalent makes the rule not applicable to this index: nothing is sent to ES.
+                resolved = self.field_mapper.resolve_query_fields(query, "eql", available_fields, field_counts)
+                query = resolved["query"]
+                field_substitutions.update(resolved["substitutions"])
+                if resolved["unresolved"]:
+                    return self._not_applicable(index, resolved["unresolved"], field_substitutions)
 
         # Build time filter if specified
         if start_time or end_time:
@@ -109,11 +124,11 @@ class EQLQueryClient(SearchClientBase):
             body["filter"] = filter_query
 
         try:
-            if self.engine_type == "elasticsearch":
-                response = self.client.eql.search(index=index, body=body)
-            else:
-                # OpenSearch might not support EQL, fall back to general client
-                response = self.general_client.request(method="POST", path=f"/{index}/_eql/search", body=body)
+            response = self._search_resolving_unknown_columns(
+                index, body, available_fields, field_substitutions, transport_options
+            )
+            if response.get("not_applicable"):
+                return response
 
             # Format response to be consistent with regular search
             # EQL returns hits in response["hits"]["events"]
@@ -175,6 +190,59 @@ class EQLQueryClient(SearchClientBase):
         except Exception as e:
             self.logger.error(f"EQL search failed: {e}")
             raise
+
+    def _send(self, index: str, body: dict, transport_options: dict | None = None) -> dict:
+        """transport_options (request_timeout, retry_on_timeout, ...) apply to this request only."""
+        if self.engine_type == "elasticsearch":
+            client = self.client.options(**transport_options) if transport_options else self.client
+            return client.eql.search(index=index, body=body)
+        # OpenSearch might not support EQL, fall back to general client
+        return self.general_client.request(method="POST", path=f"/{index}/_eql/search", body=body)
+
+    def _search_resolving_unknown_columns(
+        self,
+        index: str,
+        body: dict,
+        available_fields: set[str],
+        field_substitutions: dict,
+        transport_options: dict | None = None,
+    ) -> dict:
+        """Send the EQL search; when Elasticsearch answers "Unknown column [f]" (the mapping read
+        listed f, e.g. from another index of the pattern), resolve f to the index's equivalent and
+        retry once. A column with no equivalent makes the rule not applicable, not an error."""
+        try:
+            return self._send(index, body, transport_options)
+        except Exception as exc:
+            missing = _UNKNOWN_COLUMN.findall(str(exc))
+            if not missing:
+                raise
+            narrowed = (available_fields or self.field_mapper.get_index_fields(index)) - set(missing)
+            resolved = self.field_mapper.resolve_query_fields(body["query"], "eql", narrowed)
+            if resolved["unresolved"] or resolved["query"] == body["query"]:
+                return self._not_applicable(index, resolved["unresolved"] or missing, field_substitutions)
+            field_substitutions.update(resolved["substitutions"])
+            self.logger.info(f"EQL retry with the index's fields: {resolved['substitutions']}")
+            return self._send(index, {**body, "query": resolved["query"]}, transport_options)
+
+    @staticmethod
+    def _not_applicable(index: str, missing: list[str], field_substitutions: dict) -> dict:
+        """The rule needs fields this index does not have and no equivalent was found."""
+        return {
+            "total_hits": 0,
+            "events": [],
+            "not_applicable": {
+                "missing_fields": missing,
+                "reason": (
+                    f"{index} has no field {', '.join(missing)} and no equivalent was found in its "
+                    "mapping: this rule does not apply to this data (not run)"
+                ),
+            },
+            "field_substitutions": {
+                "enabled": True,
+                "substitutions": field_substitutions,
+                "count": len(field_substitutions),
+            },
+        }
 
     def eql_delete(self, eql_search_id: str) -> dict:
         """Delete an async EQL search."""

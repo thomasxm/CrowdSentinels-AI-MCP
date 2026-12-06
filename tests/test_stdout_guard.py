@@ -22,6 +22,7 @@ INTERACTIVE = ("cli/", "posture/cli.py", "posture/cli_", "agent/auth.py")  # und
 DELIBERATE = {  # (module under src/, class or function): stdout use that never reaches an MCP stdio stream
     ("logging_config.py", "DirectStdoutHandler"),  # the HTTP transports' terminal fallback only
     ("posture/jobs.py", "_run_child"),  # inherits the queue runner's output: logs/jobs.log or the worker journal
+    ("posture/setup/next_steps.py", "main"),  # terminal next-steps renderer: a person reads it after `setup`
 }
 STDOUT = ("sys.stdout", "sys.__stdout__")
 STDIO_PROMPTS = ("input", "breakpoint")

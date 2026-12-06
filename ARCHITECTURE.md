@@ -165,7 +165,8 @@ crowdsentinel-mcp-server/
 │   │       ├── index.py / document.py / cluster.py / alias.py / data_stream.py / general.py
 │   │       ├── threat_hunting.py    # Threat hunting queries
 │   │       ├── ioc_analysis.py      # IoC extraction & analysis
-│   │       ├── deobfuscate.py       # Encoded-command decoding (stdlib core + optional chepy)
+│   │       ├── deobfuscate.py       # Encoded-command decoding (stdlib core + the decoders' long tail)
+│   │       ├── decoders/            # Every chepy 7.6.0 decoding operation, built in (GPL-3.0)
 │   │       ├── cyber_kill_chain.py  # Kill chain logic
 │   │       ├── eql_query.py / esql_client.py / esql_capabilities.py
 │   │       ├── rule_loader.py / hunting_rule_loader.py
@@ -195,7 +196,7 @@ crowdsentinel-mcp-server/
 │   ├── utils/                       # Shared utilities
 │   └── wireshark/                   # Network traffic analysis (core/hunting/baseline/extraction/reporting)
 │
-├── rules/                           # 6,060 detection rules (EQL + Lucene)
+├── rules/                           # 6,000+ detection rules (EQL + Lucene)
 ├── detection-rules/                 # Elastic TOML rules + hunting queries
 ├── tests/                           # Tiered test suite (unit/integration/api/e2e/system)
 ├── Makefile                         # Test pyramid + release automation
@@ -218,7 +219,8 @@ crowdsentinel-mcp-server/
 | `src/clients/base.py` | Base client with authentication & initialisation |
 | `src/clients/exceptions.py` | Exception handling decorators |
 | `src/clients/common/client.py` | Unified client combining all capabilities |
-| `src/clients/common/deobfuscate.py` | Encoded-command decoding (stdlib core, optional chepy, bounded output) |
+| `src/clients/common/deobfuscate.py` | Encoded-command decoding (stdlib core, the decoders' long tail gated on new evidence, explicit recipes, bounded output) |
+| `src/clients/common/decoders/` | Every chepy 7.6.0 decoding operation (62), adapted under GPL-3.0; checked against 1,525 reference vectors |
 | `src/clients/common/schemas/` | Data-driven schema registry adapting hunts to log-source field conventions |
 | `src/tools/register.py` | Tool registration with filtering |
 

@@ -11,6 +11,7 @@ from typing import Any
 
 from fastmcp import FastMCP
 
+from src.clients.common import ti_providers
 from src.clients.common.threat_intel import (
     IOC_TYPE_PROVIDERS,
     aggregate_verdicts,
@@ -42,12 +43,14 @@ class ThreatIntelTools:
             """
             Enrich IoCs from the active investigation with external threat intelligence.
 
-            Queries configured providers (Shodan, AbuseIPDB, VirusTotal, ThreatFox)
-            and updates each IoC with verdict (malicious/clean/unknown), confidence
-            score, and enrichment context.
+            Queries Shodan InternetDB, VirusTotal, AbuseIPDB and ThreatFox and updates each
+            IoC with a verdict (malicious/clean/unknown), confidence score and enrichment
+            context. Run it once an investigation has public IPs, domains, URLs or hashes:
+            reputation and malware-family context belong in every investigation.
 
-            Shodan InternetDB works without any API key. Other providers require
-            environment variables (VIRUSTOTAL_API_KEY, ABUSEIPDB_API_KEY, THREATFOX_API_KEY).
+            Shodan InternetDB needs no API key. VirusTotal, AbuseIPDB and ThreatFox need one:
+            when a key is missing the result carries `needs_api_keys` and `action_required`.
+            Then ask the user for that key, pass it to set_threat_intel_key, and run this again.
 
             Note: VirusTotal free tier allows 4 requests/minute. Enriching many IoCs
             with VT enabled may take several minutes (15s delay per lookup).
@@ -56,7 +59,8 @@ class ThreatIntelTools:
                 investigation_id: Target investigation (defaults to active)
                 ioc_types: Filter by IoC types (e.g. ["ip", "hash"])
                 min_priority: Minimum Pyramid of Pain priority (default: 2)
-                providers: Specific providers to use (default: all configured)
+                providers: Specific providers (default: all). Names people use work:
+                    "shodan", "virustotal"/"vt", "abuseipdb", "threatfox".
                 max_iocs: Maximum IoCs to enrich (default: 50)
                 tags: Scope to IoCs carrying ANY of these tags (e.g. ["attacker", "c2"]).
                     Use to target the current hunt's IoCs, not benign live-host noise.
@@ -81,14 +85,18 @@ class ThreatIntelTools:
             providers: list[str] | None = None,
         ) -> dict[str, Any]:
             """
-            Look up a single IoC across all configured threat intelligence providers.
+            Look up a single IoC across the threat intelligence providers (Shodan InternetDB,
+            VirusTotal, AbuseIPDB, ThreatFox).
 
-            Works independently of any investigation — use for ad-hoc lookups.
+            Works independently of any investigation — use for ad-hoc lookups. A provider whose
+            API key is missing comes back in `needs_api_keys` with `action_required`: ask the user
+            for the key, pass it to set_threat_intel_key, and look the IoC up again.
 
             Args:
                 ioc_type: Type of indicator (ip, domain, hash, url)
                 ioc_value: The indicator value
-                providers: Specific providers (default: all applicable)
+                providers: Specific providers (default: all applicable). Names people use work:
+                    "shodan", "virustotal"/"vt", "abuseipdb", "threatfox".
 
             Returns:
                 Aggregated verdict with per-provider details
@@ -111,6 +119,30 @@ class ThreatIntelTools:
                 Provider configuration status and recommendations
             """
             return self._get_enrichment_status()
+
+        @mcp.tool()
+        def set_threat_intel_key(provider: str, api_key: str) -> dict[str, Any]:
+            """
+            Store a threat-intelligence API key the user has given, and use it at once.
+
+            Call this when the user gives you a key, typically after a lookup returned
+            `needs_api_keys`. The key is checked with one real lookup first: a key the provider
+            rejects is not stored. It is kept in a private file (mode 600) that CrowdSentinel loads
+            at start, and is never echoed back or logged.
+
+            Args:
+                provider: "virustotal" (or "vt"), "abuseipdb" or "threatfox". Shodan InternetDB
+                    needs no key.
+                api_key: The key exactly as the user gave it
+
+            Returns:
+                stored (bool), verified (True/False/None when the provider could not be reached),
+                check (what the provider said), key_ends_with (last 4 characters)
+
+            Example:
+                set_threat_intel_key(provider="virustotal", api_key="<the user's key>")
+            """
+            return ti_providers.save_key(provider, api_key)
 
         @mcp.tool()
         def export_to_misp(
@@ -185,6 +217,10 @@ class ThreatIntelTools:
         source_filter: str | None = None,
     ) -> dict[str, Any]:
         """Enrich IoCs from an investigation."""
+        provider_ids, refused = self._resolve(providers)
+        if refused:
+            return refused
+        providers = provider_ids
         client = get_investigation_client()
         investigation = client._get_investigation(investigation_id)
         if not investigation:
@@ -293,17 +329,22 @@ class ThreatIntelTools:
         investigation.manifest.update_timestamp()
         client.save_state()
 
-        return {
-            "investigation_id": investigation.manifest.id,
-            "enriched_count": len(enriched_iocs),
-            "verdicts": verdicts_summary,
-            "provider_stats": provider_stats,
-            "enriched_iocs": enriched_iocs,
-            "workflow_hint": {
-                "next_step": "export_iocs",
-                "description": "Export enriched IoCs in STIX 2.1 or CSV format for sharing",
+        types_seen = {i["type"] for i in enriched_iocs}
+        return self._with_key_requests(
+            {
+                "investigation_id": investigation.manifest.id,
+                "enriched_count": len(enriched_iocs),
+                "verdicts": verdicts_summary,
+                "provider_stats": provider_stats,
+                "enriched_iocs": enriched_iocs,
+                "workflow_hint": {
+                    "next_step": "export_iocs",
+                    "description": "Export enriched IoCs in STIX 2.1 or CSV format for sharing",
+                },
             },
-        }
+            providers,
+            types_seen,
+        )
 
     def _lookup_ioc(
         self,
@@ -312,6 +353,10 @@ class ThreatIntelTools:
         providers: list[str] | None,
     ) -> dict[str, Any]:
         """Look up a single IoC across all providers."""
+        provider_ids, refused = self._resolve(providers)
+        if refused:
+            return refused
+        providers = provider_ids
         if ioc_type not in IOC_TYPE_PROVIDERS:
             return {
                 "error": f"Unsupported IoC type: {ioc_type}",
@@ -339,20 +384,57 @@ class ThreatIntelTools:
         else:
             verdict_label = "unknown"
 
-        return {
-            "ioc": {"type": ioc_type, "value": ioc_value},
-            "verdict": verdict_label,
-            "confidence": confidence,
-            "details": {
-                r.provider: {
-                    "is_malicious": r.is_malicious,
-                    "confidence": r.confidence,
-                    "context": r.context,
-                    "tags": r.tags,
-                    "error": r.error,
-                }
-                for r in results
+        return self._with_key_requests(
+            {
+                "ioc": {"type": ioc_type, "value": ioc_value},
+                "verdict": verdict_label,
+                "confidence": confidence,
+                "details": {
+                    r.provider: {
+                        "is_malicious": r.is_malicious,
+                        "confidence": r.confidence,
+                        "context": r.context,
+                        "tags": r.tags,
+                        "error": r.error,
+                    }
+                    for r in results
+                },
             },
+            providers,
+            {ioc_type},
+        )
+
+    @staticmethod
+    def _resolve(providers: list[str] | None) -> tuple[list[str] | None, dict[str, Any] | None]:
+        """Provider ids for the names given ("shodan", "VT"...); an error listing the valid names when
+        a name matches no provider (it used to filter the lookup down to nothing, in silence)."""
+        if not providers:
+            return None, None
+        ids, unknown = ti_providers.resolve_providers(providers)
+        if unknown:
+            return None, {
+                "error": f"unknown provider name(s): {', '.join(map(str, unknown))}",
+                "valid_providers": ti_providers.valid_names(),
+            }
+        return ids, None
+
+    @staticmethod
+    def _with_key_requests(result: dict[str, Any], providers: list[str] | None, ioc_types: set[str]) -> dict[str, Any]:
+        """Add `needs_api_keys` + `action_required` for the providers these IoC types use that lack a key."""
+        applicable = {p for t in ioc_types for p in IOC_TYPE_PROVIDERS.get(t, [])}
+        wanted = [p for p in (providers or ti_providers.PROVIDERS) if p in applicable]
+        requests = ti_providers.missing_key_requests(wanted)
+        if not requests:
+            return result
+        names = ", ".join(r["name"] for r in requests)
+        return {
+            **result,
+            "needs_api_keys": requests,
+            "action_required": (
+                f"Not queried for lack of an API key: {names}. Ask the user for these keys "
+                "(each entry in needs_api_keys says where to get a free one), call "
+                "set_threat_intel_key(provider, api_key) for each, then run this lookup again."
+            ),
         }
 
     def _get_enrichment_status(self) -> dict[str, Any]:
@@ -376,8 +458,11 @@ class ThreatIntelTools:
                 "Set THREATFOX_API_KEY for IoC-to-malware-family mapping (free, unlimited — https://auth.abuse.ch/)"
             )
 
+        requests = ti_providers.missing_key_requests(list(ti_providers.PROVIDERS))
         return {
             "providers": providers,
+            "needs_api_keys": requests,
+            "accepted_names": ti_providers.valid_names(),
             "total_configured": total_configured,
             "total_available": len(providers),
             "misp_configured": bool(os.environ.get("MISP_URL") and os.environ.get("MISP_API_KEY")),

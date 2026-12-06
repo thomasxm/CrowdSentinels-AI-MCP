@@ -330,12 +330,15 @@
               if ($id -and -not $seen.ContainsKey("\$relative")) {
                   # a task the identity may not open: the actions the task cache keeps for it, if it may read them
                   $actions = $null
+                  $orphan = $false
                   try {
                       $cached = $hklm.OpenSubKey("$nt\Schedule\TaskCache\Tasks\$id", $false)
-                      if ($null -ne $cached) { try { $actions = Get-Value $cached 'Actions' } finally { $cached.Close() } }
+                      # no definition behind the name (OpenSubKey answers null for a key that is not there and
+                      # throws for one the identity may not read): a leftover entry, no task, nothing runs
+                      if ($null -eq $cached) { $orphan = $true } else { try { $actions = Get-Value $cached 'Actions' } finally { $cached.Close() } }
                   } catch { $actions = $null }  # said by the controller: a task it cannot read
                   $blob = if ($actions -is [byte[]] -and $actions.Length -le 65536) { [Convert]::ToBase64String($actions) } else { $null }
-                  $unread.Add([ordered]@{ p = "\$relative"; a = $blob })
+                  $unread.Add([ordered]@{ p = "\$relative"; a = $blob; o = $orphan })
               }
               if ($relative) { $key.Close() }
           }

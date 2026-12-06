@@ -135,8 +135,10 @@ def _requests(action: dict[str, Any]) -> list[str]:
         if edit == "repo" and action["path"].endswith(".repo"):
             return [f"R\t{action['path']}", "R\t/etc/dnf/dnf.conf", "R\t/etc/yum.conf"]
         return [f"R\t{action['path']}"]
-    if action.get("service"):  # a service moved to root: does systemd apply that file to it?
-        return [f"F\t{action['path']}", f"W\t{action['service']}\t{action['path']}"]
+    if action.get("service"):  # a service moved to root: does systemd apply that file to it? how does it start?
+        return [f"F\t{action['path']}", f"W\t{action['service']}\t{action['path']}", f"B\t{action['service']}"]
+    if service := _drop_in_service(action["path"]):  # a drop-in: is its service one posture may restart?
+        return [f"F\t{action['path']}", f"B\t{service}"]
     return [f"F\t{action['path']}"]
 
 
@@ -187,6 +189,8 @@ def _short_record(kind: str, parts: list[str]) -> dict[str, Any] | None:
         return {"kind": "S", "active": parts[2], "uid": parts[3]}
     if kind == "W" and len(parts) == 3:
         return {"kind": "W", "applies": parts[2] == "yes"}
+    if kind == "B" and len(parts) == 4:
+        return {"kind": "B", "boot": parts[2] != "yes", "socket": "" if parts[3] == "-" else parts[3][:128]}
     if kind == "C" and len(parts) == 3:
         return {"kind": "C", "files": parts[2][:300]}
     if kind == "L" and len(parts) == 3:
@@ -234,7 +238,14 @@ def _still_needed(plan: _Plan, path: str, loaded: str, named: str) -> bool:
     return bool(loaded or named)
 
 
-def _file_step(plan: _Plan, action: dict[str, Any], seen: dict[str, Any], loaded: str = "", named: str = "") -> None:
+def _file_step(
+    plan: _Plan,
+    action: dict[str, Any],
+    seen: dict[str, Any],
+    loaded: str = "",
+    named: str = "",
+    started: dict[str, Any] | None = None,
+) -> None:
     kind, path = action["action"], action["path"]
     if seen["kind"] == "M":
         plan.note(path, "no longer there; nothing to do")
@@ -249,8 +260,11 @@ def _file_step(plan: _Plan, action: dict[str, Any], seen: dict[str, Any], loaded
         if kind == "add_sticky" and seen["type"] != "d":
             plan.note(path, "not a folder now; left alone")
             return
+        change = CHMOD[kind][0]
+        if kind == "drop_world_write" and str(seen.get("uid")) == "0" and str(seen.get("gid")) == "0":
+            change = "go-w"  # a root:root file any account may write: its group (root's) has no need to write it either
         plan.step(
-            {"op": "chmod", "path": path, "change": CHMOD[kind][0], **_file(seen)},
+            {"op": "chmod", "path": path, "change": change, **_file(seen)},
             action["finding"],
             rule=action["rule"],
         )
@@ -265,7 +279,21 @@ def _file_step(plan: _Plan, action: dict[str, Any], seen: dict[str, Any], loaded
         plan.note(package[2], "reinstalled at its installed version; when the archive no longer offers that version, "
                   "upgraded to the version it offers (with any of its dependencies that version needs)")  # fmt: skip
         return
-    if seen["packaged"] != "no":  # quarantine
+    _quarantine_step(plan, action, seen, loaded, named, started)
+
+
+def _quarantine_step(
+    plan: _Plan,
+    action: dict[str, Any],
+    seen: dict[str, Any],
+    loaded: str,
+    named: str,
+    started: dict[str, Any] | None,
+) -> None:
+    """Moving a file aside: never a package's, never one still loaded or named; a drop-in's service
+    restarted (`started`: how systemd starts it, from the check)."""
+    kind, path = action["action"], action["path"]
+    if seen["packaged"] != "no":
         plan.note(path, "a package owns it now; posture never quarantines a package's file "
                                "(reinstall or remove the package instead)")  # fmt: skip
         return
@@ -275,7 +303,12 @@ def _file_step(plan: _Plan, action: dict[str, Any], seen: dict[str, Any], loaded
     if _still_needed(plan, path, loaded, named):
         return
     as_root = action["rule"] == "triage.service_runs_as_root"  # only then is the running service the risk
-    restart = _service_restart(plan, path, action.get("service")) if as_root else "-"
+    # a drop-in of any service changes it only at its next start: the fix restarts it now (when running) and
+    # puts the file back if it does not run again, whatever the finding (not a later outage at a reboot)
+    service = action.get("service") if as_root else _drop_in_service(path)
+    if _left_running(plan, path, service, started):
+        return
+    restart = _service_restart(plan, path, service)
     unit = path.rsplit("/", 1)[-1] if _UNIT.fullmatch(path) and "/systemd/user/" not in path else "-"  # a user
     # unit's name is never stopped or disabled as the system's
     running = "exe" if kind == "quarantine_running" and seen["type"] == "f" else "-"
@@ -285,6 +318,40 @@ def _file_step(plan: _Plan, action: dict[str, Any], seen: dict[str, Any], loaded
                "folder": seen.get("parent") or "-", "pam": pam, "enabled": seen["enabled"], "active": seen["active"],
                "restart": restart, "not_root": as_root},
               action["finding"], rule=action["rule"])  # fmt: skip
+
+
+_DROP_IN = re.compile(
+    r"/(?:etc|run|usr/lib|lib)/systemd/system/([A-Za-z0-9][A-Za-z0-9@._:-]{0,127}\.service)\.d/[^/]+\.conf"
+)
+
+
+def _drop_in_service(path: str) -> str | None:
+    """The system service a drop-in (`<unit>.service.d/*.conf` in a system unit folder) belongs to, else None."""
+    found = _DROP_IN.fullmatch(path)
+    return found[1] if found else None
+
+
+def _left_running(plan: _Plan, path: str, service: str | None, how: dict[str, Any] | None) -> bool:
+    """A service the host needs running is never restarted, so its drop-in is left for a person (said)."""
+    why = _not_restartable(how) if service and _SERVICE.fullmatch(service) else ""
+    if why:
+        plan.note(path, f"{service} {why}: posture does not restart it, so it cannot test that {service} runs "
+                  f"without this file; move the file aside and restart {service} by hand at a quiet time")  # fmt: skip
+    return bool(why)
+
+
+def _not_restartable(how: dict[str, Any] | None) -> str:
+    """Why systemd's own view of a service says a restart would disrupt the host, or "" when it may be
+    restarted. Early-boot plumbing (no default dependencies: the network, the firewall, the journal,
+    udev, and the system bus on some systems) and a service started on demand through a socket (the
+    bus on others, docker) are left alone: a restart drops every client's connection, or more."""
+    if how is None or how.get("kind") != "B":
+        return "did not say how systemd starts it"
+    if how["boot"]:
+        return "is started early in boot, before ordinary services (DefaultDependencies=no)"
+    if how["socket"]:
+        return f"is started on demand through {how['socket']}"
+    return ""
 
 
 def _service_restart(plan: _Plan, path: str, service: str | None) -> str:
@@ -574,7 +641,8 @@ def _steps(plan: _Plan, wanted: dict[str, Any], stdout: str, numbers: dict[str, 
                 plan.note(action["path"], f"systemd does not apply it to {action['service']} (or did not say): "
                           "fix it by hand")  # fmt: skip
                 continue
-            _file_step(plan, action, found[0], loaded, named)
+            started = next((a for a in said if a["kind"] == "B"), None)
+            _file_step(plan, action, found[0], loaded, named, started)
     _drop_overlaps(plan)
 
 

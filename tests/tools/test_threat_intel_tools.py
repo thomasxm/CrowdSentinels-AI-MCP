@@ -4,6 +4,8 @@ Covers _enrich_iocs, _lookup_ioc, _get_enrichment_status — the orchestration
 logic between provider clients and investigation state.
 """
 
+import json
+import os
 import sys
 from pathlib import Path
 from unittest.mock import patch
@@ -372,3 +374,71 @@ class TestGetEnrichmentStatus:
 
         assert result["total_configured"] == 2  # Shodan + VT
         assert len(result["recommendations"]) == 2  # AbuseIPDB + ThreatFox
+
+
+class TestProviderNamesAndKeys:
+    """2026-12-05 live run: Claude asked for providers=["shodan"]; CS knows it as "shodan_internetdb",
+    so the lookup was filtered to no provider and every IP came back "unknown". Missing keys were
+    skipped in silence, so Claude never asked the user for one."""
+
+    KEY = "x" * 64  # an obviously fake key
+
+    @pytest.fixture(autouse=True)
+    def _no_keys(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("CROWDSENTINEL_TI_KEYS_FILE", str(tmp_path / "threat_intel.env"))
+        for var in ("VIRUSTOTAL_API_KEY", "ABUSEIPDB_API_KEY", "THREATFOX_API_KEY"):
+            monkeypatch.delenv(var, raising=False)
+
+    @staticmethod
+    def _shodan(calls):
+        def fake(value):
+            calls.append(value)
+            return EnrichmentResult(
+                "shodan_internetdb", "ip", value, is_malicious=False, confidence=0.3, context={"ports": [443]}
+            )
+
+        return fake
+
+    def test_lookup_by_the_name_shodan_queries_shodan(self, tools, monkeypatch):
+        calls = []
+        monkeypatch.setattr("src.clients.common.threat_intel.enrich_shodan_internetdb", self._shodan(calls))
+        out = tools._lookup_ioc("ip", "212.83.153.62", ["shodan"])
+        assert calls == ["212.83.153.62"]
+        assert out["details"]["shodan_internetdb"]["context"] == {"ports": [443]}
+
+    def test_lookup_with_an_unknown_provider_lists_the_valid_ones(self, tools):
+        out = tools._lookup_ioc("ip", "212.83.153.62", ["greynoise"])
+        assert "unknown provider" in out["error"] and "greynoise" in out["error"]
+        assert "virustotal" in out["valid_providers"] and "shodan" in out["valid_providers"]["shodan_internetdb"]
+
+    def test_a_missing_key_comes_back_as_a_request_to_ask_the_user(self, tools, monkeypatch):
+        monkeypatch.setattr("src.clients.common.threat_intel.enrich_shodan_internetdb", self._shodan([]))
+        out = tools._lookup_ioc("ip", "212.83.153.62", None)
+        assert {r["provider"] for r in out["needs_api_keys"]} == {"virustotal", "abuseipdb", "threatfox"}
+        assert "ask the user" in out["action_required"].lower()
+        assert "set_threat_intel_key" in out["action_required"]
+
+    def test_status_asks_for_the_missing_keys(self, tools):
+        out = tools._get_enrichment_status()
+        assert {r["provider"] for r in out["needs_api_keys"]} == {"virustotal", "abuseipdb", "threatfox"}
+
+    def test_set_threat_intel_key_over_mcp_stores_and_uses_the_key(self, monkeypatch):
+        import asyncio
+
+        from fastmcp import Client, FastMCP
+
+        from src.clients.common import ti_providers
+
+        monkeypatch.setattr(ti_providers, "_check_key", lambda pid, key: (True, "VirusTotal accepted the key"))
+        mcp = FastMCP("t")
+        ThreatIntelTools().register_tools(mcp)
+
+        async def call():
+            async with Client(mcp) as client:
+                res = await client.call_tool("set_threat_intel_key", {"provider": "VT", "api_key": self.KEY})
+                return json.loads(res[0].text)
+
+        out = asyncio.run(call())
+        assert out["stored"] and out["provider"] == "virustotal" and out["verified"]
+        assert self.KEY not in json.dumps(out)
+        assert os.environ["VIRUSTOTAL_API_KEY"] == self.KEY

@@ -8,6 +8,8 @@ Formats:
 - `sarif`: one SARIF 2.1.0 log (src/posture/export_sarif.py), for GitHub/GitLab code-scanning.
 - `xml`: one vendor-neutral XML document (src/posture/export_xml.py).
 - `defectdojo`: one DefectDojo import document.
+- `junit`: one JUnit XML document (src/posture/export_junit.py), for CI "test results" tabs
+  (Jenkins, GitLab CI, GitHub Actions, Azure DevOps).
 
 Every finding carries its risk: KEV, EPSS, SSVC and its due date (risk.sla_policy). The same filters as
 `findings list` select the findings, at most MAX_FINDINGS of them. The export is written to a
@@ -37,6 +39,7 @@ from src.posture.config.loader import load_posture_config
 from src.posture.errors import PostureError
 from src.posture.export_dojo import finding as dojo_finding
 from src.posture.export_html import Report as HtmlReport
+from src.posture.export_junit import JUnitReport
 from src.posture.export_ocsf import event as ocsf_event
 from src.posture.export_sarif import SarifReport
 from src.posture.export_xml import ROOT_CLOSE
@@ -46,9 +49,9 @@ from src.posture.findings.store import Filters, FindingsStore
 from src.posture.home import ensure_private_dir
 from src.posture.ledger import append_entry
 
-FORMATS = ("ecs", "csv", "ocsf", "html", "defectdojo", "sarif", "xml")
+FORMATS = ("ecs", "csv", "ocsf", "html", "defectdojo", "sarif", "xml", "junit")
 EXTENSIONS = {"ecs": "ndjson", "csv": "csv", "ocsf": "ndjson", "html": "html", "defectdojo": "json",
-              "sarif": "sarif", "xml": "xml"}  # fmt: skip
+              "sarif": "sarif", "xml": "xml", "junit": "xml"}  # fmt: skip
 MAX_FINDINGS = 100_000
 _FORMULA_START = ("=", "+", "-", "@", "\t", "\r")
 CSV_COLUMNS = ("fingerprint", "state", "severity", "layer", "host_name", "host_id", "issue", "title", "package",
@@ -121,11 +124,15 @@ def _line_bytes(fmt: str, document: dict[str, Any], meta: dict[str, Any]) -> byt
     return None
 
 
+def _accumulator(fmt: str, meta: dict[str, Any]) -> Any:
+    """The accumulator a format needs (html, sarif, junit), or None for a streaming one."""
+    return {"html": HtmlReport, "sarif": SarifReport, "junit": JUnitReport}.get(fmt, lambda _: None)(meta)
+
+
 def _write(fmt: str, documents: Iterable[dict[str, Any]], meta: dict[str, Any], sink: _Sink) -> int:
     """Write `documents` in `fmt` as they come; the number written."""
     count = 0
-    report: HtmlReport | None = HtmlReport(meta) if fmt == "html" else None
-    sarif: SarifReport | None = SarifReport(meta) if fmt == "sarif" else None
+    accumulator = _accumulator(fmt, meta)
     preamble = {
         "csv": lambda: _csv_line(CSV_COLUMNS),
         "xml": lambda: xml_root_open(meta),  # one XML document, streamed a finding at a time
@@ -142,14 +149,10 @@ def _write(fmt: str, documents: Iterable[dict[str, Any]], meta: dict[str, Any], 
         line = _line_bytes(fmt, document, meta)
         if line is not None:
             sink.write(line)
-        elif sarif is not None:
-            sarif.add(document)
-        elif report is not None:  # html
-            report.add(document)
-    if report is not None:
-        sink.write(report.html().encode("utf-8"))
-    if sarif is not None:
-        sink.write(sarif.text().encode("utf-8"))
+        elif accumulator is not None:
+            accumulator.add(document)
+    if accumulator is not None:
+        sink.write((accumulator.html() if fmt == "html" else accumulator.text()).encode("utf-8"))
     if fmt == "xml":
         sink.write(ROOT_CLOSE)
     if fmt == "defectdojo":

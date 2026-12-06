@@ -244,7 +244,8 @@ class TestShodanInternetDB:
 
     @patch("src.clients.common.threat_intel.httpx.get")
     def test_successful_lookup_with_vulns(self, mock_get, shodan_response_data):
-        """IP with vulns returns is_malicious=True and confidence > 0.6."""
+        """Known CVEs make a host vulnerable (often the target), not malicious: no verdict, the CVEs
+        kept as context."""
         mock_get.return_value = _mock_response(json_data=shodan_response_data)
 
         result = enrich_shodan_internetdb("8.8.8.8")
@@ -252,8 +253,7 @@ class TestShodanInternetDB:
         assert result.provider == "shodan_internetdb"
         assert result.ioc_type == "ip"
         assert result.ioc_value == "8.8.8.8"
-        assert result.is_malicious is True
-        assert result.confidence > 0.6
+        assert result.is_malicious is None
         assert result.error is None
         assert "CVE-2021-25216" in result.context["vulns"]
         assert len(result.context["ports"]) == 2
@@ -279,7 +279,7 @@ class TestShodanInternetDB:
         result = enrich_shodan_internetdb("1.2.3.4")
 
         assert result.is_malicious is None
-        assert result.confidence == 0.3
+        assert result.confidence == 0.0
         assert result.error is None
 
     def test_private_ip_skipped(self):
@@ -369,16 +369,17 @@ class TestShodanInternetDB:
         assert "Connection error" in result.error
 
     @patch("src.clients.common.threat_intel.httpx.get")
-    def test_confidence_scales_with_vulns(self, mock_get):
-        """More vulns produce higher confidence, capped at 0.9."""
+    def test_threat_tags_are_a_verdict_cves_and_other_tags_are_not(self, mock_get):
+        """Only Shodan's threat tags say malicious; 20 CVEs or a "cdn" tag say nothing either way."""
         many_vulns = [f"CVE-2024-{i:04d}" for i in range(20)]
-        data = {"ip": "1.2.3.4", "ports": [], "hostnames": [], "cpes": [], "vulns": many_vulns, "tags": []}
+        data = {"ip": "1.2.3.4", "ports": [], "hostnames": [], "cpes": [], "vulns": many_vulns, "tags": ["cdn"]}
         mock_get.return_value = _mock_response(json_data=data)
+        assert enrich_shodan_internetdb("1.2.3.4").is_malicious is None
 
+        data = {**data, "vulns": [], "tags": ["compromised", "self-signed"]}
+        mock_get.return_value = _mock_response(json_data=data)
         result = enrich_shodan_internetdb("1.2.3.4")
-
-        assert result.confidence == 0.9  # capped
-        assert result.is_malicious is True
+        assert result.is_malicious is True and result.confidence == 0.6
 
 
 # =========================================================================
@@ -498,8 +499,8 @@ class TestAbuseIPDB:
         result = enrich_abuseipdb("8.8.8.8", api_key="test-key")
 
         assert result is not None
-        # data.get("abuseConfidenceScore", 0) returns 0 for empty dict
-        assert result.is_malicious is False
+        # no data and no reports: no verdict, never clean (2026-12-06 review)
+        assert result.is_malicious is None
         assert result.confidence == 0.0
 
     @patch("src.clients.common.threat_intel.httpx.get")
@@ -647,8 +648,8 @@ class TestVirusTotal:
     @patch("src.clients.common.threat_intel.time.time", return_value=99999999.0)
     @patch("src.clients.common.threat_intel.time.sleep")
     @patch("src.clients.common.threat_intel.httpx.get")
-    def test_low_detection_not_malicious(self, mock_get, mock_sleep, mock_time):
-        """malicious + suspicious < 3 returns is_malicious=False or None."""
+    def test_one_engine_flagging_is_a_weak_positive_not_clean(self, mock_get, mock_sleep, mock_time):
+        """One engine saying malicious is a weak positive (suspicious), never clean (2026-12-05)."""
         import src.clients.common.threat_intel as ti_module
 
         ti_module._vt_last_call = 0.0
@@ -665,8 +666,8 @@ class TestVirusTotal:
         result = enrich_virustotal("ip", "8.8.8.8", api_key="test-key")
 
         assert result is not None
-        assert result.is_malicious is False
-        assert result.tags == []
+        assert result.is_malicious is True and result.confidence == 0.2
+        assert result.tags == []  # vt-malicious needs 3 engines
 
     def test_api_key_missing_returns_none(self, _clear_env):
         """No API key returns None (graceful skip)."""
@@ -1209,3 +1210,56 @@ class TestEnrichmentResult:
         assert result.context == {"key": "value"}
         assert result.tags == ["malware"]
         assert result.mitre_techniques == ["T1059"]
+
+
+class TestVerdictsFromTheRange:
+    """2026-12-05, live range: CS called real 2016 honeypot attackers "clean". VirusTotal had never
+    analysed 185.5.99.216 (all 92 engines undetected) and had one engine (SOCRadar) flag
+    90.154.106.39 as suspicious; and five engines saying malicious would have come out clean too."""
+
+    @pytest.mark.parametrize(
+        ("stats", "expected"),
+        [
+            ({"malicious": 0, "suspicious": 0, "undetected": 92, "harmless": 0, "timeout": 0}, (None, 0.0)),
+            ({"malicious": 0, "suspicious": 1, "undetected": 37, "harmless": 54, "timeout": 0}, (True, 0.1)),
+            ({"malicious": 5, "suspicious": 0, "undetected": 30, "harmless": 57, "timeout": 0}, (True, 1.0)),
+            ({"malicious": 0, "suspicious": 0, "undetected": 37, "harmless": 55, "timeout": 0}, (False, 1.0)),
+            ({}, (None, 0.0)),
+        ],
+    )
+    def test_virustotal_stats_to_a_verdict(self, stats, expected):
+        from src.clients.common.threat_intel import _vt_verdict
+
+        assert _vt_verdict(stats) == expected
+
+    def test_a_flag_from_any_provider_is_never_averaged_into_clean(self):
+        five_engines = EnrichmentResult(
+            provider="virustotal", ioc_type="ip", ioc_value="x", is_malicious=True, confidence=1.0
+        )
+        shodan_cdn = EnrichmentResult(provider="shodan_internetdb", ioc_type="ip", ioc_value="x", is_malicious=None)
+        abuse_clean = EnrichmentResult(
+            provider="abuseipdb", ioc_type="ip", ioc_value="x", is_malicious=False, confidence=0.9
+        )
+        assert aggregate_verdicts([five_engines, shodan_cdn, abuse_clean]) == (True, 1.0)
+        never_seen = EnrichmentResult(provider="virustotal", ioc_type="ip", ioc_value="x", is_malicious=None)
+        assert aggregate_verdicts([never_seen, shodan_cdn]) == (None, 0.5)
+
+
+class TestReviewOfVerdicts:
+    """2026-12-06 review of the verdict fix."""
+
+    def test_clean_carries_no_maliciousness_confidence(self):
+        """STIX export turns confidence into an Indicator's confidence: clean must not be 100."""
+        vt_clean = EnrichmentResult(
+            provider="virustotal", ioc_type="ip", ioc_value="x", is_malicious=False, confidence=1.0
+        )
+        assert aggregate_verdicts([vt_clean]) == (False, 0.0)
+
+    @patch("src.clients.common.threat_intel.httpx.get")
+    def test_abuseipdb_with_no_reports_is_no_data(self, mock_get):
+        from src.clients.common.threat_intel import enrich_abuseipdb
+
+        mock_get.return_value = _mock_response(json_data={"data": {"abuseConfidenceScore": 0, "totalReports": 0}})
+        assert enrich_abuseipdb("185.5.99.216", api_key="k" * 80).is_malicious is None
+        mock_get.return_value = _mock_response(json_data={"data": {"abuseConfidenceScore": 90, "totalReports": 40}})
+        assert enrich_abuseipdb("185.5.99.216", api_key="k" * 80).is_malicious is True

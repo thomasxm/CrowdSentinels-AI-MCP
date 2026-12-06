@@ -10,8 +10,9 @@ never a reason to skip a step.
 - Check mode (`--check`) plans every step and applies nothing (exit 10 if anything is pending).
 - Some changes only an operator can make (sign off a scope, merge an edited config). They are
   reported as `manual` (exit 4), never faked.
-- One run at a time: an exclusive lock on `<home>/state/setup.lock`; a second run exits 1 and names
-  the holder's PID.
+- One run at a time: an exclusive lock on `<home>/state/setup.lock`. A new run stops an earlier
+  `posture setup` run of the same user and takes over (steps re-plan from disk, so it finishes what
+  the earlier one left); a lock held by anything else makes the new run exit 1 and name the PID.
 
 Exit codes are shared with setup.sh: 0 converged, 1 a step failed or the lock is held,
 2 usage or answers invalid, 3 preflight failed, 4 manual actions outstanding, 10 check found
@@ -20,11 +21,15 @@ pending changes.
 
 from __future__ import annotations
 
+import contextlib
 import fcntl
 import json
 import os
 import shutil
+import signal
 import subprocess
+import sys
+import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator, Sequence
@@ -321,13 +326,110 @@ def _run_lock(ctx: SetupContext, *, create: bool) -> Iterator[None]:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            holder = "".join(ch for ch in os.pread(fd, 32, 0).decode(errors="replace") if ch.isdigit())[:10]
-            raise SetupBusyError(f"another setup run holds {path} (pid {holder or 'unknown'})") from None
+            _take_over(fd, path)
         os.ftruncate(fd, 0)
         os.pwrite(fd, f"{os.getpid()}\n".encode(), 0)
-        yield
+        # A run stopped by a newer one (SIGTERM) exits through its finally blocks: temp folders
+        # go and child processes are killed. Only the main thread can set a signal handler.
+        previous = None
+        if threading.current_thread() is threading.main_thread():
+            previous = signal.signal(signal.SIGTERM, _exit_on_sigterm)
+        try:
+            yield
+        finally:
+            if previous is not None:
+                signal.signal(signal.SIGTERM, previous)
     finally:
         os.close(fd)
+
+
+TAKEOVER_WAIT_S = 10.0  # how long an earlier run gets to exit on SIGTERM before SIGKILL
+
+
+def _exit_on_sigterm(signum: int, _frame: object) -> None:
+    raise SystemExit(128 + signum)
+
+
+def _lock_holder(path: Path) -> int:
+    """The pid the kernel says holds the flock on path (/proc/locks); 0 when it cannot tell. Not the
+    pid written in the file: between a holder's flock and its write, that is the previous run's."""
+    try:
+        inode = str(os.stat(path).st_ino)
+        lines = Path("/proc/locks").read_text().splitlines()
+    except OSError:
+        return 0
+    for parts in (line.split() for line in lines):  # "1: FLOCK  ADVISORY  WRITE 12345 08:01:1234567 0 EOF"
+        if len(parts) >= 6 and parts[1] == "FLOCK" and parts[4].isdigit() and parts[5].rsplit(":", 1)[-1] == inode:
+            return int(parts[4])
+    return 0
+
+
+def _setup_run_argv(pid: int) -> list[bytes] | None:
+    """The argv of pid when it is a `posture setup` process of this user (Linux /proc), else None."""
+    try:
+        owner = os.stat(f"/proc/{pid}").st_uid
+        argv = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+    except OSError:
+        return None
+    return argv if owner == os.getuid() and b"posture" in argv and b"setup" in argv else None
+
+
+def _start_time(pid: int) -> str | None:
+    """When pid started (field 22 of /proc/<pid>/stat), None once it is gone. A pid the kernel hands
+    to a new process gets a new start time, so (pid, start time) names one process."""
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
+    except (OSError, IndexError):
+        return None
+
+
+def _stop_run(fd: int, pid: int, started: str) -> bool:
+    """SIGTERM the earlier run and every process it started, SIGKILL what is left after the grace;
+    True once this run holds the lock. Each process is signalled only while it still has the start
+    time it had when found, so a reused pid is never hit. (No pidfd: uv's Python builds lack it.)"""
+    from src.posture.jobs import _descendants  # local import: jobs pulls in most of posture
+
+    # collected first: they are reparented once the run dies
+    processes = [(child, _start_time(child)) for child in _descendants(pid)] + [(pid, started)]
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        for target, target_started in processes:
+            if target_started is not None and _start_time(target) == target_started:
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(target, sig)
+        if _locked_within(fd, TAKEOVER_WAIT_S):
+            return True
+    return False
+
+
+def _locked_within(fd: int, seconds: float) -> bool:
+    deadline = time.monotonic() + seconds
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.2)
+
+
+def _take_over(fd: int, path: Path) -> None:
+    """A new run replaces an earlier setup run still holding the lock (a re-run must never be blocked
+    by an old or hung one). Only a `posture setup` run of this user is stopped, never an uninstall
+    and never anything else (quickstart, approvals, another user, a system without /proc)."""
+    pid = _lock_holder(path)
+    started = _start_time(pid) if pid else None  # before the argv check: what is checked is what is stopped
+    argv = _setup_run_argv(pid) if started else None
+    if started is None or argv is None:
+        raise SetupBusyError(
+            f"{path} is held by pid {pid or 'unknown'}: not a `posture setup` run of this user, or this "
+            "system cannot tell; not stopping it"
+        )
+    if b"--uninstall" in argv:
+        raise SetupBusyError(f"an uninstall (pid {pid}) holds {path}: let it finish, then run setup again")
+    print(f"[setup] stopping the earlier setup run (pid {pid}) and taking over …", file=sys.stderr, flush=True)
+    if not _stop_run(fd, pid, started):
+        raise SetupBusyError(f"{path} is still held after the earlier run (pid {pid}) was stopped")
 
 
 def _lock_digest(ctx: SetupContext) -> str:
@@ -377,9 +479,19 @@ def run_setup(
     selected = {step_id for step_id in known if (only is None or step_id in only) and step_id not in skip}
     needed = _dependencies(steps, selected) - skip  # an explicitly skipped step is the operator's call
     results: dict[str, StepResult] = {}
+    # Per-step progress to stderr so a long step (feed refresh, tool pulls) doesn't look like a hang.
+    # Stdout stays reserved for the JSON summary; the TTY check keeps JSON-script consumers clean.
+    import sys
+
+    show_progress = sys.stderr.isatty()
     with _run_lock(ctx, create=not uninstall):
         for step in steps:
+            if show_progress:
+                print(f"[setup] {step.id}: running …", file=sys.stderr, flush=True)
             results[step.id] = _run_step(ctx, step, results, selected=step.id in selected, needed=step.id in needed)
+            if show_progress:
+                r = results[step.id]
+                print(f"[setup] {step.id}: {r.status} ({r.duration_ms} ms)", file=sys.stderr, flush=True)
         ordered = [results[step_id] for step_id in known]
         counts = {status: sum(1 for r in ordered if r.status == status) for status in STATUSES}
         summary = {**counts, "exit_code": _exit_code(ordered, ctx.check)}

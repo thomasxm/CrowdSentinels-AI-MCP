@@ -156,7 +156,7 @@ def approval_request(ctx: ServiceContext, plan_id: str, sha256: str, actor: str)
         plans.canonical(core),
         actor,
         ctx.now(),
-        signers=approvals.authorized(policy.approver_keys),
+        signers=approvals.authorized(policy.approver_keys, approvals.key_folders(load_posture_config(ctx.home).config)),
     )
     return {**_row(ctx, plan_id), "approval_request": shown}
 
@@ -186,14 +186,14 @@ def reject(ctx: ServiceContext, plan_id: str, reason: str, actor: str) -> dict[s
     return {**_row(ctx, plan_id), "rejection": record}
 
 
-def apply(ctx: ServiceContext, plan_id: str, actor: str) -> dict[str, Any]:
+def apply(ctx: ServiceContext, plan_id: str, actor: str, interactive_confirm: Any | None = None) -> dict[str, Any]:
     from src.posture.remediation import itsm
     from src.posture.remediation.apply import apply_plan
 
     policy = _policy(ctx)
     if policy.approval_backend == "itsm_webhook" and itsm.ticket_record(ctx.home, plan_id) is not None:
         itsm.sync(ctx, plan_id, actor)  # the change ticket's decision, read now; the apply re-checks it
-    return apply_plan(ctx, plan_id, actor)
+    return apply_plan(ctx, plan_id, actor, interactive_confirm=interactive_confirm)
 
 
 def ticket(ctx: ServiceContext, plan_id: str, sha256: str, actor: str) -> dict[str, Any]:

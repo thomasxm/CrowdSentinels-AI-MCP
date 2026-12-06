@@ -263,6 +263,14 @@ class TestFeeds:
         missing = feeds.Feeds(PostureHome(tmp_path), FeedsConfig()).status()
         assert {s.detail for s in missing} == {"not downloaded"}
 
+    def test_a_quiet_kev_just_fetched_stays_fresh(self):
+        """CISA went 18 days without a KEV addition (2024-03-07 to 03-25): the newest catalog,
+        fetched an hour ago, is current. A mirror re-serving month-old data is not."""
+        day = timedelta(hours=48)
+        quiet = feeds.FeedStatus("kev", NOW - timedelta(days=18), day, fetched=NOW - timedelta(hours=1))
+        dead = feeds.FeedStatus("kev", NOW - timedelta(days=30), day, fetched=NOW - timedelta(hours=1))
+        assert quiet.fresh(NOW) and not dead.fresh(NOW)
+
     def test_feed_urls_must_be_https_except_loopback(self):
         with pytest.raises(ValueError):
             FeedsConfig(kev={"url": "http://mirror.corp.example/kev.json"})

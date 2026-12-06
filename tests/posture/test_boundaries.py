@@ -23,6 +23,7 @@ ALLOWED_SHARED = (
     "src.transport_security",
     "src.transport_audit",
     "src.logging_config",
+    "src.toolcalls",
     "src.version",
     "src.shared",
     "src.clients.common",

@@ -141,6 +141,13 @@ def _transaction(outputs: dict[str, Any], pkg_mgr: str) -> tuple[transactions.Tr
     return transactions.parse_dnf(list(simulated.get("lines") or [])), None
 
 
+def _held_packages(outputs: dict[str, Any], pkg_mgr: str) -> list[str]:
+    """Packages the host refuses to upgrade: dpkg hold, apt pin-priority < 1000, dnf versionlock."""
+    key = "apt_held" if pkg_mgr == "apt" else "dnf_held" if pkg_mgr in ("dnf", "dnf5", "yum") else None
+    raw = str((outputs.get(key) or {}).get("stdout") or "") if key else ""
+    return sorted({line.strip() for line in raw.splitlines() if line.strip()})
+
+
 def _prechecks(outputs: dict[str, Any], pkg_mgr: str) -> tuple[list[str], list[str], dict[str, Any]]:
     """(reasons the host is refused, notes, facts)."""
     refused, notes = [], []
@@ -190,17 +197,32 @@ def _host_entry(host: Host, outputs: dict[str, Any], wanted: dict[str, Any]) -> 
         "findings": wanted["findings"],
     }  # fmt: skip
     refused, notes, facts = _prechecks(outputs, pkg_mgr)
+    held = _held_packages(outputs, pkg_mgr)
+    held_requested = sorted(p for p in wanted["packages"] if p in held)
+    if held_requested:
+        notes.append(
+            f"held on the host (apt-mark / pin-priority / versionlock), left alone: {', '.join(held_requested)}"
+        )
+    entry["held"] = held_requested
+    # a request where every package is held leaves nothing for the simulator: a graceful
+    # nothing-to-do beats the "not supported" error the missing-sim path would otherwise raise
+    if pkg_mgr in ("apt", "dnf", "dnf5", "yum") and held_requested and len(held_requested) == len(wanted["packages"]):
+        entry["notes"], entry["reasons"] = notes, refused
+        entry["status"] = "refused" if refused else "nothing_to_do"
+        entry.update({**facts, "disk_free_mb": dict(facts["disk_free_mb"])})
+        return entry
     transaction, problem = _transaction(outputs, pkg_mgr)
     if problem:
         refused.append(problem)
     if transaction is not None:
         entry["transaction"] = transaction.to_dict()
         upgraded = {c.name for c in transaction.upgrades}
-        missing = [p for p in wanted["packages"] if p not in upgraded]
+        missing = [p for p in wanted["packages"] if p not in upgraded and p not in held]
         by_package = wanted.get("by_package") or {p: [] for p in wanted["packages"]}
         # what the transaction should fix (verify checks it); the rest stays open until repositories offer a fix
         entry["findings"] = sorted(f for p in wanted["packages"] if p in upgraded for f in by_package.get(p, []))
         entry["not_offered"] = sorted(f for p in missing for f in by_package.get(p, []))
+        entry["held_findings"] = sorted(f for p in held_requested for f in by_package.get(p, []))
         notes += [f"no newer version offered by the host's repositories for: {', '.join(missing)}"] if missing else []
         if transaction.removals:
             refused.append(f"the transaction would remove packages: {', '.join(c.name for c in transaction.removals)}")

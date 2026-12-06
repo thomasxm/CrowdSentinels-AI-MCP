@@ -9,6 +9,7 @@ Provides comprehensive logging with:
 """
 
 import functools
+import io
 import logging
 import os
 import sys
@@ -180,6 +181,10 @@ class ColouredFormatter(logging.Formatter):
         return f"{coloured_time} | {coloured_level} | {coloured_msg}"
 
 
+_TTY_WAIT_SECONDS = 2.0  # how long a log line waits for a full terminal before it is dropped
+_TTY_STALL_SECONDS = 30.0  # after a line was dropped, lines are not waited for this long (a stuck pane)
+
+
 class TTYHandler(logging.StreamHandler):
     """
     Logging handler that writes directly to the controlling terminal.
@@ -195,28 +200,53 @@ class TTYHandler(logging.StreamHandler):
         super().__init__(tty_stream)
         self._tty = tty_stream
         self._closed = False
+        self._stalled_until = 0.0
+
+    def _reopen(self) -> bool:
+        """Open the terminal again after close(). Starting the HTTP server runs uvicorn's logging
+        dictConfig, which closes every existing handler: logging's FileHandler reopens its file on
+        the next write, and this handler must do the same or no tool call reaches the terminal
+        again (2026-12-05: range-mcp.sh showed the start-up lines and then nothing)."""
+        stream = _get_tty_stream()
+        if stream is None:
+            return False
+        self._tty = stream
+        self.stream = stream
+        self._closed = False
+        return True
+
+    def _write(self, text: str) -> None:
+        """Write to the terminal without ever blocking the server for long: this /dev/tty handle is
+        our own (O_NONBLOCK on it touches no other program), a full terminal is waited on for at most
+        _TTY_WAIT_SECONDS and the line is dropped after that. A terminal nobody reads (a paused or
+        hidden pane) must not hang tool calls."""
+        try:
+            fd = self._tty.fileno()
+        except (AttributeError, io.UnsupportedOperation):  # a stream with no descriptor (tests, wrappers)
+            self._tty.write(text)
+            self._tty.flush()
+            return
+        os.set_blocking(fd, False)
+        stalled = time.monotonic() < self._stalled_until
+        if not _write_all(fd, text.encode("utf-8", "replace"), wait_seconds=0 if stalled else _TTY_WAIT_SECONDS):
+            # dropped: a terminal nobody reads must not cost every later line (and tool call) 2 s
+            self._stalled_until = time.monotonic() + _TTY_STALL_SECONDS
 
     def emit(self, record: logging.LogRecord):
         """
-        Emit a record, silently handling closed stream errors.
+        Emit a record, reopening the terminal if the handler was closed.
 
-        In async HTTP mode, the TTY stream may become unavailable.
-        Rather than crash, we silently skip the log message.
+        If the terminal cannot be opened (no controlling terminal), the message is skipped
+        rather than crashing the server.
         """
-        if self._closed:
+        if (self._closed or not self._tty or self._tty.closed) and not self._reopen():
             return
 
         try:
-            # Check if stream is still valid before writing
-            if self._tty and not self._tty.closed:
-                super().emit(record)
-            else:
-                self._closed = True
-        except (ValueError, OSError):
-            # Stream closed or unavailable - mark as closed and continue
-            self._closed = True
+            self._write(self.format(record) + self.terminator)
         except Exception:
-            # Any other error - don't crash the application
+            # The terminal went away (or any other write error): never crash the server; the next
+            # record reopens it.
             self._closed = True
 
     def close(self):
@@ -245,6 +275,7 @@ class DirectStdoutHandler(logging.Handler):
         import os
 
         self._os = os
+        self._stalled_until = 0.0
 
     def emit(self, record: logging.LogRecord):
         """Emit a record directly to stdout file descriptor."""
@@ -252,10 +283,28 @@ class DirectStdoutHandler(logging.Handler):
             msg = self.format(record)
             # Write directly to file descriptor 1 (stdout)
             # This cannot be intercepted by any Python framework
-            self._os.write(1, (msg + "\n").encode("utf-8"))
+            stalled = time.monotonic() < self._stalled_until
+            if not _write_all(1, (msg + "\n").encode("utf-8"), wait_seconds=0 if stalled else _TTY_WAIT_SECONDS):
+                self._stalled_until = time.monotonic() + _TTY_STALL_SECONDS
         except Exception:
             # Don't crash on logging errors
             pass
+
+
+def _write_all(fd: int, data: bytes, wait_seconds: float = 5.0) -> bool:
+    """os.write all of `data`, waiting while the descriptor is full. A terminal an earlier program
+    left non-blocking (O_NONBLOCK) answers a write to a full screen buffer with BlockingIOError, and
+    os.write may take only part of the data: both lost log lines before."""
+    import select
+
+    view = memoryview(data)
+    while view:
+        try:
+            view = view[os.write(fd, view) :]
+        except BlockingIOError:
+            if wait_seconds <= 0 or not select.select([], [fd], [], wait_seconds)[1]:
+                return False  # the terminal has not drained for wait_seconds: drop the rest, never hang
+    return True
 
 
 def configure_logging(name: str = "crowdsentinel", *, terminal: bool = False) -> logging.Logger:

@@ -6,9 +6,44 @@ different log formats (e.g., ECS vs winlogbeat vs CEF).
 
 import logging
 import re
+import time
 from typing import Any
 
 logger = logging.getLogger(__name__)
+
+
+# Windows event fields that carry the same thing under a different name in another event or log
+# (Security 4697 ServiceFileName / System 7045 ImagePath; Security 4688 NewProcessName / Sysmon 1 Image).
+NATIVE_SYNONYMS: dict[str, tuple[str, ...]] = {
+    "servicefilename": ("ImagePath",),
+    "imagepath": ("ServiceFileName",),
+    "newprocessname": ("Image",),
+    "image": ("NewProcessName",),
+    "parentprocessname": ("ParentImage",),
+    "parentimage": ("ParentProcessName",),
+}
+# Leaf names too generic to match on their own ("service.name" matches ServiceName, never "name")
+_GENERIC_LEAVES = frozenset(
+    {"name", "type", "id", "path", "value", "hash", "code", "action", "category", "kind", "version", "size",
+     "domain", "ip", "port", "address", "args", "pid", "user", "status"}
+)  # fmt: skip
+_QUOTED = re.compile(r'"""[\s\S]*?"""|\?"(?:[^"\\]|\\.)*"|"(?:[^"\\]|\\.)*"|\'(?:[^\'\\]|\\.)*\'')
+_COMMENTS = re.compile(r"/\*[\s\S]*?\*/|//[^\n]*")  # EQL/ES|QL comments: their words are not fields
+_OPTIONAL_FIELD = re.compile(r"\?([A-Za-z_@][\w@]*(?:\.[\w@-]+)+)")  # EQL ?field: may be missing
+# Name matching only for entity fields: a category field (event.type "start") has a namesake in Sysmon
+# (EventType "SetValue") with other values, and other products' fields (okta.*, data.*) are not Windows'.
+_ENTITY_NAMESPACES = frozenset(
+    {"process", "file", "dll", "registry", "service", "user", "host", "source", "destination", "dns", "url",
+     "group", "driver", "powershell", "winlog"}
+)  # fmt: skip
+_CATEGORY_LEAVES = frozenset({"type", "category", "kind", "outcome", "direction", "protocol", "transport", "action"})
+_FIELD_CACHE_SECONDS = 300.0  # a live index gains fields as new event types arrive
+_DOTTED_FIELD = re.compile(r"(?<![\w.@`])([A-Za-z_@][\w@]*(?:\.[\w@-]+)+)(?![\w(])")
+_LUCENE_FIELD = re.compile(r"(?<![\w.@\\])([A-Za-z_@][\w@-]*(?:\.[\w@-]+)+)\s*:(?!//)")
+
+
+def _norm(name: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", name.lower())
 
 
 class FieldMapper:
@@ -213,6 +248,8 @@ class FieldMapper:
         """
         self.client = client
         self._field_cache: dict[str, set[str]] = {}  # Cache index field mappings
+        self._field_cache_time: dict[str, float] = {}
+        self._subfield_cache: dict[str, set[str]] = {}  # multi-fields (x.keyword) per index
         self._count_cache: dict[str, dict[str, int]] = {}  # Cache per-index field doc counts
         self.logger = logging.getLogger(__name__)
 
@@ -268,50 +305,55 @@ class FieldMapper:
         Returns:
             Set of field names in the index
         """
-        # Check cache first
-        if index in self._field_cache:
+        # Check cache first (kept _FIELD_CACHE_SECONDS: a live index gains fields as new events arrive)
+        cached_at = self._field_cache_time.get(index)
+        if index in self._field_cache and (cached_at is None or time.monotonic() - cached_at < _FIELD_CACHE_SECONDS):
             return self._field_cache[index]
 
         if not self.client:
             return set()
 
         try:
-            # Handle wildcards by getting first matching index
-            if "*" in index:
-                # Get actual indices matching the pattern
-                indices = self.client.cat.indices(index=index, format="json", h="index")
-                if not indices:
-                    return set()
-                # Use first non-empty index
-                for idx_info in indices:
-                    idx_name = idx_info.get("index", "")
-                    if not idx_name.startswith("."):
-                        index = idx_name
-                        break
-
+            # Every index the name or pattern covers (winlogbeat-* is several backing indices): a field
+            # in any of them is a field Elasticsearch accepts. (Reading only the first index made
+            # rules "not applicable" that another index of the pattern could answer.)
             mapping = self.client.indices.get_mapping(index=index)
 
-            # Extract all fields recursively
+            # Extract all fields recursively (multi-fields such as x.keyword kept apart)
             fields = set()
+            subfields: set[str] = set()
             for idx_name, idx_mapping in mapping.items():
-                self._extract_fields_recursive(idx_mapping.get("mappings", {}), "", fields)
+                self._extract_fields_recursive(idx_mapping.get("mappings", {}), "", fields, subfields)
+            self._subfield_cache[index] = subfields
 
             # Cache the result
             self._field_cache[index] = fields
+            self._field_cache_time[index] = time.monotonic()
             return fields
 
         except Exception as e:
             self.logger.warning(f"Failed to get index fields for {index}: {e}")
             return set()
 
-    def _extract_fields_recursive(self, obj: dict, prefix: str, fields: set[str]) -> None:
-        """Recursively extract field names from mapping."""
+    def _extract_fields_recursive(
+        self, obj: dict, prefix: str, fields: set[str], subfields: set[str] | None = None
+    ) -> None:
+        """Recursively extract field names from mapping; multi-fields (x.keyword) into `subfields`."""
         if "properties" in obj:
             for field_name, field_def in obj["properties"].items():
                 full_name = f"{prefix}{field_name}" if prefix else field_name
                 fields.add(full_name)
                 if isinstance(field_def, dict):
-                    self._extract_fields_recursive(field_def, f"{full_name}.", fields)
+                    if subfields is not None:
+                        subfields.update(f"{full_name}.{sub}" for sub in field_def.get("fields") or {})
+                    self._extract_fields_recursive(field_def, f"{full_name}.", fields, subfields)
+
+    def get_searchable_fields(self, index: str) -> set[str]:
+        """The index's fields plus their multi-fields (x.keyword): what an aggregation or a
+        keyword search may name. Dynamic mappings make strings text + .keyword, and a terms
+        aggregation on the text field fails (2026-12-06 review)."""
+        fields = self.get_index_fields(index)
+        return fields | self._subfield_cache.get(index, set())
 
     def find_substitute(
         self,
@@ -390,6 +432,116 @@ class FieldMapper:
                 if substitute:
                     substitutions[ecs_field] = substitute
         return substitutions
+
+    # -- Fields a rule names that the index does not have: find them in the index's own mapping --
+
+    @staticmethod
+    def query_fields(query: str, syntax: str) -> list[str]:
+        """The dotted field names a query uses, in order, ignoring quoted values. Lucene: `field:` tokens
+        (not URLs, not escaped drive letters); EQL / ES|QL: identifiers outside string literals."""
+        bare = _QUOTED.sub(" ", query)
+        if syntax != "lucene":
+            bare = _COMMENTS.sub(" ", bare)
+        pattern = _LUCENE_FIELD if syntax == "lucene" else _DOTTED_FIELD
+        return list(dict.fromkeys(pattern.findall(bare)))
+
+    @staticmethod
+    def _native_name_match(field: str, available_fields: set[str], field_counts: dict[str, int] | None) -> str | None:
+        """A native field (winlog.*, or a CamelCase name: never another entity's lower-case ECS field)
+        with the same name as `field`: original_file_name ~ OriginalFileName, service.name ~
+        ServiceName (a generic leaf uses its parent's name too), ServiceFileName ~ ImagePath (a known
+        Windows synonym). Parent and child fields are never swapped. Populated fields first."""
+        segments = field.split(".")
+        if segments[0] not in _ENTITY_NAMESPACES or segments[-1].lower() in _CATEGORY_LEAVES:
+            return None
+        leaf = _norm(segments[-1])
+        keys = set() if leaf in _GENERIC_LEAVES else {leaf}
+        if len(segments) >= 2:
+            keys.add(_norm(segments[-2] + segments[-1]))
+        keys = {k for k in keys if len(k) >= 6}
+        synonyms = {_norm(s) for k in keys for s in NATIVE_SYNONYMS.get(k, ())}
+        wants_parent = "parent" in field.lower()
+        objects = {f.rsplit(".", 1)[0] for f in available_fields if "." in f and not f.endswith(".keyword")}
+        candidates = []
+        for name in available_fields:
+            if name.endswith(".keyword") or name in objects:  # an object field (winlog.process) is no match
+                continue
+            cand_leaf = name.split(".")[-1]
+            native = name.startswith("winlog.") or any(c.isupper() for c in cand_leaf)
+            if not native or ("parent" in name.lower()) != wants_parent:
+                continue
+            key = _norm(cand_leaf)
+            if key in keys or key in synonyms:
+                count = (field_counts or {}).get(name, -1)
+                candidates.append((key in synonyms, count == 0, not name.startswith("winlog."), len(name), name))
+        return min(candidates)[-1] if candidates else None
+
+    def resolve_query_fields(
+        self, query: str, syntax: str, available_fields: set[str], field_counts: dict[str, int] | None = None
+    ) -> dict[str, Any]:
+        """Rewrite the fields `query` uses that the index does not have, to the index's equivalents.
+
+        Each missing field: the alias table (find_substitute), else a native field of the same name
+        or a known Windows synonym. EQL compares exactly, so it gets the .keyword multi-field where
+        one exists. Returns {"query", "substitutions" {field: replacement}, "unresolved" [fields
+        with no equivalent]}; quoted values and fields the index has are left untouched."""
+        substitutions: dict[str, str] = {}
+        unresolved: list[str] = []
+        optional = (
+            set(_OPTIONAL_FIELD.findall(_COMMENTS.sub(" ", _QUOTED.sub(" ", query)))) if syntax == "eql" else set()
+        )
+        for field in self.query_fields(query, syntax):
+            if (
+                field in available_fields
+                or field.endswith(".keyword")
+                and field[: -len(".keyword")] in available_fields
+            ):
+                continue
+            target = self.find_substitute(field, available_fields, field_counts=field_counts)
+            if target is None or target not in available_fields:
+                target = self._native_name_match(field, available_fields, field_counts)
+            if target is None:
+                if field not in optional:  # an optional ?field may be missing: the rule still runs
+                    unresolved.append(field)
+                continue
+            if syntax == "eql" and f"{target}.keyword" in available_fields:
+                target = f"{target}.keyword"
+            substitutions[field] = target
+        rewritten = query
+        for field in sorted(substitutions, key=len, reverse=True):
+            boundary = r"(?=\s*:)" if syntax == "lucene" else r"(?![\w.@])"
+            rewritten = self._replace_outside_quotes(
+                rewritten, rf"(?<![\w.@]){re.escape(field)}{boundary}", substitutions[field]
+            )
+        return {"query": rewritten, "substitutions": substitutions, "unresolved": unresolved}
+
+    def adapt_lucene(
+        self, query: str, available_fields: set[str], field_counts: dict[str, int] | None = None
+    ) -> dict[str, Any]:
+        """A Lucene rule on this index: the alias table, then resolve_query_fields. A field Lucene
+        cannot find matches nothing, in silence, so the result says which stay unresolved; the rule
+        is not applicable only when none of its fields exist here (OR clauses can still match)."""
+        report = self.get_substitution_report(query, available_fields, field_counts)
+        aliased = self.substitute_fields_lucene(query, available_fields, field_counts=field_counts)
+        resolved = self.resolve_query_fields(aliased, "lucene", available_fields, field_counts)
+        fields = self.query_fields(aliased, "lucene")
+        return {
+            "query": resolved["query"],
+            "substitutions": {**report.get("substitutions", {}), **resolved["substitutions"]},
+            "unresolved": resolved["unresolved"],
+            "not_applicable": bool(fields) and set(resolved["unresolved"]) == set(fields),
+        }
+
+    @staticmethod
+    def _replace_outside_quotes(query: str, pattern: str, replacement: str) -> str:
+        """re.sub(pattern) on the parts of `query` outside string literals only."""
+        parts, last = [], 0
+        for quoted in _QUOTED.finditer(query):
+            parts.append(re.sub(pattern, replacement, query[last : quoted.start()]))
+            parts.append(quoted.group())
+            last = quoted.end()
+        parts.append(re.sub(pattern, replacement, query[last:]))
+        return "".join(parts)
 
     @staticmethod
     def _apply_name_substitutions(query: str, substitutions: dict[str, str]) -> str:

@@ -4,6 +4,7 @@ import logging
 
 from src.clients.base import SearchClientBase
 from src.clients.common.field_mapper import FieldMapper
+from src.clients.common.lucene_bounds import query_string_clause
 from src.utils import limit_response_size, sanitize_ip_field_wildcards
 
 logger = logging.getLogger(__name__)
@@ -607,24 +608,38 @@ class ThreatHuntingClient(SearchClientBase):
             Search results with field substitution metadata
         """
         field_substitutions = {}
+        unresolved_fields: list[str] = []
+        available_fields: set[str] = set()
 
         # Apply field substitution if enabled
         if field_substitution:
             available_fields = self.field_mapper.get_index_fields(index)
             if available_fields:
-                # Get substitution report for transparency
-                sub_report = self.field_mapper.get_substitution_report(lucene_query, available_fields)
-                field_substitutions = sub_report.get("substitutions", {})
-
-                # Apply substitutions to the query
-                lucene_query = self.field_mapper.substitute_fields_lucene(lucene_query, available_fields)
+                # Apply substitutions to the query; fields the alias table does not know are found in
+                # the index's own mapping, and a query none of whose fields exist here is not run
+                adapted = self.field_mapper.adapt_lucene(lucene_query, available_fields)
+                field_substitutions = adapted["substitutions"]
+                if adapted["not_applicable"]:
+                    return {
+                        "lucene_query": lucene_query,
+                        "total_hits": 0,
+                        "events": [],
+                        "not_applicable": {
+                            "missing_fields": adapted["unresolved"],
+                            "reason": f"{index} has none of the query's fields and no equivalent: not run",
+                        },
+                    }
+                lucene_query = adapted["query"]
+                if adapted["unresolved"]:
+                    unresolved_fields = adapted["unresolved"]
 
         # ip-typed fields reject wildcard terms (e.g. destination.ip:10.*) — rewrite to CIDR so a
         # caller-supplied Lucene query never 400s. Central guard for the search_with_lucene tool
         # AND every rule/internal path that funnels through this method.
         lucene_query = sanitize_ip_field_wildcards(lucene_query)
 
-        must_clauses = [{"query_string": {"query": lucene_query}}]
+        searchable = self.field_mapper.get_searchable_fields(index) if available_fields else None
+        must_clauses = [query_string_clause(lucene_query, searchable)]  # bare terms: bounded fields
 
         if timeframe_minutes:
             must_clauses.append({"range": {"@timestamp": {"gte": f"now-{timeframe_minutes}m"}}})
@@ -643,6 +658,8 @@ class ThreatHuntingClient(SearchClientBase):
                 }
             )
 
+            if unresolved_fields:
+                limited_result["unresolved_fields"] = unresolved_fields
             # Add field substitution metadata
             if field_substitutions:
                 limited_result["field_substitutions"] = {
@@ -724,6 +741,7 @@ class ThreatHuntingClient(SearchClientBase):
         # the ECS name is absent AND an alias exists in the index.
         query_text = prompt.query_template
         field_substitutions: dict = {}
+        available_fields: set[str] = set()
         try:
             available_fields = self.field_mapper.get_index_fields(index)
             if available_fields:
@@ -739,7 +757,8 @@ class ThreatHuntingClient(SearchClientBase):
         # the entire prompt (and silently drop a triage stage, e.g. outbound-network/C2 hunting).
         query_text = sanitize_ip_field_wildcards(query_text)
 
-        must_clauses.append({"query_string": {"query": query_text}})
+        searchable = self.field_mapper.get_searchable_fields(index) if available_fields else None
+        must_clauses.append(query_string_clause(query_text, searchable))
 
         # Add time range filter — skip entirely when timeframe_minutes is falsy (None/0) so the
         # hunt is behaviour-based across ALL time (reaches historical/out-of-window corpora).

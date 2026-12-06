@@ -3,7 +3,6 @@ import logging
 import os
 import sys
 
-from fastmcp import FastMCP
 from starlette.middleware import Middleware
 
 from src.clients import create_search_client
@@ -13,6 +12,7 @@ from src.clients.common.rule_loader import RuleLoader
 from src.logging_config import configure_logging, get_log_file_path
 from src.paths import get_hunting_rules_dir, get_rules_dir, get_toml_rules_dir
 from src.server_instructions import SERVER_INSTRUCTIONS
+from src.toolcalls import TracedFastMCP
 from src.tools.alias import AliasTools
 from src.tools.asset_discovery import AssetDiscoveryTools
 from src.tools.chainsaw_hunting import ChainsawHuntingTools
@@ -63,7 +63,7 @@ class SearchMCPServer:
         # Set engine type
         self.engine_type = engine_type
         self.name = "crowdsentinel-mcp-server"
-        self.mcp = FastMCP(self.name, instructions=SERVER_INSTRUCTIONS)
+        self.mcp = TracedFastMCP(self.name, instructions=SERVER_INSTRUCTIONS)
         apply_server_version(self.mcp, VERSION)
 
         # Configure logging with file output for debugging
@@ -73,6 +73,27 @@ class SearchMCPServer:
         configure_logging("crowdsentinel", terminal=terminal)
         self.logger = logging.getLogger("crowdsentinel.server")
         self.logger.info(f"Initialising {self.name}, Version: {VERSION}")
+
+        # Threat-intel keys the user gave CrowdSentinel (set_threat_intel_key / `crowdsentinel ti
+        # set-key`); keys already in the environment win. Names only, never the keys.
+        from src.clients.common import ti_providers
+
+        loaded = ti_providers.load_saved_keys()
+        if loaded:
+            self.logger.info(f"Threat-intel keys loaded for: {', '.join(loaded)}")
+
+        # The Velociraptor server the user connected (`crowdsentinel velociraptor connect`), unless
+        # VELOCIRAPTOR_API_CONFIG already names one; and IR's holds file, so posture sees it.
+        from src.clients import velociraptor_setup
+        from src.storage import ir_holds
+
+        vr_config = velociraptor_setup.load_stored_config()
+        if vr_config:
+            self.logger.info(f"Velociraptor API client config: {vr_config}")
+        try:
+            ir_holds.ensure_file()
+        except (ir_holds.HoldsWriteError, OSError) as exc:
+            self.logger.warning(f"IR holds file not created ({exc}): place_ir_hold will say why")
 
         # Create the corresponding search client
         self.search_client = create_search_client(self.engine_type)
@@ -266,7 +287,14 @@ class SearchMCPServer:
 
         with_exception_handling(timeline_tools, self.mcp)
 
-        # Register Velociraptor forensic tools (if configured)
+        # Connecting a Velociraptor server is always possible (connect_velociraptor); its forensic
+        # tools register when one is configured
+        from src.tools.velociraptor_connect_tools import VelociraptorConnectTools
+
+        connect_tools = VelociraptorConnectTools()
+        connect_tools.logger = self.logger
+        with_exception_handling(connect_tools, self.mcp)
+
         velociraptor_config = os.environ.get("VELOCIRAPTOR_API_CONFIG")
         if velociraptor_config:
             self.logger.info("Registering Velociraptor forensic tools")

@@ -86,6 +86,12 @@ def register(commands: Any, output_parent: argparse.ArgumentParser) -> None:
     status.set_defaults(func=_cmd_status)
     apply = sub.add_parser("apply", parents=[output_parent], help="Apply an approved plan (changes the hosts)")
     apply.add_argument("plan_id")
+    apply.add_argument(
+        "--interactive",
+        "-i",
+        action="store_true",
+        help="Approve each host individually at apply time (TTY only; y/n/s/q per host)",
+    )
     apply.set_defaults(func=_cmd_apply)
     verify = sub.add_parser("verify", parents=[output_parent], help="Rescan an applied plan's hosts; what it fixed")
     verify.add_argument("plan_id")
@@ -296,11 +302,48 @@ def _cmd_reject(args: argparse.Namespace) -> int:
     return _run(args, "remediate_decision", action, lambda data: data["state"] == "rejected")
 
 
+def _tty_confirmer() -> Any:
+    """Prompt stderr once per host: y (apply) / n (skip, plan stays open) / s (show apply list) / q (quit)."""
+    import sys
+
+    from src.posture.errors import PostureError
+
+    if not sys.stdin.isatty() or not sys.stderr.isatty():
+        raise PostureError("--interactive requires a TTY on stdin and stderr")
+
+    def ask(entry: dict[str, Any]) -> str:
+        changes = entry.get("apply") or []
+        held = entry.get("held") or []
+        print(
+            f"\nhost: {entry['name']}  changes: {len(changes)}  held: {len(held)}",
+            file=sys.stderr,
+        )
+        if held:
+            print(f"  left alone (held on the host): {', '.join(held)}", file=sys.stderr)
+        preview = ", ".join(changes[:5]) + (f", ... (+{len(changes) - 5} more)" if len(changes) > 5 else "")
+        print(f"  will apply: {preview or '(nothing)'}", file=sys.stderr)
+        while True:
+            print("  [y]es apply / [n]o skip / [s]how full apply list / [q]uit: ", end="", file=sys.stderr, flush=True)
+            answer = input().strip().lower()
+            if answer in ("y", "yes"):
+                return "yes"
+            if answer in ("n", "no", "skip"):
+                return "no"
+            if answer in ("s", "show"):
+                print("    " + "\n    ".join(changes), file=sys.stderr)
+                continue
+            if answer in ("q", "quit"):
+                return "quit"
+
+    return ask
+
+
 def _cmd_apply(args: argparse.Namespace) -> int:
     from src.posture.cli import _actor, _run
 
     actor = _actor()
-    action = lambda _svc, ctx: _commands().apply(ctx, args.plan_id, actor)  # noqa: E731
+    confirmer = _tty_confirmer() if getattr(args, "interactive", False) else None
+    action = lambda _svc, ctx: _commands().apply(ctx, args.plan_id, actor, interactive_confirm=confirmer)  # noqa: E731
     return _run(args, "remediate_apply", action, lambda data: all(h["status"] == "applied" for h in data["hosts"]))
 
 

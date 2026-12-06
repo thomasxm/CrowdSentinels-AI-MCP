@@ -22,6 +22,9 @@ TOOL_TO_COMMAND = {
     "import_posture_report": "handoff import-report",
     "posture_activity_check": "handoff activity",
     "posture_context": "handoff context",
+    "place_ir_hold": "handoff hold",
+    "release_ir_hold": "handoff release",
+    "list_ir_holds": "handoff holds",
 }
 
 

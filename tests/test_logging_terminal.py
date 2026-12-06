@@ -133,3 +133,56 @@ def test_terminal_logging_falls_back_to_stdout_without_a_tty(log_file, monkeypat
 
     assert any(isinstance(handler, DirectStdoutHandler) for handler in logger.handlers)
     assert "http line" in capfd.readouterr().out
+
+
+def test_terminal_tool_calls_survive_the_http_server_start(tmp_path, monkeypatch):
+    """2026-12-05: range-mcp.sh showed the startup lines and then no tool call at all. Starting the
+    HTTP server builds a uvicorn Config, whose logging dictConfig closes every existing handler: the
+    file handler reopens itself on its next write, the terminal handler stayed closed for good. The
+    terminal handler must reopen the terminal too."""
+    import os
+
+    import uvicorn
+
+    read_fd, write_fd = os.pipe()
+    opened = []
+
+    def fake_tty():  # a fresh stand-in for /dev/tty each time it is opened
+        opened.append(True)
+        return os.fdopen(os.dup(write_fd), "w")
+
+    monkeypatch.setattr(logging_config, "_get_tty_stream", fake_tty)
+    monkeypatch.setenv("CROWDSENTINEL_LOG_FILE", str(tmp_path / "server.log"))
+    logger = configure_logging("crowdsentinel", terminal=True)
+    uvicorn.Config(app=lambda *a: None, host="127.0.0.1", port=8099, log_level="info")  # what run() does
+
+    logging.getLogger("crowdsentinel.toolcalls").info(">>> tool=demo caller=- args={}")
+    for handler in logger.handlers:
+        handler.flush()
+    os.close(write_fd)
+    os.set_blocking(read_fd, False)
+    shown = os.read(read_fd, 65536).decode()
+    assert ">>> tool=demo" in shown, "the tool call never reached the terminal after the server started"
+    assert ">>> tool=demo" in (tmp_path / "server.log").read_text()
+
+
+def test_a_stuck_terminal_costs_one_wait_not_one_per_line():
+    """Review: once a terminal stopped draining, every line (two per tool call) waited the full 2 s."""
+    import os
+    import time
+
+    read_fd, write_fd = os.pipe()  # nobody reads it: a paused or hidden pane
+    stream = os.fdopen(write_fd, "w")
+    handler = TTYHandler(stream)
+    handler.setFormatter(logging.Formatter("%(message)s"))
+    os.set_blocking(write_fd, False)
+    while True:  # fill the pipe first
+        try:
+            os.write(write_fd, b"x" * 65536)
+        except BlockingIOError:
+            break
+    started = time.monotonic()
+    for i in range(20):
+        handler.emit(logging.LogRecord("t", logging.INFO, "", 0, f"line {i}", None, None))
+    assert time.monotonic() - started < logging_config._TTY_WAIT_SECONDS + 1.5
+    os.close(read_fd)

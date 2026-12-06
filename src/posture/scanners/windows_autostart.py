@@ -19,6 +19,8 @@ what the host itself says about that file:
   logon-screen program replaced by a shell);
 - `persistence.redirected_program` (medium, high for a logon-screen program): Image File Execution
   Options or silent-exit monitoring start another program whenever this one starts;
+- `persistence.encoded_autorun` (high): an entry runs PowerShell code it hides in an encoded command
+  (-EncodedCommand); posture decodes it, quotes it in the finding and judges the scripts it names;
 - `persistence.untraced_autorun` (info): what posture cannot name (code given on a command line,
   a URL, a relative path) is said, never guessed;
 - `integrity.unsigned_system_file` (high): an executable in a system folder with no valid
@@ -51,6 +53,7 @@ _NAMES = {
     "persistence.replaced_program": "System program replaced by a copy of another",
     "persistence.redirected_program": "Program started as another program",
     "persistence.untraced_autorun": "Autostart entry whose code posture cannot name",
+    "persistence.encoded_autorun": "Autostart entry that hides its code in an encoded command",
     "integrity.unsigned_system_file": "Executable in a system folder without a valid signature",
 }
 _RANK = {"info": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
@@ -150,6 +153,7 @@ class _Judge:
         self.admins, self.env = collected.admins, collected.env
         self.found: list[dict[str, Any]] = []
         self.seen: dict[tuple[str, str], int] = {}
+        self.also: dict[int, list[str]] = {}  # finding -> what else starts the same program (said, not dropped)
         self.unread: set[str] = set()
         self.logon = {
             t.candidates[-1].rsplit("\\", 1)[-1].lower()
@@ -165,6 +169,10 @@ class _Judge:
             old = self.found[self.seen[key]]
             if _RANK[severity] > _RANK[old["rule"]["severity"]]:
                 old["rule"]["severity"] = severity
+            if title[:300] != old["title"] and len(self.also.setdefault(self.seen[key], [])) < MAX_ALSO:
+                self.also[self.seen[key]].append(
+                    title[:300]
+                )  # one finding per program; every place that starts it named
             return
         if len(self.found) >= MAX_FINDINGS:
             return
@@ -186,8 +194,13 @@ class _Judge:
         plan() counts), and who may change the entry itself (which needs no lookup) always."""
         found = we.starts(entry, self.env)
         label = f"{entry.m} {entry.label()}"[:200]
+        off = (entry.m == "task" and entry.s is False) or (entry.m == "service" and entry.s == 4)  # starts nothing
         for note in found.notes:
-            self.add("persistence.untraced_autorun", entry.label(), f"{label}: {note}", entry.m)
+            if note.startswith(wc.ENCODED) and not off:  # code hidden from a reader: its own finding, the entry
+                self.add("persistence.encoded_autorun", entry.label(), f"{label}: {note}", entry.m)  # turned off
+                continue
+            said = f"turned off; {note}" if note.startswith(wc.ENCODED) else note  # a lead: the code is still there
+            self.add("persistence.untraced_autorun", entry.label(), f"{label}: {said}", entry.m)
         for target in found.targets:
             if len(wanted) <= MAX_PATHS:
                 self.target(entry, label, target)
@@ -304,6 +317,11 @@ class _Judge:
                      "Windows' own files", entry.m)  # fmt: skip
 
 
+MAX_ALSO = 8  # other places named on one finding that start the same program
+# a gap that keeps the scan identity's own findings from retiring even when the administrator read all
+HIDDEN = "files with findings the scan identity may no longer read"
+
+
 def judge(
     host_id: str, collected: we.Collected, files: dict[str, File], cut: bool, held: frozenset[str] = frozenset()
 ) -> tuple[list[dict], list[str], list[str]]:
@@ -333,8 +351,10 @@ def judge(
     gaps += ["more scheduled tasks the scan identity may not open than posture reads"] if collected.unread_cut else []
     gaps += ["more files than posture looks up"] if cut else []
     if hidden := judging.unread & held:
-        gaps.append(f"{len(hidden)} files with findings the scan identity may no longer read")
+        gaps.append(f"{len(hidden)} {HIDDEN}")
     gaps += ["more findings than posture reports"] if len(judging.found) >= MAX_FINDINGS else []
     denied = list(collected.denied[:10])
     denied += [f"{len(judging.unread)} files or folders"] if judging.unread else []
+    for index, more in judging.also.items():  # the title names the first; the rest are said with it
+        judging.found[index]["advice"] = ("Also: " + "; ".join(dict.fromkeys(more)))[:600]
     return judging.found, gaps, denied

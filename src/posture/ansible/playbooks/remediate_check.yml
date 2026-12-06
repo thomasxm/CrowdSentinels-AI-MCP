@@ -47,11 +47,79 @@
       failed_when: false
       timeout: "{{ posture_remediate_timeout | int }}"
 
+    # Held packages the host won't let a plan touch: `apt-mark hold` (dpkg hold state) +
+    # pin-priority rules in /etc/apt/preferences.d/ with a priority < 1000 (the apt rule for a
+    # hard hold). dnf's equivalent via `dnf versionlock`. Reported as notes; simulated against
+    # the request with these names stripped so one pinned package does not jam the whole plan.
+    - name: "collect: apt_held"
+      when: posture_apt | bool
+      check_mode: false
+      ansible.builtin.shell:
+        executable: /bin/bash
+        cmd: |
+          set -u
+          set -o pipefail
+          apt-mark showhold 2>/dev/null | awk 'NF' | sort -u
+          # Any package named in preferences.d with a Pin-Priority entry — admin intent is "do not touch",
+          # whatever the priority value (< 100 refuse, 100..999 keep, >= 1000 force-exact all block an upgrade).
+          # Piped through cat so awk never gets a missing-file argument (fatal on gawk).
+          { cat /etc/apt/preferences /etc/apt/preferences.d/* 2>/dev/null || true; } | awk '
+            BEGIN { pkg = ""; has_prio = 0 }
+            /^Package:/ { pkg = $0; has_prio = 0 }
+            /^Pin-Priority:/ { has_prio = 1 }
+            /^[[:space:]]*$/ {
+              if (pkg != "" && has_prio) {
+                sub(/^Package:[[:space:]]*/, "", pkg)
+                split(pkg, a, " "); for (k in a) if (a[k] != "" && a[k] != "*") print a[k]
+              }
+              pkg = ""; has_prio = 0
+            }
+            END {
+              if (pkg != "" && has_prio) {
+                sub(/^Package:[[:space:]]*/, "", pkg)
+                split(pkg, a, " "); for (k in a) if (a[k] != "" && a[k] != "*") print a[k]
+              }
+            }
+          ' | sort -u
+      environment:
+        LC_ALL: C
+        PATH: /usr/bin:/bin:/usr/sbin:/sbin
+      changed_when: false
+      failed_when: false
+      register: posture_apt_held
+
+    - name: "collect: dnf_held"
+      when: posture_dnf | bool
+      check_mode: false
+      ansible.builtin.shell:
+        executable: /bin/bash
+        cmd: |
+          set -u
+          set -o pipefail
+          # dnf versionlock list emits "<name>-<epoch>:<version>-<release>.<arch>" per lock, plus
+          # banner lines (Last metadata ..., Loaded plugins ..., Updating ...). Keep rows that
+          # start with a package name, drop banners, strip the version tail to leave the name.
+          dnf versionlock list 2>/dev/null | awk '
+            /^(Last metadata|Updating|Loaded plugins|Repositories loaded)/ { next }
+            /^[A-Za-z0-9]/ {
+              n = $0
+              sub(/-[0-9]+:[^ ]+$/, "", n)   # strip "-EPOCH:VERSION-REL.ARCH[.*]"
+              if (n == $0) sub(/-[0-9][^ ]*$/, "", n)  # fallback: no-epoch NVR
+              if (n != "") print n
+            }
+          ' | sort -u
+      environment:
+        LC_ALL: C
+        PATH: /usr/bin:/bin:/usr/sbin:/sbin
+      changed_when: false
+      failed_when: false
+      register: posture_dnf_held
+
     - name: "collect: simulate_apt"
-      when: posture_apt | bool and posture_packages | length > 0
+      when: posture_apt | bool and (posture_packages | difference(posture_apt_held.stdout_lines | default([]))) | length > 0
       check_mode: true
       ansible.builtin.apt:
-        name: "{{ posture_packages }}"
+        name: "{{ posture_packages | difference(posture_apt_held.stdout_lines | default([])) }}"
         state: latest
         only_upgrade: true
       environment:
@@ -60,10 +128,10 @@
       timeout: "{{ posture_remediate_timeout | int }}"
 
     - name: "collect: simulate_dnf"
-      when: posture_dnf | bool and posture_packages | length > 0
+      when: posture_dnf | bool and (posture_packages | difference(posture_dnf_held.stdout_lines | default([]))) | length > 0
       check_mode: true
       ansible.builtin.dnf:
-        name: "{{ posture_packages }}"
+        name: "{{ posture_packages | difference(posture_dnf_held.stdout_lines | default([])) }}"
         state: latest
         update_only: true
       failed_when: false

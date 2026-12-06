@@ -43,7 +43,8 @@ def narrowed(sddl: str, kind: str, admins: frozenset[str] | None, domain: str | 
         ace = _ace(raw, kind, admins, domain)
         if ace is not None:
             aces.append(ace)
-    new = f"D:{flags}{''.join(aces)}"
+    # an inherited read and a narrowed modify for the same account end up the same entry: said once
+    new = f"D:{flags}{''.join(dict.fromkeys(aces))}"
     if acl.writers(acl.parse(new, domain), WANTED[kind], admins):
         raise Unfixable("an account that is not an administrator may still change it: set its permissions by hand")
     return new

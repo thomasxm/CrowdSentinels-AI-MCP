@@ -71,7 +71,13 @@ def _ask(ctx: ServiceContext, action: str, subject: str, record: dict[str, Any],
     message = _canonical({"action": action, **record, "request_id": request_id,
                           "request_valid_until": (now + gate.REQUEST_TTL).isoformat(), "requested_by": actor,
                           "requested_at": now.isoformat()})  # fmt: skip
-    return gate.request(ctx.home, action, subject, message, actor, now, payload, request_id=request_id)
+    from src.posture.remediation import approvals
+
+    config = load_posture_config(ctx.home).config
+    signers = approvals.authorized(config.remediation.approver_keys, approvals.key_folders(config))
+    found = signers if any("key_file" in s for s in signers) else None  # else the wording stays generic
+    return gate.request(ctx.home, action, subject, message, actor, now, payload, request_id=request_id,
+                        signers=found)  # fmt: skip
 
 
 def _confirm(ctx: ServiceContext, action: str, request_id: str, signature: str | None, actor: str) -> tuple[dict, str]:

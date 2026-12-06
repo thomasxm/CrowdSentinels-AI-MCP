@@ -46,9 +46,21 @@
                           $hash = if ($folder) { '-' } else { (Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash.ToLower() }
                           $signature = if ($folder) { $null } else { Get-AuthenticodeSignature -LiteralPath $p }
                           $sig = if ($folder) { '-' } else { [string]$signature.Status }
+                          # still a copy of the program its version resource names (the scan's rule): that
+                          # program, here or in a system folder, with the same content; else $null
+                          $twin = $null
+                          if (-not $folder) { try {
+                              $name = [string][Diagnostics.FileVersionInfo]::GetVersionInfo($p).OriginalFilename -replace '\.mui$', ''
+                              if ($name -and $name -ne [IO.Path]::GetFileName($p) -and $name -notmatch '[\\/:*?"<>|]') {
+                                  foreach ($dir in @([IO.Path]::GetDirectoryName($p), "$env:SystemRoot\System32", "$env:SystemRoot\SysWOW64") | Select-Object -Unique) {
+                                      $other = Join-Path $dir $name
+                                      if ([IO.File]::Exists($other) -and (Get-FileHash -LiteralPath $other -Algorithm SHA256).Hash.ToLower() -eq $hash) { $twin = $other; break }
+                                  }
+                              }
+                          } catch { $twin = $null } }
                           [ordered]@{ ok = $true; exists = $true; folder = $folder; sha256 = $hash; sddl = $sddl
                                       protected = [Posture.Sfc]::SfcIsFileProtected([IntPtr]::Zero, $p); sig = $sig
-                                      signer = [bool]($signature -and $signature.SignerCertificate) }
+                                      signer = [bool]($signature -and $signature.SignerCertificate); twin = $twin }
                       }
                       'value' {
                           $sub = Hive ([string]$r.k)

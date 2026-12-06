@@ -6,6 +6,8 @@ from typing import Annotated
 from fastmcp import FastMCP
 from pydantic import Field
 
+from src.clients.common import decoders
+
 
 class IoCAnalysisTools:
     def __init__(self, search_client):
@@ -78,31 +80,47 @@ class IoCAnalysisTools:
             text: Annotated[
                 str,
                 Field(
-                    description="REQUIRED. An obfuscated command string — a PowerShell `-EncodedCommand`/`-enc` blob, `FromBase64String(...)`, base64→gzip, a base64 pipe, or hex. Decodes it (base64/UTF-16LE/gzip/hex, recursively) and extracts the IoCs it hides."
+                    description="REQUIRED. An obfuscated command string or payload — a PowerShell `-EncodedCommand`/`-enc` blob, `FromBase64String(...)`, base32/58/85, hex, char codes, URL/HTML encoding, ROT13/47, XOR, reversed text, ... Decodes it recursively and extracts the IoCs it hides."
                 ),
             ] = None,
             extract_iocs: bool = True,
+            recipe: Annotated[
+                list | None,
+                Field(
+                    description=(
+                        "Optional. Named decoding operations to apply first, in order, each on the previous result: "
+                        "for what no automatic pass can guess (a cipher key, a multi-byte XOR key). Each step is an "
+                        'operation name or {"op": name, "args": [...], "kwargs": {...}}, e.g. '
+                        '[{"op": "from_base64"}, {"op": "xor", "kwargs": {"key": "K3y", "key_type": "utf8"}}] or '
+                        '[{"op": "vigenere_decode", "kwargs": {"key": "lemon"}}]. At most 16 steps. Operations: '
+                        + ", ".join(sorted(decoders.OPERATIONS))
+                    )
+                ),
+            ] = None,
         ) -> dict:
             """
             Decode an obfuscated/encoded command line and recover the IoCs + ATT&CK techniques
             it conceals. Encoded payloads (e.g. `powershell -EncodedCommand <base64>`) hide their
-            C2 IP/URL from plaintext hunting and from analyze_search_results — this tool peels the
-            encoding (stdlib base64/UTF-16LE/gzip/hex; optional `chepy` for the long tail) so the
-            hidden indicators become visible.
+            C2 IP/URL from plaintext hunting — this tool peels the encoding: the stdlib core
+            (base64/UTF-16LE/gzip/hex), then CrowdSentinel's built-in decoders (every decoding
+            operation chepy has: base encodings, char codes, ROT, XOR brute force, ciphers, ...),
+            keeping a decode only when it reveals new evidence. With `recipe`, applies named
+            operations first (keyed ciphers, multi-byte XOR), then decodes the result further.
 
             Returns:
                 - decoded: whether any layer decoded
-                - recipe: ordered decode steps (e.g. ["base64→utf-16le"]) for the IR report
+                - recipe: ordered decode steps (e.g. ["base64->utf-16le"], ["decode:xor(key=0x41)"])
                 - layers: each decoded layer's recipe + text
                 - iocs: IPs/URLs recovered from the decoded text (when extract_iocs)
                 - techniques: ATT&CK techniques matched in the decoded text (e.g. T1105)
+                - error: a bad recipe, or a recipe step that could not decode (which step, why)
 
             Use when threat_hunt_search returns an encoded command but analyze_search_results
-            shows no inner IoCs, or to crack an ad-hoc `-EncodedCommand` you pasted.
+            shows no inner IoCs, or to crack an ad-hoc encoded command you pasted.
             """
             if not text:
                 return {"error": "text parameter is required (the encoded command string)."}
-            return self.search_client.decode_command(text=text, extract_iocs=extract_iocs)
+            return self.search_client.decode_command(text=text, extract_iocs=extract_iocs, recipe=recipe)
 
         @mcp.tool()
         def generate_investigation_report(

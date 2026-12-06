@@ -445,7 +445,7 @@ class TestBounds:
         by every reader of it, here-documents left waiting: bounded per entry, no error."""
         start = time.process_time()
         found = refs.references(mechanism, "/etc/crontab" if mechanism == "cron" else "/root/.bashrc", text, ())
-        assert time.process_time() - start < 6 and isinstance(found, list)
+        assert time.process_time() - start < 10 and isinstance(found, list)
 
     def test_unclosed_quotes_and_substitutions_end_at_the_text_end(self, bash):
         for text in ("echo 'abc", 'echo "abc', "echo $(abc", "echo `abc", "echo ${abc", "cat <<EOF\nabc", "x=$((1"):

@@ -51,9 +51,10 @@
         # on the loopback, an interface suffix (%lo) dropped
         - name: "collect: targets"
           ansible.builtin.shell:
-            executable: /bin/sh
+            executable: /bin/bash
             cmd: |
               set -u
+              set -o pipefail
               # only the host's own addresses (an address it may bind but not hold, a VIP, is not its own)
               own=$(ip -o addr show 2>/dev/null | awk '{sub(/\/.*/, "", $4); print $4}')
               ss -Hltn 2>/dev/null | awk '{print $4}' | sed -e 's/%[^:]*:/:/' \

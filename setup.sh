@@ -28,7 +28,6 @@
 set -e  # Exit on error
 
 # Script version
-VERSION="0.3.0"
 
 # Fixed/tested versions
 REQUIRED_PYTHON_VERSION="3.13.9"
@@ -36,17 +35,21 @@ REQUIRED_UV_VERSION="0.9.18"
 
 # Script directory
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# the version is the package's own (pyproject.toml), never a second copy that drifts
+VERSION="$(sed -n 's/^version = "\(.*\)"$/\1/p' "$SCRIPT_DIR/pyproject.toml" 2>/dev/null | head -n 1)"
+VERSION="${VERSION:-unknown}"
 
 # Flags
 DRY_RUN=false
 UNINSTALL=false
-FULL_INSTALL=false   # --full: base + ALL optional extras (deobf/chepy, velociraptor) so every
+FULL_INSTALL=false   # --full: base + ALL optional extras (velociraptor, posture's packages) so every
                      # MCP tool's dependencies are present — a production-ready install
 
 # Posture toolset (scan/patch). Empty = IR only, exactly as before.
 POSTURE_COMPONENT=""   # "with" (IR, then posture) | "only" (posture only)
 POSTURE_ARGS=()        # passed through to `crowdsentinel posture setup`
 NON_INTERACTIVE=false  # never prompt, clear the screen or print the banner
+OPTIONAL_EXTRAS=()     # optional tools the user said yes to (velociraptor); --full has them all
 
 # Colours for output
 RED='\033[0;31m'
@@ -156,8 +159,8 @@ ${BOLD}USAGE:${NC}
     ./setup.sh [OPTIONS]
 
 ${BOLD}OPTIONS:${NC}
-    --full          Install EVERYTHING (base + all optional extras: deobf/chepy,
-                    velociraptor) for a production-ready server where every MCP tool works
+    --full          Install EVERYTHING (base + all optional extras: velociraptor,
+                    posture's packages) for a production-ready server where every MCP tool works
     --dry-run       Show what would happen without making changes
     --uninstall     Remove CrowdSentinel MCP configuration
     --help, -h      Display this help message
@@ -191,7 +194,7 @@ ${BOLD}REQUIREMENTS (tested versions):${NC}
 
 ${BOLD}WHAT THIS SCRIPT DOES:${NC}
     1. Checks and installs system dependencies
-    2. Downloads detection rules (5,000+ rules)
+    2. Downloads detection rules (6,000+ rules)
     3. Sets up Chainsaw for EVTX log analysis
     4. Configures Elasticsearch/OpenSearch connection
     5. Sets up Claude authentication
@@ -709,7 +712,7 @@ install_dependencies() {
 
     cd "$SCRIPT_DIR"
 
-    # --full pulls in ALL optional extras (deobf/chepy, velociraptor, posture, …) so every MCP tool's
+    # --full pulls in ALL optional extras (velociraptor, posture, …) so every MCP tool's
     # dependencies are present, except posture-kerberos: gssapi and krb5 build from source (they need
     # libkrb5-dev and a compiler), so it is installed on request (`uv sync --extra posture
     # --extra posture-kerberos`) and kept from then on. The default install stays light (base + dev
@@ -724,6 +727,12 @@ install_dependencies() {
     elif [ -x "$SCRIPT_DIR/.venv/bin/ansible-runner" ]; then
         sync_extras=(--extra posture)
         [ "$has_kerberos" = true ] && sync_extras+=(--extra posture-kerberos)
+    fi
+    if [ "$FULL_INSTALL" != true ]; then
+        local extra
+        for extra in "${OPTIONAL_EXTRAS[@]}"; do
+            sync_extras+=(--extra "$extra")  # the optional tools the user said yes to (or already had)
+        done
     fi
 
     if [ "$DRY_RUN" = true ]; then
@@ -775,7 +784,7 @@ setup_detection_rules() {
 
     cd "$SCRIPT_DIR"
 
-    echo "CrowdSentinel includes 5,000+ detection rules:"
+    echo "CrowdSentinel includes 6,000+ detection rules:"
     echo "  • Elastic ES|QL hunting rules (cloud, endpoint, network)"
     echo "  • Sigma rules for Chainsaw EVTX analysis"
     echo "  • Pre-converted EQL/Lucene rules (already included)"
@@ -1412,6 +1421,80 @@ configure_threat_intel() {
 }
 
 ################################################################################
+# Velociraptor: connect to the user's Velociraptor server (usually a remote IR host)
+################################################################################
+
+VR_API_CONFIG=""   # the API client config the MCP registration names (set when connected)
+
+# The Velociraptor package alone registers no tool: the server must be connected. Same code as
+# `crowdsentinel velociraptor connect` and `crowdsentinel setup` (src/clients/velociraptor_setup.py):
+# one real API call, then a private copy in ~/.crowdsentinel/velociraptor/.
+configure_velociraptor() {
+    VR_API_CONFIG=""
+    optional_in_venv pyvelociraptor || return 0
+    print_header "Velociraptor Server"
+    if [ "$DRY_RUN" = true ]; then
+        print_dry_run "Would ask for your Velociraptor server's api_client.yaml and check it (skipped in dry-run)"
+        return 0
+    fi
+    local cli="$SCRIPT_DIR/.venv/bin/crowdsentinel"
+    local py="$SCRIPT_DIR/.venv/bin/python"
+    local stored="${CROWDSENTINEL_VR_CONFIG_FILE:-$HOME/.crowdsentinel/velociraptor/api_client.yaml}"
+    local source="${VELOCIRAPTOR_API_CONFIG:-}"
+    if [ -z "$source" ] && [ -f "$stored" ]; then
+        print_success "Velociraptor already connected: $stored"
+        if ! confirm "Connect a different Velociraptor server?" n; then
+            VR_API_CONFIG="$stored"
+            return 0
+        fi
+    fi
+    if [ -z "$source" ]; then
+        echo "The Velociraptor tools talk to your Velociraptor server's API, usually on a remote IR host."
+        echo "On that server, make an API client config and copy it here over a secure channel:"
+        echo "  velociraptor --config server.config.yaml config api_client --name crowdsentinel --role administrator,api api_client.yaml"
+        echo "Its API listens on 127.0.0.1:8001 by default: tunnel to it, or make it reachable (docs/VELOCIRAPTOR.md)."
+        read -rp "Path to api_client.yaml (Enter to skip): " source
+    fi
+    if [ -z "$source" ]; then
+        print_info "Skipped. Connect later: crowdsentinel velociraptor connect /path/to/api_client.yaml"
+        return 0
+    fi
+    print_info "Checking it with one API call (up to 20 s)..."
+    local result status=0
+    result=$("$cli" velociraptor connect "${source/#\~/$HOME}") || status=$?
+    # one line per fact, from the command's JSON
+    "$py" -c '
+import json, sys
+try:
+    r = json.loads(sys.argv[1])
+except ValueError:
+    print("NOT_CONNECTED", "the check gave no result (see the output above)")
+    sys.exit(0)
+if not r.get("stored"):
+    print("NOT_CONNECTED", r.get("error", "not stored"))
+elif r.get("verified"):
+    print("CONNECTED", r["api"], r.get("clients", 0), r["stored_in"])
+else:
+    print("UNREACHABLE", r["api"], r["stored_in"], r.get("hint", ""))
+' "$result" | while read -r verdict rest; do
+        case "$verdict" in
+            CONNECTED)
+                # shellcheck disable=SC2086  # split the api, client count and path on purpose
+                set -- $rest
+                print_success "Velociraptor connected: $1 answered, $2 client(s) enrolled (config: $3)" ;;
+            UNREACHABLE)
+                print_warning "Stored, but the server did not answer: $rest"
+                print_info "Check again once it is reachable: crowdsentinel velociraptor connect $source" ;;
+            *)
+                print_warning "Velociraptor not connected: $rest" ;;
+        esac
+    done
+    if [ "$status" -eq 0 ]; then
+        VR_API_CONFIG=$("$py" -c 'import json, sys; print(json.loads(sys.argv[1])["stored_in"])' "$result")
+    fi
+}
+
+################################################################################
 # MCP Server Configuration
 ################################################################################
 
@@ -1513,6 +1596,9 @@ configure_mcp_server() {
         if [ -n "$THREATFOX_API_KEY" ]; then
             mcp_cmd="$mcp_cmd -e THREATFOX_API_KEY=\"$THREATFOX_API_KEY\""
         fi
+        if [ -n "$VR_API_CONFIG" ]; then
+            mcp_cmd="$mcp_cmd -e VELOCIRAPTOR_API_CONFIG=\"$VR_API_CONFIG\""
+        fi
 
         mcp_cmd="$mcp_cmd -- uv --directory \"$SCRIPT_DIR\" run crowdsentinel-mcp-server"
 
@@ -1568,6 +1654,10 @@ configure_mcp_server() {
         if [ -n "$THREATFOX_API_KEY" ]; then
             env_section="$env_section,
         \"THREATFOX_API_KEY\": \"$THREATFOX_API_KEY\""
+        fi
+        if [ -n "$VR_API_CONFIG" ]; then
+            env_section="$env_section,
+        \"VELOCIRAPTOR_API_CONFIG\": \"$VR_API_CONFIG\""
         fi
 
         local config_content='{
@@ -2011,6 +2101,43 @@ posture_next_steps() {
         --cli "$SCRIPT_DIR/.venv/bin/crowdsentinel" "${POSTURE_ARGS[@]}" || true
 }
 
+# The optional tools, asked once before anything is installed, so nobody has to find them in the docs.
+# Default no. A flag that already answers (--full, --with posture) is not asked again; a tool already
+# in the venv is kept without asking (a plain `uv sync` would otherwise remove it).
+optional_in_venv() {
+    [ -x "$SCRIPT_DIR/.venv/bin/python" ] &&
+        "$SCRIPT_DIR/.venv/bin/python" -c "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('$1') else 1)" &> /dev/null
+}
+
+choose_optional_tools() {
+    if [ "$FULL_INSTALL" = true ] && [ -n "$POSTURE_COMPONENT" ]; then
+        return 0
+    fi
+    print_header "Optional Tools"
+    echo "These are not installed unless you say yes. Each can be added later by running ./setup.sh again."
+    echo ""
+    # the threat-hunting server's own add-ons first (--full installs them), then posture, the second
+    # server, set up after it (as --with posture does)
+    if [ "$FULL_INSTALL" != true ]; then
+        echo "  • Velociraptor: 25 live endpoint-forensics tools (needs a Velociraptor server)"
+        if optional_in_venv pyvelociraptor; then
+            echo "    already installed: kept"
+            OPTIONAL_EXTRAS+=(velociraptor)
+        elif confirm "    Install Velociraptor?" n; then
+            OPTIONAL_EXTRAS+=(velociraptor)
+        fi
+    fi
+    if [ -z "$POSTURE_COMPONENT" ]; then
+        echo "  • Security posture: finds missing updates, weak configuration and Active Directory exposures"
+        echo "    on hosts you put in scope, and fixes them once a person approves (its own CLI and MCP server)"
+        if optional_in_venv ansible_runner; then
+            echo "    already installed: kept (to run its setup again: ./setup.sh --with posture)"
+        elif confirm "    Install and set up security posture?" n; then
+            POSTURE_COMPONENT="with"
+        fi
+    fi
+}
+
 posture_after_ir() {
     print_header "Posture Toolset"
     posture_preflight
@@ -2029,6 +2156,27 @@ posture_after_ir() {
 # Print Summary
 ################################################################################
 
+print_optional_summary() {
+    local line module label
+    echo "Optional tools:"
+    for line in "pyvelociraptor:Velociraptor" "ansible_runner:Security posture"; do
+        module="${line%%:*}"; label="${line#*:}"
+        if optional_in_venv "$module"; then
+            echo "  ✓ $label"
+            if [ "$module" = "pyvelociraptor" ]; then
+                if [ -n "$VR_API_CONFIG" ]; then
+                    echo "      server connected ($VR_API_CONFIG)"
+                else
+                    echo "      no server connected: crowdsentinel velociraptor connect /path/to/api_client.yaml"
+                fi
+            fi
+        else
+            echo "  - $label: not installed (run ./setup.sh again to add it)"
+        fi
+    done
+    echo ""
+}
+
 print_summary() {
     print_header "Setup Complete!"
 
@@ -2045,6 +2193,7 @@ print_summary() {
 
     echo -e "${GREEN}✓ CrowdSentinel MCP Server is ready!${NC}"
     echo ""
+    print_optional_summary
 
     echo "Configuration Summary:"
     echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
@@ -2097,7 +2246,7 @@ print_summary() {
     echo "Available Tools: 90+"
     echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
     echo "  • Threat Hunting (20 tools)"
-    echo "  • Detection Rules (8 tools, 5,000+ rules)"
+    echo "  • Detection Rules (8 tools, 6,000+ rules)"
     echo "  • ES|QL Hunting (6 tools)"
     echo "  • IoC Analysis (11 tools)"
     echo "  • Investigation Prompts (5 tools)"
@@ -2226,7 +2375,7 @@ main() {
 
 EOF
     echo -e "${NC}"
-    echo -e "${BOLD}  AI-Powered Threat Hunting & Incident Response${NC}"
+    echo -e "${BOLD}  AI-Orchestrated Threat Hunting, Incident Response & Security Posture Remediation${NC}"
     echo -e "  Version: ${VERSION}"
     echo ""
 
@@ -2239,18 +2388,21 @@ EOF
 
     echo "This script will:"
     echo "  • Check and install prerequisites"
-    echo "  • Download detection rules (5,000+ rules)"
+    echo "  • Download detection rules (6,000+ rules)"
     echo "  • Set up Chainsaw for EVTX log analysis"
     echo "  • Configure your data source connection"
     echo "  • Set up Claude authentication"
     echo "  • Configure the MCP server"
     echo "  • Install CrowdSentinel agent skills (optional)"
+    echo "  • Offer the optional tools: Velociraptor, security posture"
     echo ""
 
     if ! confirm "Continue with setup?"; then
         echo "Setup cancelled."
         exit 1
     fi
+
+    choose_optional_tools
 
     # Detect OS first
     detect_os
@@ -2280,6 +2432,7 @@ EOF
 
     setup_claude_auth
     configure_threat_intel || print_warning "Threat-intel API-key setup skipped"
+    configure_velociraptor || print_warning "Velociraptor server not connected (crowdsentinel velociraptor connect FILE)"
     configure_mcp_server
     install_crowdsentinel_skills || print_warning "Agent skills installation skipped"
     local posture_status=0

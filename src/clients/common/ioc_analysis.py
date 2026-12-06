@@ -1,30 +1,132 @@
 """IoC Analysis and Decision-Making Client for incident response."""
 
+import collections
+import math
 import re
 from datetime import datetime, timezone
 from typing import Any
 
 from src.clients.base import SearchClientBase
+from src.clients.common import decoders
 from src.clients.common.attack_mapping import CONTENT_PATTERNS as _CONTENT_PATTERNS
 from src.clients.common.attack_mapping import EVENT_CODE_MAP as _EVENT_CODE_MAP
-from src.clients.common.deobfuscate import deobfuscate
+from src.clients.common.deobfuscate import LongTailBudget, apply_recipe, deobfuscate
 from src.clients.common.report_frameworks import diamond_model, pyramid_of_pain
 
 # Recover IoCs from DECODED command text (a C2 hidden inside -EncodedCommand is invisible
 # to plaintext extraction until deobfuscate() peels it — see deobfuscate.py).
 _IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+
+
+def _real_ipv4s(text: str) -> list[str]:
+    """Dotted quads that are addresses (each octet 0-255): "9.311.0.302" (a reversed IP) is not."""
+    return [ip for ip in _IPV4_RE.findall(text) if all(int(octet) <= 255 for octet in ip.split("."))]
+
+
 _URL_RE = re.compile(r"https?://[^\s'\"<>|)]+", re.IGNORECASE)
 # Cheap "looks encoded" gate for _decoded_iocs — avoids running the decoder on every command.
-# base64 markers OR a long hex run (a hex-encoded command carries no base64 marker but the
-# decoder still cracks it, so the gate must admit it).
+# Admits base64 markers, a long hex run, percent-encoding runs, char-code lists, Ascii85, the
+# tell-tale fragments of a reversed or ROT13 URL/keyword, and random-looking tokens: 4.6+ bits a
+# character, or 0.88+ of the most a token of that length can have (encoded tokens measure 0.90-1.00;
+# paths, URLs, GUIDs, package names and CamelCase 0.70-0.84), so every encoding the decoder's long
+# tail handles reaches it, while ordinary command lines do not pay for a decode.
 _B64_HINTS = ("-enc", "frombase64", "base64")
+_OBFUSCATION_HINTS = ("<~", "//:ptth", "//:sptth", "llehsrewop", "gnirtsdaolnwod", "uggc://", "uggcf://", "cbjrefuryy")
+# "http://" and "https://" in Base64 (standard or URL-safe) at each of the 3 byte alignments: a short
+# encoded URL is too short for the entropy rules
+_B64_URL_HINTS = ("aHR0cDovL", "aHR0cHM6Ly", "h0dHA6Ly", "h0dHBzOi8v", "odHRwOi8v", "odHRwczovL")
 _HEX_HINT_RE = re.compile(r"(?:\\x[0-9a-fA-F]{2}){6,}|[0-9a-fA-F]{16,}")
+_PERCENT_RUN_RE = re.compile(r"(?:%[0-9a-fA-F]{2}){4,}")
+# one way to match each separator: "\s*[,; ]\s*" let a space run split three ways (exponential backtracking)
+_CHARCODES_RE = re.compile(r"\b\d{2,3}(?:(?:\s*[,;]\s*|\s+)\d{2,3}){7,}\b")
+# labelled hashes ("SHA256=...", "md5:...") and GUIDs look random but are not encodings (Sysmon/EDR
+# events carry several); a bare hex run is kept: a 16/20/32-byte hex payload has a hash's length
+_HASH_OR_GUID_RE = re.compile(
+    r"(?i)\b(?:md5|sha1|sha256|sha384|sha512|imphash|hash(?:es)?)\s*[=:]\s*[0-9a-f]{32,128}\b"
+    r"|\{?[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\}?"
+)
+# Base32 (A-Z, 2-7) has 32 symbols, so its runs never reach the entropy share of a 64-symbol alphabet
+_BASE32_RE = re.compile(r"(?<![A-Za-z0-9])(?=[A-Z]*[2-7])[A-Z2-7]{16,}={0,6}(?![A-Za-z0-9])")
+_LONG_TOKEN_RE = re.compile(r"\S{16,}")
+_ENCODED_ENTROPY = 4.6
+_ENCODED_ENTROPY_SHARE = 0.88
+
+
+BULK_LONG_TAIL_BUDGET = 2_048  # characters of long tail per field in bulk analysis (decode_command: 8 KiB)
+BULK_LONG_TAIL_SECONDS = 10.0  # long-tail seconds spent across all the events of one bulk call
+
+
+def _entropy(token: str) -> float:
+    counts = collections.Counter(token)
+    return -sum(n / len(token) * math.log2(n / len(token)) for n in counts.values())
+
+
+_SEPARATORS_RE = re.compile(r"[/\\.:,\[\]]")  # what structures paths and options ("-", "_", "=" are encodings')
+_NAME_SEPARATORS_RE = re.compile(r"[/\\.:,\[\]=_-]")
+_ALNUM_RUN_RE = re.compile(r"[0-9A-Za-z]{20,64}")
+
+
+def _random_looking(token: str) -> bool:
+    """4.6+ bits a character, or 0.88+ of the most a run of that length can have, measured on the longest
+    separator-free run (20+; "TerminalSessionId" is 17, a short URL encodes to 20-23): "medjed-workspace" or "[kworker/R-ipv6_addrconf]" is words, not an encoding."""
+    if _entropy(token) >= _ENCODED_ENTROPY:
+        return True
+    # the longest run between path separators, and between those and "=", "_", "-" too: base64url keeps
+    # "-" "_" in one run, while a base85 token often scores only once "=" splits it
+    runs = (max(_SEPARATORS_RE.split(token), key=len), max(_NAME_SEPARATORS_RE.split(token), key=len))
+    return any(
+        len(run) >= 20 and _entropy(run) / math.log2(min(len(run), 64)) >= _ENCODED_ENTROPY_SHARE for run in runs
+    )
+
+
+def _short_encoded_url(tokens: list[str]) -> bool:
+    """A 20-64 character alphanumeric run that base58 or base62 decodes to a URL: too short for the
+    entropy rules to tell from a name, so the two decoders are asked (microseconds each) about every run.
+    Only for text the bulk long tail can decode (BULK_LONG_TAIL_BUDGET, 2 KiB: at most ~100 runs), so
+    there is no probe cap for decoy runs to use up, and longer text costs nothing here."""
+    runs = (match.group() for token in tokens for match in _ALNUM_RUN_RE.finditer(token))
+    for run in runs:
+        for operation in ("from_base58", "from_base62"):
+            try:
+                if b"://" in decoders.decode(operation, run):
+                    return True
+            except Exception:  # noqa: S112 - not that encoding
+                continue
+    return False
 
 
 def _looks_encoded(text: str) -> bool:
     """True if `text` plausibly hides an encoded payload worth handing to the decoder."""
     low = text.lower()
-    return "==" in text or any(h in low for h in _B64_HINTS) or bool(_HEX_HINT_RE.search(text))
+    if "==" in text or any(h in low for h in _B64_HINTS + _OBFUSCATION_HINTS):
+        return True
+    if any(h in text for h in _B64_URL_HINTS):
+        return True
+    text = _HASH_OR_GUID_RE.sub(" ", text)
+    if (
+        _HEX_HINT_RE.search(text)
+        or _PERCENT_RUN_RE.search(text)
+        or _CHARCODES_RE.search(text)
+        or _BASE32_RE.search(text)
+    ):
+        return True
+    tokens = _LONG_TOKEN_RE.findall(text)[:32]
+    return any(_random_looking(token) for token in tokens) or (
+        len(text) <= BULK_LONG_TAIL_BUDGET and _short_encoded_url(tokens)
+    )
+
+
+def _as_text(value) -> str | None:
+    """A field value as text: shippers store some fields as lists (["sh", "-c", ...]) or numbers, and
+    every caller treats the value as a string (set member, .lower(), join): a list joins with spaces."""
+    if value is None or isinstance(value, str):
+        return value
+    if isinstance(value, (list, tuple)):
+        parts = [str(item) for item in value if item is not None and not isinstance(item, (dict, list, tuple))]
+        return " ".join(parts) or None
+    if isinstance(value, dict):
+        return None
+    return str(value)
 
 
 # Fields that may carry an encoded command. `message` matters because threat_hunt_search's
@@ -211,27 +313,29 @@ class IoCAnalysisClient(SearchClientBase):
         iocs = []
         seen = set()
 
+        clock = LongTailBudget(BULK_LONG_TAIL_SECONDS)  # long-tail seconds the whole call may spend
         for event in events:
             # Handle both formats: {"_source": {...}} or direct document
             source = event.get("_source", event) if isinstance(event, dict) else {}
 
             # Extract IPs
             for ip_field in ["source.ip", "destination.ip", "client.ip"]:
-                ip = self._get_nested_value(source, ip_field)
-                if ip and ip not in seen:
-                    iocs.append(
-                        {
-                            "type": "ip",
-                            "value": ip,
-                            "pyramid_priority": self.PYRAMID_OF_PAIN["ip"]["priority"],
-                            "field": ip_field,
-                        }
-                    )
-                    seen.add(ip)
+                for ip in self._get_nested_values(source, ip_field):
+                    if ip not in seen:
+                        iocs.append(
+                            {
+                                "type": "ip",
+                                "value": ip,
+                                "pyramid_priority": self.PYRAMID_OF_PAIN["ip"]["priority"],
+                                "field": ip_field,
+                            }
+                        )
+                        seen.add(ip)
 
             # Extract usernames
-            user = self._get_nested_value(source, "user.name")
-            if user and user not in seen and user != "SYSTEM":
+            for user in self._get_nested_values(source, "user.name"):
+                if user in seen or user == "SYSTEM":
+                    continue
                 iocs.append(
                     {
                         "type": "user",
@@ -243,8 +347,9 @@ class IoCAnalysisClient(SearchClientBase):
                 seen.add(user)
 
             # Extract process names
-            process = self._get_nested_value(source, "winlog.event_data.NewProcessName")
-            if process and process not in seen:
+            for process in self._get_nested_values(source, "winlog.event_data.NewProcessName"):
+                if process in seen:
+                    continue
                 iocs.append(
                     {
                         "type": "process",
@@ -269,21 +374,21 @@ class IoCAnalysisClient(SearchClientBase):
                 seen.add(cmdline)
 
             # Extract hostnames
-            hostname = self._get_nested_value(source, "host.name")
-            if hostname and hostname not in seen:
-                iocs.append({"type": "hostname", "value": hostname, "pyramid_priority": 3, "field": "host.name"})
-                seen.add(hostname)
+            for hostname in self._get_nested_values(source, "host.name"):
+                if hostname not in seen:
+                    iocs.append({"type": "hostname", "value": hostname, "pyramid_priority": 3, "field": "host.name"})
+                    seen.add(hostname)
 
             # Decode encoded command lines and recover the IoCs the wrapper hid (e.g. a C2 IP
             # inside -EncodedCommand). Without this, iocs_found is empty for encoded payloads.
-            iocs.extend(self._decoded_iocs(source, seen))
+            iocs.extend(self._decoded_iocs(source, seen, clock))
 
         # Sort by pyramid priority (higher priority first)
         iocs.sort(key=lambda x: x["pyramid_priority"], reverse=True)
 
         return iocs
 
-    def _decoded_iocs(self, source: dict, seen: set) -> list[dict]:
+    def _decoded_iocs(self, source: dict, seen: set, clock: LongTailBudget | None = None) -> list[dict]:
         """Deobfuscate command-line fields and extract IPs/URLs that only exist encoded.
 
         Each recovered IoC records the decode `recipe` (e.g. ["base64→utf-16le"]) and a
@@ -294,7 +399,8 @@ class IoCAnalysisClient(SearchClientBase):
             text = self._get_nested_value(source, field)
             if not text or not _looks_encoded(text):
                 continue  # cheap gate: only pay for deobfuscation on plausibly-encoded text
-            result = deobfuscate(text)
+            # bulk: a smaller long-tail budget, so a flood of long noisy fields stays cheap
+            result = deobfuscate(text, long_tail_budget=BULK_LONG_TAIL_BUDGET, long_tail_clock=clock)
             if not result.decoded:
                 continue
             decoded_text = "\n".join(layer.text for layer in result.layers)
@@ -310,7 +416,7 @@ class IoCAnalysisClient(SearchClientBase):
                             "decoded_recipe": result.recipe,
                         }
                     )
-            for value in _IPV4_RE.findall(decoded_text):
+            for value in _real_ipv4s(decoded_text):
                 if value not in seen:
                     seen.add(value)
                     out.append(
@@ -324,29 +430,41 @@ class IoCAnalysisClient(SearchClientBase):
                     )
         return out
 
-    def decode_command(self, text: str, extract_iocs: bool = True) -> dict:
+    def decode_command(self, text: str, extract_iocs: bool = True, recipe: list | None = None) -> dict:
         """Decode one obfuscated command string and extract the IoCs/techniques it hides.
 
-        Backs the `decode_command` MCP tool. Returns the decode recipe + layers, and (when
-        `extract_iocs`) the IPs/URLs and ATT&CK techniques recovered from the decoded text —
-        so an analyst can crack an ad-hoc `-EncodedCommand` blob without a full hunt.
+        Backs the `decode_command` MCP tool and `crowdsentinel decode`. Without `recipe`, decodes
+        automatically (stdlib core, then CrowdSentinel's decoders for the long tail). With `recipe`
+        (named decoding operations in order, e.g. a Vigenère key or a multi-byte XOR), applies it
+        first and decodes its result further automatically. Returns the decode recipe + layers, and
+        (when `extract_iocs`) the IPs/URLs and ATT&CK techniques recovered from the decoded text; a
+        bad recipe or a step that cannot decode returns {"error": ...}.
         """
-        result = deobfuscate(text or "")
+        original = text or ""
+        layers = []
+        if recipe:
+            try:
+                layers = apply_recipe(original, recipe)
+            except ValueError as exc:
+                return {"error": str(exc)}
+        result = deobfuscate(layers[-1].text if layers else original)
+        layers += list(result.layers)
         out: dict[str, Any] = {
-            "decoded": result.decoded,
-            "recipe": result.recipe,
-            "layers": [{"recipe": layer.recipe, "text": layer.text} for layer in result.layers],
+            "decoded": bool(layers),
+            "recipe": [layer.recipe for layer in layers],
+            "layers": [{"recipe": layer.recipe, "text": layer.text} for layer in layers],
         }
-        if result.decoded:
-            combined = result.combined_text
+        if layers:
+            decoded_text = "\n".join(layer.text for layer in layers)  # what was hidden, not the input itself
+            combined = "\n".join([original, decoded_text])
             if extract_iocs:
                 iocs: list[dict] = []
                 seen: set[str] = set()
-                for value in _URL_RE.findall(combined):
+                for value in _URL_RE.findall(decoded_text):
                     if value not in seen:
                         seen.add(value)
                         iocs.append({"type": "url", "value": value})
-                for value in _IPV4_RE.findall(combined):
+                for value in _real_ipv4s(decoded_text):
                     if value not in seen:
                         seen.add(value)
                         iocs.append({"type": "ip", "value": value})
@@ -387,6 +505,7 @@ class IoCAnalysisClient(SearchClientBase):
                     if t["technique_id"] == technique_id:
                         t["count"] += 1
 
+        clock = LongTailBudget(BULK_LONG_TAIL_SECONDS)  # long-tail seconds the whole call may spend
         for event in events:
             # Handle both formats: {"_source": {...}} or direct document
             source = event.get("_source", event) if isinstance(event, dict) else {}
@@ -406,25 +525,27 @@ class IoCAnalysisClient(SearchClientBase):
             # 2. Content pattern matching — scan message and command_line.
             # auditbeat has NO process.command_line: the full command is process.title and
             # the binary is process.name, so include both or Linux events map to nothing.
-            content = " ".join(
-                filter(
-                    None,
-                    [
-                        source.get("message", ""),
-                        self._get_nested_value(source, "process.command_line") or "",
-                        self._get_nested_value(source, "winlog.event_data.CommandLine") or "",
-                        self._get_nested_value(source, "process.executable") or "",
-                        self._get_nested_value(source, "process.title") or "",
-                        self._get_nested_value(source, "process.name") or "",
-                    ],
-                )
-            )
+            fields = [
+                self._get_nested_value(source, "message") or "",
+                self._get_nested_value(source, "process.command_line") or "",
+                self._get_nested_value(source, "winlog.event_data.CommandLine") or "",
+                self._get_nested_value(source, "process.executable") or "",
+                self._get_nested_value(source, "process.title") or "",
+                self._get_nested_value(source, "process.name") or "",
+            ]
+            content = " ".join(filter(None, fields))
             if content.strip():
                 # Extend the scanned text with any decoded command layer so signatures inside an
                 # -EncodedCommand (DownloadString→T1105, etc.) match instead of hiding in base64.
-                deob = deobfuscate(content)
-                if deob.decoded:
-                    content = content + "\n" + "\n".join(layer.text for layer in deob.layers)
+                # the stdlib core on every event (cheap, as before); the long tail only where it looks
+                # encoded, within the call's shared time bound
+                layers = list(deobfuscate(content, long_tail=False).layers)
+                for value in dict.fromkeys(value for value in fields if isinstance(value, str) and value):
+                    if _looks_encoded(value):  # each distinct field once: the command line repeats 2-3 times
+                        tail = deobfuscate(value, long_tail_budget=BULK_LONG_TAIL_BUDGET, long_tail_clock=clock)
+                        layers += tail.layers
+                if layers:
+                    content = content + "\n" + "\n".join(layer.text for layer in layers)
                 for pattern, mapping in self.MITRE_CONTENT_PATTERNS.items():
                     if pattern.lower() in content.lower():
                         _add_technique(mapping["technique"], mapping)
@@ -575,7 +696,19 @@ class IoCAnalysisClient(SearchClientBase):
 
         return recommendations
 
-    def _get_nested_value(self, data: dict, path: str) -> str | None:
+    def _get_nested_values(self, data: dict, path: str) -> list[str]:
+        """Each value at a dotted path as text: a list field (several IPs, users or hosts) gives one
+        item each, where _get_nested_value joins them (right for a command line's arguments)."""
+        stack, items = [self._get_nested_value(data, path, as_text=False)], []
+        while stack:  # lists inside lists too: every scalar is its own value
+            item = stack.pop()
+            if isinstance(item, (list, tuple)):
+                stack.extend(reversed(item))
+            elif (text := _as_text(item)) is not None and text:
+                items.append(text)
+        return items
+
+    def _get_nested_value(self, data: dict, path: str, as_text: bool = True) -> str | None:
         """Get a value by dotted path, supporting BOTH layouts.
 
         Some shippers store ECS fields nested (``{"event": {"code": "1"}}``);
@@ -586,7 +719,7 @@ class IoCAnalysisClient(SearchClientBase):
         if not isinstance(data, dict):
             return None
         if path in data:
-            return data[path]
+            return _as_text(data[path]) if as_text else data[path]
         keys = path.split(".")
         value = data
         for key in keys:
@@ -594,7 +727,7 @@ class IoCAnalysisClient(SearchClientBase):
                 value = value.get(key)
             else:
                 return None
-        return value
+        return _as_text(value) if as_text else value
 
     @staticmethod
     def _coerce_ioc_list(raw) -> list[dict]:

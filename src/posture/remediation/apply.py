@@ -419,17 +419,38 @@ def _batches(ctx: ServiceContext, plan: dict[str, Any], hosts: tuple[Host, ...],
             return
 
 
-def apply_plan(ctx: ServiceContext, plan_id: str, actor: str) -> dict[str, Any]:
+def apply_plan(
+    ctx: ServiceContext,
+    plan_id: str,
+    actor: str,
+    interactive_confirm: Any | None = None,
+) -> dict[str, Any]:
+    """Apply an approved plan. `interactive_confirm`, if set, is called once per ready host
+    with the plan entry; it returns 'yes' (apply this host), 'no' (skip it this run, plan stays
+    open) or 'quit' (abort before any host is touched). CLI-only (TTY); no MCP path."""
     config = load_posture_config(ctx.home).config
     require_policy(config)
     document, _ = plans.load(ctx.home, plan_id)  # validates the id before any path under it is used
     if config.remediation.rings and document.get("kind") != "onboard":  # onboarding changes no service: no rings
+        if interactive_confirm is not None:
+            raise PostureError("interactive apply is not supported with rings configured (rings decide batching)")
         from src.posture.remediation.rings import apply_next_ring
 
         return apply_next_ring(ctx, plan_id, actor, config)
     with _running(ctx, plan_id):
         plan, digest = _gate(ctx, plan_id, config)
         ready = [e["name"] for e in plan["hosts"] if e["status"] == "ready"]
+        if interactive_confirm is not None:
+            ready_entries = {e["name"]: e for e in plan["hosts"] if e["status"] == "ready"}
+            confirmed: list[str] = []
+            for name in ready:
+                answer = interactive_confirm(ready_entries[name])
+                if answer == "yes":
+                    confirmed.append(name)
+                elif answer == "quit":
+                    raise PostureError(f"apply of {plan_id} aborted at {name}: no host was touched")
+                # 'no' / anything else: skip this host; the plan stays ready for the next apply
+            ready = confirmed
         if not ready:
             raise PostureError(f"plan {plan_id} has no ready host")
         selection, current, problems = _current(ctx, plan, ready)

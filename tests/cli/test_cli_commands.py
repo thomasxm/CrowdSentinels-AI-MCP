@@ -183,3 +183,89 @@ class TestCLIAgentModeErrors:
         )
         assert result.returncode == 1
         assert "API" in result.stderr or "auth" in result.stderr.lower() or "configured" in result.stderr.lower()
+
+
+class TestCLIDecode:
+    """`crowdsentinel decode`: the CLI side of the decode_command MCP tool (CLI/MCP parity)."""
+
+    def test_an_argument_is_decoded_and_its_iocs_shown(self):
+        code, out, _ = run_cli("decode", "nocaeb/9.311.0.302//:ptth")
+        data = json.loads(out)
+        assert code == 0 and data["recipe"] == ["decode:reverse"]
+        assert {"type": "url", "value": "http://203.0.113.9/beacon"} in data["iocs"]
+
+    def test_stdin_is_read_when_no_argument_is_given(self):
+        code, out, _ = run_cli("decode", stdin_data="uggc://203.0.113.9/ornpba\n")
+        assert code == 0 and json.loads(out)["recipe"] == ["decode:rot_13"]
+
+    def test_a_recipe_applies_named_operations_first(self):
+        import base64
+
+        xored = bytes(b ^ b"K3y"[i % 3] for i, b in enumerate(b"http://203.0.113.9/beacon"))
+        recipe = '[{"op": "from_base64"}, {"op": "xor", "kwargs": {"key": "K3y", "key_type": "utf8"}}]'
+        code, out, _ = run_cli("decode", base64.b64encode(xored).decode(), "--recipe", recipe)
+        data = json.loads(out)
+        assert code == 0 and data["recipe"][-1] == "recipe:xor(key='K3y', key_type='utf8')"
+        assert {"type": "ip", "value": "203.0.113.9"} in data["iocs"]
+
+    def test_a_refused_recipe_exits_2_with_the_reason(self):
+        code, out, _ = run_cli("decode", "x", "--recipe", '["load_command"]')
+        assert code == 2 and json.loads(out) == {"error": "unknown decoding operation: load_command"}
+
+    def test_the_operations_a_recipe_can_use_are_listed(self):
+        code, out, _ = run_cli("decode", "--list-operations")
+        operations = json.loads(out)["operations"]
+        assert code == 0 and len(operations) == 62 and "vigenere_decode" in operations
+
+
+class TestCLIThreatIntel:
+    """`crowdsentinel ti`: the CLI side of get_enrichment_status and set_threat_intel_key (CLI/MCP
+    parity). A key is read from stdin, checked, stored privately and never printed."""
+
+    KEY = "x" * 64  # an obviously fake key
+
+    @pytest.fixture(autouse=True)
+    def _isolated_keys(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("CROWDSENTINEL_TI_KEYS_FILE", str(tmp_path / "threat_intel.env"))
+        for var in ("VIRUSTOTAL_API_KEY", "ABUSEIPDB_API_KEY", "THREATFOX_API_KEY"):
+            monkeypatch.delenv(var, raising=False)
+
+    @staticmethod
+    def _in_process(argv, stdin, monkeypatch, capsys):
+        """main() in this process, so the key check can be replaced (run_cli is a subprocess)."""
+        import io
+
+        from src.cli.main import main
+
+        monkeypatch.setattr(sys, "argv", ["crowdsentinel", *argv])
+        monkeypatch.setattr(sys, "stdin", io.StringIO(stdin))
+        with pytest.raises(SystemExit) as done:
+            main()
+        captured = capsys.readouterr()
+        return done.value.code, captured.out, captured.err
+
+    def test_status_says_which_keys_are_missing_and_where_to_get_them(self):
+        code, out, _ = run_cli("ti", "status")
+        data = json.loads(out)
+        assert code == 0 and data["providers"]["shodan_internetdb"]["key_set"]
+        assert {r["provider"] for r in data["needs_api_keys"]} == {"virustotal", "abuseipdb", "threatfox"}
+
+    def test_set_key_reads_stdin_stores_the_key_and_never_prints_it(self, monkeypatch, capsys):
+        from src.clients.common import ti_providers
+
+        monkeypatch.setattr(ti_providers, "_check_key", lambda pid, key: (True, "VirusTotal accepted the key"))
+        code, out, err = self._in_process(["ti", "set-key", "vt", "--key-stdin"], self.KEY + "\n", monkeypatch, capsys)
+        data = json.loads(out)
+        assert code == 0 and data["stored"] and data["provider"] == "virustotal"
+        assert self.KEY not in out + err
+        assert ti_providers._read_keys(ti_providers.keys_file())["VIRUSTOTAL_API_KEY"] == self.KEY
+
+    def test_a_rejected_key_exits_2_and_is_not_stored(self, monkeypatch, capsys):
+        from src.clients.common import ti_providers
+
+        monkeypatch.setattr(
+            ti_providers, "_check_key", lambda pid, key: (False, "VirusTotal rejected the key (HTTP 401)")
+        )
+        code, out, _ = self._in_process(["ti", "set-key", "virustotal", "--key-stdin"], self.KEY, monkeypatch, capsys)
+        assert code == 2 and "401" in json.loads(out)["error"]
+        assert not ti_providers.keys_file().exists()

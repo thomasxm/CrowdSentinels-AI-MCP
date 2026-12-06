@@ -141,6 +141,64 @@ class TestSarif:
         assert run["results"][0]["level"] == "warning"  # medium -> warning
 
 
+class TestJUnit:
+    def test_junit_is_well_formed_grouped_by_layer_and_states_shape(self):
+        import xml.dom.minidom as minidom
+
+        docs = [
+            _doc(vulnerability={"id": "CVE-2024-3094", "severity": "critical"},
+                 package={"name": "xz-utils", "version": "5.6.0"},
+                 posture={"state": "new", "layer": "os_packages", "fix": {"available": True, "version": "5.6.1"}}),
+            _doc(vulnerability={"id": "CVE-2026-1", "severity": "low"},
+                 posture={"state": "fixed", "layer": "os_packages", "fingerprint": "cc" * 32}),
+            _doc(rule={"id": "triage.sudo_root_rule", "severity": "high", "name": "sudo root rule"},
+                 posture={"state": "accepted", "layer": "integrity", "fingerprint": "dd" * 32}),
+        ]  # fmt: skip
+        out = export_module.render("junit", docs, _META)
+        parsed = minidom.parseString(out)  # raises if not well-formed
+        root = parsed.documentElement
+        assert root.tagName == "testsuites"
+        suites = {s.getAttribute("name"): s for s in parsed.getElementsByTagName("testsuite")}
+        assert set(suites) == {"os_packages", "integrity"}  # one testsuite per layer
+        pkgs_cases = suites["os_packages"].getElementsByTagName("testcase")
+        assert len(pkgs_cases) == 2
+        failed = [c for c in pkgs_cases if c.getElementsByTagName("failure")]
+        assert len(failed) == 1 and failed[0].getElementsByTagName("failure")[0].getAttribute("type") == "critical"
+        integ_case = suites["integrity"].getElementsByTagName("testcase")[0]
+        assert integ_case.getElementsByTagName("skipped") and not integ_case.getElementsByTagName("failure")
+
+    def test_junit_escapes_untrusted_text_and_handles_empty(self):
+        import xml.dom.minidom as minidom
+
+        empty = minidom.parseString(export_module.render("junit", [], _META))
+        assert empty.documentElement.tagName == "testsuites" and empty.documentElement.getAttribute("tests") == "0"
+        doc = _doc(posture={"untrusted": {"title": HOSTILE}, "state": "new", "layer": "os_packages"},
+                   package={"name": 'q"<x>&', "version": "1"},
+                   vulnerability={"id": "CVE-1", "severity": "high"})  # fmt: skip
+        parsed = minidom.parseString(export_module.render("junit", [doc], _META))
+        case = parsed.getElementsByTagName("testcase")[0]
+        assert case.getAttribute("name") == HOSTILE  # the title round-trips through XML escape
+        out = export_module.render("junit", [doc], _META)
+        assert "<script>alert" not in out and "&lt;" in out
+
+    def test_junit_cdata_body_survives_terminator_and_controls(self):
+        """A host name or scanner value containing `]]>` or a C0 control must not break the
+        CDATA body: the XML has to stay well-formed. Empty findings must round-trip too."""
+        import xml.dom.minidom as minidom
+
+        doc = _doc(host={"id": "a]]>b", "name": "a]]>b"},
+                   package={"name": "p]]>pkg", "version": "1.0\x00bad"},
+                   vulnerability={"id": "CVE-]]>INJ", "severity": "high"},
+                   posture={"state": "new", "layer": "os_packages"})  # fmt: skip
+        out = export_module.render("junit", [doc], _META)
+        parsed = minidom.parseString(out)  # raises if the CDATA injection breaks the doc
+        failures = parsed.getElementsByTagName("failure")
+        assert len(failures) == 1
+        text = "".join(c.data for c in failures[0].childNodes if c.nodeType == c.CDATA_SECTION_NODE)
+        assert "CVE-]]>INJ" in text and "a]]>b" in text  # the terminator split restores the exact bytes
+        assert "\x00" not in text  # C0 controls are stripped
+
+
 class TestXml:
     def test_xml_is_well_formed_and_escapes_untrusted_values(self):
         import xml.dom.minidom as minidom

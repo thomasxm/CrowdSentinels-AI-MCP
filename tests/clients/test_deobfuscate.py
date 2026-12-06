@@ -7,6 +7,7 @@ recovers the hidden IoC and the decode recipe, safely, with no third-party depen
 """
 
 import base64
+import codecs
 import gzip
 
 import pytest
@@ -165,22 +166,75 @@ def test_random_alnum_token_still_not_decoded():
     assert not r.decoded
 
 
-def test_chepy_optional_absent_is_graceful(monkeypatch):
-    # with chepy unavailable, use_chepy=True must still work via the DIY core only
-    import src.clients.common.deobfuscate as d
-
-    monkeypatch.setattr(d, "_load_chepy", lambda: None, raising=False)
-    r = d.deobfuscate(_ps_encoded("hostname"), use_chepy=True)
-    assert r.decoded  # DIY core still cracks it
-    assert not any(step.startswith("chepy:") for step in r.recipe)
+_URL = "http://203.0.113.9/beacon"
+_XORED = bytes(b ^ 0x41 for b in _URL.encode())
 
 
-def test_chepy_long_tail_base32_when_installed():
-    # the optional long-tail path: chepy cracks a base32 blob the stdlib core doesn't handle.
-    pytest.importorskip("chepy")
-    inner = "http://203.0.113.9/beacon"
-    b32 = base64.b32encode(inner.encode()).decode()
-    r = deobfuscate(b32)
-    assert r.decoded
-    assert inner in r.combined_text
-    assert any(step.startswith("chepy:") for step in r.recipe)
+@pytest.mark.parametrize(
+    ("encoded", "recipe"),
+    [
+        (base64.b32encode(_URL.encode()).decode(), ["decode:from_base32"]),
+        (base64.b85encode(_URL.encode()).decode(), ["decode:base85-rfc1924"]),
+        (base64.a85encode(_URL.encode()).decode(), ["decode:from_base85"]),
+        (_URL.translate(str.maketrans("abcdefghijklmnopqrstuvwxyz", "nopqrstuvwxyzabcdefghijklm")), ["decode:rot_13"]),
+        ("".join(f"%{b:02x}" for b in _URL.encode()), ["decode:from_url_encoding"]),
+        (_URL[::-1], ["decode:reverse"]),
+        (",".join(str(ord(c)) for c in _URL), ["decode:from_decimal"]),
+        (_XORED.hex(), ["hex", "decode:xor(key=0x41)"]),
+        (base64.b64encode(_XORED).decode(), ["base64->utf-8", "decode:xor(key=0x41)"]),
+    ],
+)  # fmt: skip
+def test_the_long_tail_reveals_what_the_stdlib_core_cannot(encoded, recipe):
+    """CrowdSentinel's decoders (every chepy decoding operation, built in) at any layer: the hidden
+    URL comes out, with the recipe that found it and nothing invented after it."""
+    r = deobfuscate(encoded)
+    assert _URL in r.combined_text and r.recipe == recipe, r.recipe
+
+
+def test_rot13_of_base64_chains_the_long_tail_into_the_core():
+    r = deobfuscate(codecs.encode(base64.b64encode(_URL.encode()).decode(), "rot13"))
+    assert _URL in r.combined_text and r.recipe == ["decode:rot_13", "base64->utf-8"], r.recipe
+
+
+def test_a_plain_indicator_is_never_mutated_into_a_new_one():
+    """XOR of "104,116,..." turns commas into dots (a fake IP); ROT of a URL whose IP shows changes
+    nothing real: once the real indicator is found, no other "decode" of the text is kept."""
+    for encoded in (",".join(str(ord(c)) for c in _URL), _URL):
+        r = deobfuscate(encoded)
+        found = {line for layer in r.layers for line in [layer.text]}
+        assert found <= {_URL}, r.recipe
+
+
+def test_random_tokens_and_ordinary_command_lines_decode_to_nothing():
+    import random
+
+    rng = random.Random(7)
+    alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/"
+    noise = ["".join(rng.choice(alphabet) for _ in range(rng.randrange(20, 120))) for _ in range(200)]
+    ordinary = ["C:\\Windows\\System32\\svchost.exe -k netsvcs -p", "/usr/sbin/sshd -D", "git status",
+                "python3 manage.py runserver 0.0.0.0:8000", "chrome.exe --type=renderer --lang=en-GB"]  # fmt: skip
+    decoded = [text for text in noise + ordinary if deobfuscate(text).decoded]
+    assert decoded == []
+
+
+def test_long_tail_off_leaves_only_the_stdlib_core():
+    assert not deobfuscate(_URL[::-1], long_tail=False).decoded
+
+
+@pytest.mark.parametrize(("size", "seed"), [(4096, 0), (8192, 6)])
+def test_kilobytes_of_noise_do_not_decode_by_chance(size, seed):
+    """ROT13/from_nato of 4-8 KiB of random characters contains a "name.cf" or an "iex" by chance;
+    from a long candidate, or from a token pulled out of one, only a URL or a long keyword counts."""
+    import random
+    import string
+
+    rng = random.Random(seed * 1000 + size)
+    noise = "".join(rng.choice(string.printable[:94]) for _ in range(size))
+    assert not deobfuscate(noise).decoded
+
+
+def test_the_long_tail_budget_bounds_the_work():
+    """Bulk analysis passes a small budget: a long field is not long-tailed (decode_command's 8 KiB is)."""
+    long_reversed = (" " * 3000 + _URL)[::-1]
+    assert _URL in deobfuscate(long_reversed).combined_text
+    assert not deobfuscate(long_reversed, long_tail_budget=2048).decoded

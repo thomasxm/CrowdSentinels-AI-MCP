@@ -208,8 +208,10 @@ def _register_export_tools(mcp: FastMCP, ctx: ServiceContext) -> None:
         """Write findings to a file under the posture home (`exports/`, mode 600) for other tools
         or people, and return its path, size, SHA-256 and count (never the content).
         - `format`: `ecs` (ECS JSON lines, as Elasticsearch gets them), `csv` (spreadsheets),
-          `ocsf` (OCSF 1.9.0 Vulnerability/Compliance Finding events, JSON lines), or `html` (a
-          self-contained report), or `defectdojo` (Generic Findings Import JSON).
+          `ocsf` (OCSF 1.9.0 Vulnerability/Compliance Finding events, JSON lines), `html` (a
+          self-contained report), `sarif` (SARIF 2.1.0 for GitHub/GitLab code-scanning), `xml`
+          (vendor-neutral), `defectdojo` (Generic Findings Import JSON), or `junit` (JUnit XML
+          for Jenkins / GitLab CI / GitHub Actions / Azure DevOps "test results" tabs).
         - Filters are those of `posture_findings_query`: default, the active findings.
         - Every finding carries its risk (KEV, EPSS, SSVC, due date).
         - At most 100000 findings; `truncated` says more matched.
