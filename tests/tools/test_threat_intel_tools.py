@@ -402,18 +402,18 @@ class TestProviderNamesAndKeys:
     def test_lookup_by_the_name_shodan_queries_shodan(self, tools, monkeypatch):
         calls = []
         monkeypatch.setattr("src.clients.common.threat_intel.enrich_shodan_internetdb", self._shodan(calls))
-        out = tools._lookup_ioc("ip", "212.83.153.62", ["shodan"])
-        assert calls == ["212.83.153.62"]
+        out = tools._lookup_ioc("ip", "100.64.0.22", ["shodan"])
+        assert calls == ["100.64.0.22"]
         assert out["details"]["shodan_internetdb"]["context"] == {"ports": [443]}
 
     def test_lookup_with_an_unknown_provider_lists_the_valid_ones(self, tools):
-        out = tools._lookup_ioc("ip", "212.83.153.62", ["greynoise"])
+        out = tools._lookup_ioc("ip", "100.64.0.22", ["greynoise"])
         assert "unknown provider" in out["error"] and "greynoise" in out["error"]
         assert "virustotal" in out["valid_providers"] and "shodan" in out["valid_providers"]["shodan_internetdb"]
 
     def test_a_missing_key_comes_back_as_a_request_to_ask_the_user(self, tools, monkeypatch):
         monkeypatch.setattr("src.clients.common.threat_intel.enrich_shodan_internetdb", self._shodan([]))
-        out = tools._lookup_ioc("ip", "212.83.153.62", None)
+        out = tools._lookup_ioc("ip", "100.64.0.22", None)
         assert {r["provider"] for r in out["needs_api_keys"]} == {"virustotal", "abuseipdb", "threatfox"}
         assert "ask the user" in out["action_required"].lower()
         assert "set_threat_intel_key" in out["action_required"]

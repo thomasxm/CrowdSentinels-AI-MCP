@@ -1214,8 +1214,8 @@ class TestEnrichmentResult:
 
 class TestVerdictsFromTheRange:
     """2026-12-05, live range: CS called real 2016 honeypot attackers "clean". VirusTotal had never
-    analysed 185.5.99.216 (all 92 engines undetected) and had one engine (SOCRadar) flag
-    90.154.106.39 as suspicious; and five engines saying malicious would have come out clean too."""
+    analysed one of them (all 92 engines undetected) and had one engine (SOCRadar) flag another as
+    suspicious; and five engines saying malicious would have come out clean too."""
 
     @pytest.mark.parametrize(
         ("stats", "expected"),
@@ -1260,6 +1260,6 @@ class TestReviewOfVerdicts:
         from src.clients.common.threat_intel import enrich_abuseipdb
 
         mock_get.return_value = _mock_response(json_data={"data": {"abuseConfidenceScore": 0, "totalReports": 0}})
-        assert enrich_abuseipdb("185.5.99.216", api_key="k" * 80).is_malicious is None
+        assert enrich_abuseipdb("100.64.0.21", api_key="k" * 80).is_malicious is None
         mock_get.return_value = _mock_response(json_data={"data": {"abuseConfidenceScore": 90, "totalReports": 40}})
-        assert enrich_abuseipdb("185.5.99.216", api_key="k" * 80).is_malicious is True
+        assert enrich_abuseipdb("100.64.0.21", api_key="k" * 80).is_malicious is True

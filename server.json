@@ -6,12 +6,12 @@
     "url": "https://github.com/thomasxm/CrowdSentinels-AI-MCP",
     "source": "github"
   },
-  "version": "0.6.0",
+  "version": "0.7.3",
   "packages": [
     {
       "registryType": "pypi",
       "identifier": "crowdsentinel-mcp-server",
-      "version": "0.6.0",
+      "version": "0.7.3",
       "transport": {
         "type": "stdio"
       },

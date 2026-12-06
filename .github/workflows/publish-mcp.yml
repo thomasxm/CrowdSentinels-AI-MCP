@@ -10,17 +10,34 @@ on:
 jobs:
   publish:
     runs-on: ubuntu-latest
+    # The public repo only (the registry name is its GitHub namespace), and only after PyPI has the version.
+    if: ${{ github.repository == 'thomasxm/CrowdSentinels-AI-MCP' && (github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success') }}
     permissions:
       id-token: write
       contents: read
 
     steps:
       - uses: actions/checkout@v4
+
+      - name: server.json carries the package version
+        id: version
+        run: |
+          V=$(python3 -c "import tomllib; print(tomllib.load(open('pyproject.toml', 'rb'))['project']['version'])")
+          jq --arg v "$V" '.version = $v | .packages |= map(.version = $v)' server.json > server.json.new
+          mv server.json.new server.json
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          NAME=$(jq -r .name server.json | sed 's|/|%2F|g')
+          CODE=$(curl -s -o /dev/null -w '%{http_code}' "https://registry.modelcontextprotocol.io/v0/servers/$NAME/versions/$V")
+          echo "registry has $V: HTTP $CODE"
+          echo "listed=$([ "$CODE" = 200 ] && echo yes || echo no)" >> "$GITHUB_OUTPUT"
+
       - name: Install MCP Publisher
+        if: steps.version.outputs.listed == 'no'
         run: |
           curl -L "https://github.com/modelcontextprotocol/registry/releases/download/v1.8.0/mcp-publisher_$(uname -s | tr '[:upper:]' '[:lower:]')_$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/').tar.gz" | tar xz mcp-publisher
 
       - name: Publish to MCP Registry
+        if: steps.version.outputs.listed == 'no'
         run: |
           ./mcp-publisher login github-oidc
           ./mcp-publisher publish

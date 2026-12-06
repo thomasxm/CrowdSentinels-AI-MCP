@@ -13,7 +13,8 @@ on:
 jobs:
   deploy:
     runs-on: ubuntu-latest
-    if: ${{ github.event.workflow_run.conclusion == 'success' }}
+    # Only the public repo is a PyPI trusted publisher; elsewhere this is skipped, not failed.
+    if: ${{ github.repository == 'thomasxm/CrowdSentinels-AI-MCP' && github.event.workflow_run.conclusion == 'success' }}
 
     # Required for Trusted Publishing (OIDC)
     permissions:
@@ -49,3 +50,6 @@ jobs:
 
     - name: Publish to PyPI
       uses: pypa/gh-action-pypi-publish@release/v1
+      with:
+        # a version already uploaded (by hand, or an earlier run) is not a failure
+        skip-existing: true
