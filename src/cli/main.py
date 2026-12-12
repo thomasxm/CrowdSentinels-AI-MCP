@@ -1271,6 +1271,14 @@ def _cmd_analyse_mcp(args, search_results):
     return 0
 
 
+def _cmd_watch(args):
+    """Every IR MCP tool call, live."""
+    from src.logging_config import get_log_file_path
+    from src.shared.watch import run
+
+    return run(args.log or get_log_file_path(), "IR", last=max(args.last, 0))
+
+
 def _cmd_doctor(args):
     """Validate local CrowdSentinel connector readiness."""
     from src.config.connectors import get_system_status
@@ -1693,6 +1701,28 @@ def _build_parser(with_posture: bool = True) -> argparse.ArgumentParser:
     )
     sp.add_argument("--no-details", action="store_true", help="Omit connector detail metadata")
     sp.set_defaults(func=_cmd_doctor)
+
+    # --- watch -----------------------------------------------------------
+    sp = subparsers.add_parser(
+        "watch",
+        help="Every MCP tool call the IR server makes, live (its log)",
+        description=(
+            "Follow the IR MCP server's log and show each tool call (>>>) and its result (<<<) as it\n"
+            "happens: the last few first, then each new one. The server Claude Code starts writes the\n"
+            "same log, so this shows its calls too. Posture's server: crowdsentinel posture watch."
+        ),
+        epilog=(
+            "Examples:\n"
+            "  crowdsentinel watch                 # in a terminal next to Claude\n"
+            "  crowdsentinel watch --last 0        # only calls from now on\n"
+            "  crowdsentinel watch --log /path/to/mcp-server.log"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    from src.shared.watch import add_arguments as add_watch_arguments
+
+    add_watch_arguments(sp, "the IR server's: $CROWDSENTINEL_LOG_FILE, else <tmp>/crowdsentinel/mcp-server.log")
+    sp.set_defaults(func=_cmd_watch)
 
     # --- IR <-> posture bridge: hand hosts to posture, read its report back --------------------
     from src.cli.handoff_cli import register as register_handoff

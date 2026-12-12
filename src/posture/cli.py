@@ -47,7 +47,7 @@ def register(subparsers: Any, output_parent: argparse.ArgumentParser) -> None:
                          "approvals, ledger and findings; default: the controller's own home")  # fmt: skip
     commands = posture.add_subparsers(
         dest="posture_command",
-        metavar="{setup,doctor,scope,inventory,check-access,scan,sbom,data,jobs,leads,holds,findings,token,network,"
+        metavar="{setup,doctor,watch,scope,inventory,check-access,scan,sbom,data,jobs,leads,holds,findings,token,network,"
         "remediate,approvals,upstream,bloodhound,bundle,executor,tools}",
     )
 
@@ -56,6 +56,17 @@ def register(subparsers: Any, output_parent: argparse.ArgumentParser) -> None:
 
     doctor = commands.add_parser("doctor", parents=[output_parent], help="Readiness checks (exit 1 if not ready)")
     doctor.set_defaults(func=_cmd_doctor)
+
+    watch = commands.add_parser(
+        "watch",
+        help="Every posture MCP tool call, live (its log)",
+        description="Follow the posture MCP server's log and show each tool call (>>>) and result (<<<) "
+        "as it happens: the last few first, then each new one (as scripts/posture-mcp.sh watch).",
+    )
+    from src.shared.watch import add_arguments as add_watch_arguments
+
+    add_watch_arguments(watch, "$CROWDSENTINEL_POSTURE_LOG_FILE, else <posture home>/logs/mcp-server.log")
+    watch.set_defaults(func=_cmd_watch)
 
     _register_scope(commands, output_parent)
     _register_inventory(commands, output_parent)
@@ -630,6 +641,16 @@ def _cmd_network_discover(args: argparse.Namespace) -> int:
 
     actor = _actor()
     return _run(args, "discover", lambda _svc, ctx: discover(ctx, actor), lambda data: not data["gaps"])
+
+
+def _cmd_watch(args: argparse.Namespace) -> int:
+    import os
+
+    from src.posture.home import resolve_home
+    from src.posture.server import posture_log_file
+    from src.shared.watch import run
+
+    return run(args.log or posture_log_file(resolve_home(), os.environ), "posture", last=max(args.last, 0))
 
 
 def _cmd_doctor(args: argparse.Namespace) -> int:
