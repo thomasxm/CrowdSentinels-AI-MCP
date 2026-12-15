@@ -103,7 +103,7 @@ def argv(
     tags, _ = pack_ignores(templates)
     command = [
         binary, "-l", str(target_file), "-t", str(templates), "-jsonl", "-o", str(output), "-or", "-ot",
-        "-silent", "-nc", "-duc", "-ni", "-dr", "-ept", ",".join(EXCLUDED_TYPES),
+        "-silent", "-nc", "-duc", "-ni", "-dr", "-no-stdin", "-ept", ",".join(EXCLUDED_TYPES),
         "-etags", ",".join(excluded_tags(settings, tags)), "-severity", ",".join(settings.nuclei_severities),
         "-rl", str(settings.nuclei_rate_limit), "-c", "10", "-timeout", "10", "-retries", "1",
     ]  # fmt: skip
@@ -115,8 +115,9 @@ def run(command: list[str], workdir: Path, timeout: int) -> None:
     errors = workdir / "stderr.txt"
     try:
         with errors.open("wb") as stderr:
-            done = subprocess.run(command, stdout=subprocess.DEVNULL, stderr=stderr, timeout=timeout, cwd=workdir,
-                                  env=env, check=False)  # fmt: skip
+            # no stdin: Nuclei reads targets from a piped one (the MCP server's own JSON-RPC stream)
+            done = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=stderr,
+                                  timeout=timeout, cwd=workdir, env=env, check=False)  # fmt: skip
     except subprocess.TimeoutExpired as exc:
         raise NucleiError("nuclei did not finish in time") from exc
     if done.returncode != 0:

@@ -313,6 +313,25 @@ class TestNuclei:
         results, truncated = nuclei.parse(tmp_path / "r.jsonl")
         assert len(results) == 1 and truncated
 
+    def test_nuclei_never_reads_standard_input(self, tmp_path, monkeypatch):
+        # Nuclei reads targets from stdin whenever it is a pipe: on the controller that can be the MCP
+        # server's JSON-RPC stream, and on a host the open SSH channel (it then waited 3 minutes)
+        import subprocess
+
+        from src.posture.scanners import nuclei
+
+        argv = nuclei.argv("/bin/nuclei", tmp_path / "t", tmp_path / "l", tmp_path / "o", _nuclei_settings())
+        assert "-no-stdin" in argv
+        seen = {}
+
+        def fake_run(command, **kwargs):
+            seen.update(kwargs)
+            return subprocess.CompletedProcess(command, 0)
+
+        monkeypatch.setattr(nuclei.subprocess, "run", fake_run)
+        nuclei.run(["/bin/nuclei"], tmp_path, 30)
+        assert seen["stdin"] is subprocess.DEVNULL
+
     def test_a_failed_or_slow_run_is_an_error_with_a_bounded_reason(self, tmp_path):
         from src.posture.scanners import nuclei
 

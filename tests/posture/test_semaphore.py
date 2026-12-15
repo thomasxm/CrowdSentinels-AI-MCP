@@ -557,3 +557,12 @@ def test_run_inventory_drift_names_each_field_changed_or_added_since_posture_wro
     stored.update({"ssh_key_id": 99, "pre_run_hook": "/usr/bin/id", "description": "bookkeeping is not drift"})
     drift = semaphore_sync.run_inventory_drift(api, PROJECT, created["id"], body)
     assert sorted(drift) == ["run inventory pre_run_hook", "run inventory ssh_key_id"]
+
+
+def test_semaphore_runs_pipeline_as_configured_but_never_reuse_connections():
+    # pipelining is a per-run Ansible setting and goes to Semaphore like the other enforced ones;
+    # connection reuse is not: posture cannot create, close or remove sockets on Semaphore's server
+    assert semaphore.group_vars(_request(), "x\n")["ansible_pipelining"] is True
+    assert semaphore.group_vars(_request(pipelining=False), "x\n")["ansible_pipelining"] is False
+    args = semaphore.group_vars(_request(ssh_reuse=True), "x\n")["ansible_ssh_args"]
+    assert "ControlPath=none" in args and "ControlMaster=no" in args and "ControlPersist" not in args

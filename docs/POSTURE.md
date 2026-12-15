@@ -323,6 +323,50 @@ itself was the limit. Raise it on a controller with more cores.
 Posture's own process stayed near 100 MB. Package scans (`os_packages`) depend mostly on the
 size of the vulnerability databases and the number of packages.
 
+### SSH connections
+
+Every SSH login costs a handshake, and on a busy controller or target that gets slow: on a
+loaded lab VM a login took 1.4 s instead of 0.2 s, and a full scan of one host went from 12 to 34
+minutes. Two settings in `posture.yaml` control how many logins a run makes:
+
+```yaml
+executor:
+  ansible_runner:
+    pipelining: true             # default
+    ssh_connection_reuse: false  # default
+```
+
+- `pipelining` (on by default): Ansible sends each module over the SSH session's input instead of
+  creating a temporary directory on the target, uploading the module and running it. One login
+  per module run instead of about six; modules that copy files still upload them. It needs sudo
+  without `requiretty`, which posture already requires (it asks for no terminal and runs
+  `sudo -n` only). Turn it off only for a host that cannot work with it. On the ansible_runner
+  executor it is forced over anything an inventory says; a Semaphore executor gets it as a group
+  variable, like posture's other connection settings there.
+- `ssh_connection_reuse` (off by default): a run's connections to a host share one SSH connection.
+  - Its socket sits in a directory posture creates for that run alone (mode 0700), in
+    `/run/user/<uid>`, or in `/tmp` when that is missing or not private. The place is fixed and
+    never taken from the environment. Posture never uses a socket it did not create for the run.
+  - When the run ends (it succeeded, failed, timed out or was cancelled), posture closes the
+    connections and removes the directory. If posture itself is killed, each connection closes
+    itself 60 s after its last use (a playbook left running keeps it until that playbook ends),
+    and the empty directory stays until logout (`/run/user`) or reboot (`/tmp`).
+  - Runs through jump hosts never reuse connections: two routes can lead to the same address.
+  - The trade-off: while a run lasts, another process running as the same user could use the
+    connection, or put its own in its place, and so read or forge what posture sees on that host.
+    It needs no key to do that. This is why the setting stays off unless you turn it on.
+  - In an execution environment the socket stays inside the run's container. A Semaphore
+    executor ignores the setting. The ledger's `run_started` entry says
+    `ssh_connection_reuse: true` for runs that used it.
+
+Measured on the lab (19 `stat` calls, posture's package-file check):
+
+| Settings | Time | SSH logins |
+|---|---|---|
+| neither (before) | 33 s | 114 |
+| `pipelining` | 10 s | 21 |
+| `pipelining` and `ssh_connection_reuse` | 6 s | 1 |
+
 ## Quickstart (the guided way)
 
 New to posture, or onboarding a fresh controller? `quickstart` asks a short series of questions,

@@ -388,6 +388,7 @@ def _recorded_run(  # noqa: PLR0913 - the run helper about 20 layer modules call
     ee = None if remote else _ee_run(ctx, settings)
     ssh = SSH_IN_IMAGE if ee else (shutil.which("ssh") or "/usr/bin/ssh")
     jumps = segments.jump_args(hosts, zones, ctx.home, ssh) if routes else {}  # a missing key stops the run here
+    reuse = settings.ssh_connection_reuse and not remote and not routes  # runner._ssh_control_dir
     append_entry(
         ctx.home.ledger_file,
         actor=actor,
@@ -402,6 +403,7 @@ def _recorded_run(  # noqa: PLR0913 - the run helper about 20 layer modules call
             "scope_sha256": _sha256(read_limited(ctx.home.scope_file)),
             "acknowledged_holds": _acknowledged(selection, hosts),
             **({"jump_routes": routes} if routes else {}),
+            **({"ssh_connection_reuse": True} if reuse else {}),
         },
     )
     request = RunRequest(
@@ -417,6 +419,8 @@ def _recorded_run(  # noqa: PLR0913 - the run helper about 20 layer modules call
         identity=identity,
         inputs=inputs or {},
         jumps=jumps,
+        pipelining=settings.pipelining,
+        ssh_reuse=reuse,
     )
     try:
         if remote:

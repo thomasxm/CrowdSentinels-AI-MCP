@@ -63,7 +63,7 @@ def test_nuclei_runs_with_the_network_layers_safety_switches_in_the_hosts_tempor
 
     argv = local_services.host_argv(PostureConfig().network)
     assert argv[0] == f"{local_services.TMP}/nuclei" and f"{local_services.TMP}/targets.txt" in argv
-    for switch in ("-duc", "-ni", "-dr", "-ept", "-etags", "-rl"):
+    for switch in ("-duc", "-ni", "-dr", "-ept", "-etags", "-rl", "-no-stdin"):
         assert switch in argv, switch
     assert set(nuclei.EXCLUDED_TAGS) <= set(argv[argv.index("-etags") + 1].split(","))
 

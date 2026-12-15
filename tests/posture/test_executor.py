@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import getpass
 import json
+import os
+import shlex
 import shutil
 import socket
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -16,9 +19,20 @@ from types import SimpleNamespace
 
 import pytest
 
+from src.posture.config.models import AnsibleRunnerConfig
 from src.posture.executors import collections as collections_module
+from src.posture.executors import runner as runner_module
 from src.posture.executors.limits import addressable
-from src.posture.executors.settings import enforced_extravars, run_envvars
+from src.posture.executors.runner import RunRequest, run_playbook
+from src.posture.executors.settings import (
+    CONTROL_DIR_IN_IMAGE,
+    CONTROL_PERSIST_SECONDS,
+    SOCKET_PATH_MAX,
+    SSH_CONTROL_NAME,
+    enforced_extravars,
+    run_envvars,
+    ssh_args,
+)
 from src.posture.ledger import read_entries
 from src.posture.service import ServiceContext, check_access, scope_import
 
@@ -29,10 +43,11 @@ pytestmark = pytest.mark.skipif(
 LOOPBACK_SCOPE = {"include": {"cidrs": ["127.0.0.0/8"]}, "exclude": {}}
 
 
-def _home(posture_home: Path, tmp_path: Path, write_yaml, make_scope, hosts: dict) -> ServiceContext:
+def _home(posture_home: Path, tmp_path: Path, write_yaml, make_scope, hosts: dict, **config) -> ServiceContext:
     inventory = write_yaml(tmp_path / "inv" / "hosts.yml", {"all": {"hosts": hosts}})
     write_yaml(
-        posture_home / "config" / "posture.yaml", {"config_version": 1, "inventory": {"sources": [str(inventory)]}}
+        posture_home / "config" / "posture.yaml",
+        {"config_version": 1, "inventory": {"sources": [str(inventory)]}, **config},
     )
     scope = write_yaml(tmp_path / "scope.yaml", make_scope(datetime.now(timezone.utc), **LOOPBACK_SCOPE))
     ctx = ServiceContext.from_env()
@@ -182,7 +197,10 @@ def sshd(tmp_path):
         pytest.fail(f"sshd did not start: {(base / 'sshd.log').read_text()}")
     key_type, key = (base / "host_key.pub").read_text().split()[:2]
     yield SimpleNamespace(
-        port=port, client_key=base / "client_key", known_hosts_line=f"[127.0.0.1]:{port} {key_type} {key}\n"
+        port=port,
+        client_key=base / "client_key",
+        known_hosts_line=f"[127.0.0.1]:{port} {key_type} {key}\n",
+        log=base / "sshd.log",
     )
     process.terminate()
     process.wait(timeout=5)
@@ -216,6 +234,274 @@ class TestCheckAccessOverRealSsh:
         row = _by_host(check_access(ctx, "all", actor="tester@test"))["ssh01"]
         assert row["status"] == "unreachable"
         assert "Host key verification failed" in row["detail"]
+
+
+def _ssh_options(args: str) -> set[str]:
+    """The `-o` values of an ssh argument string."""
+    argv = shlex.split(args)
+    return {argv[i + 1] for i, arg in enumerate(argv[:-1]) if arg == "-o"}
+
+
+def _request(**extra) -> RunRequest:
+    fields = {"run_id": "20261208T000001Z-0000abcd", "playbook": "check_access_posix.yml", "hosts": ("controller",),
+              "sources": (), "job_timeout": 60, "idle_timeout": 60,
+              "pins": {"controller": {"target": "127.0.0.1", "connection": "local"}}}  # fmt: skip
+    return RunRequest(**{**fields, **extra})
+
+
+@pytest.fixture
+def runtime_dir(monkeypatch):
+    """A short, private stand-in for /run/user/<uid>, the login session's own directory."""
+    path = Path(tempfile.mkdtemp(prefix="run-", dir="/tmp"))
+    monkeypatch.setattr(runner_module, "RUNTIME_DIR", str(path))
+    yield path
+    shutil.rmtree(path, ignore_errors=True)
+
+
+def _record_control_dir(monkeypatch, seen: dict, then=None):
+    """Stand in for _invoke: note the socket directory the run was given (and its mode), then fail."""
+
+    def invoke(*_args, control_dir=None, **_kwargs):
+        seen["dir"] = control_dir
+        if control_dir is not None:
+            seen["mode"] = stat.S_IMODE(os.stat(control_dir).st_mode)
+            seen["owner"] = os.stat(control_dir).st_uid
+        raise RuntimeError("stop here")
+
+    monkeypatch.setattr(runner_module, "_invoke", then or invoke)
+
+
+class TestPipeliningAndConnectionReuse:
+    """Pipelining (one SSH login per module run instead of about six) is on unless posture.yaml turns
+    it off. Reusing one connection per host for a whole run is off unless posture.yaml turns it on;
+    then only the run's own socket, in a fresh private directory removed after the run, is used."""
+
+    def test_config_and_run_requests_default_to_pipelining_without_reuse(self):
+        settings = AnsibleRunnerConfig()
+        assert settings.pipelining is True and settings.ssh_connection_reuse is False
+        request = _request()
+        assert request.pipelining is True and request.ssh_reuse is False
+
+    def test_pipelining_is_on_by_default(self, tmp_path):
+        # both of the ssh plugin's names for it: an inventory could otherwise set the other one
+        known_hosts = tmp_path / "known_hosts"
+        extra = enforced_extravars(known_hosts)
+        assert extra["ansible_pipelining"] is True and extra["ansible_ssh_pipelining"] is True
+        assert run_envvars(known_hosts, None)["ANSIBLE_PIPELINING"] == "True"
+
+    def test_pipelining_can_be_turned_off(self, tmp_path):
+        known_hosts = tmp_path / "known_hosts"
+        extra = enforced_extravars(known_hosts, pipelining=False)
+        assert extra["ansible_pipelining"] is False and extra["ansible_ssh_pipelining"] is False
+        assert run_envvars(known_hosts, None, pipelining=False)["ANSIBLE_PIPELINING"] == "False"
+
+    def test_without_reuse_every_connection_logs_in_as_before(self, tmp_path):
+        known_hosts = tmp_path / "known_hosts"
+        assert ssh_args(known_hosts) == ssh_args(known_hosts, None)
+        options = _ssh_options(ssh_args(known_hosts))
+        assert {"ControlMaster=no", "ControlPath=none"} <= options
+        assert not any(option.startswith("ControlPersist") for option in options)
+
+    def test_reuse_uses_only_the_run_s_own_socket_directory(self, tmp_path):
+        known_hosts, control_dir = tmp_path / "known_hosts", "/run/user/1000/pcm-abc12345"
+        for args in (
+            ssh_args(known_hosts, control_dir),
+            enforced_extravars(known_hosts, control_dir=control_dir)["ansible_ssh_args"],
+            run_envvars(known_hosts, None, control_dir=control_dir)["ANSIBLE_SSH_ARGS"],
+        ):
+            options = _ssh_options(args)
+            assert {
+                "ControlMaster=auto",
+                f"ControlPath={control_dir}/%C",
+                f"ControlPersist={CONTROL_PERSIST_SECONDS}s",
+            } <= options
+            assert "ControlPath=none" not in options and "ControlMaster=no" not in options
+            assert {"StrictHostKeyChecking=yes", "ForwardAgent=no", f"UserKnownHostsFile={known_hosts}"} <= options
+
+    def test_a_socket_directory_with_a_space_stays_one_argument(self, tmp_path):
+        assert "ControlPath=/tmp/pcm dir/%C" in shlex.split(ssh_args(tmp_path / "known_hosts", "/tmp/pcm dir"))
+
+    def test_no_socket_directory_without_reuse(self, posture_home, tmp_path, write_yaml, make_scope, monkeypatch):
+        ctx = _home(posture_home, tmp_path, write_yaml, make_scope, {"controller": _local("127.0.0.1")})
+        seen: dict = {}
+        _record_control_dir(monkeypatch, seen)
+        with pytest.raises(RuntimeError, match="stop here"):
+            run_playbook(_request(), ctx.home)
+        assert seen["dir"] is None
+
+    def test_socket_directory_is_private_short_and_removed_even_when_the_run_fails(
+        self, posture_home, tmp_path, write_yaml, make_scope, monkeypatch, runtime_dir
+    ):
+        ctx = _home(posture_home, tmp_path, write_yaml, make_scope, {"controller": _local("127.0.0.1")})
+        seen: dict = {}
+        _record_control_dir(monkeypatch, seen)
+        with pytest.raises(RuntimeError, match="stop here"):
+            run_playbook(_request(ssh_reuse=True), ctx.home)
+        control_dir = Path(seen["dir"])
+        assert control_dir.parent == runtime_dir and control_dir.name.startswith("pcm-")
+        assert seen["mode"] == 0o700 and seen["owner"] == os.getuid()
+        # a master first binds <socket>.<16 characters>: that name must fit too
+        assert len(f"{control_dir}/") + SSH_CONTROL_NAME + runner_module.SSH_BIND_SUFFIX <= SOCKET_PATH_MAX
+        assert not control_dir.exists()
+
+    @pytest.mark.parametrize("problem", ["too long", "open to others", "missing", "only in the environment"])
+    def test_an_unusable_runtime_directory_falls_back_to_tmp(
+        self, posture_home, tmp_path, write_yaml, make_scope, monkeypatch, problem
+    ):
+        ctx = _home(posture_home, tmp_path, write_yaml, make_scope, {"controller": _local("127.0.0.1")})
+        made = Path(tempfile.mkdtemp(prefix="run-", dir="/tmp"))  # private, short
+        try:
+            if problem == "too long":  # 37+ characters leave no room for the name a master binds first
+                long_dir = made / ("x" * 40)
+                long_dir.mkdir(mode=0o700)
+                monkeypatch.setattr(runner_module, "RUNTIME_DIR", str(long_dir))
+            elif problem == "open to others":
+                made.chmod(0o750)
+                monkeypatch.setattr(runner_module, "RUNTIME_DIR", str(made))
+            elif problem == "missing":
+                monkeypatch.setattr(runner_module, "RUNTIME_DIR", str(made / "absent"))
+            else:  # a usable directory named only in XDG_RUNTIME_DIR: the environment never steers sockets
+                monkeypatch.setattr(runner_module, "RUNTIME_DIR", str(made / "absent"))
+                monkeypatch.setenv("XDG_RUNTIME_DIR", str(made))
+            seen: dict = {}
+            _record_control_dir(monkeypatch, seen)
+            with pytest.raises(RuntimeError, match="stop here"):
+                run_playbook(_request(ssh_reuse=True), ctx.home)
+            assert Path(seen["dir"]).parent == Path("/tmp") and seen["mode"] == 0o700
+            assert not Path(seen["dir"]).exists()
+        finally:
+            shutil.rmtree(made, ignore_errors=True)
+
+    def test_runs_through_jump_hosts_never_reuse(self):
+        # %C names a socket by user, address and port only: two routes can lead to the same address
+        jumped = _request(ssh_reuse=True, jumps={"controller": "-o ProxyCommand=none"})
+        with runner_module._ssh_control_dir(jumped, ee=None) as control_dir:
+            assert control_dir is None
+
+    def test_the_run_s_socket_directory_and_pipelining_reach_ansible(
+        self, posture_home, tmp_path, write_yaml, make_scope
+    ):
+        ctx = _home(posture_home, tmp_path, write_yaml, make_scope, {"controller": _local("127.0.0.1")})
+        captured: dict = {}
+        fake_runner = SimpleNamespace(run=lambda **kwargs: captured.update(kwargs))
+        request = _request(pipelining=False)
+        runner_module._invoke(fake_runner, request, ctx.home, tmp_path / "run", None, {}, control_dir="/tmp/pcm-x")
+        for args in (captured["extravars"]["ansible_ssh_args"], captured["envvars"]["ANSIBLE_SSH_ARGS"]):
+            assert "ControlPath=/tmp/pcm-x/%C" in _ssh_options(args)
+        assert captured["extravars"]["ansible_pipelining"] is False
+        assert captured["envvars"]["ANSIBLE_PIPELINING"] == "False"
+
+    def test_closing_the_masters_is_bounded_and_touches_only_sockets(self, monkeypatch):
+        directory = Path(tempfile.mkdtemp(prefix="pcm-", dir="/tmp"))
+        silent = []  # listeners that never answer, as a stopped or swapped-out master
+        started = []
+        real_popen = subprocess.Popen
+
+        def popen(argv, **kwargs):
+            started.append(argv)
+            return real_popen(argv, **kwargs)
+
+        try:
+            for name in ("a" * SSH_CONTROL_NAME, "b" * SSH_CONTROL_NAME, "c" * SSH_CONTROL_NAME):
+                listener = socket.socket(socket.AF_UNIX)
+                listener.bind(str(directory / name))
+                listener.listen()
+                silent.append(listener)
+            (directory / "not-a-socket").write_text("x")
+            (directory / "a-link").symlink_to(directory / ("a" * SSH_CONTROL_NAME))
+            monkeypatch.setattr(subprocess, "Popen", popen)
+            monkeypatch.setattr(runner_module, "MASTER_EXIT_TIMEOUT", 1)
+            begin = time.monotonic()
+            runner_module._close_masters(str(directory))
+            assert time.monotonic() - begin < 2.5  # all at once: three silent masters cost one timeout
+            paths = sorted(argv[argv.index("-o") + 1].removeprefix("ControlPath=") for argv in started)
+            assert [Path(p).name for p in paths] == [
+                "a" * SSH_CONTROL_NAME,
+                "b" * SSH_CONTROL_NAME,
+                "c" * SSH_CONTROL_NAME,
+            ]
+        finally:
+            for listener in silent:
+                listener.close()
+            shutil.rmtree(directory)
+        runner_module._close_masters(str(directory))  # gone already: nothing to do, no error
+
+    def test_an_execution_environment_keeps_its_sockets_inside_the_container(self):
+        request = _request(ssh_reuse=True)
+        with runner_module._ssh_control_dir(request, ee=SimpleNamespace(image="ee", runtime="/usr/bin/podman")) as d:
+            assert d == CONTROL_DIR_IN_IMAGE
+        with runner_module._ssh_control_dir(_request(), ee=SimpleNamespace(image="ee", runtime="/usr/bin/podman")) as d:
+            assert d is None
+
+    def test_posture_yaml_settings_reach_the_run_request(
+        self, posture_home, tmp_path, write_yaml, make_scope, monkeypatch
+    ):
+        from src.posture import service
+        from src.posture.errors import ExecutorError
+
+        ctx = _home(
+            posture_home, tmp_path, write_yaml, make_scope, {"controller": _local("127.0.0.1")},
+            executor={"ansible_runner": {"pipelining": False, "ssh_connection_reuse": True}},
+        )  # fmt: skip
+        seen = []
+
+        def capture(request, _home, _ee=None):
+            seen.append(request)
+            raise RuntimeError("stop here")
+
+        monkeypatch.setattr(service, "run_playbook", capture)
+        with pytest.raises(ExecutorError):
+            check_access(ctx, "all", actor="tester@test")
+        assert seen[0].pipelining is False and seen[0].ssh_reuse is True
+        started = [e for e in read_entries(ctx.home.ledger_file) if e["action"] == "run_started"]
+        assert started[-1]["detail"]["ssh_connection_reuse"] is True  # the ledger says so
+
+
+class TestSshLoginsOverRealSsh:
+    """What the settings do on the wire: SSH logins one access check (one module run) makes."""
+
+    @pytest.mark.parametrize(
+        ("pipelining", "reuse", "fewest", "most"),
+        [
+            (False, False, 3, 10),  # today's default before pipelining: a temp dir, an upload, a run
+            (True, False, 1, 1),  # pipelining: the module goes over the one session's input
+            (False, True, 1, 1),  # reuse: every step rides on the run's one connection
+        ],
+    )
+    def test_logins_per_access_check(
+        self, sshd, posture_home, tmp_path, write_yaml, make_scope, runtime_dir, pipelining, reuse, fewest, most
+    ):
+        ctx = _home(
+            posture_home, tmp_path, write_yaml, make_scope, {"ssh01": _ssh_host(sshd)},
+            executor={"ansible_runner": {"pipelining": pipelining, "ssh_connection_reuse": reuse}},
+        )  # fmt: skip
+        ctx.home.known_hosts.parent.mkdir(mode=0o700)
+        ctx.home.known_hosts.write_text(sshd.known_hosts_line)
+        before = sshd.log.read_text().count("Accepted publickey")
+        rows = _by_host(check_access(ctx, "all", actor="tester@test"))
+        assert rows["ssh01"]["status"] == "ok", rows
+        logins = sshd.log.read_text().count("Accepted publickey") - before
+        assert fewest <= logins <= most, (logins, sshd.log.read_text()[-2000:])
+        assert list(runtime_dir.iterdir()) == []  # the run's socket directory is gone
+        # no ssh master outlives the run (a master names its socket in its title; `-O exit` is
+        # answered before the master is gone, so give it a moment)
+        deadline = time.monotonic() + 5
+        while _masters_under(runtime_dir) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        assert _masters_under(runtime_dir) == []
+        started = [e for e in read_entries(ctx.home.ledger_file) if e["action"] == "run_started"]
+        assert started[-1]["detail"].get("ssh_connection_reuse", False) is reuse
+
+
+def _masters_under(directory: Path) -> list[Path]:
+    return [p for p in Path("/proc").glob("[0-9]*") if str(directory) in _cmdline(p)]
+
+
+def _cmdline(proc: Path) -> str:
+    try:
+        return (proc / "cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace")
+    except OSError:
+        return ""
 
 
 def test_check_access_cli_formats(posture_home, tmp_path, write_yaml, make_scope):
@@ -539,7 +825,7 @@ class TestCollectionBudget:
         class FakeRunner:  # what a killed run leaves: no stats, no events
             status, rc, events, stats = "canceled", 254, (), {}
 
-        def fake_invoke(module, request, home, data_dir, managed_cfg, optional, ee=None):
+        def fake_invoke(module, request, home, data_dir, managed_cfg, optional, ee=None, *, control_dir=None):
             guard = optional["cancel_callback"]
             assert guard() is False
             folder = data_dir / "artifacts" / "job_events"  # module output counts, not only fetched files

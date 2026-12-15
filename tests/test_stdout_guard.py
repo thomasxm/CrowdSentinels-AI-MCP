@@ -23,6 +23,7 @@ DELIBERATE = {  # (module under src/, class or function): stdout use that never 
     ("logging_config.py", "DirectStdoutHandler"),  # the HTTP transports' terminal fallback only
     ("posture/jobs.py", "_run_child"),  # inherits the queue runner's output: logs/jobs.log or the worker journal
     ("posture/setup/next_steps.py", "main"),  # terminal next-steps renderer: a person reads it after `setup`
+    ("shared/watch.py", "run"),  # `crowdsentinel [posture] watch`: only the two CLIs call it, a person reads it
 }
 STDOUT = ("sys.stdout", "sys.__stdout__")
 STDIO_PROMPTS = ("input", "breakpoint")

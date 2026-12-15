@@ -229,6 +229,7 @@ def group_vars(request: Any, known_hosts_text: str) -> dict[str, Any]:
         "ansible_ssh_args": remote_ssh_args(known_hosts_text), "ansible_ssh_common_args": "",
         "ansible_ssh_extra_args": "", "ansible_scp_extra_args": "", "ansible_sftp_extra_args": "",
         "ansible_ssh_use_tty": False, "ansible_ssh_executable": "ssh",
+        "ansible_pipelining": request.pipelining, "ansible_ssh_pipelining": request.pipelining,
         **_identity_extravars(request.identity),
         "posture_pins": {k: dict(v) for k, v in request.pins.items()},
     }  # fmt: skip

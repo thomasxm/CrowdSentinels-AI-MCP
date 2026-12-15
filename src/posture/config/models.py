@@ -217,6 +217,14 @@ class AnsibleRunnerConfig(_Strict):
     ee: EeConfig = Field(default_factory=EeConfig)
     job_timeout_seconds: int = Field(default=3600, ge=30, le=86400)  # whole run
     idle_timeout_seconds: int = Field(default=600, ge=30, le=86400)  # no output for this long = hung
+    # Ansible pipelining: each module runs over one SSH login instead of about six (2026-12-08, 19
+    # stat calls: 33 s and 114 logins -> 10 s and 21). Needs sudo without requiretty, as posture
+    # already does (executors/settings.py)
+    pipelining: bool = True
+    # one SSH connection per host for a whole run, through a socket in a private directory posture
+    # makes for the run and removes after it (executors/settings.py and runner.py). Off: every
+    # connection logs in on its own, as before
+    ssh_connection_reuse: bool = False
 
 
 class SemaphoreConfig(_Strict):

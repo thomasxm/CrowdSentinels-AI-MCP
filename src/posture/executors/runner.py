@@ -16,6 +16,9 @@ import json
 import os
 import re
 import shutil
+import stat
+import subprocess
+import tempfile
 import time
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
@@ -24,7 +27,14 @@ from pathlib import Path
 from typing import Any
 
 from src.posture.ee import COLLECTIONS_IN_IMAGE, SSH_IN_IMAGE, inventory_mounts, mount_path, run_mounts
-from src.posture.executors.settings import enforced_extravars, run_envvars
+from src.posture.executors.settings import (
+    CONTROL_DIR_IN_IMAGE,
+    SOCKET_PATH_MAX,
+    SSH_CONTROL_NAME,
+    enforced_extravars,
+    run_envvars,
+    ssh_executable,
+)
 from src.posture.home import PostureHome, ensure_private_dir
 from src.posture.segments import COMMON_ARGS_TEMPLATE, JUMP_ARGS_VAR
 from src.posture.tooling import ansible_tool
@@ -66,6 +76,8 @@ class RunRequest:
     inputs: Mapping[str, bytes | Path] = field(default_factory=dict)  # a Path: a large file, copied
     # host -> ssh common args reaching it through its segment's jump host (src/posture/segments.py)
     jumps: Mapping[str, str] = field(default_factory=dict)
+    pipelining: bool = True  # executor.ansible_runner.pipelining
+    ssh_reuse: bool = False  # executor.ansible_runner.ssh_connection_reuse (_ssh_control_dir)
 
 
 @dataclass(frozen=True)
@@ -383,8 +395,10 @@ def run_playbook(request: RunRequest, home: PostureHome, ee: EeRun | None = None
     try:
         if ee is not None:
             optional = {**optional, **_ee_options(request, home, data_dir, ee)}
-        with _engine_path(ee):
-            runner = _invoke(ansible_runner, request, home, data_dir, managed_cfg, optional, ee)
+        with _engine_path(ee), _ssh_control_dir(request, ee) as control_dir:
+            runner = _invoke(
+                ansible_runner, request, home, data_dir, managed_cfg, optional, ee, control_dir=control_dir
+            )
     finally:
         _scrub_artifacts(data_dir)
         for name, content in request.inputs.items():  # a large file's copy is not kept with the run
@@ -421,6 +435,92 @@ def _engine_path(ee: EeRun | None) -> Iterator[None]:
         os.environ["PATH"] = previous
 
 
+# where a run's socket directory goes: fixed paths, never read from the environment (a value from
+# XDG_RUNTIME_DIR would steer the sockets, and Ansible would template it inside ansible_ssh_args)
+RUNTIME_DIR = "/run/user/{uid}"  # the login session's private directory (systemd-logind)
+FALLBACK_SOCKET_BASE = "/tmp"  # noqa: S108 - short on purpose (TMPDIR can be too long for a socket); the run's dir in it is mkdtemp, 0700
+SOCKET_DIR_NAME = len("pcm-") + 8  # mkdtemp's name: the prefix and 8 random characters
+SSH_BIND_SUFFIX = 17  # a master first binds <ControlPath>.<16 random characters>, then renames it
+MASTER_EXIT_TIMEOUT = 5  # seconds for all of a run's `ssh -O exit` together (they run at once)
+
+
+@contextmanager
+def _ssh_control_dir(request: RunRequest, ee: EeRun | None) -> Iterator[str | None]:
+    """Connection reuse (executor.ansible_runner.ssh_connection_reuse): the directory holding this
+    run's master sockets, made for the run alone, and closed and removed after it whether it
+    succeeds, fails, times out or is cancelled. In an execution environment the container's own
+    /tmp: the container is the run's, so its masters and sockets end with it. None when reuse is
+    off, and for runs through jump hosts: %C names a socket by user, address and port only, and two
+    routes can lead to the same address."""
+    if not request.ssh_reuse or request.jumps:
+        yield None
+        return
+    if ee is not None:
+        yield CONTROL_DIR_IN_IMAGE
+        return
+    control_dir = tempfile.mkdtemp(prefix="pcm-", dir=_socket_base())  # 0700, new
+    try:
+        yield control_dir
+    finally:
+        try:
+            _close_masters(control_dir)
+        finally:  # removed even if closing is interrupted
+            shutil.rmtree(control_dir, ignore_errors=True)
+
+
+def _socket_base() -> str:
+    """/run/user/<uid> when it is this user's own directory, closed to everyone else (its parents
+    are root's) and short enough; otherwise /tmp (sticky; the run's directory in it is 0700)."""
+    runtime = RUNTIME_DIR.format(uid=os.getuid())
+    if len(runtime) + 1 + SOCKET_DIR_NAME + 1 + SSH_CONTROL_NAME + SSH_BIND_SUFFIX > SOCKET_PATH_MAX:
+        return FALLBACK_SOCKET_BASE
+    try:
+        info = os.stat(runtime, follow_symlinks=False)
+    except OSError:
+        return FALLBACK_SOCKET_BASE
+    private = stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o077
+    return runtime if private else FALLBACK_SOCKET_BASE
+
+
+def _close_masters(control_dir: str) -> None:
+    """Ask each of the run's masters to exit now rather than after ControlPersist, all at once and
+    within MASTER_EXIT_TIMEOUT in total. One that does not answer loses its socket with the
+    directory, and exits once ControlPersist runs out."""
+    ssh = ssh_executable()  # the ssh the run used
+    closing = []
+    for path in _sockets(control_dir):
+        try:
+            closing.append(subprocess.Popen(  # -F /dev/null: no ssh_config; the literal path needs no host
+                [ssh, "-F", "/dev/null", "-o", f"ControlPath={path}", "-O", "exit", "posture-run"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            ))  # fmt: skip
+        except OSError:
+            continue
+    deadline = time.monotonic() + MASTER_EXIT_TIMEOUT
+    for process in closing:
+        try:
+            process.wait(timeout=max(0.0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+
+
+def _sockets(directory: str) -> list[str]:
+    """The Unix sockets directly in `directory` (never through a link)."""
+    try:
+        entries = list(os.scandir(directory))
+    except OSError:
+        return []
+    found = []
+    for entry in entries:
+        try:
+            if stat.S_ISSOCK(entry.stat(follow_symlinks=False).st_mode):
+                found.append(entry.path)
+        except OSError:
+            continue
+    return found
+
+
 def _ee_options(request: RunRequest, home: PostureHome, data_dir: Path, ee: EeRun) -> dict[str, Any]:
     """ansible-runner's container mode: the run directory at /runner, the playbooks and run
     settings read-only (an inventory script running in the container cannot rewrite what runs),
@@ -449,16 +549,26 @@ def _ee_options(request: RunRequest, home: PostureHome, data_dir: Path, ee: EeRu
     }
 
 
-def _invoke(
-    ansible_runner: Any, request: RunRequest, home: PostureHome, data_dir: Path, managed_cfg, optional, ee=None
+def _invoke(  # noqa: PLR0913 - control_dir is the run's socket dir, made in run_playbook
+    ansible_runner: Any,
+    request: RunRequest,
+    home: PostureHome,
+    data_dir: Path,
+    managed_cfg,
+    optional,
+    ee=None,
+    *,
+    control_dir: str | None = None,
 ) -> Any:
     """ansible-runner finds `ansible-playbook` through the run's PATH, which puts posture's own
     environment first (tooling.py). Its `binary=` option is not used: it switches to raw mode.
     In the execution environment the image's own ansible, collections and ssh are used."""
-    envvars = run_envvars(home.known_hosts, managed_cfg, ansible_env(home))
+    envvars = run_envvars(
+        home.known_hosts, managed_cfg, ansible_env(home), pipelining=request.pipelining, control_dir=control_dir
+    )
     extravars = {
         **{k: v for k, v in request.extravars.items() if k.startswith(INPUT_PREFIXES)},  # playbook inputs
-        **enforced_extravars(home.known_hosts),  # these always win
+        **enforced_extravars(home.known_hosts, pipelining=request.pipelining, control_dir=control_dir),  # always win
         **_identity_extravars(request.identity),
         "posture_pins": {k: dict(v) for k, v in request.pins.items()},
         "posture_run_dir": "/runner" if ee is not None else str(data_dir),  # where a play may fetch to
