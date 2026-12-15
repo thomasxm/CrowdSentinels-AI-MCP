@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.7.5](https://github.com/thomasxm/CrowdSentinels-AI-MCP/compare/v0.7.4..v0.7.5) - 2026-12-15
+
+### 📚 Documentation
+
+- update CHANGELOG.md for v0.7.4 - ([8c27863](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/8c27863b8ba77795b3abaf558ea7b885dddaedef)) - @github-actions[bot]
+
+### ⚙️ Miscellaneous Tasks
+
+- sync with v0.7.5 - ([1c5e938](https://github.com/thomasxm/CrowdSentinels-AI-MCP/commit/1c5e93819d3c2e71713bd8e434db45b5bd66ab44)) - @Your Name
+
 ## [0.7.4](https://github.com/thomasxm/CrowdSentinels-AI-MCP/compare/v0.7.3..v0.7.4) - 2026-12-12
 
 ### 📚 Documentation
